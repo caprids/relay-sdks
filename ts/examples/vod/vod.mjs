@@ -31,6 +31,7 @@ record: subscribe to a live broadcast and write each complete group to --dir
 serve: publish the recording in --dir as a broadcast of stored tracks, until Ctrl-C or --duration
   --duration <s>        Stop after this long (default: run until interrupted)
   --log <file>          Append every request the relay sends, and every group read, as JSON lines
+  --no-end-of-track     Do not say the recording is the whole track (endOfTrack: false)
 
 fetch: FETCH every recorded group through the relay and compare it with --dir, byte for byte
   --tracks <a,b>        Tracks to fetch (default: every track in the manifest)
@@ -54,6 +55,7 @@ let parsed;
 try {
   parsed = parseArgs({
     allowPositionals: true,
+    allowNegative: true,
     options: {
       url: { type: 'string' },
       room: { type: 'string' },
@@ -63,6 +65,7 @@ try {
       tracks: { type: 'string' },
       catalog: { type: 'string', default: 'catalog' },
       log: { type: 'string' },
+      'end-of-track': { type: 'boolean', default: true },
       rounds: { type: 'string', default: '1' },
       http: { type: 'string', default: '0' },
       concurrency: { type: 'string', default: '4' },
@@ -140,11 +143,15 @@ function recordTrack(subscriber, track, writes) {
       },
       onError: (error) => log('subscribe failed', { track, code: error.errorCode, reason: error.reason }),
       onObject: (object) => {
-        if (object.status !== 'normal') return;
+        if (object.status !== 'normal') {
+          log('end marker', { track, group: object.groupId, object: object.objectId, status: object.status });
+          return;
+        }
         const objects = recording.pending.get(object.groupId) ?? [];
         objects.push({ objectId: object.objectId, properties: object.properties, payload: object.payload });
         recording.pending.set(object.groupId, objects);
       },
+      onPublisherDone: (done) => log('publisher done', { track, status: done.statusCode, reason: done.reason }),
       onSubgroupEnd: ({ groupId }) => complete(groupId),
       onSubgroupReset: ({ groupId }) => recording.pending.delete(groupId),
     },
@@ -311,6 +318,7 @@ async function serve() {
         track,
         trackProperties: propertiesFromJson(entry.trackProperties),
         largestObject: entry.largestObject,
+        endOfTrack: args['end-of-track'],
         readObjects: async ({ group, startObject, endObject }) => {
           // Groups before the recording began do not exist in it; a group it missed inside its span is unknown.
           if (!recorded.has(group)) {
