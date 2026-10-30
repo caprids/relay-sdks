@@ -656,6 +656,40 @@ describe.each(MOQT_PROTOCOL_IDS)('served namespaces on %s', (protocol) => {
     });
   });
 
+  describe('track identity', () => {
+    it('keeps namespaces apart whose fields would join to the same string', async () => {
+      const harness = await makeHarness(protocol);
+      const { resolve } = serve(harness);
+
+      expect((await harness.finished(await harness.fetch([...PREFIX, 'a/b'], 'video')))[0]).toMatchObject({
+        kind: 'fetch-ok',
+      });
+      expect((await harness.finished(await harness.fetch([...PREFIX, 'a', 'b'], 'video')))[0]).toMatchObject({
+        kind: 'fetch-ok',
+      });
+      expect(requestsOf(resolve).map(({ path }) => path)).toEqual([['a/b'], ['a', 'b']]);
+      await harness.finish();
+    });
+  });
+
+  describe('a resolve that settles after the session began closing', () => {
+    it('serves nothing from it', async () => {
+      const harness = await makeHarness(protocol);
+      const release = deferred<StoredTrackDefinition>();
+      const { resolve } = serve(harness, () => release.promise);
+      const request = await harness.send('subscribe', [...PREFIX, 'cam'], 'video');
+
+      await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+      harness.session.close();
+      release.resolve(definition());
+      await vi.waitFor(() => expect(request.ended()).toBe(true));
+
+      expect(harness.messagesOf(request).map((message) => message.kind)).not.toContain('subscribe-ok');
+      expect(harness.streamCount()).toBe(0);
+      await harness.finish();
+    });
+  });
+
   describe('keeping found tracks', () => {
     it('keeps a found track for the requests after it', async () => {
       const harness = await makeHarness(protocol);
@@ -1038,6 +1072,40 @@ describe.each(MOQT_PROTOCOL_IDS)('served namespaces on %s', (protocol) => {
       expect(messages).toHaveLength(1);
       expect(messages[0]).toMatchObject({ kind: 'request-error', errorCode: REQUEST_ERROR_CODE.DOES_NOT_EXIST });
       expect(harness.streamCount()).toBe(0);
+      await harness.finish();
+    });
+
+    it('refuses the requests waiting on a resolve that ignores its signal at once', async () => {
+      const harness = await makeHarness(protocol);
+      const { resolve, served } = serve(harness, () => new Promise<StoredTrackDefinition>(() => {}));
+      const request = await harness.fetch([...PREFIX, 'cam'], 'video');
+
+      await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+      served.close();
+
+      expect(await harness.finished(request)).toMatchObject([
+        { kind: 'request-error', errorCode: REQUEST_ERROR_CODE.DOES_NOT_EXIST },
+      ]);
+      await harness.finish();
+    });
+
+    it('answers DOES_NOT_EXIST, not INTERNAL_ERROR, when the resolve rejects because it was aborted', async () => {
+      const harness = await makeHarness(protocol);
+      const { resolve, served } = serve(
+        harness,
+        ({ signal }) =>
+          new Promise<StoredTrackDefinition>((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          })
+      );
+      const request = await harness.send('subscribe', [...PREFIX, 'cam'], 'video');
+
+      await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+      served.close();
+
+      expect(await harness.finished(request)).toMatchObject([
+        { kind: 'request-error', errorCode: REQUEST_ERROR_CODE.DOES_NOT_EXIST },
+      ]);
       await harness.finish();
     });
 

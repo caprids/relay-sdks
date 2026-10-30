@@ -3,15 +3,16 @@
  * A stand-in for object storage: serves a folder over HTTP with HEAD and single-range GETs (206 with Content-Range,
  * Last-Modified on every answer), and adds a fixed delay before each answer, so the folder mapper can be measured over a
  * high-latency range source. It counts requests and bytes and prints them on exit. Not a production server: it binds
- * 127.0.0.1 by default and serves only regular files under the folder.
+ * 127.0.0.1 by default and serves only regular files whose real path lies under the folder.
  *
  *   node examples/vod-folder/range-server.js /srv/videos --port 8787 --latency-ms 20
  *   node examples/vod-folder/serve-dir.mjs http://127.0.0.1:8787/ --prefix vod/library ...
  */
-import { open, stat } from 'node:fs/promises';
+import { open, realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { isInside } from './range-source.js';
 
 const totals = { requests: 0, ranges: 0, bytes: 0 };
 
@@ -25,10 +26,9 @@ export function startRangeServer({ dir, port = 8787, host = '127.0.0.1', latency
     if (latency > 0) await new Promise((done) => setTimeout(done, latency));
     try {
       const path = decodeURIComponent(new URL(request.url, 'http://x').pathname).split('/').filter(Boolean);
-      const full = resolve(base, ...path);
-      const inside = relative(base, full);
-      if (inside === '' || inside.startsWith(`..${sep}`) || inside === '..' || isAbsolute(inside))
-        throw new Error('outside');
+      const full = await realpath(resolve(base, ...path));
+      // The real path, so a symbolic link cannot lead outside the folder either.
+      if (!isInside(await realpath(base), full)) throw new Error('outside');
       const info = await stat(full);
       if (!info.isFile()) throw new Error('not a file');
       const headers = { 'last-modified': info.mtime.toUTCString(), 'accept-ranges': 'bytes' };

@@ -7,9 +7,10 @@
  * An opened file:
  *   { size, mtimeMs, read(start, end) -> Promise<Uint8Array>, check() -> Promise<boolean>, close() }
  * `check()` says whether the file at the path is still that version (the local source stats it; the HTTP source answers
- * true and checks every range response instead); a read of a changed file throws.
+ * true and checks every range response instead, so over HTTP a change shows at the next read from the store); a read
+ * of a changed file throws.
  */
-import { open, stat } from 'node:fs/promises';
+import { open, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 /** Thrown when the file at a path is no longer the version the reader opened. */
@@ -25,23 +26,36 @@ export function versionOf({ mtimeMs, size }) {
   return { mtimeMs: Math.trunc(mtimeMs), size };
 }
 
+/** Whether `full` lies strictly inside `base` (both absolute). */
+export function isInside(base, full) {
+  const inside = relative(base, full);
+  return inside !== '' && inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside);
+}
+
 /**
- * Files under a local directory. `relPath` uses `/` and may not leave the directory.
+ * Files under a local directory. `relPath` uses `/` and may not leave the directory, by its segments or through a
+ * symbolic link: the file's real path must lie inside the directory's.
  */
 export function fileRangeSource(root) {
   const base = resolve(root);
-  const pathOf = (relPath) => {
+  let realBase;
+  const pathOf = async (relPath) => {
     const full = resolve(base, ...relPath.split('/'));
-    const inside = relative(base, full);
-    if (inside === '' || inside.startsWith(`..${sep}`) || inside === '..' || isAbsolute(inside)) return undefined;
-    return full;
+    if (!isInside(base, full)) return undefined;
+    try {
+      realBase ??= await realpath(base);
+      const real = await realpath(full);
+      return isInside(realBase, real) ? real : undefined;
+    } catch {
+      return undefined;
+    }
   };
   return {
     kind: 'file',
     describe: () => base,
     /** The version of the file at `relPath`, or undefined when there is none (or it is not a regular file). */
     async stat(relPath) {
-      const full = pathOf(relPath);
+      const full = await pathOf(relPath);
       if (!full) return undefined;
       try {
         const info = await stat(full);
@@ -52,7 +66,7 @@ export function fileRangeSource(root) {
     },
     /** Open the file at `relPath`; undefined when it does not exist. */
     async open(relPath) {
-      const full = pathOf(relPath);
+      const full = await pathOf(relPath);
       if (!full) return undefined;
       let handle;
       try {
@@ -107,9 +121,17 @@ function lastModifiedMs(response) {
  */
 export function httpRangeSource(baseUrl) {
   const base = new URL(baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
-  const urlOf = (relPath) => new URL(relPath.split('/').map(encodeURIComponent).join('/'), base);
+  /** The URL of `relPath` beneath the base, or undefined for a path that would leave it. */
+  const urlOf = (relPath) => {
+    const segments = relPath.split('/');
+    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return undefined;
+    const url = new URL(segments.map(encodeURIComponent).join('/'), base);
+    return url.origin === base.origin && url.pathname.startsWith(base.pathname) ? url : undefined;
+  };
   const head = async (relPath) => {
-    const response = await fetch(urlOf(relPath), { method: 'HEAD' });
+    const url = urlOf(relPath);
+    if (!url) return undefined;
+    const response = await fetch(url, { method: 'HEAD' });
     if (!response.ok) return undefined;
     const size = Number(response.headers.get('content-length'));
     if (!Number.isSafeInteger(size)) return undefined;
@@ -142,7 +164,9 @@ export function httpRangeSource(baseUrl) {
           if (bytes.length !== end - start) throw new FileChangedError(relPath);
           return bytes;
         },
-        // Every range response is checked instead: a HEAD per group would cost a round trip each.
+        // Every range response is checked instead, since a HEAD per group would cost a round trip each. So a changed
+        // file fails at its next read from the store; what the mapper already holds (the catalog, the index, a group
+        // still in its read-ahead) is served until the file is evicted.
         check: async () => true,
         close: () => {},
       };

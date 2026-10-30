@@ -546,6 +546,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
     },
     serveNamespace({ prefix = [], resolve, maxTracks, idleTimeoutMs }) {
       // Arguments first, then connection state.
+      if (!Array.isArray(prefix)) throw new TypeError('prefix must be an array of non-empty string fields');
       const fields = prefix.length === 0 ? [] : namespaceFields(prefix);
       if (namespace.length + fields.length > MAX_NAMESPACE_FIELDS)
         throw new RangeError(`The namespace and the prefix must contain at most ${MAX_NAMESPACE_FIELDS} fields`);

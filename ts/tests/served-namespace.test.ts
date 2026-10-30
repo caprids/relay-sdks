@@ -509,6 +509,9 @@ describe('serveNamespace', () => {
       ['a field that is not a string', ['a', 3]],
       ['a prefix that is not a sequence', 'recordings'],
       ['a null prefix', null],
+      ['an empty string', ''],
+      ['an empty byte array', new Uint8Array(0)],
+      ['an empty array-like', { length: 0 }],
     ])('throws a TypeError for a prefix with %s', async (_label, prefix) => {
       const relay = await connectRelay();
 

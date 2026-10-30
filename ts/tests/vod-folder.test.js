@@ -3,7 +3,7 @@
  * map, group reads against Mediabunny's own packets, the catalog and index tracks, version checks, the open-file cache,
  * and the HTTP range source. Everything is real; the files are copied to a temp folder so their mtimes are ours.
  */
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, utimes } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ALL_FORMATS, BufferSource, EncodedPacketSink, Input } from 'mediabunny';
@@ -113,6 +113,9 @@ describe('addresses', () => {
     expect(parseAddress(['a', '', 'c.mp4@m=1-5'])).toBeUndefined();
     expect(parseAddress(['a', '..@m=1-5'])).toBeUndefined();
     expect(parseAddress(['a\\b', 'c.mp4@m=1-5'])).toBeUndefined();
+    // A field holding a slash could climb out of the store once the fields are joined into a path.
+    expect(parseAddress(['../outside.mp4@m=1-5'])).toBeUndefined();
+    expect(parseAddress(['//other-host', 'c.mp4@m=1-5'])).toBeUndefined();
   });
 
   it('refuses to address a path that cannot be served', () => {
@@ -308,6 +311,38 @@ describe('sharing and caching opened files', () => {
     // The first file opens again on demand.
     expect(await folder.resolve(first)).not.toBeNull();
     expect(events.filter((event) => event.event === 'file opened')).toHaveLength(3);
+  });
+
+  it('does not close a file while a group is being read from it, however small the bound', async () => {
+    // A store whose reads wait until released, so a group read is in flight while another file opens.
+    let hold;
+    const held = new Promise((resolve) => {
+      hold = resolve;
+    });
+    let slow = false;
+    const slowSource = {
+      ...source,
+      async open(relPath) {
+        const file = await source.open(relPath);
+        return (
+          file && {
+            ...file,
+            read: async (start, end) => (slow ? held.then(() => file.read(start, end)) : file.read(start, end)),
+          }
+        );
+      },
+    };
+    const events = [];
+    const folder = createFolderMapper({ source: slowSource, maxFiles: 1, onEvent: (event) => events.push(event) });
+    toClose.push(() => folder.close());
+    const first = await folder.resolve(await request('header-end.mp4', 'video'));
+    slow = true;
+    const reading = read(first, 2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    slow = false;
+    expect(await folder.resolve(await request('header-start.mp4', 'video'))).not.toBeNull();
+    hold();
+    expect(await reading).toHaveLength(10);
   });
 
   it('reports each group read with its read and byte counts', async () => {
@@ -506,6 +541,15 @@ describe('the HTTP range source', () => {
       await folder.resolve({ path: addressOf('missing.mp4', version), track: 'video', kind: 'subscribe' }),
     ).toBeNull();
   });
+
+  it('never builds a URL outside its base', async () => {
+    const base = new URL('nested/', served.url).href;
+    const http = httpRangeSource(base);
+    for (const relPath of ['../header-start.mp4', 'a/../../header-start.mp4', './x.mp4', 'a//b.mp4']) {
+      expect(await http.stat(relPath)).toBeUndefined();
+      expect(await http.open(relPath)).toBeUndefined();
+    }
+  });
 });
 
 describe('the file range source', () => {
@@ -515,5 +559,18 @@ describe('the file range source', () => {
     expect(await source.stat('../x')).toBeUndefined();
     expect(await source.stat('sub')).toBeUndefined();
     expect(await source.stat('nothing.mp4')).toBeUndefined();
+  });
+
+  it('does not follow a symbolic link out of its folder', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'vod-folder-outside-'));
+    try {
+      await copyFile(join(dir, OPUS), join(outside, 'secret.mp4'));
+      await symlink(join(outside, 'secret.mp4'), join(dir, 'link.mp4'));
+      expect(await source.stat('link.mp4')).toBeUndefined();
+      expect(await source.open('link.mp4')).toBeUndefined();
+    } finally {
+      await rm(join(dir, 'link.mp4'), { force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 });

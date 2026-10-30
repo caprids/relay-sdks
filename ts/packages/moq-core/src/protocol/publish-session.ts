@@ -564,6 +564,8 @@ interface ServedNamespaceRecord {
   tracks: Map<string, ServedTrack>;
   /** Aborts every pending resolve's signal when the served namespace closes or the session ends. */
   controller: AbortController;
+  /** Settles (to `undefined`) at the same moment, so requests waiting on a resolve that ignores its signal end too. */
+  ended: Promise<undefined>;
   /** `close()` ran: no new request is resolved here; the record leaves once its last held track is released. */
   closed: boolean;
 }
@@ -639,8 +641,9 @@ function servedLimit(name: string, value: number | undefined, fallback: number, 
   return value;
 }
 
+/** A track's registry key. Collision-free: a field may hold `/`, so a joined string would let two namespaces meet. */
 function trackKey(namespace: TrackNamespace, name: string): string {
-  return `${namespace.join('/')}--${name}`;
+  return JSON.stringify([...namespace, name]);
 }
 
 function isNamespacePrefix(prefix: TrackNamespace, namespace: TrackNamespace): boolean {
@@ -828,6 +831,10 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     this.#closing = true;
     this.#closeError = error;
+
+    // Nothing resolved from now on is served: release the requests waiting on a resolve at once.
+    for (const served of this.#served) served.controller.abort(new MoqtProtocolError('the session is closing'));
+
     void this.#drainAndClose(closeCode, reason, error);
   }
 
@@ -1054,8 +1061,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       idleTimeoutMs,
       tracks: new Map(),
       controller: new AbortController(),
+      ended: undefined as unknown as Promise<undefined>,
       closed: false,
     };
+
+    served.ended = new Promise((resolve) => {
+      served.controller.signal.addEventListener('abort', () => resolve(undefined), { once: true });
+    });
 
     this.#served.add(served);
 
@@ -1150,14 +1162,29 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       // A turn first, so a resolver that throws synchronously fails this promise rather than the caller.
       await Promise.resolve();
 
-      const definition = await served.resolve({
-        path: namespace.slice(served.prefix.length),
-        trackName,
-        kind,
-        signal: served.controller.signal,
-      });
+      const resolving = Promise.resolve(
+        served.resolve({
+          path: namespace.slice(served.prefix.length),
+          trackName,
+          kind,
+          signal: served.controller.signal,
+        })
+      );
 
-      if (definition === null || definition === undefined || served.closed || this.#destroyed) return undefined;
+      // A resolve still running when the served namespace closes or the session ends no longer matters: its requests
+      // are answered as not found now, and its result, or its failure, is dropped whenever it comes.
+      resolving.catch(() => {});
+
+      let definition: StoredTrackDefinition | null | undefined;
+
+      try {
+        definition = await Promise.race([resolving, served.ended]);
+      } catch (error) {
+        if (this.#servedGone(served)) return undefined;
+        throw error;
+      }
+
+      if (definition === null || definition === undefined || this.#servedGone(served)) return undefined;
       if (typeof definition.storedObjects?.readObjects !== 'function') {
         throw new TypeError('resolve must answer a definition with storedObjects.readObjects');
       }
@@ -1183,6 +1210,11 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       if (entry.record === undefined && served.tracks.get(key) === entry) served.tracks.delete(key);
       if (served.closed && served.tracks.size === 0) this.#served.delete(served);
     }
+  }
+
+  /** Whether nothing more may be served from `served`: it closed, or the session is closing or gone. */
+  #servedGone(served: ServedNamespaceRecord): boolean {
+    return served.closed || this.#closing || this.#destroyed;
   }
 
   /** Evict the least recently used found tracks nobody holds until the namespace is within its size bound. */

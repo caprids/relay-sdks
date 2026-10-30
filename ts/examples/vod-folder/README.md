@@ -48,7 +48,10 @@ milliseconds (whole seconds, as milliseconds, for the HTTP source, from `Last-Mo
 `--print-addresses` lists them. Whoever hands out jobs carries these addresses; the mapper never lists them to a relay.
 A request whose file is missing or has another version is refused (the relay passes on 16 `not found`), so a moved or
 changed file fails instead of serving other bytes under its old name. A file that changes after it was opened fails its
-next group read.
+next group read from a folder; over HTTP, its next read from the store (what the mapper already holds, such as the
+catalog, the index or a group still in its read-ahead, is served until the file is evicted). Names are checked before
+anything is read: a field may not be empty, `.`, `..` or hold a `/`, and a path may not leave the folder, through a
+symbolic link either, or the HTTP base URL.
 
 ## Tracks
 

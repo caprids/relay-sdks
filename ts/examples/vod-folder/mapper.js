@@ -50,7 +50,12 @@ export function addressOf(relPath, { mtimeMs, size }) {
 
 function validSegment(segment) {
   return (
-    segment.length > 0 && segment !== '.' && segment !== '..' && !segment.includes('\\') && !segment.includes('\0')
+    segment.length > 0 &&
+    segment !== '.' &&
+    segment !== '..' &&
+    !segment.includes('/') &&
+    !segment.includes('\\') &&
+    !segment.includes('\0')
   );
 }
 
@@ -239,6 +244,8 @@ export function groupsForRange(summary, fromUs, toUs, track = 'video') {
 
 /** How many bytes of read-ahead windows a file keeps at most, enough for the group reads a relay has in flight at once. */
 const WINDOW_BYTES = 16 << 20;
+/** The widest read-ahead: a file with few keyframes reads more often rather than in huge pieces. */
+const MAX_READ_AHEAD = 4 << 20;
 /** Windows are dropped this long after the file's last read, so an idle cached file holds none. */
 const WINDOW_IDLE_MS = 5000;
 
@@ -275,10 +282,10 @@ function countedSource(file, counters, state, maxCacheSize) {
       counters.reads += 1;
       counters.bytes += stop - start;
       const bytes = await file.read(start, stop);
-      if (state.readAhead > 0) {
+      if (state.readAhead > 0 && bytes.length <= WINDOW_BYTES) {
         windows.push({ start, bytes });
         held += bytes.length;
-        while (held > WINDOW_BYTES && windows.length > 1) held -= windows.shift().bytes.length;
+        while (held > WINDOW_BYTES) held -= windows.shift().bytes.length;
       }
       return stop === end ? bytes : bytes.subarray(0, end - start);
     },
@@ -333,7 +340,7 @@ export async function openMediaFile(source, relPath, version, { namespace, maxCa
     const offsetUs = shiftToNonnegative(map);
     const summary = indexSummary(map, offsetUs);
     // From here on, reads are group reads: widen each to an average group's span (see countedSource).
-    readState.readAhead = Math.ceil(file.size / map.video.groups.length);
+    readState.readAhead = Math.min(MAX_READ_AHEAD, Math.ceil(file.size / map.video.groups.length));
     const catalog = JSON.parse(
       new TextDecoder().decode(
         buildMsfCatalog({
@@ -421,83 +428,118 @@ export function createFolderMapper({
   idleMs = 120_000,
   onEvent = () => {},
 }) {
-  /** Opened (or opening) files by address, least recently used first. */
+  /**
+   * Opened (or opening) files by address, least recently used first. An entry is held (`pins`) while it opens and
+   * while a group is read from it, and only an entry nobody holds is evicted: by the size bound, or `idleMs` after its
+   * last use. An entry dropped while held (its file moved) is closed once the last holder lets go.
+   */
   const files = new Map();
 
-  const evict = (key, entry) => {
-    if (files.get(key) === entry) files.delete(key);
-    clearTimeout(entry.timer);
+  const close = (entry) => {
+    if (entry.closed) return;
+    entry.closed = true;
     void entry.opening.then((media) => media?.close()).catch(() => {});
-    onEvent({ event: 'file evicted', file: key });
   };
 
-  const touch = (key, entry) => {
-    files.delete(key);
-    files.set(key, entry);
+  const drop = (key, entry, reason) => {
+    if (files.get(key) === entry) files.delete(key);
     clearTimeout(entry.timer);
-    entry.timer = setTimeout(() => evict(key, entry), idleMs);
-    entry.timer.unref?.();
-    for (const [other, value] of files) {
+    entry.dropped = true;
+    if (entry.pins === 0) close(entry);
+    onEvent({ event: 'file evicted', file: key, reason });
+  };
+
+  const trim = () => {
+    for (const [key, entry] of files) {
       if (files.size <= maxFiles) break;
-      if (other !== key) evict(other, value);
+      if (entry.pins === 0) drop(key, entry, 'max files');
     }
   };
 
-  /** The opened file an address names, or undefined. Shares the open between concurrent callers. */
-  async function media(path) {
+  const release = (key, entry) => {
+    entry.pins -= 1;
+    if (entry.pins > 0) return;
+    if (entry.dropped) {
+      close(entry);
+      return;
+    }
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      if (entry.pins === 0) drop(key, entry, 'idle');
+    }, idleMs);
+    entry.timer.unref?.();
+    trim();
+  };
+
+  /**
+   * Run `use` with the opened file an address names (undefined when there is none), holding it meanwhile. Concurrent
+   * callers share one open, which is the one header read.
+   */
+  async function withMedia(path, use) {
     const address = parseAddress(path);
-    if (!address) return undefined;
+    if (!address) return use(undefined);
     const key = path.join('/');
     let entry = files.get(key);
     if (!entry) {
       entry = {
         opening: openMediaFile(source, address.relPath, address.version, { namespace: namespaceOf(path) }),
+        pins: 0,
         timer: undefined,
+        dropped: false,
+        closed: false,
       };
-      files.set(key, entry);
       const opened = entry;
       opened.opening.then(
         (result) => {
           if (result)
             onEvent({ event: 'file opened', file: key, header: result.header, audioLeftOut: result.audioLeftOut });
-          else evict(key, opened);
+          else drop(key, opened, 'not found');
         },
-        () => evict(key, opened),
+        () => drop(key, opened, 'failed to open'),
       );
     }
-    touch(key, entry);
-    return entry.opening;
-  }
-
-  /** The opened file, checked against the store before a read: a moved or changed file fails the read. */
-  async function checkedMedia(path) {
-    const opened = await media(path);
-    if (!opened || !(await opened.file.check())) {
-      const key = path.join('/');
-      const entry = files.get(key);
-      if (entry) evict(key, entry);
-      throw new Error(`${path.join('/')} moved or changed`);
+    files.delete(key);
+    files.set(key, entry);
+    clearTimeout(entry.timer);
+    entry.pins += 1;
+    trim();
+    try {
+      return await use(await entry.opening);
+    } finally {
+      release(key, entry);
     }
-    return opened;
   }
 
-  /** Wrap a group read with its read and byte counts. */
-  async function counted(path, track, group, read) {
-    const opened = await checkedMedia(path);
-    const before = { ...opened.counters };
-    const started = performance.now();
-    const objects = await read(opened);
-    onEvent({
-      event: 'group read',
-      file: path.join('/'),
-      track,
-      group,
-      objects: objects.length,
-      reads: opened.counters.reads - before.reads,
-      bytes: opened.counters.bytes - before.bytes,
-      ms: performance.now() - started,
+  /** The opened file an address names, or undefined, for inspection: it is not held once this resolves. */
+  const media = (path) => withMedia(path, (opened) => opened);
+
+  /**
+   * Read a group through `read`, holding the file, after checking it against the store (a moved or changed file fails
+   * the read), and report the read and byte counts.
+   */
+  function counted(path, track, group, read) {
+    return withMedia(path, async (opened) => {
+      if (!opened || !(await opened.file.check())) {
+        const key = path.join('/');
+        const entry = files.get(key);
+        if (entry) drop(key, entry, 'moved or changed');
+        throw new Error(`${key} moved or changed`);
+      }
+      const before = { ...opened.counters };
+      const started = performance.now();
+      const objects = await read(opened);
+      onEvent({
+        event: 'group read',
+        file: path.join('/'),
+        track,
+        group,
+        objects: objects.length,
+        reads: opened.counters.reads - before.reads,
+        bytes: opened.counters.bytes - before.bytes,
+        ms: performance.now() - started,
+      });
+      return objects;
     });
-    return objects;
   }
 
   /** `serveNamespace`'s resolve: a stored-track definition for the track the request names, or null. */
@@ -563,7 +605,7 @@ export function createFolderMapper({
     },
     /** Close every open file. */
     async close() {
-      for (const [key, entry] of [...files]) evict(key, entry);
+      for (const [key, entry] of [...files]) drop(key, entry, 'mapper closed');
     },
   };
 }
