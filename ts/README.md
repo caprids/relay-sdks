@@ -66,6 +66,44 @@ These connections never reconnect. For a live application, `connectSupervisedPub
 `connectSupervisedSubscriber` reconnect with backoff. They keep tracks registered and subscribed
 across connections and publisher restarts ([stay connected](https://github.com/caprids/relay-sdks/blob/main/ts/GUIDE.md#stay-connected-supervised-connections)).
 
+### Serve a recording (stored tracks)
+
+A track you write is live: `write()` sends an object to whoever is subscribed. A recording is different, because the
+application already holds its objects. `registerStoredTrack` serves those objects from a reader you provide.
+
+```ts
+import { readFile } from 'node:fs/promises';
+
+const recording = publisher.registerStoredTrack({
+  track: 'video',
+  trackProperties: [{ type: 0x08, value: 1_000_000 }], // Timescale, as for registerTrack
+  largestObject: { group: 119, object: 29 }, // the last stored object
+  endOfTrack: true, // a finished recording; the default
+  async readObjects({ group, startObject, endObject, signal }) {
+    const file = await readFile(`recording/video/${group}.json`, { signal }).catch((error) => {
+      if (error.code === 'ENOENT') return undefined; // not in the recording: its status is unknown
+      throw error; // a read failure fails this request
+    });
+    if (!file) return undefined;
+    const objects: { objectId: number; payload: string }[] = JSON.parse(file.toString());
+    return objects
+      .filter(({ objectId }) => objectId >= startObject && (endObject === undefined || objectId <= endObject))
+      .map(({ objectId, payload }) => ({ objectId, payload: Buffer.from(payload, 'base64') }));
+  },
+});
+// recording.close() stops serving it; publisher.close() does too.
+```
+
+Nothing is sent at registration. When the relay subscribes, the publisher answers with `largestObject`, serves the fill
+the relay asks for from `readObjects`, and sends one End of Track object after the last object. When the relay sends a
+FETCH, which it does for each group a viewer asks for that its cache does not hold, the publisher answers it from
+`readObjects` too. A track registered with `registerTrack` still answers FETCH with `NOT_SUPPORTED`.
+
+`examples/vod` records a live broadcast to disk and serves it this way; its
+[README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod/README.md) has the commands and what the relay
+does with a stored track. The behavior contract is in
+[stored tracks](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#stored-tracks).
+
 ## Node
 
 `@caprid/relay/node` exports everything `@caprid/relay` does. Its `connectRelayPublisher`,

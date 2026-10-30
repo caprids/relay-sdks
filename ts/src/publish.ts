@@ -219,7 +219,12 @@ export interface RegisterStoredTrackOptions {
    * The track's Largest Object: the Location of its last stored object. Every SUBSCRIBE_OK and TRACK_STATUS_OK carries
    * it as LARGEST_OBJECT, and it bounds every FETCH and fill: a range that starts past it is refused with INVALID_RANGE.
    */
-  largestObject: { group: number; object: number };
+  largestObject: {
+    /** Group ID of the last stored object. */
+    group: number;
+    /** Its Object ID within that group. */
+    object: number;
+  };
   /**
    * Whether `largestObject` is the track's last object, as it is for a finished recording. Default true. FETCH_OK then
    * says End Of Track for a range that reaches it, and each relay subscription gets one End of Track object right after

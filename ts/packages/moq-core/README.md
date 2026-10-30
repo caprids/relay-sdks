@@ -19,10 +19,15 @@ make requests but cannot close the transport.
 explicit, so a track has no default media timescale. `createSubgroupWriter` writes arbitrary object payloads and
 metadata. The publishing policy above it, such as `@caprid/relay`'s bounded single-object groups, belongs to the SDK.
 
-Two publish-session hooks serve embedders that track more than the SDK does:
+Three publish-session hooks serve embedders that track more than the SDK does:
 
 - A registered track's `getLargestObject` puts `LARGEST_OBJECT` in SUBSCRIBE_OK and REQUEST_OK. The session keeps no
-  objects, so it answers a nonempty fill request with a fill fetch stream that it resets after the FETCH_HEADER.
+  objects, so for a live track it answers a nonempty fill request with a fill fetch stream that it resets after the
+  FETCH_HEADER, and a FETCH with REQUEST_ERROR `NOT_SUPPORTED`.
+- A registered track's `storedObjects` (`StoredObjectSource`) makes it a stored track, whose objects the embedder holds
+  and reads back on request: the session answers its FETCHes (FETCH_OK and a fetch stream) and serves its fills from
+  `readObjects`, with the Largest Object from `getLargestObject`, and with `endOfTrack` sends one End of Track object
+  after it on each subscription (spec/behavior.md, "Stored tracks").
 - `end({ after })` holds a track's end until a last group is written. It also holds during an orderly close.
 
 ## Wire helpers

@@ -7,6 +7,14 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
+  largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
+  draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
+  with `endOfTrack` (the default) sends one End of Track object after the last object. In core,
+  `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
+  takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
+  nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
+  and fetches it back through the relay. Python follows.
 - `@caprid/moq-media`: fixes to the Opus loss concealment that 0.1.1 turned on. A decoder reset clears the
   record that the last packet was CELT-only, so the next gap can use in-band FEC again (it stayed off until a
   non-CELT packet decoded). The audio worklet, not the main thread's report of the buffer, which is up to about 20 ms
