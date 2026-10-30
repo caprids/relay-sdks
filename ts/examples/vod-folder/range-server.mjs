@@ -13,20 +13,10 @@ import { createServer } from 'node:http';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
-const { values: args, positionals } = parseArgs({
-  allowPositionals: true,
-  options: {
-    port: { type: 'string', default: '8787' },
-    host: { type: 'string', default: '127.0.0.1' },
-    'latency-ms': { type: 'string', default: '0' },
-  },
-});
-const root = resolve(positionals[0] ?? '.');
-const latencyMs = Number(args['latency-ms']);
 const totals = { requests: 0, ranges: 0, bytes: 0 };
 
 /** Start the server; resolves with it once it listens. Exported for the measurement script. */
-export function startRangeServer({ dir = root, port = Number(args.port), host = args.host, latency = latencyMs } = {}) {
+export function startRangeServer({ dir, port = 8787, host = '127.0.0.1', latency = 0 }) {
   const base = resolve(dir);
   const counts = { requests: 0, ranges: 0, bytes: 0 };
   const server = createServer(async (request, response) => {
@@ -37,7 +27,8 @@ export function startRangeServer({ dir = root, port = Number(args.port), host = 
       const path = decodeURIComponent(new URL(request.url, 'http://x').pathname).split('/').filter(Boolean);
       const full = resolve(base, ...path);
       const inside = relative(base, full);
-      if (inside === '' || inside.startsWith(`..${sep}`) || inside === '..' || isAbsolute(inside)) throw new Error('outside');
+      if (inside === '' || inside.startsWith(`..${sep}`) || inside === '..' || isAbsolute(inside))
+        throw new Error('outside');
       const info = await stat(full);
       if (!info.isFile()) throw new Error('not a file');
       const headers = { 'last-modified': info.mtime.toUTCString(), 'accept-ranges': 'bytes' };
@@ -73,11 +64,23 @@ export function startRangeServer({ dir = root, port = Number(args.port), host = 
       response.end();
     }
   });
-  return new Promise((done) => server.listen(port, host, () => done({ server, counts, url: `http://${host}:${server.address().port}/` })));
+  return new Promise((done) =>
+    server.listen(port, host, () => done({ server, counts, url: `http://${host}:${server.address().port}/` })),
+  );
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const { url } = await startRangeServer();
+  const { values: args, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      port: { type: 'string', default: '8787' },
+      host: { type: 'string', default: '127.0.0.1' },
+      'latency-ms': { type: 'string', default: '0' },
+    },
+  });
+  const root = resolve(positionals[0] ?? '.');
+  const latencyMs = Number(args['latency-ms']);
+  const { url } = await startRangeServer({ dir: root, port: Number(args.port), host: args.host, latency: latencyMs });
   console.log(JSON.stringify({ event: 'listening', url, root, latencyMs }));
   const report = () => {
     console.log(JSON.stringify({ event: 'totals', ...totals }));

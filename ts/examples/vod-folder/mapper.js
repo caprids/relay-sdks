@@ -21,7 +21,12 @@
  * range. Opening a file reads its header (the `moov`, or for fragmented MP4 every `moof`) and builds the GOP map from
  * packet metadata, without payloads; a group read asks Mediabunny for that group's packets, which reads their bytes.
  */
-import { audioTrackFromDecoderConfig, buildMsfCatalog, locTrackProperties, videoTrackFromDecoderConfig } from '@caprid/moq-media';
+import {
+  audioTrackFromDecoderConfig,
+  buildMsfCatalog,
+  locTrackProperties,
+  videoTrackFromDecoderConfig,
+} from '@caprid/moq-media';
 import { packetToLocFrame } from '@caprid/moq-mediabunny';
 import { ALL_FORMATS, CustomSource, EncodedPacketSink, Input } from 'mediabunny';
 
@@ -44,7 +49,9 @@ export function addressOf(relPath, { mtimeMs, size }) {
 }
 
 function validSegment(segment) {
-  return segment.length > 0 && segment !== '.' && segment !== '..' && !segment.includes('\\') && !segment.includes('\0');
+  return (
+    segment.length > 0 && segment !== '.' && segment !== '..' && !segment.includes('\\') && !segment.includes('\0')
+  );
 }
 
 /** The relative path and version an address names, or undefined when it names none. */
@@ -78,7 +85,14 @@ export async function videoGopMap(sink) {
     const endUs = timestampUs + packet.microsecondDuration;
     if (packet.type === 'key' || group === undefined) {
       if (packet.type !== 'key') throw new Error('the video track does not start with a keyframe');
-      group = { keyTimestamp: packet.timestamp, firstFrame: pts.length, frames: 0, bytes: 0, startUs: timestampUs, endUs };
+      group = {
+        keyTimestamp: packet.timestamp,
+        firstFrame: pts.length,
+        frames: 0,
+        bytes: 0,
+        startUs: timestampUs,
+        endUs,
+      };
       groups.push(group);
     }
     pts.push(timestampUs);
@@ -98,7 +112,14 @@ export async function videoGopMap(sink) {
 export async function audioGroupMap(sink, videoGroups) {
   const starts = videoGroups.map((group) => group.startUs);
   const pts = [];
-  const groups = videoGroups.map(() => ({ firstTimestamp: undefined, firstFrame: 0, frames: 0, bytes: 0, startUs: 0, endUs: 0 }));
+  const groups = videoGroups.map(() => ({
+    firstTimestamp: undefined,
+    firstFrame: 0,
+    frames: 0,
+    bytes: 0,
+    startUs: 0,
+    endUs: 0,
+  }));
   let current = 0;
   for await (const packet of sink.packets(undefined, undefined, { metadataOnly: true })) {
     const timestampUs = packet.microsecondTimestamp;
@@ -129,7 +150,7 @@ export async function audioGroupMap(sink, videoGroups) {
  * A reader fetches group 0 once, maps a time range to media groups with {@link groupsForRange}, and fetches index group
  * 1 + i only for the groups it plays.
  */
-export function indexSummary(map) {
+export function indexSummary(map, offsetUs = 0) {
   const column = (groups) => ({
     starts: groups.map((group) => group.startUs),
     durations: groups.map((group) => group.endUs - group.startUs),
@@ -140,17 +161,44 @@ export function indexSummary(map) {
   return {
     format: INDEX_FORMAT,
     timescale: 1_000_000,
+    offsetUs,
     groups: video.length,
     durationUs: video.at(-1).endUs - video[0].startUs,
     tracks: { video: column(video), ...(map.audio ? { audio: column(map.audio.groups) } : {}) },
   };
 }
 
+/**
+ * Shift a file's maps so no timestamp is negative (an Opus track's pre-skip puts its first frame before zero), the same
+ * for every track so they stay in sync. Returns the offset added, in microseconds; 0 for most files.
+ */
+export function shiftToNonnegative(map) {
+  const tracks = [map.video, map.audio].filter(Boolean);
+  const earliest = Math.min(
+    ...tracks.flatMap((track) => (track.pts.length > 0 ? [Math.min(...track.pts.subarray(0, 64))] : [])),
+  );
+  const offsetUs = earliest < 0 ? -earliest : 0;
+  if (offsetUs === 0) return 0;
+  for (const track of tracks) {
+    for (let i = 0; i < track.pts.length; i += 1) track.pts[i] += offsetUs;
+    for (const group of track.groups) {
+      if (group.frames === 0) continue;
+      group.startUs += offsetUs;
+      group.endUs += offsetUs;
+    }
+  }
+  return offsetUs;
+}
+
 /** Index group 1 + `group`: the frame timestamps of that media group, one object per track. */
 export function indexGroupObjects(map, group) {
   const timestamps = (track, name) => {
     const entry = track.groups[group];
-    return { track: name, group, pts: Array.from(track.pts.subarray(entry.firstFrame, entry.firstFrame + entry.frames)) };
+    return {
+      track: name,
+      group,
+      pts: Array.from(track.pts.subarray(entry.firstFrame, entry.firstFrame + entry.frames)),
+    };
   };
   return [timestamps(map.video, 'video'), ...(map.audio ? [timestamps(map.audio, 'audio')] : [])];
 }
@@ -189,30 +237,48 @@ export function groupsForRange(summary, fromUs, toUs, track = 'video') {
 // Opening a file
 // =============================================================================
 
-/** How many read-ahead windows a file keeps, so a few group reads in flight at once each keep theirs. */
-const WINDOWS = 4;
+/** How many bytes of read-ahead windows a file keeps at most, enough for the group reads a relay has in flight at once. */
+const WINDOW_BYTES = 16 << 20;
+/** Windows are dropped this long after the file's last read, so an idle cached file holds none. */
+const WINDOW_IDLE_MS = 5000;
 
 /**
  * Wrap an opened file as a Mediabunny source, counting every read the store sees. Mediabunny asks for exactly what it
  * parses (prefetch profile `none`): while the header is read that is what the store is asked for, so the header costs
  * only its own bytes, however the file is laid out. Mediabunny reads a group one frame at a time, which would be one
  * store round trip per frame, so once the GOP map is known each read the store sees is widened to `readAhead` bytes
- * (the file's average group span) and kept in one of a few windows that the next frames are served from.
+ * (the file's average group span) and kept as a window that the next frames are served from. Windows are kept least
+ * recently used first, up to {@link WINDOW_BYTES}, so concurrent group reads each keep theirs, and dropped once the
+ * file is idle.
  */
 function countedSource(file, counters, state, maxCacheSize) {
-  const windows = [];
+  let windows = [];
+  let held = 0;
+  let idle;
+  const drop = () => {
+    windows = [];
+    held = 0;
+  };
   return new CustomSource({
     getSize: () => file.size,
     read: async (start, end) => {
-      const hit = windows.find((window) => start >= window.start && end <= window.start + window.bytes.length);
-      if (hit) return hit.bytes.subarray(start - hit.start, end - hit.start);
+      clearTimeout(idle);
+      idle = setTimeout(drop, WINDOW_IDLE_MS);
+      idle.unref?.();
+      const index = windows.findIndex((window) => start >= window.start && end <= window.start + window.bytes.length);
+      if (index >= 0) {
+        const [hit] = windows.splice(index, 1);
+        windows.push(hit);
+        return hit.bytes.subarray(start - hit.start, end - hit.start);
+      }
       const stop = Math.min(file.size, Math.max(end, start + state.readAhead));
       counters.reads += 1;
       counters.bytes += stop - start;
       const bytes = await file.read(start, stop);
       if (state.readAhead > 0) {
         windows.push({ start, bytes });
-        if (windows.length > WINDOWS) windows.shift();
+        held += bytes.length;
+        while (held > WINDOW_BYTES && windows.length > 1) held -= windows.shift().bytes.length;
       }
       return stop === end ? bytes : bytes.subarray(0, end - start);
     },
@@ -263,7 +329,9 @@ export async function openMediaFile(source, relPath, version, { namespace, maxCa
       }
     }
 
-    const summary = indexSummary(map);
+    // LOC timestamps are nonnegative, and an Opus track's pre-skip starts before zero: shift every track by one offset.
+    const offsetUs = shiftToNonnegative(map);
+    const summary = indexSummary(map, offsetUs);
     // From here on, reads are group reads: widen each to an average group's span (see countedSource).
     readState.readAhead = Math.ceil(file.size / map.video.groups.length);
     const catalog = JSON.parse(
@@ -287,6 +355,7 @@ export async function openMediaFile(source, relPath, version, { namespace, maxCa
       counters,
       header,
       map,
+      offsetUs,
       summary,
       videoSink,
       audioSink,
@@ -319,12 +388,17 @@ export async function readMediaGroup(media, trackName, group, startObject = 0, e
   const objects = [];
   for (let objectId = 0; objectId <= last; objectId += 1) {
     if (objectId > 0) packet = await sink.getNextPacket(packet);
-    const expected = track.pts[entry.firstFrame + objectId];
+    const expected = track.pts[entry.firstFrame + objectId] - media.offsetUs;
     if (!packet || packet.microsecondTimestamp !== expected || (objectId === 0 && isVideo && packet.type !== 'key')) {
-      throw new Error(`${media.relPath}: ${trackName} group ${group} object ${objectId} is not the frame the map holds`);
+      throw new Error(
+        `${media.relPath}: ${trackName} group ${group} object ${objectId} is not the frame the map holds`,
+      );
     }
     if (objectId < startObject) continue;
-    const frame = packetToLocFrame(packet, isVideo && media.videoInitData ? { videoConfig: media.videoInitData } : {});
+    const frame = packetToLocFrame(packet, {
+      timestampOffsetUs: media.offsetUs,
+      ...(isVideo && media.videoInitData ? { videoConfig: media.videoInitData } : {}),
+    });
     objects.push({ objectId, payload: frame.payload, properties: frame.properties });
   }
   return objects;
@@ -340,7 +414,13 @@ export async function readMediaGroup(media, trackName, group, startObject = 0, e
  * `{ event, ...fields }` for each file opened (`file opened`, with the header's reads and bytes), each group read (`group
  * read`), each refusal (`not found`) and each eviction.
  */
-export function createFolderMapper({ source, namespaceOf = (path) => path, maxFiles = 256, idleMs = 120_000, onEvent = () => {} }) {
+export function createFolderMapper({
+  source,
+  namespaceOf = (path) => path,
+  maxFiles = 256,
+  idleMs = 120_000,
+  onEvent = () => {},
+}) {
   /** Opened (or opening) files by address, least recently used first. */
   const files = new Map();
 
@@ -378,7 +458,8 @@ export function createFolderMapper({ source, namespaceOf = (path) => path, maxFi
       const opened = entry;
       opened.opening.then(
         (result) => {
-          if (result) onEvent({ event: 'file opened', file: key, header: result.header, audioLeftOut: result.audioLeftOut });
+          if (result)
+            onEvent({ event: 'file opened', file: key, header: result.header, audioLeftOut: result.audioLeftOut });
           else evict(key, opened);
         },
         () => evict(key, opened),
@@ -433,7 +514,9 @@ export function createFolderMapper({ source, namespaceOf = (path) => path, maxFi
         return {
           largestObject: { group: 0, object: 0 },
           readObjects: async ({ group }) =>
-            counted(path, track, group, async (file) => (group === 0 ? [{ objectId: 0, payload: file.catalogBytes }] : [])),
+            counted(path, track, group, async (file) =>
+              group === 0 ? [{ objectId: 0, payload: file.catalogBytes }] : [],
+            ),
         };
       case TRACKS.index:
         return {
@@ -447,7 +530,9 @@ export function createFolderMapper({ source, namespaceOf = (path) => path, maxFi
                       objectId,
                       payload: encoder.encode(JSON.stringify(value)),
                     }));
-              return objects.filter(({ objectId }) => objectId >= startObject && (endObject === undefined || objectId <= endObject));
+              return objects.filter(
+                ({ objectId }) => objectId >= startObject && (endObject === undefined || objectId <= endObject),
+              );
             }),
         };
       case TRACKS.video:
