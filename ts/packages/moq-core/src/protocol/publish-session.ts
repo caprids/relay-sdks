@@ -1142,8 +1142,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
    *
    * The stream is one of the subscription's data streams, accounted as {@link #failFill} accounts its own: PUBLISH_DONE
    * waits for its open, it counts toward the Stream Count, and the subscription's end resets it (CANCELLED) and stops
-   * the reads. A reader failure, or a group of unknown status followed by more objects, resets it with
-   * UNKNOWN_OBJECT_STATUS, which is the fill's failure signal (§3.4.1); the subscription carries on either way.
+   * the reads. A reader failure, or a group of unknown status that cannot be marked exactly (`stored-objects.ts`),
+   * resets it with UNKNOWN_OBJECT_STATUS, which is the fill's failure signal (§3.4.1); the subscription carries on
+   * either way.
    */
   #serveFill(
     track: TrackRecord,
@@ -1271,14 +1272,14 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
    * fetch rules against the track's Largest Object; a range that starts past it, or a track with nothing published, gets
    * REQUEST_ERROR INVALID_RANGE, and Range Filters (which this session does not apply) INVALID_FILTER. FETCH_OK goes out
    * once the End Location is known, which for a range ending with a whole group means reading that group first; a
-   * reader failure then gets REQUEST_ERROR INTERNAL_ERROR. End Of Track is set where the source says Largest Object is
-   * the track's last object and the End Location is that object.
+   * reader failure then, or an end group of unknown status, gets REQUEST_ERROR INTERNAL_ERROR. End Of Track is set
+   * where the source says Largest Object is the track's last object and the End Location is that object.
    *
    * Then one fetch stream: the FETCH_HEADER and every object of the range in the requested group order (Ascending by
-   * default), then a FIN, and a FIN on the request stream. A reader failure or an unmarkable unknown group resets the
-   * fetch stream with UNKNOWN_OBJECT_STATUS and FINs the request stream (FETCH_OK has gone out). Cancellation follows
-   * §3.2.4: the peer resetting the request stream, or stopping either stream, resets both with CANCELLED and stops the
-   * reads, and so does the track's end or the session's.
+   * default), then a FIN, and a FIN on the request stream. A reader failure or an unknown group that cannot be marked
+   * exactly resets the fetch stream with UNKNOWN_OBJECT_STATUS and FINs the request stream (FETCH_OK has gone out).
+   * Cancellation follows §3.2.4: the peer resetting the request stream, or stopping either stream, resets both with
+   * CANCELLED at once and aborts the reads, and so does the track's end or the session's.
    */
   async #handleFetch(
     stream: BidirectionalStreamLike,
@@ -1320,7 +1321,19 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     }
 
     const controller = new AbortController();
-    const cancel = (): void => controller.abort(fetchCancelled('the fetch was cancelled'));
+    let dataWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+    // Cancelling resets both streams at once (§3.2.4), whatever the serving below is waiting on: a backpressured write,
+    // a stream being opened, or a reader that does not settle on its signal.
+    const cancel = (): void => {
+      if (controller.signal.aborted) return;
+
+      const reason = fetchCancelled('the fetch was cancelled');
+
+      controller.abort(reason);
+      dataWriter?.abort(reason).catch(() => {});
+      writer.abort(reason).catch(() => {});
+      reader.cancel().catch(() => {});
+    };
 
     track.fetches.add(cancel);
 
@@ -1347,8 +1360,6 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     writer.closed.catch(() => cancel());
 
-    let dataWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
-
     try {
       let planned: PlannedRange;
 
@@ -1357,7 +1368,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       } catch (error) {
         if (controller.signal.aborted) throw error;
 
-        await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, 'stored objects could not be read');
+        // The End Location cannot be determined: the end group could not be read, or its status is unknown.
+        const reason =
+          error instanceof StoredObjectsUnknownError
+            ? 'the end group has unknown status'
+            : 'stored objects could not be read';
+
+        await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, reason);
         return;
       }
 
@@ -1388,6 +1405,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       const opened = await this.#transport.createUnidirectionalStream();
 
       dataWriter = opened.getWriter();
+      // Cancelled while the stream was opening: the cancellation could not reach it.
       if (controller.signal.aborted) throw controller.signal.reason;
 
       const data = dataWriter;
@@ -1418,7 +1436,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       await data.close();
       await writer.close();
     } catch {
-      // Cancelled by the peer, the track's end or the session's, or a stream failed: reset both (§3.2.4).
+      // Cancelled by the peer, the track's end or the session's, or a stream failed: reset both (§3.2.4). A
+      // cancellation has done so already; this covers a stream that failed on its own, and a stream opened after.
+      controller.abort();
       const reason = fetchCancelled('the fetch was cancelled');
 
       dataWriter?.abort(reason).catch(() => {});

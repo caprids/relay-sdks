@@ -235,10 +235,10 @@ export interface RegisterStoredTrackOptions {
    * Read the objects of one group, `request.group`, from `startObject` through `endObject` (inclusive; `undefined`
    * through the end of the group), in increasing Object ID order. An Object ID left out is an object that does not
    * exist, and an empty array means none in the range does. Resolve `undefined` when the group's status is unknown, such
-   * as a group the recording missed: a fetch stream marks a trailing run of those with End of Unknown Range, and is
-   * reset with `UNKNOWN_OBJECT_STATUS` when objects follow one. A rejection, or an object outside the request or out of
-   * order, fails that FETCH or fill: its stream is reset with `UNKNOWN_OBJECT_STATUS`, or the FETCH is refused if it
-   * has not been answered yet. `request.signal` aborts when the answer is no longer wanted.
+   * as a group the recording missed: a range that is all unknown is marked with End of Unknown Range, and any other
+   * range is cut there, its stream reset with `UNKNOWN_OBJECT_STATUS`. A rejection, or an object outside the request or
+   * out of order, fails that FETCH or fill the same way, or refuses the FETCH if it has not been answered yet (as an
+   * unknown end group does). `request.signal` aborts when the answer is no longer wanted.
    */
   readObjects(request: StoredObjectRequest): Promise<readonly StoredObject[] | undefined>;
 }

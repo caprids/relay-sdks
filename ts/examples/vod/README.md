@@ -80,7 +80,8 @@ Ctrl-C or `--duration`. Each track's `largestObject` and track properties come f
 
 A group the recording does not hold is answered as follows. A group before the first recorded group has no objects: the
 reader returns an empty list. A group missing inside the recorded span, a hole, has unknown status: the reader returns
-`undefined`, and the publisher marks it unknown on the wire instead of claiming it is empty.
+`undefined`, and the publisher says its status is unknown instead of claiming it is empty: a FETCH of that group alone
+is refused, and a range that runs into it is cut there with a stream reset (`UNKNOWN_OBJECT_STATUS`).
 
 ### fetch
 

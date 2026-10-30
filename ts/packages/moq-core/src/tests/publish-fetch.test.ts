@@ -79,7 +79,9 @@ type GroupBehavior =
   /** The objects, less these Object IDs. */
   | { omit: number[] }
   /** The read waits for `release` (or its signal aborting) and then answers the objects. */
-  | { hold: Promise<void> };
+  | { hold: Promise<void> }
+  /** The read waits for `stuck` alone, ignoring its signal, and then answers the objects. */
+  | { stuck: Promise<void> };
 
 /** A recorded `readObjects` call. */
 interface ReadCall extends StoredObjectRequest {}
@@ -110,6 +112,8 @@ function makeStore({
           request.signal.addEventListener('abort', () => resolve(), { once: true });
         });
       }
+
+      if (behavior && 'stuck' in behavior) await behavior.stuck;
 
       const omit = behavior && 'omit' in behavior ? behavior.omit : [];
       const objects: StoredObject[] = [];
@@ -604,7 +608,23 @@ describe.each(MOQT_PROTOCOL_IDS)('FETCH of a stored track on %s', (protocol) => 
       await harness.finish();
     });
 
-    it('ends a range of unknown groups at the End Location with an End of Unknown Range', async () => {
+    it('marks a range whose every group is unknown with one End of Unknown Range at the End Location', async () => {
+      const harness = await makeHarness(protocol);
+
+      register(harness, makeStore({ groups: { 3: 'unknown', 4: 'unknown' } }));
+
+      const { messages, outcome, entries } = await fetchAll(harness, {
+        locationFilter: { type: 'absolute', start: { group: 3, object: 0 } },
+      });
+
+      expect(messages[0]).toMatchObject({ kind: 'fetch-ok', endLocation: LARGEST });
+      expect(entries).toEqual([{ kind: 'end-of-range', status: 'unknown', groupId: 4, objectId: 2 }]);
+      // A FIN, not a reset: the marker covers the whole range, which is all unknown.
+      expect(outcome).toEqual({ fin: true });
+      await harness.finish();
+    });
+
+    it('resets the fetch stream with UNKNOWN_OBJECT_STATUS when an unknown group follows known ones', async () => {
       const harness = await makeHarness(protocol);
 
       register(harness, makeStore({ groups: { 4: 'unknown' } }));
@@ -613,26 +633,42 @@ describe.each(MOQT_PROTOCOL_IDS)('FETCH of a stored track on %s', (protocol) => 
         locationFilter: { type: 'absolute', start: { group: 2, object: 0 } },
       });
 
+      // A marker would also cover group 3's tail, which is known not to exist; the reset says only that the next
+      // object's status is unknown.
       expect(messages[0]).toMatchObject({ kind: 'fetch-ok', endLocation: LARGEST });
-      expect(entries).toHaveLength(7);
-      expect(locations(entries)).toEqual([...allOf(2, 3), 'unknown@4/2']);
-      expect(entries.at(-1)).toEqual({ kind: 'end-of-range', status: 'unknown', groupId: 4, objectId: 2 });
-      // A FIN, not a reset: the marker says where the unknown run ends.
-      expect(outcome).toEqual({ fin: true });
+      expect(locations(entries)).toEqual(allOf(2, 3));
+      expect(entries.some((entry) => entry.kind === 'end-of-range')).toBe(false);
+      expect(outcome).toEqual({ fin: false, code: STREAM_RESET_CODE.UNKNOWN_OBJECT_STATUS });
       await harness.finish();
     });
 
-    it('marks an unknown run that spans several groups once, at the End Location', async () => {
+    it('resets the fetch stream when a known empty group follows an unknown one', async () => {
       const harness = await makeHarness(protocol);
 
-      register(harness, makeStore({ groups: { 3: 'unknown', 4: 'unknown' } }));
+      register(harness, makeStore({ groups: { 3: 'unknown', 4: [] } }));
 
       const { outcome, entries } = await fetchAll(harness, {
-        locationFilter: { type: 'absolute', start: { group: 2, object: 0 } },
+        locationFilter: { type: 'absolute', start: { group: 3, object: 0 }, endGroupDelta: 1, endObject: 2 },
       });
 
-      expect(locations(entries)).toEqual([...allOf(2), 'unknown@4/2']);
-      expect(outcome).toEqual({ fin: true });
+      expect(entries).toEqual([]);
+      expect(outcome).toEqual({ fin: false, code: STREAM_RESET_CODE.UNKNOWN_OBJECT_STATUS });
+      await harness.finish();
+    });
+
+    it('refuses a whole-group FETCH whose end group has unknown status with INTERNAL_ERROR', async () => {
+      const harness = await makeHarness(protocol);
+      const store = makeStore({ groups: { 2: 'unknown' } });
+
+      register(harness, store);
+
+      // Its End Location, the group's last object, is unknown, so there is no FETCH_OK to send.
+      const messages = await fetchRefused(harness, {
+        locationFilter: { type: 'absolute', start: { group: 2, object: 0 }, endGroupDelta: 0 },
+      });
+
+      expect(messages).toMatchObject([{ kind: 'request-error', errorCode: REQUEST_ERROR_CODE.INTERNAL_ERROR }]);
+      expect(store.calls).toHaveLength(1);
       await harness.finish();
     });
 
@@ -738,6 +774,30 @@ describe.each(MOQT_PROTOCOL_IDS)('FETCH of a stored track on %s', (protocol) => 
       expect(store.callFor(3)).toEqual([]);
       expect(store.callFor(4)).toEqual([]);
       hold.resolve();
+      await harness.finish();
+    });
+
+    it('resets the fetch stream at once on cancel even while a read ignores its signal', async () => {
+      const harness = await makeHarness(protocol);
+      const stuck = deferred();
+      const store = makeStore({ groups: { 2: { stuck: stuck.promise } } });
+
+      register(harness, store);
+
+      const request = await sendFetch(harness, {
+        locationFilter: { type: 'absolute', start: { group: 1, object: 0 }, endGroupDelta: 3, endObject: 2 },
+      });
+
+      await vi.waitFor(() => expect(store.callFor(2)).toHaveLength(1));
+
+      const stream = await harness.dataStream(0);
+
+      await request.reset(CANCEL_REASON);
+
+      // The read is still pending, and the stream is reset anyway.
+      expect(await stream.outcome()).toEqual({ fin: false, code: STREAM_RESET_CODE.CANCELLED });
+      expect(store.callFor(2)[0]!.signal.aborted).toBe(true);
+      stuck.resolve();
       await harness.finish();
     });
 

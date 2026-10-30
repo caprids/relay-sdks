@@ -325,7 +325,11 @@ async function serve() {
             logRequest('group read', { track, group, startObject, endObject, objects: group < first ? 0 : 'unknown' });
             return group < first ? [] : undefined;
           }
-          const objects = (await readGroup(args.dir, track, group)) ?? [];
+          const objects = await readGroup(args.dir, track, group);
+          if (objects === undefined) {
+            logRequest('group read', { track, group, startObject, endObject, objects: 'unknown' });
+            return undefined;
+          }
           const range = objects.filter(
             ({ objectId }) => objectId >= startObject && (endObject === undefined || objectId <= endObject),
           );

@@ -1036,25 +1036,28 @@ design settles ([issue #395](https://github.com/muxinc/relay-sdks/issues/395)). 
   gets REQUEST_ERROR `INVALID_RANGE`, Range Filters get `INVALID_FILTER`, and a closed stored track gets
   `DOES_NOT_EXIST`. FETCH_OK carries End Location (the range's end, and for a range that ends with a
   whole group, that group's last object, which is read first; a group with no objects ends at its first
-  Location), End Of Track when `endOfTrack` is set and End Location is Largest Object, and the track
+  Location, and one of unknown status fails the FETCH, below), End Of Track when `endOfTrack` is set and End Location is Largest Object, and the track
   properties unless the FETCH set `INCLUDE_PROPERTIES` to 0. A reader failure before FETCH_OK gets
   REQUEST_ERROR `INTERNAL_ERROR`. Then one fetch stream: FETCH_HEADER, every object of the range in the
   FETCH's group order (Ascending by default) and Object ID order, each at the track's Default Publisher
   Priority (`0x0E`, else 128) and in subgroup 0, then a FIN, and a FIN on the request stream.
 - Gaps follow [Section 3.2.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2.2).
-  Objects that do not exist are left out unmarked. A run of unknown groups that reaches the end of the
-  range ends the stream with an End of Unknown Range at End Location
-  ([Section 11.4.1.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.4.1.2)).
-  One that more objects follow cannot be marked exactly, since its last Location is unknown, so the
-  stream is reset with `UNKNOWN_OBJECT_STATUS` (0x6) once the objects before it are written, the
-  draft's other choice; in Descending order every unknown group is handled that way. A reader that
+  Objects that do not exist are left out unmarked. An End of Range indicator
+  ([Section 11.4.1.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.4.1.2))
+  covers every Location after the last entry written, so unknown status is marked only where nothing
+  known comes before it: a range whose every group is unknown is one End of Unknown Range at End
+  Location. Anywhere else an unknown group cannot be marked exactly (its last Object ID is unknown, and
+  a known group's tail of objects that do not exist has no Location to end a marker at), so the stream
+  is reset with `UNKNOWN_OBJECT_STATUS` (0x6) once the objects before it are written, the draft's other
+  choice; in Descending order every unknown group is handled that way. A whole end group of unknown
+  status leaves End Location unknown, so the FETCH gets REQUEST_ERROR `INTERNAL_ERROR`. A reader that
   rejects, or answers an object outside its request or out of order, resets the stream with
   `UNKNOWN_OBJECT_STATUS` too: the publisher cannot determine the next object
   ([Section 12.5](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-12.5)).
   For a fill, either reset is the fill's failure signal and the subscription carries on.
 - Cancellation follows [Section 3.2.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2.4):
   the relay resetting the FETCH's request stream, or stopping either of its streams, resets both with
-  `CANCELLED` and aborts the read. A subscription's end resets its fill fetch stream with `CANCELLED`.
+  `CANCELLED` at once, even while a read is pending, and aborts the read. A subscription's end resets its fill fetch stream with `CANCELLED`.
 - `RelayStoredTrack.close()` refuses later requests for the track, ends the relay's subscriptions with
   PUBLISH_DONE `TRACK_ENDED`, and cancels the FETCHes and fills being served. The connection's end,
   and `publisher.close()`, close every stored track.

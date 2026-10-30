@@ -7,11 +7,14 @@
  * §9.20.9, finding the End Location FETCH_OK reports, and writing the objects in group order and Object ID order.
  *
  * Gaps follow §3.2.2. Object IDs the reader leaves out of a group are objects that do not exist, the draft's unmarked
- * gap. A group the reader answers `undefined` for has unknown status. A run of unknown groups that reaches the end of
- * the range is marked with an End of Unknown Range at the End Location; one followed by more objects cannot be marked
- * exactly, since its last Location is unknown, so the stream is reset with UNKNOWN_OBJECT_STATUS once everything
- * before it is written, which the draft offers as the alternative. A reader that rejects, or answers objects outside
- * the request, also resets the stream with UNKNOWN_OBJECT_STATUS: the publisher cannot determine the next Object.
+ * gap. A group the reader answers `undefined` for has unknown status. An End of Range indicator covers every Location
+ * after the last serialized entry, so it can mark unknown status exactly only where nothing known comes before it: a
+ * range whose every group is unknown ends in one End of Unknown Range at the End Location. Anywhere else the run's
+ * bounds cannot be told apart from known gaps (the last Object ID of an unknown group is unknown, and a known group's
+ * tail of non-existent objects has no Location that ends it), so the stream is reset with UNKNOWN_OBJECT_STATUS once
+ * everything before the unknown group is written, which the draft offers as the alternative. A whole end group of
+ * unknown status leaves the End Location unknown, which fails the request before FETCH_OK. A reader that rejects, or
+ * answers objects outside the request, also fails it: the publisher cannot determine the next Object.
  */
 import type { GroupOrder, KeyValuePair, Location, LocationFilter } from './control-messages.js';
 import { compareLocations } from './control-messages.js';
@@ -137,7 +140,7 @@ export interface PlannedRange extends StoredRange {
   /** The inclusive End Location FETCH_OK reports, never before the start. */
   endLocation: Location;
   /** The end group's read, when the End Location needed it (a whole end group); served from here, not read twice. */
-  endGroupRead?: { objects: readonly StoredObject[] | undefined };
+  endGroupRead?: { objects: readonly StoredObject[] };
 }
 
 /**
@@ -185,8 +188,9 @@ async function readGroup(
 
 /**
  * Find the range's End Location (§9.12): its end where that is a Location, otherwise the last object of the whole end
- * group, which means reading that group first. An end group with no objects, or of unknown status, ends the range at
- * its first Location, and never before the start.
+ * group, which means reading that group first. An end group with no objects ends the range at its first Location, and
+ * never before the start. An end group of unknown status rejects with {@link StoredObjectsUnknownError}: its last
+ * Location, and so the End Location FETCH_OK must report, is unknown.
  */
 export async function planStoredRange(
   source: StoredObjectSource,
@@ -199,7 +203,10 @@ export async function planStoredRange(
 
   const startObject = range.endGroup === range.start.group ? range.start.object : 0;
   const objects = await readGroup(source, range.endGroup, startObject, undefined, signal);
-  const last = objects?.at(-1)?.objectId ?? 0;
+
+  if (objects === undefined) throw new StoredObjectsUnknownError(range.endGroup);
+
+  const last = objects.at(-1)?.objectId ?? 0;
 
   return {
     ...range,
@@ -223,8 +230,8 @@ export interface WriteStoredRangeOptions {
 }
 
 /**
- * Write every object of a planned range in group order, then its End of Unknown Range when the range ends in groups of
- * unknown status. Rejects with {@link StoredObjectReadError} or {@link StoredObjectsUnknownError} when the stream must
+ * Write every object of a planned range in group order, or an End of Unknown Range alone when every group of the
+ * range has unknown status. Rejects with {@link StoredObjectReadError} or {@link StoredObjectsUnknownError} when the stream must
  * be reset with UNKNOWN_OBJECT_STATUS, and with the write's own error when the stream fails. Stops quietly once
  * `signal` aborts.
  */
@@ -242,6 +249,8 @@ export async function writeStoredRange(
   const step = groupOrder === 'ascending' ? 1 : -1;
   const count = endLocation.group - start.group + 1;
   let unknownFrom: number | undefined;
+  /** A group the reader answered with objects, even none: unknown status after it cannot be marked exactly. */
+  let sawKnown = false;
 
   for (let index = 0; index < count; index += 1) {
     if (signal.aborted) return;
@@ -259,16 +268,18 @@ export async function writeStoredRange(
     options.onGroupRead?.({ group, objects: objects?.length });
 
     if (objects === undefined) {
-      // In descending order the last Location of a run is never known in advance: the stream ends at the start
-      // group's unbounded tail (§3.2.2).
-      if (groupOrder === 'descending') throw new StoredObjectsUnknownError(group);
+      // Only a range that is unknown from its start can be marked; in descending order the stream's last expected
+      // Location is the start group's unbounded tail, so nothing can be (§3.2.2).
+      if (sawKnown || groupOrder === 'descending') throw new StoredObjectsUnknownError(group);
 
       unknownFrom ??= group;
       continue;
     }
 
-    // A known group with objects after an unknown run: the run cannot be marked exactly.
-    if (unknownFrom !== undefined && objects.length > 0) throw new StoredObjectsUnknownError(unknownFrom);
+    // A known group after an unknown run: the marker would have to end where the run does, which is unknown.
+    if (unknownFrom !== undefined) throw new StoredObjectsUnknownError(unknownFrom);
+
+    sawKnown = true;
 
     for (const object of objects) {
       // Bound by the End Location even where a whole-group read answered more (it cannot: the plan read it).
