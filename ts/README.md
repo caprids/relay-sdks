@@ -104,6 +104,37 @@ FETCH, which it does for each group a viewer asks for that its cache does not ho
 does with a stored track. The behavior contract is in
 [stored tracks](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#stored-tracks).
 
+### Serve a namespace on demand
+
+`registerStoredTrack` needs every track up front. A store with many recordings, such as a folder or a bucket, can
+instead be served on demand: the publisher announces its namespace once, and the relay routes any request beneath it
+to the publisher, which asks your `resolve` what the name means.
+
+```ts
+const served = publisher.serveNamespace({
+  prefix: ['library'], // beneath the publisher's namespace; default [] (all of it)
+  async resolve({ path, track, kind, signal }) {
+    // path: the request's namespace fields after the prefix; track: its track name.
+    const recording = await openRecording(path, track, signal); // your lookup
+    if (!recording) return null; // refused with DOES_NOT_EXIST
+    return {
+      trackProperties: recording.trackProperties,
+      largestObject: recording.largestObject,
+      readObjects: (request) => recording.readObjects(request),
+    };
+  },
+});
+// served.close() stops serving it; publisher.close() does too.
+```
+
+`resolve` answers what `registerStoredTrack` takes, less the track name, and the track is then served exactly as a
+registered stored track. Requests for one track that arrive together share one `resolve` call, and a track it found is
+kept for later requests (`maxTracks`, default 1024; `idleTimeoutMs`, default 60000). A registered track still answers
+its own name first. `examples/vod-folder` serves every MP4 in a folder this way, with an index track that maps time to
+groups; its [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod-folder/README.md) has the
+measurements. The behavior contract is in
+[served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
+
 ## Node
 
 `@caprid/relay/node` exports everything `@caprid/relay` does. Its `connectRelayPublisher`,

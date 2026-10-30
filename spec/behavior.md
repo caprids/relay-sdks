@@ -1068,6 +1068,63 @@ design settles ([issue #395](https://github.com/muxinc/relay-sdks/issues/395)). 
   (`StoredObjectSource`: `endOfTrack` and `readObjects`, whose objects carry `Uint8Array` payloads and
   key-value properties), with the Largest Object from `getLargestObject`.
 
+### Served namespaces
+
+A served namespace answers the relay's requests beneath a namespace on demand, without registering
+each track: a mapper next to a store of recordings announces one namespace and serves any recording by
+name, and the relays learn a name only when someone asks for it. It is set up with
+`publisher.serveNamespace(options)` (`ServeNamespaceOptions`: `prefix`, `resolve`, `maxTracks`,
+`idleTimeoutMs`), which returns a `RelayServedNamespace` (`prefix`, `closed`, `close()`). TypeScript
+only, like stored tracks ([issue #406](https://github.com/muxinc/relay-sdks/issues/406)). The decision is
+[ADR 0008](../docs/adr/0008-served-namespaces-resolve-stored-tracks-on-demand.md).
+
+- Nothing is sent at the call, and nothing per track is ever announced. The connection's one announce
+  covers it: moq-relay 0.17.9 routes a SUBSCRIBE for any namespace beneath an announced one to its
+  announcer, in one region and across regions, and refuses one beneath no announced namespace itself
+  (request error 16 `unroutable`) ([measured](relay-interop.md#served-namespaces-on-0179)). Like the
+  first registered track, the call lets the deferred announce go out.
+- `prefix` is a list of namespace fields beneath the publisher's namespace, default `[]` (everything
+  beneath it). It is checked as a namespace is, and with the publisher's namespace may hold at most 32
+  fields. Two served prefixes on one connection may not overlap, one containing the other: a
+  `RangeError`. `resolve` must be a function; `maxTracks` (default 1024) and `idleTimeoutMs` (default
+  60000) are integers from 1 and from 0.
+- A SUBSCRIBE, FETCH or TRACK_STATUS for a track no registered track answers, whose namespace starts
+  with the publisher's namespace and the prefix, is passed to `resolve({ path, track, kind, signal })`:
+  `path` is the request's namespace fields after the prefix (empty for the prefix itself), `track` the
+  track name, `kind` `subscribe`, `fetch` or `track-status`, and `signal` aborts once nobody can use the
+  answer (the served namespace closed, or the connection ended). A registered track at the same name
+  always answers instead, even once closed, so registered tracks behave exactly as before.
+- `resolve` answers a `StoredTrackDefinition`, what `registerStoredTrack` takes less the track name
+  (`trackProperties`, `largestObject`, `endOfTrack`, `readObjects`), checked by the same rules. The
+  request, and every later one for that track, is then served exactly as a [stored
+  track](#stored-tracks) registered with that definition: SUBSCRIBE_OK, the fill, the End of Track
+  object, FETCH and TRACK_STATUS_OK.
+- `null` or `undefined` refuses the request with REQUEST_ERROR `DOES_NOT_EXIST` (moq-relay 0.17.9 passes
+  it on as request error 16 `not found`), for every kind, FETCH included. A throw, a rejection or a
+  definition that fails its checks refuses it with REQUEST_ERROR `INTERNAL_ERROR`, and the connection
+  carries on.
+- Requests for the same track (namespace and name) that arrive while its `resolve` is pending share
+  that one call, and its answer; `kind` is the first request's. A track found is kept: later requests
+  for it are served without calling `resolve`. Nothing else is kept, so a `null` answer or a failure is
+  asked about again on the next request.
+- A kept track is evicted once no request is being served from it (no relay subscription, no FETCH or
+  TRACK_STATUS in flight) for `idleTimeoutMs`, and, beyond `maxTracks` kept tracks, the least recently
+  used one nobody is served from is evicted at once. A track in use is never evicted, so the bound can
+  be exceeded while requests last. An evicted track is resolved again on its next request. Eviction
+  sends nothing: it only happens to a track with no subscription.
+- The relay's bindings of a served track are not reported to registered tracks' writers, and its name
+  may repeat a registered track's name at another namespace.
+- `RelayServedNamespace.close()` stops serving: later requests beneath the prefix are refused as for a
+  namespace the publisher does not serve (SUBSCRIBE and TRACK_STATUS `DOES_NOT_EXIST`, FETCH
+  `NOT_SUPPORTED`) unless a registered track answers them, pending `resolve` signals abort and their
+  requests get `DOES_NOT_EXIST`, and every kept track is closed as `RelayStoredTrack.close()` closes a
+  stored track. A new prefix may then overlap it. The connection's end, and `publisher.close()`, close
+  every served namespace.
+- The generic core does the same one level down: `MoqtPublishSession.serveNamespace`
+  (`ServeNamespaceOptions`: `trackNamespacePrefix`, the full namespace prefix, and `resolve` answering
+  `StoredTrackDefinition` with `largestObject` (`undefined` for a track with nothing published) and
+  `storedObjects`), which returns `ServedNamespace` (`close()`).
+
 ### Delivery timeouts
 
 [Draft-22 Section 5.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-5.2) gives each group two delivery timeouts, in milliseconds:

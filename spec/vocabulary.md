@@ -32,6 +32,8 @@ without a row here is a bug.
 | Register a track this publisher will serve | `publisher.registerTrack(options)` (`RegisterTrackOptions`, each track property a `PublishProperty`) returns `RelayTrackWriter` | `publisher.register_track(track, ...)` returns `RelayTrackWriter` |
 | Register a track whose objects the application holds and reads back on request (video on demand) | `publisher.registerStoredTrack(options)` (`RegisterStoredTrackOptions`: `track`, `trackProperties`, `largestObject`, `endOfTrack`, `readObjects`) returns `RelayStoredTrack` (`track`, `closed`, `close()`) | not yet (TypeScript only, #395) |
 | Read one group's stored objects for a request | `readObjects(StoredObjectRequest)` (`group`, `startObject`, `endObject`, `signal`) resolves `StoredObject[]` (`objectId`, `payload`, `properties`), or `undefined` for a group of unknown status | not yet (TypeScript only, #395) |
+| Answer requests beneath a namespace on demand, without registering each track (a mapper over a store of recordings) | `publisher.serveNamespace(options)` (`ServeNamespaceOptions`: `prefix`, `resolve`, `maxTracks`, `idleTimeoutMs`) returns `RelayServedNamespace` (`prefix`, `closed`, `close()`) | not yet (TypeScript only, #406) |
+| Find the stored track a request names | `resolve(StoredTrackRequest)` (`path`, `track`, `kind`, `signal`) answers a `StoredTrackDefinition` (`registerStoredTrack`'s options less `track`), or `null` for none | not yet (TypeScript only, #406) |
 | Await the namespace announce reaching the wire | `publisher.announced` resolves `void` | `await publisher.announced` returns `None` |
 | Send one object as its own group | `writer.write(bytes, options)` | `await writer.write(payload, properties=...)` |
 | Send one UTF-8 text object | `writer.writeText(text, options)` | `await writer.write_text(text, properties=...)` |
@@ -158,6 +160,31 @@ two would share a name and little else); `serveTrack` or `publishRecording` (the
 sending, the second names one use); `getGroup` or `fetchObjects` for the reader (`fetch` is the
 subscriber's verb, and the reader is asked for part of a group, not always all of it); `VodTrack`
 (names an application, not what the SDK does).
+
+## Served namespaces: `serveNamespace`, `resolve`, `StoredTrackDefinition`
+
+A served namespace is one the publisher answers on demand: a request beneath it that no registered
+track answers is passed to `resolve`, and the stored track it finds is served as a registered one
+would be ([behavior.md](behavior.md#served-namespaces), [ADR 0008](../docs/adr/0008-served-namespaces-resolve-stored-tracks-on-demand.md)).
+`serveNamespace` says what the publisher does with the namespace, the same verb a server uses for a
+directory, and leaves `register` to calls that name each track. Its result is a
+`RelayServedNamespace`, which can be closed like a `RelayStoredTrack`.
+
+`prefix` is the namespace fields beneath the publisher's namespace, the same word and the same
+field-by-field match as `namespaceEvents({ prefix })`. `resolve` is the callback's verb: turn a name
+into a track, or into nothing. Its argument is a `StoredTrackRequest`, whose `path` is the request's
+namespace fields after the prefix (a path, because a mapper reads them as one) and whose `kind` is the
+request (`subscribe`, `fetch`, `track-status`). Its answer is a `StoredTrackDefinition`, which is
+`RegisterStoredTrackOptions` less `track`, since the request named the track. `maxTracks` and
+`idleTimeoutMs` bound what is kept of the tracks it found. The generic core has the same concept as
+`MoqtPublishSession.serveNamespace` with `trackNamespacePrefix`, the full prefix, following
+`RegisterTrackOptions.trackNamespace`.
+
+Not adopted: `registerNamespace` or `registerResolver` (nothing per track is registered, and
+registering sends nothing while this changes what requests get); `onRequest` or `handleRequest` for
+`resolve` (the application does not answer the request, it names the track the SDK answers from);
+`announce` in the name (the connection announces once, whatever it serves); `lookup` (says nothing about
+a miss being answered); `mount` (names a file system, not a relay namespace).
 
 ## Relay demand: `hasDemand`, `demandChanges`
 

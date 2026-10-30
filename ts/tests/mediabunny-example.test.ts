@@ -97,6 +97,9 @@ function recordingPublisher(
     registerStoredTrack() {
       throw new Error('the example fakes serve no stored tracks');
     },
+    serveNamespace() {
+      throw new Error('the example fakes serve no namespaces');
+    },
     registerTrack({ track }) {
       let end = () => {};
       const ended = new Promise<void>((resolve) => {

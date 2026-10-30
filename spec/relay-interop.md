@@ -706,6 +706,91 @@ record any LOC/MSF broadcast and serve it, as [examples/vod](../ts/examples/vod/
 with `--log` on the serving side; `vod.mjs fetch --rounds 2 --http 3` FETCHes every group twice and
 GETs three per track, and exits nonzero on any difference.
 
+## Served namespaces on 0.17.9
+
+Whether moq-relay routes a request for a namespace nobody announced to the publisher that announced a
+namespace covering it, which is what a [served namespace](behavior.md#served-namespaces) relies on, and
+what the `vod-folder` mapper costs on first access. Measured on relay.mux.global on 2026-10-30 (UTC)
+with Switchboard tokens (account `moq-tools`, token root `moq-tools/moq-ws-relay-sdks`). From the
+measuring host relay.mux.global resolved to `oci1.phx.relay.mux.global` (144.24.8.249); the
+cross-region runs used `oci1.fra.relay.mux.global` (141.147.3.24). Both are the OCI fleet's
+moq-relay 0.17.9. The commands, the raw results and the test media are in the
+[receipt](../docs/research/served-namespaces-2026-10-30.md).
+
+**Prefix routing.** The publisher (the core's publish session) announced `<run>/pfx` and held a stored
+track at `<run>/pfx/f1` only; the relay never heard `<run>/pfx/f1` announced.
+
+| request from the subscriber | same region (phx, phx) | publisher phx, subscriber fra | publisher fra, subscriber phx |
+| --- | --- | --- | --- |
+| SUBSCRIBE `<run>/pfx/f1` `video` | reaches the publisher; SUBSCRIBE_OK, the fill (newest group), End of Track, PUBLISH_DONE 2 | the same (616 ms to done) | the same (442-471 ms) |
+| FETCH group 0 of it, afterwards | served (41-45 ms) | request error 0 `dropped`; no FETCH reached the publisher | the same |
+| SUBSCRIBE `<run>/pfx/f2` (nothing there) | reaches the publisher, which refuses `DOES_NOT_EXIST`; the subscriber gets 16 `not found` | the same | the same |
+| FETCH `<run>/pfx/f3` as the first request | the relay SUBSCRIBEs upstream first; 16 `not found` | the same | the same |
+| SUBSCRIBE `<run>/other` (outside the prefix) | the relay refuses at once: 16 `unroutable` | the same | the same |
+| TRACK_STATUS `<run>/pfx/f1` | the relay answers itself: 3 `TRACK_STATUS is not supported` | the same | the same |
+
+The same cross-region FETCH failed for a track at exactly the announced namespace (`<run>/pfx`):
+request error 0 `dropped` or `remote error: code=0`, while its newest group crossed on the
+subscription's fill. So across regions 0.17.9 forwards subscriptions to an announcer but not FETCHes
+of older groups, for registered and found tracks alike; that is a relay limit, not one of prefix
+routing. Within one region every FETCH was served.
+
+Namespace fields carrying `@`, `=`, `-` and `.` (the mapper's `name.mp4@m=<mtimeMs>-<size>`) were
+routed unchanged.
+
+**First access through the mapper** (`examples/vod-folder/measure.mjs`, one process holding the mapper and a
+subscriber, both to relay.mux.global; every number a file nobody had asked for; two runs, `a / b`).
+Test media from ffmpeg/libx264 on the measuring host: 60 s 1280x720 30 fps with B-frames (2) and a 2 s
+GOP (30 groups of 60 frames), as MP4 with its header at the start (Opus audio), at the end (AAC), and
+fragmented per keyframe with and without `mfra` (AAC); plus one hour of 1920x1080 30 fps, header at the
+start, Opus (1800 groups, 108000 video and 180001 audio frames, 1.4 GB). "HTTP" is the HTTP range source
+reading from a local range server that waits the stated time before every answer.
+
+| source | file | catalog, first object (ms) | header: reads, bytes, ms | middle group, first object / all (ms) | middle group read: reads, bytes | newest-group fill read: reads, bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| local | header at start | 84 / 112 | 5, 60 867, 21 / 22 | 100 / 167, 156 / 192 | 2, 1 067 514 | 1, 531 460 |
+| local | header at end | 74 / 104 | 7, 64 670, 11 / 11 | 108 / 156, 135 / 182 | 2, 1 070 800 | 1, 535 400 |
+| local | fragmented, mfra | 88 / 124 | 98, 34 780, 25 / 34 | 114 / 152, 142 / 181 | 1, 534 396 | 1, 533 851 |
+| local | fragmented, no mfra | 91 / 112 | 96, 33 572, 28 / 22 | 103 / 156, 129 / 192 | 1, 534 355 | 1, 532 639 |
+| local | one hour 1080p | 1118 / 1100 | 5, 3 478 967, 1052 / 1004 | 101 / 147, 139 / 186 | 1, 775 109 | 1, 773 005 |
+| HTTP +20 ms | header at start | 253 / 258 | 5, 60 867, 163 / 168 | 213 / 226, 240 / 250 | 2, 1 067 514 | 1, 531 460 |
+| HTTP +20 ms | header at end | 289 / 286 | 7, 64 670, 199 / 197 | 214 / 224, 238 / 252 | 2, 1 070 800 | 1, 535 400 |
+| HTTP +20 ms | fragmented, mfra | 2429 / 2425 | 98, 34 780, 2338 / 2335 | 188 / 188, 215 / 216 | 1, 534 396 | 1, 533 851 |
+| HTTP +20 ms | fragmented, no mfra | 2377 / 2391 | 96, 33 572, 2283 / 2302 | 182 / 193, 205 / 217 | 1, 534 355 | 1, 532 639 |
+| HTTP +20 ms | one hour 1080p | 1254 / 1344 | 5, 3 478 967, 1164 / 1251 | 182 / 183, 217 / 218 | 1, 775 109 | 1, 773 005 |
+| HTTP +50 ms | header at start | 437 / 440 | 5, 60 867, 346 / 349 | 280 / 289, 302 / 317 | 2, 1 067 514 | 2, 1 065 217 |
+| HTTP +50 ms | header at end | 528 / 537 | 7, 64 670, 438 / 447 | 283 / 280, 306 / 301 | 2, 1 070 800 | 2, 1 070 800 |
+| HTTP +50 ms | fragmented, mfra | 5402 / 5400 | 98, 34 780, 5312 / 5309 | 217 / 230, 242 / 254 | 1, 534 396 | 2, 1 068 247 |
+| HTTP +50 ms | fragmented, no mfra | 5288 / 5318 | 96, 33 572, 5199 / 5227 | 221 / 231, 247 / 256 | 1, 534 355 | 2, 1 066 994 |
+| HTTP +50 ms | one hour 1080p | 1461 / 1655 | 5, 3 478 967, 1371 / 1558 | 213 / 212, 248 / 242 | 1, 775 109 | 2, 1 548 114 |
+
+- **What first access costs upstream.** The catalog's first FETCH opened the file (the header read) and
+  answered after it; each track's first request made the relay SUBSCRIBE with a fill of the newest group
+  before it FETCHed the group asked for (`subscribe+fill`, then `fetch g15`), as for registered stored
+  tracks. The fill read the last group whole: about 0.53 MB for the 60 s files and 0.77 MB for the hour
+  file (its payload 0.50 and 0.75 MB), once per track per relay subscription.
+- **Header bytes follow the layout only in reads.** The mapper asks the store for exactly what the
+  demuxer parses: 61-65 kB in 5-7 reads for a progressive MP4, header first or last alike, and 3.5 MB in
+  5 reads for the hour file's `moov`. A fragmented file needs every `moof` (34-35 kB, but 96-98 reads),
+  `mfra` or not, because the index lists every frame; over a store with 20 ms per request that is 2.3 s,
+  and 5.3 s at 50 ms. Mediabunny's own prefetch profiles read more: `fileSystem` 6 MB and `network` the
+  whole 16 MB of a fragmented file, so the mapper reads with none and widens group reads itself.
+- **A middle group of a file nobody touched** came back first object in 100-230 ms, whole in 130-320 ms,
+  from 1-2 store reads of 0.53-1.07 MB (one group's span, about twice when the group starts mid-window).
+- **Failures.** A file moved, or changed (mtime), before the request: 16 `not found` (63-143 ms). A file
+  moved after it was opened: the next uncached group's FETCH got request error 0 `remote error: code=0`
+  (the publisher refused it `INTERNAL_ERROR`). A name outside the prefix: 16 `unroutable` from the relay
+  (41-47 ms). A name inside it that is no address: 16 `not found`.
+- **Ten simultaneous first requests for one file** (catalog, index, six video groups, two audio groups,
+  at once): all served, one header read (5 reads, 61 kB), slowest 306-354 ms locally, 588-639 ms at +20 ms,
+  918-1061 ms at +50 ms. The relay sent one SUBSCRIBE per track and one FETCH per group.
+- **Memory per opened file**, the hour file (three opened, heap measured after GC): 22.4 MB of heap and
+  9.3 MB of external memory per file, nearly all of it Mediabunny's parsed sample tables; the mapper's own
+  map is 2.3 MB of timestamps (288 001 frames) and the index summary 104 kB.
+- **Bytes.** Every fetched video and audio group was byte-identical to the file's packets as Mediabunny
+  reads them from the file independently, and every timestamp the index carries matched the packet's
+  (plus the file's offset, 6.5 ms for the Opus files' pre-skip).
+
 ## Subscriber max age (MAX_AGE)
 
 moq-dev main enforces one per-subscriber latency budget on SUBSCRIBE: MAX_AGE (`0x915C6`), the subscriber

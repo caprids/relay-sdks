@@ -165,6 +165,9 @@ function recordingPublisher(
     registerStoredTrack() {
       throw new Error('the example fakes serve no stored tracks');
     },
+    serveNamespace() {
+      throw new Error('the example fakes serve no namespaces');
+    },
     registerTrack({ track }) {
       const objects: RecordedObject[][] = [];
       let alias = 1;
