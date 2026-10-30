@@ -53,6 +53,12 @@ export interface SubgroupWriterOptions {
   hasProperties?: boolean;
   /** The subgroup contains the group's largest object on FIN. Default true. */
   endOfGroup?: boolean;
+  /**
+   * The stream's first object is the subgroup's first published object (the FIRST_OBJECT flag). Default true. False for
+   * a stream that continues a group another stream began, such as the End of Track object after a stored track's
+   * Largest Object.
+   */
+  firstObject?: boolean;
 }
 
 /** One object for {@link SubgroupWriter.writeObject}. */
@@ -103,7 +109,7 @@ function encodeSubgroupHeader(options: SubgroupWriterOptions): Uint8Array {
   const endOfGroup = options.endOfGroup ?? true;
   const type =
     SUBGROUP_TYPE_BASE |
-    SUBGROUP_TYPE_FIRST_OBJECT |
+    (options.firstObject === false ? 0 : SUBGROUP_TYPE_FIRST_OBJECT) |
     (hasProperties ? SUBGROUP_TYPE_PROPERTIES : 0) |
     (endOfGroup ? SUBGROUP_TYPE_END_OF_GROUP : 0) |
     (options.priority === undefined ? SUBGROUP_TYPE_DEFAULT_PRIORITY : 0);

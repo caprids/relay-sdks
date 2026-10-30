@@ -28,10 +28,14 @@ export { readJSON, readText } from './payload.js';
 export type {
   ConnectRelayPublisherOptions,
   PublishProperty,
+  RegisterStoredTrackOptions,
   RegisterTrackOptions,
   RelayGroupWriter,
   RelayPublisher,
+  RelayStoredTrack,
   RelayTrackWriter,
+  StoredObject,
+  StoredObjectRequest,
 } from './publish.js';
 export { connectRelayPublisher } from './publish.js';
 export { DEFAULT_ENDPOINT, roomEndpoint } from './room-endpoint.js';

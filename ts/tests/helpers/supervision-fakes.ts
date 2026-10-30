@@ -65,6 +65,9 @@ export function fakePublisher(namespace: string[], expiresAt?: Date): FakePublis
     expiresAt,
     tracks,
     closeCalls: 0,
+    registerStoredTrack() {
+      throw new Error('the supervision fakes serve no stored tracks');
+    },
     announced: Promise.resolve(),
     closed: ended.promise,
     end(error) {

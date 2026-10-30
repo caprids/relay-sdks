@@ -3,6 +3,8 @@ import {
   createSubgroupWriter,
   type ObjectStatus,
   type RegisteredTrack,
+  type StoredObjectRequest,
+  type StoredObject as StoredWireObject,
   type SubgroupWriter,
 } from '@caprid/moq-core';
 import { assertTimeoutMs, type ConnectRelayOptions, openRelaySession } from './connect-session.js';
@@ -15,7 +17,7 @@ import {
 import { RelayError } from './errors.js';
 import { trackSendOptions } from './send-order.js';
 import { createSettlingGroups } from './settling-groups.js';
-import { namespaceFields, trackName, trackPropertyPairs } from './validation.js';
+import { namespaceFields, objectPropertyPairs, payloadBytes, trackName, trackPropertyPairs } from './validation.js';
 import { createWriteSlot, type WriteSlot } from './write-slot.js';
 
 /**
@@ -190,6 +192,70 @@ export interface RelayTrackWriter {
 }
 
 /**
+ * One object of a stored track, as {@link RegisterStoredTrackOptions.readObjects} returns it. The payload and properties
+ * are checked and copied as a written object's are, and sent as they are.
+ */
+export interface StoredObject {
+  /** Object ID within its group: a non-negative safe integer. */
+  objectId: number;
+  /** The object's bytes; any `ArrayBufferView`, at most 16 MiB. */
+  payload: ArrayBufferView;
+  /** Object properties (LOC frame metadata, for one), as on a written object. */
+  properties?: readonly PublishProperty[];
+}
+
+export type { StoredObjectRequest } from '@caprid/moq-core';
+
+/**
+ * What {@link RelayPublisher.registerStoredTrack} needs: a track whose objects the application already holds, such as
+ * a recording on disk, and a way to read them back.
+ */
+export interface RegisterStoredTrackOptions {
+  /** Track name, unique within this publisher connection across stored and written tracks. */
+  track: string;
+  /** Track metadata sent to the relay, checked as `RegisterTrackOptions.trackProperties` is. */
+  trackProperties?: readonly PublishProperty[];
+  /**
+   * The track's Largest Object: the Location of its last stored object. Every SUBSCRIBE_OK and TRACK_STATUS_OK carries
+   * it as LARGEST_OBJECT, and it bounds every FETCH and fill: a range that starts past it is refused with INVALID_RANGE.
+   */
+  largestObject: { group: number; object: number };
+  /**
+   * Whether `largestObject` is the track's last object, as it is for a finished recording. Default true. FETCH_OK then
+   * says End Of Track for a range that reaches it, and each relay subscription gets one End of Track object right after
+   * it, which ends the group the relay's fill delivered and tells it where the track ends.
+   */
+  endOfTrack?: boolean;
+  /**
+   * Read the objects of one group, `request.group`, from `startObject` through `endObject` (inclusive; `undefined`
+   * through the end of the group), in increasing Object ID order. An Object ID left out is an object that does not
+   * exist, and an empty array means none in the range does. Resolve `undefined` when the group's status is unknown, such
+   * as a group the recording missed: a fetch stream marks a trailing run of those with End of Unknown Range, and is
+   * reset with `UNKNOWN_OBJECT_STATUS` when objects follow one. A rejection, or an object outside the request or out of
+   * order, fails that FETCH or fill: its stream is reset with `UNKNOWN_OBJECT_STATUS`, or the FETCH is refused if it
+   * has not been answered yet. `request.signal` aborts when the answer is no longer wanted.
+   */
+  readObjects(request: StoredObjectRequest): Promise<readonly StoredObject[] | undefined>;
+}
+
+/**
+ * A track registered with {@link RelayPublisher.registerStoredTrack}. Nothing is written to it: the publisher answers
+ * the relay's requests for it from `readObjects`.
+ */
+export interface RelayStoredTrack {
+  /** The registered track name. */
+  readonly track: string;
+  /** True once the application closed the track or the publisher connection ended. */
+  readonly closed: boolean;
+  /**
+   * Stop serving the track: refuse future requests for it, end the relay's subscriptions with PUBLISH_DONE Track Ended,
+   * and cancel the FETCHes and fills being served, which aborts their `readObjects` signals. The publisher connection
+   * stays open. Idempotent.
+   */
+  close(): void;
+}
+
+/**
  * A connection that can only publish, serving one namespace. Create one with
  * {@link connectRelayPublisher}. Subscribing uses a separate connection; see `connectRelaySubscriber`.
  */
@@ -202,6 +268,15 @@ export interface RelayPublisher {
    * writer closes.
    */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /**
+   * Register a stored track: one whose objects the application already holds and reads back on request, for video on
+   * demand. Nothing is sent at registration. When the relay subscribes, the publisher answers with SUBSCRIBE_OK carrying
+   * `largestObject`, serves the fill the relay asks for (its current group) from `readObjects`, and sends no other
+   * object on the subscription but the End of Track one (`endOfTrack`). When the relay FETCHes a range, as it does for
+   * each group a viewer asks for that its cache does not hold, the publisher answers FETCH_OK and one fetch stream read
+   * from `readObjects`. See spec/behavior.md, "Stored tracks".
+   */
+  registerStoredTrack(options: RegisterStoredTrackOptions): RelayStoredTrack;
   /**
    * Settles once the namespace announce has reached the wire on a solicitation that covers it,
    * which is no earlier than the first registered track. It is the strongest fact the publisher
@@ -245,6 +320,8 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
   // One write slot per registered track; the session's binding callback and the connection's end
   // reach the slots through here.
   const tracks = new Map<string, WriteSlot>();
+  // Stored tracks have no write slot; their names share the connection's track names with the written ones.
+  const storedTracks = new Map<string, { close(): void }>();
   // Each relay subscription's delivery timeouts (§5.2), by its request ID, which the core also uses as
   // its track alias: SUBSCRIBE's parameters, as REQUEST_UPDATE changes them.
   const subscriptionTimeouts = new Map<number, DeliveryTimeouts>();
@@ -296,6 +373,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
         : error,
     );
     for (const slot of tracks.values()) slot.disconnect(error);
+    for (const stored of storedTracks.values()) stored.close();
   });
   const closed = lifetime.transportClosed.then(
     () => lifetime.closed,
@@ -313,7 +391,8 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       assertTimeoutMs('writeTimeoutMs', writeTimeoutMs);
       lifetime.assertOpen();
       if (closing) throw new RelayError('CLOSED', 'Relay publisher is closed', 'connection');
-      if (tracks.has(name)) throw new RangeError('Track name is already registered on this publisher connection');
+      if (tracks.has(name) || storedTracks.has(name))
+        throw new RangeError('Track name is already registered on this publisher connection');
 
       const registered = session.registerTrack({
         trackNamespace: namespace,
@@ -343,10 +422,56 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       drainMs = Math.max(drainMs, writeTimeoutMs);
       return slot.writer;
     },
+    registerStoredTrack({ track, trackProperties, largestObject, endOfTrack = true, readObjects }) {
+      // Arguments first, then connection state, then the registry.
+      const name = trackName(track);
+      const properties = trackPropertyPairs(trackProperties);
+      const largest = storedLocation(largestObject);
+      if (typeof endOfTrack !== 'boolean') throw new TypeError('endOfTrack must be a boolean');
+      if (typeof readObjects !== 'function') throw new TypeError('readObjects must be a function');
+      lifetime.assertOpen();
+      if (closing) throw new RelayError('CLOSED', 'Relay publisher is closed', 'connection');
+      if (tracks.has(name) || storedTracks.has(name))
+        throw new RangeError('Track name is already registered on this publisher connection');
+
+      let closed = false;
+      const registered = session.registerTrack({
+        trackNamespace: namespace,
+        trackName: name,
+        trackProperties: properties,
+        getLargestObject: () => largest,
+        storedObjects: {
+          endOfTrack,
+          readObjects: async (request) => {
+            const objects = await readObjects(request);
+            return objects === undefined ? undefined : storedWireObjects(objects);
+          },
+        },
+      });
+      const stored = {
+        get closed() {
+          return closed;
+        },
+        close() {
+          if (closed) return;
+          closed = true;
+          registered.end();
+        },
+      };
+      storedTracks.set(name, stored);
+      return {
+        track: name,
+        get closed() {
+          return stored.closed;
+        },
+        close: () => stored.close(),
+      };
+    },
     close() {
       shutdown ??= (async () => {
         closing = true;
         for (const slot of tracks.values()) slot.writer.close();
+        for (const stored of storedTracks.values()) stored.close();
         // Chromium resets every stream still awaiting its acknowledgment when the session closes,
         // so give the last groups up to one write deadline to settle; after that they may be lost.
         await settlingGroups.drain(drainMs, lifetime.closed);
@@ -356,4 +481,30 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       return shutdown;
     },
   };
+}
+
+/** Check a stored track's Largest Object and copy it, so later mutation cannot change what the publisher reports. */
+function storedLocation(location: unknown): { group: number; object: number } {
+  const { group, object } = (location ?? {}) as { group?: unknown; object?: unknown };
+  if (!Number.isSafeInteger(group) || (group as number) < 0 || !Number.isSafeInteger(object) || (object as number) < 0)
+    throw new TypeError('largestObject must be { group, object } with non-negative safe integers');
+  return { group: group as number, object: object as number };
+}
+
+/**
+ * Check and copy what `readObjects` answered. A failure here fails the request the read was for, as a rejection does;
+ * the core checks the order and the range.
+ */
+function storedWireObjects(objects: unknown): StoredWireObject[] {
+  if (!Array.isArray(objects)) throw new TypeError('readObjects must resolve an array of objects or undefined');
+  return objects.map((object: StoredObject) => {
+    if (!Number.isSafeInteger(object?.objectId) || object.objectId < 0)
+      throw new TypeError('A stored object needs a non-negative safe integer objectId');
+    const properties = objectPropertyPairs(object.properties);
+    return {
+      objectId: object.objectId,
+      payload: payloadBytes(object.payload),
+      ...(properties.length > 0 ? { properties } : {}),
+    };
+  });
 }

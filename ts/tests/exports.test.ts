@@ -64,6 +64,7 @@ describe('public vocabulary', () => {
     } satisfies Record<keyof RelaySubscriber, true>;
     const publisher = {
       registerTrack: true,
+      registerStoredTrack: true,
       announced: true,
       closed: true,
       expiresAt: true,
