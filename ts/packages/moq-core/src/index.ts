@@ -40,11 +40,18 @@ export type {
   MoqtPublishSessionConfig,
   RegisteredTrack,
   RegisterTrackOptions,
+  ServedNamespace,
+  ServeNamespaceOptions,
+  StoredTrackDefinition,
+  StoredTrackRequest,
+  StoredTrackRequestKind,
 } from './protocol/publish-session.js';
 export {
   CLOSE_END_ACK_TIMEOUT_MS,
   CLOSE_FLUSH_TIMEOUT_MS,
   createMoqtPublishSession,
+  DEFAULT_SERVED_IDLE_TIMEOUT_MS,
+  DEFAULT_SERVED_MAX_TRACKS,
   MAX_TRACK_PROPERTIES_LENGTH,
 } from './protocol/publish-session.js';
 export type { BidirectionalStreamLike } from './protocol/request-stream.js';

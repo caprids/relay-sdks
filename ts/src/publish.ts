@@ -1,10 +1,12 @@
 import {
   createMoqtPublishSession,
   createSubgroupWriter,
+  MAX_NAMESPACE_FIELDS,
   type ObjectStatus,
   type RegisteredTrack,
   type StoredObjectRequest,
   type StoredObject as StoredWireObject,
+  type StoredTrackDefinition as StoredWireTrackDefinition,
   type SubgroupWriter,
 } from '@caprid/moq-core';
 import { assertTimeoutMs, type ConnectRelayOptions, openRelaySession } from './connect-session.js';
@@ -260,6 +262,72 @@ export interface RelayStoredTrack {
   close(): void;
 }
 
+/** The kind of relay request a served namespace resolves a track for. */
+export type StoredTrackRequestKind = 'subscribe' | 'fetch' | 'track-status';
+
+/** What {@link ServeNamespaceOptions.resolve} is asked: one track, named by a relay request beneath the served prefix. */
+export interface StoredTrackRequest {
+  /**
+   * The request's namespace fields after the publisher's namespace and the served `prefix`, in order; empty for a track
+   * directly under the prefix. The relay delivers them verbatim, so this is what the application put in the address.
+   */
+  path: readonly string[];
+  /** The requested track name. */
+  track: string;
+  /**
+   * The relay request that asked first. moq-relay 0.17.9 SUBSCRIBEs before its first FETCH of a track, and answers a
+   * viewer's TRACK_STATUS itself, so `subscribe` is what a first request usually is.
+   */
+  kind: StoredTrackRequestKind;
+  /** Aborted once nobody can use the answer: the served namespace was closed, or the connection ended. */
+  signal: AbortSignal;
+}
+
+/**
+ * A stored track {@link ServeNamespaceOptions.resolve} found: what {@link RelayPublisher.registerStoredTrack} takes, less
+ * the track name, which the request gave. It is checked as `registerStoredTrack` checks its options, and a definition
+ * that fails the check fails its requests as a throwing `resolve` does.
+ */
+export type StoredTrackDefinition = Omit<RegisterStoredTrackOptions, 'track'>;
+
+/** What {@link RelayPublisher.serveNamespace} needs. */
+export interface ServeNamespaceOptions {
+  /**
+   * The namespace fields beneath the publisher's namespace to serve, matched field by field. Default `[]`: everything
+   * beneath the publisher's namespace. The publisher namespace and the prefix together must stay within 32 fields.
+   */
+  prefix?: readonly string[];
+  /**
+   * Find the stored track a relay request names, or answer `null` (or `undefined`) for none, which the publisher refuses
+   * with `DOES_NOT_EXIST` (moq-relay 0.17.9 passes it on as request error 16 `not found`). It is called only for a track
+   * no registered track answers. Requests for the same track (path and name) that arrive while it is pending share one
+   * call, and a track it found is kept for the requests after it (`maxTracks`, `idleTimeoutMs`); nothing else is kept,
+   * so a track it did not find is asked about again next time. A throw or rejection refuses the waiting requests with
+   * `INTERNAL_ERROR` and never ends the connection.
+   */
+  resolve(
+    request: StoredTrackRequest,
+  ): Promise<StoredTrackDefinition | null | undefined> | StoredTrackDefinition | null | undefined;
+  /** How many found tracks to keep at most. Tracks being served stay over the bound and leave once idle. Default 1024. */
+  maxTracks?: number;
+  /** How long a found track nobody is using stays kept, in milliseconds. Default 60000. */
+  idleTimeoutMs?: number;
+}
+
+/** A namespace the publisher answers on demand, from {@link RelayPublisher.serveNamespace}. */
+export interface RelayServedNamespace {
+  /** The served prefix, beneath the publisher's namespace. */
+  readonly prefix: readonly string[];
+  /** True once the application closed it or the publisher connection ended. */
+  readonly closed: boolean;
+  /**
+   * Stop serving: refuse future requests beneath the prefix (registered tracks still answer theirs), abort the pending
+   * `resolve` signals, and end the relay's subscriptions and FETCHes of every track it found, as
+   * {@link RelayStoredTrack.close} does. The publisher connection stays open. Idempotent.
+   */
+  close(): void;
+}
+
 /**
  * A connection that can only publish, serving one namespace. Create one with
  * {@link connectRelayPublisher}. Subscribing uses a separate connection; see `connectRelaySubscriber`.
@@ -282,6 +350,16 @@ export interface RelayPublisher {
    * from `readObjects`. See spec/behavior.md, "Stored tracks".
    */
   registerStoredTrack(options: RegisterStoredTrackOptions): RelayStoredTrack;
+  /**
+   * Answer the relay's requests beneath a namespace on demand, without registering each track: a mapper next to a store
+   * of recordings announces one namespace and serves any of them by name. A SUBSCRIBE, FETCH or TRACK_STATUS that no
+   * registered track answers, for a namespace that starts with the publisher's namespace and `prefix`, is passed to
+   * `resolve`, and the stored track it finds is served exactly as `registerStoredTrack` would serve it. Nothing is sent
+   * at the call, and nothing per track is ever announced: moq-relay 0.17.9 routes a request for any namespace beneath
+   * an announced one to its announcer (measured). Like a first registered track, it lets the announce go out. Two served
+   * prefixes may not overlap (either containing the other): a RangeError. See spec/behavior.md, "Served namespaces".
+   */
+  serveNamespace(options: ServeNamespaceOptions): RelayServedNamespace;
   /**
    * Settles once the namespace announce has reached the wire on a solicitation that covers it,
    * which is no earlier than the first registered track. It is the strongest fact the publisher
@@ -327,6 +405,8 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
   const tracks = new Map<string, WriteSlot>();
   // Stored tracks have no write slot; their names share the connection's track names with the written ones.
   const storedTracks = new Map<string, { close(): void }>();
+  // Served namespaces, so the connection's end marks them closed.
+  const servedNamespaces = new Set<{ close(): void }>();
   // Each relay subscription's delivery timeouts (§5.2), by its request ID, which the core also uses as
   // its track alias: SUBSCRIBE's parameters, as REQUEST_UPDATE changes them.
   const subscriptionTimeouts = new Map<number, DeliveryTimeouts>();
@@ -379,6 +459,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
     );
     for (const slot of tracks.values()) slot.disconnect(error);
     for (const stored of storedTracks.values()) stored.close();
+    for (const served of [...servedNamespaces]) served.close();
   });
   const closed = lifetime.transportClosed.then(
     () => lifetime.closed,
@@ -427,13 +508,10 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       drainMs = Math.max(drainMs, writeTimeoutMs);
       return slot.writer;
     },
-    registerStoredTrack({ track, trackProperties, largestObject, endOfTrack = true, readObjects }) {
+    registerStoredTrack({ track, ...definition }) {
       // Arguments first, then connection state, then the registry.
       const name = trackName(track);
-      const properties = trackPropertyPairs(trackProperties);
-      const largest = storedLocation(largestObject);
-      if (typeof endOfTrack !== 'boolean') throw new TypeError('endOfTrack must be a boolean');
-      if (typeof readObjects !== 'function') throw new TypeError('readObjects must be a function');
+      const { trackProperties: properties, largestObject: largest, storedObjects } = storedDefinition(definition);
       lifetime.assertOpen();
       if (closing) throw new RelayError('CLOSED', 'Relay publisher is closed', 'connection');
       if (tracks.has(name) || storedTracks.has(name))
@@ -445,13 +523,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
         trackName: name,
         trackProperties: properties,
         getLargestObject: () => largest,
-        storedObjects: {
-          endOfTrack,
-          readObjects: async (request) => {
-            const objects = await readObjects(request);
-            return objects === undefined ? undefined : storedWireObjects(objects);
-          },
-        },
+        storedObjects,
       });
       const stored = {
         get closed() {
@@ -472,11 +544,53 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
         close: () => stored.close(),
       };
     },
+    serveNamespace({ prefix = [], resolve, maxTracks, idleTimeoutMs }) {
+      // Arguments first, then connection state.
+      const fields = prefix.length === 0 ? [] : namespaceFields(prefix);
+      if (namespace.length + fields.length > MAX_NAMESPACE_FIELDS)
+        throw new RangeError(`The namespace and the prefix must contain at most ${MAX_NAMESPACE_FIELDS} fields`);
+      if (typeof resolve !== 'function') throw new TypeError('resolve must be a function');
+      lifetime.assertOpen();
+      if (closing) throw new RelayError('CLOSED', 'Relay publisher is closed', 'connection');
+
+      let closed = false;
+      const handle = session.serveNamespace({
+        trackNamespacePrefix: [...namespace, ...fields],
+        ...(maxTracks === undefined ? {} : { maxTracks }),
+        ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),
+        resolve: async ({ path, trackName: track, kind, signal }): Promise<StoredWireTrackDefinition | undefined> => {
+          const found = await resolve({ path, track, kind, signal });
+          if (found === null || found === undefined) return undefined;
+          const { trackProperties, largestObject, storedObjects } = storedDefinition(found);
+          return { trackProperties, largestObject, storedObjects };
+        },
+      });
+      const served = {
+        get closed() {
+          return closed;
+        },
+        close() {
+          if (closed) return;
+          closed = true;
+          servedNamespaces.delete(served);
+          handle.close();
+        },
+      };
+      servedNamespaces.add(served);
+      return {
+        prefix: [...fields],
+        get closed() {
+          return served.closed;
+        },
+        close: () => served.close(),
+      };
+    },
     close() {
       shutdown ??= (async () => {
         closing = true;
         for (const slot of tracks.values()) slot.writer.close();
         for (const stored of storedTracks.values()) stored.close();
+        for (const served of [...servedNamespaces]) served.close();
         // Chromium resets every stream still awaiting its acknowledgment when the session closes,
         // so give the last groups up to one write deadline to settle; after that they may be lost.
         await settlingGroups.drain(drainMs, lifetime.closed);
@@ -484,6 +598,41 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
         await closed;
       })();
       return shutdown;
+    },
+  };
+}
+
+/**
+ * Check a stored track's definition, as `registerStoredTrack` takes it or a served namespace's `resolve` answers it, and
+ * turn it into the core's: checked properties, a copied Largest Object, and a reader whose answers are checked too.
+ */
+function storedDefinition(definition: StoredTrackDefinition): {
+  trackProperties: ReturnType<typeof trackPropertyPairs>;
+  largestObject: { group: number; object: number };
+  storedObjects: {
+    endOfTrack: boolean;
+    readObjects: (request: StoredObjectRequest) => Promise<StoredWireObject[] | undefined>;
+  };
+} {
+  const {
+    trackProperties,
+    largestObject,
+    endOfTrack = true,
+    readObjects,
+  } = (definition ?? {}) as StoredTrackDefinition;
+  const properties = trackPropertyPairs(trackProperties);
+  const largest = storedLocation(largestObject);
+  if (typeof endOfTrack !== 'boolean') throw new TypeError('endOfTrack must be a boolean');
+  if (typeof readObjects !== 'function') throw new TypeError('readObjects must be a function');
+  return {
+    trackProperties: properties,
+    largestObject: largest,
+    storedObjects: {
+      endOfTrack,
+      readObjects: async (request) => {
+        const objects = await readObjects(request);
+        return objects === undefined ? undefined : storedWireObjects(objects);
+      },
     },
   };
 }

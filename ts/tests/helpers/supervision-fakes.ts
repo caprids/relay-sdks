@@ -68,6 +68,9 @@ export function fakePublisher(namespace: string[], expiresAt?: Date): FakePublis
     registerStoredTrack() {
       throw new Error('the supervision fakes serve no stored tracks');
     },
+    serveNamespace() {
+      throw new Error('the supervision fakes serve no namespaces');
+    },
     announced: Promise.resolve(),
     closed: ended.promise,
     end(error) {

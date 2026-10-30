@@ -5,12 +5,15 @@ import type {
   ConnectRelaySubscriberOptions,
   RegisterStoredTrackOptions,
   RelayPublisher,
+  RelayServedNamespace,
   RelayStoredTrack,
   RelaySubscriber,
   RelaySubscriptionHandlers,
   RelayTrackWriter,
+  ServeNamespaceOptions,
   StoredObject,
   StoredObjectRequest,
+  StoredTrackRequest,
 } from '../src/index.js';
 import * as relay from '../src/index.js';
 import type { DocumentService, FrameOutcomeKind, FrameWriter, FrameWriterOptions } from '../src/media.js';
@@ -69,6 +72,7 @@ describe('public vocabulary', () => {
     const publisher = {
       registerTrack: true,
       registerStoredTrack: true,
+      serveNamespace: true,
       announced: true,
       closed: true,
       expiresAt: true,
@@ -107,6 +111,21 @@ describe('public vocabulary', () => {
     expect(options).not.toHaveProperty('writeTimeoutMs');
     expect(storedTrack).not.toHaveProperty('write');
     expect(object).not.toHaveProperty('status');
+    expect(request).not.toHaveProperty('trackName');
+  });
+
+  it('names a served namespace by its prefix and its resolver, and the track it is asked for by the request', () => {
+    const options = { prefix: true, resolve: true, maxTracks: true, idleTimeoutMs: true } satisfies Record<
+      keyof ServeNamespaceOptions,
+      true
+    >;
+    const served = { prefix: true, closed: true, close: true } satisfies Record<keyof RelayServedNamespace, true>;
+    const request = { path: true, track: true, kind: true, signal: true } satisfies Record<
+      keyof StoredTrackRequest,
+      true
+    >;
+    expect(options).not.toHaveProperty('namespace');
+    expect(served).not.toHaveProperty('resolve');
     expect(request).not.toHaveProperty('trackName');
   });
 

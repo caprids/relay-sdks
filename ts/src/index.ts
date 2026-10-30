@@ -32,10 +32,15 @@ export type {
   RegisterTrackOptions,
   RelayGroupWriter,
   RelayPublisher,
+  RelayServedNamespace,
   RelayStoredTrack,
   RelayTrackWriter,
+  ServeNamespaceOptions,
   StoredObject,
   StoredObjectRequest,
+  StoredTrackDefinition,
+  StoredTrackRequest,
+  StoredTrackRequestKind,
 } from './publish.js';
 export { connectRelayPublisher } from './publish.js';
 export { DEFAULT_ENDPOINT, roomEndpoint } from './room-endpoint.js';
