@@ -5,7 +5,7 @@
  * high-latency range source. It counts requests and bytes and prints them on exit. Not a production server: it binds
  * 127.0.0.1 by default and serves only regular files under the folder.
  *
- *   node examples/vod-folder/range-server.mjs /srv/videos --port 8787 --latency-ms 20
+ *   node examples/vod-folder/range-server.js /srv/videos --port 8787 --latency-ms 20
  *   node examples/vod-folder/serve-dir.mjs http://127.0.0.1:8787/ --prefix vod/library ...
  */
 import { open, stat } from 'node:fs/promises';

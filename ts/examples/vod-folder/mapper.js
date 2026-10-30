@@ -112,13 +112,14 @@ export async function videoGopMap(sink) {
 export async function audioGroupMap(sink, videoGroups) {
   const starts = videoGroups.map((group) => group.startUs);
   const pts = [];
-  const groups = videoGroups.map(() => ({
+  // A group with no audio frames keeps its video group's start and a duration of 0, so the starts stay sorted.
+  const groups = videoGroups.map((video) => ({
     firstTimestamp: undefined,
     firstFrame: 0,
     frames: 0,
     bytes: 0,
-    startUs: 0,
-    endUs: 0,
+    startUs: video.startUs,
+    endUs: video.startUs,
   }));
   let current = 0;
   for await (const packet of sink.packets(undefined, undefined, { metadataOnly: true })) {
@@ -143,7 +144,7 @@ export async function audioGroupMap(sink, videoGroups) {
  * - Group 0, object 0, the summary:
  *   `{ format, timescale: 1000000, groups, durationUs, tracks: { video: { starts, durations, frames, bytes },
  *   audio?: {...} } }`. Entry i of each array describes media group i of that track; an audio group with no frames has
- *   start and duration 0.
+ *   its video group's start and a duration of 0, so every `starts` array is sorted.
  * - Group 1 + i, object 0: `{ track: 'video', group: i, pts: [...] }`, the presentation timestamp of each object of
  *   video group i, in Object ID (decode) order; object 1, when the file has an audio track: the same for audio group i.
  *
@@ -182,7 +183,6 @@ export function shiftToNonnegative(map) {
   for (const track of tracks) {
     for (let i = 0; i < track.pts.length; i += 1) track.pts[i] += offsetUs;
     for (const group of track.groups) {
-      if (group.frames === 0) continue;
       group.startUs += offsetUs;
       group.endUs += offsetUs;
     }

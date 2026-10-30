@@ -7,7 +7,7 @@
  *   RELAY_TOKEN=... node examples/vod-folder/measure.mjs <dir> --room <token root> [--files a.mp4,b.mp4]
  *       [--http-latency-ms 20] [--failures] [--concurrent] [--memory hour.mp4]
  *
- * With --http-latency-ms the mapper reads through a local HTTP range server (range-server.mjs) that waits that long
+ * With --http-latency-ms the mapper reads through a local HTTP range server (range-server.js) that waits that long
  * before each answer; without it, from the folder.
  */
 import { copyFile, rename, rm, stat, utimes } from 'node:fs/promises';
