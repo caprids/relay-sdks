@@ -276,8 +276,9 @@ export interface ServedNamespace {
   /** The served prefix. */
   readonly trackNamespacePrefix: TrackNamespace;
   /**
-   * Stop serving: refuse future requests beneath the prefix with DOES_NOT_EXIST (unless a registered track answers
-   * them), abort pending resolves, and end every found track as {@link RegisteredTrack.end} does. Idempotent.
+   * Stop serving: refuse future requests beneath the prefix as for a namespace the session does not serve (unless a
+   * registered track answers them), abort pending resolves (their requests get DOES_NOT_EXIST), and end every found
+   * track as {@link RegisteredTrack.end} does. Idempotent.
    */
   close(): void;
 }
