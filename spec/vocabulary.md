@@ -57,7 +57,7 @@ without a row here is a bug.
 | How many unidirectional streams the relay may keep open to a native QUIC connection at once (the MAX_STREAMS credit granted) | `nativeQuicTransport({ anticipatedConcurrentIncomingUnidirectionalStreams })` from `@caprid/relay-quic`: 1000 by default, an integer from 1 to 65535 | not applicable: aioquic raises the limit itself as streams are used (128, doubled whenever more than half is used) |
 | Write a qlog trace per native QUIC connection | `nativeQuicTransport({ qlogDir })` from `@caprid/relay-quic`, or `RELAY_QUIC_QLOG_DIR` | not yet (TypeScript only) |
 | A transport factory that speaks QMux over WebSocket: subprotocols `qmux-01.moqt-22` then `qmux-01.moqt-20`, path and token in the upgrade URL, `framing: 'websocket'` | `createWebSocketTransport()` from `@caprid/relay-websocket` | not applicable: the Python SDK ships no WebSocket adapter (#321) |
-| WebTransport first, WebSocket when its handshake fails or takes longer than a timeout, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`handshakeTimeoutMs`, default 4000; `onFallback`) | not applicable |
+| WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`) | not applicable |
 | Consume one subscription as an async iterator | `subscriber.subscribeEvents(options, buffer?)` (`buffer`: `SubscriptionEventOptions`) returns `SubscriptionEvents` | `subscriber.subscribe_events(namespace, track, ...)` returns `SubscriptionEvents` |
 | One event from the events iterator | `SubscriptionEvent`, discriminated by `type` | `SubscriptionEvent`, the union of `SubscribedEvent`, `ObjectEvent`, `PublisherDoneEvent`, `SubgroupEndEvent`, `SubgroupResetEvent`, `StateNotifyEvent`, `GoawayEvent` and `UpdateOkEvent`, each also carrying `type` |
 | Protocol types borrowed from the core | `Goaway`, `KeyValuePair`, `LocationFilter`, `MessageParameters`, `MoqTrackSource`, `MoqtObject`, `MoqtTransport`, `PublishDone`, `RequestError`, `SubscribeOk`, `Subscription`, `SubscriptionHandlers`, re-exported as types | the same names re-exported from `moq_core`, plus `Closed`; every other core name is imported from `moq_core` |
@@ -349,6 +349,19 @@ keeping the helper in the examples (its value is the validation, which applicati
 the examples do); a trailing optional endpoint, `roomEndpoint(room, endpoint?)` (it would break every
 existing call, and an endpoint read before its path matches the URL it builds); an options object,
 `roomEndpoint(room, { endpoint })` (one optional value does not need a bag).
+
+A connect call given no `url` dials `DEFAULT_ENDPOINT` rooted at the token's `root` claim, the URL
+`roomEndpoint` builds from that root ([token-rooted endpoint](behavior.md#token-rooted-endpoint),
+[issue #374](https://github.com/muxinc/relay-sdks/issues/374)). It adds no name: `url` becomes
+optional. Like the rejected `room` option, it takes the URL out of application code. It was taken
+anyway because it removes the step quickstart users get wrong, copying their token's root into
+`roomEndpoint`, and the shortest call stays the recommended room-rooted form, with relative
+namespaces unchanged. A token that names no usable root fails before dialing with a message that
+says to pass `url`, and the relay still verifies the token. Not adopted: defaulting `url` to the bare
+`DEFAULT_ENDPOINT` (the shortest call would be the less recommended endpoint, and room-relative
+namespaces there fail far from the cause, as in
+[issue #119](https://github.com/muxinc/relay-sdks/issues/119)); the `room` option (the user would
+still copy the root in by hand).
 
 ## Switching tracks: `subscribeSwitchable`, `switchTo`, `onSwitched`
 
