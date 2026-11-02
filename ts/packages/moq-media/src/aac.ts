@@ -7,6 +7,8 @@ const SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16
 /** Object types that signal SBR (5, HE-AAC) or PS (29, HE-AAC v2) explicitly, with an extension sample rate. */
 const SBR = 5;
 const PS = 29;
+/** ER BSAC, whose explicit SBR signalling carries an extension channel configuration. */
+const ER_BSAC = 22;
 
 /** The fields of an AudioSpecificConfig that the mappers use. */
 export interface AacAudioSpecificConfig {
@@ -18,6 +20,11 @@ export interface AacAudioSpecificConfig {
   outputSamplingFrequency: number;
   /** `channelConfiguration`: 1 to 7 name a layout, 0 defers to a program config element. */
   channelConfiguration: number;
+  /**
+   * The output channel count `channelConfiguration` names, or undefined for 0 and reserved values. Explicit PS (object
+   * type 29) turns a mono core into stereo output.
+   */
+  outputChannels: number | undefined;
 }
 
 /** Read the object type, sample rates and channel configuration, refusing a truncated or malformed config. */
@@ -46,8 +53,17 @@ export function parseAudioSpecificConfig(asc: Uint8Array): AacAudioSpecificConfi
   if (audioObjectType === 0) throw new Error('AudioSpecificConfig has object type 0');
   const samplingFrequency = sampleRate();
   const channelConfiguration = bits(4);
-  const outputSamplingFrequency = audioObjectType === SBR || audioObjectType === PS ? sampleRate() : samplingFrequency;
-  return { audioObjectType, samplingFrequency, outputSamplingFrequency, channelConfiguration };
+  let outputSamplingFrequency = samplingFrequency;
+  if (audioObjectType === SBR || audioObjectType === PS) {
+    // Explicit hierarchical signalling: the extension (output) rate, then the core's own object type.
+    outputSamplingFrequency = sampleRate();
+    const core = objectType();
+    if (core === 0) throw new Error('AudioSpecificConfig has core object type 0 under SBR or PS');
+    if (core === ER_BSAC) bits(4); // extensionChannelConfiguration
+  }
+  const coreChannels = aacChannelCount(channelConfiguration);
+  const outputChannels = audioObjectType === PS && coreChannels === 1 ? 2 : coreChannels;
+  return { audioObjectType, samplingFrequency, outputSamplingFrequency, channelConfiguration, outputChannels };
 }
 
 /** The channel count a `channelConfiguration` names (7 is 7.1, eight channels), or undefined for 0 and reserved. */

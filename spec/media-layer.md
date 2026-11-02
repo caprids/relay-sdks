@@ -1546,8 +1546,8 @@ UTF-8 JSON, and times are integer microseconds on the file's presentation timeli
   group `i`'s start to group `i + 1`'s, so the two tracks share group numbers. An audio group with no
   frames has its video group's start and a duration of 0, so every `starts` array is sorted.
   `offsetUs` is what was added to every file timestamp so none is negative (an Opus track's pre-skip
-  or an AAC track's priming frame starts before zero: 21333 for AAC at 48 kHz), the same in the LOC
-  Timestamps of the media objects.
+  or an AAC track's priming can start before zero; 21333 for the FFmpeg AAC fixtures), the same in
+  the LOC Timestamps of the media objects.
 - **Group 1 + i: the frames of media group i.** Object 0 is `{ track: 'video', group: i, pts: […] }`,
   the presentation timestamp of each object of video group `i` in Object ID (decode) order, so B-frame
   reordering shows; object 1, when the catalog lists audio, is the same for audio group `i`.
@@ -1613,8 +1613,10 @@ every group with the file
   `mp4a.40.<audio object type>` from it (`mp4a.40.2` for AAC-LC, `mp4a.40.5` for HE-AAC signalled
   explicitly), and the sample rate and channel count come from the decoder config, else from the
   AudioSpecificConfig (the extension rate for explicit SBR). ADTS, which has no description, is
-  refused. An AAC track's priming frame starts 1024 samples before zero, so the folder mapper shifts
-  every track by 21333 µs, as it does for Opus pre-skip.
+  refused. When the demuxer puts an AAC track's priming (encoder delay) before zero, the folder mapper
+  shifts every track by the earliest timestamp it sees, as it does for Opus pre-skip; for the FFmpeg
+  fixtures, 1024 samples at 48 kHz, that is 21333 µs. The delay depends on the encoder and the
+  file's edit list, and a file may have no negative timestamp at all.
 
 The Python format package has none of this yet: no hvcC or AudioSpecificConfig reader, no HEVC or
 AAC codec strings, and no shared vectors for them. Its decoder-config path is `H264Config` from

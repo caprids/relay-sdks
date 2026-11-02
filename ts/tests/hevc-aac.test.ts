@@ -499,6 +499,25 @@ describe('AAC', () => {
     expect(audioTrackFromDecoderConfig(aac(description, 'mp4a.40.2')).codec).toBe('mp4a.40.5');
   });
 
+  it('falls back to stereo for explicit HE-AAC v2, whose parametric stereo widens a mono core', () => {
+    const description = asc([29, 5], [6, 4], [1, 4], [3, 4], [2, 5]);
+    const track = audioTrackFromDecoderConfig(aac(description, 'mp4a.40.29', 0, 0));
+    expect(track).toEqual({ codec: 'mp4a.40.29', samplerate: 48000, channelConfig: '2', initData: description });
+  });
+
+  it('reads the core object type of explicit SBR and PS, refusing 0 and a truncated one', () => {
+    // SBR, extension rate 48 kHz, core object type 0.
+    expect(() => aacCodecString(Uint8Array.from(Buffer.from('2b1180', 'hex')))).toThrow(/core object type 0/);
+    expect(() => audioTrackFromDecoderConfig(aac(asc([5, 5], [6, 4], [2, 4], [3, 4], [0, 5])))).toThrow(
+      /core object type 0/,
+    );
+    // An escaped core object type that stops short.
+    expect(() => aacCodecString(asc([5, 5], [6, 4], [2, 4], [3, 4], [31, 5]))).toThrow(/truncated/);
+    // ER BSAC (22) under SBR carries a 4-bit extension channel configuration, which must be present.
+    expect(aacCodecString(asc([5, 5], [6, 4], [2, 4], [3, 4], [22, 5], [2, 4]))).toBe('mp4a.40.5');
+    expect(() => aacCodecString(Uint8Array.from(Buffer.from('2b11d8', 'hex')))).toThrow(/truncated/);
+  });
+
   it('falls back to the core sample rate for an implicit SBR (object type 2)', () => {
     const track = audioTrackFromDecoderConfig(aac(asc([2, 5], [6, 4], [2, 4]), 'mp4a.40.2', 0, 0));
     expect(track.samplerate).toBe(24000);

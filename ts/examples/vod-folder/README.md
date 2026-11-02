@@ -70,8 +70,8 @@ Each file is a broadcast of four stored tracks, all ending with End of Track:
 - `audio`: only when the mappers support the codec: Opus or AAC (the AudioSpecificConfig from the `esds` is the init
   data, `mp4a.40.2` for AAC-LC). Group N holds the audio frames presented during video group N, so the tracks share
   group numbers; the decoder config rides on each group's first frame. For another codec, such as AC-3, the catalog
-  leaves audio out. An AAC track's priming frame starts before zero, so, as for Opus pre-skip, every track is shifted
-  by the same offset (21333 µs at 48 kHz), which the index's `offsetUs` records.
+  leaves audio out. When an AAC track's priming starts before zero, every track is shifted by the same offset, as for
+  Opus pre-skip, and the index's `offsetUs` records it (21333 µs for the FFmpeg test files: 1024 samples at 48 kHz).
 - `index`: maps time to groups and carries every frame's presentation timestamp, which a FETCH through moq-relay 0.17.9
   drops with the object properties. Layout `caprid-vod-index/1`, described in
   [the media layer notes](../../../spec/media-layer.md#vod-index-track-folder-mapper): group 0 is a summary of every

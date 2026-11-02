@@ -170,7 +170,11 @@ for (const relPath of args.files.split(',').filter(Boolean)) {
       const pts = index.objects
         .map((object) => JSON.parse(decoder.decode(object.payload)))
         .find((entry) => entry.track === name)?.pts;
-      if (!pts?.every((value, i) => value === expected[i].microsecondTimestamp + summary.offsetUs))
+      if (index.error) problems.push(`index group ${group + 1}: ${index.error}`);
+      if (
+        pts?.length !== expected.length ||
+        !pts.every((value, i) => value === expected[i].microsecondTimestamp + summary.offsetUs)
+      )
         problems.push(`index group ${group + 1}: ${name} timestamps differ from the file's`);
       counts[name].groups += 1;
       counts[name].objects += media.objects.length;

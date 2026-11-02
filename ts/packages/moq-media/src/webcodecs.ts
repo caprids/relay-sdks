@@ -1,6 +1,6 @@
 /** WebCodecs input helpers. No runtime dependency on a browser or media engine. */
 
-import { aacChannelCount, parseAudioSpecificConfig } from './aac.js';
+import { parseAudioSpecificConfig } from './aac.js';
 import type { AudioTrackInfo, VideoTrackInfo } from './catalog.js';
 import { avcCodecString } from './h264.js';
 import { hevcCodecString, hevcHasParameterSets, parseHevcConfigurationRecord } from './h265.js';
@@ -118,7 +118,7 @@ function aacTrack(config: AudioDecoderConfig): AudioTrackInfo {
   const channels =
     Number.isSafeInteger(config.numberOfChannels) && config.numberOfChannels > 0
       ? config.numberOfChannels
-      : aacChannelCount(asc.channelConfiguration);
+      : asc.outputChannels;
   if (!channels) throw new Error('AAC requires a positive channel count');
   return { codec: `mp4a.40.${asc.audioObjectType}`, samplerate, channelConfig: String(channels), initData };
 }
