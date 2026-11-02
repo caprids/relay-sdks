@@ -7,14 +7,21 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: video orientation (#416). `VideoTrackInfo` takes `rotation` (clockwise degrees: 0, 90, 180 or
+  270) and `flip` (mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, and `buildMsfCatalog`
+  writes them on the video entry as custom catalog fields (msf-01 has none), leaving them out at 0 and `false`, so an
+  upright track's catalog is unchanged. `parseMsfCatalog` returns them on `MsfCatalogTrack`, and
+  `videoTrackFromDecoderConfig` keeps a decoder config's. `examples/vod-folder` reads them from each file's display
+  matrix, so a portrait phone clip is no longer listed as landscape, and refuses a file turned by any other angle.
+  Python follows.
 - `@caprid/moq-media`, `@caprid/moq-mediabunny`: HEVC and AAC. `videoTrackFromDecoderConfig` maps HEVC (`hvc1`,
   `hev1`) as it maps AVC: the hvcC, with four-byte NAL lengths, is copied as the init data, and the codec string is
   derived from it (`hvc1.2.4.L153.B0`). It takes a second argument, `{ sampleEntry? }`, and takes HEVC's frame rate
-  from the hvcC when it states one. A Dolby Vision file with an HEVC base layer maps as plain HEVC. `audioTrackFromDecoderConfig` maps AAC (`mp4a.40.*`)
-  with its AudioSpecificConfig as the init data. New `hevcCodecString` and `aacCodecString`, and in the adapter
+  from the hvcC when it states one. A Dolby Vision file with an HEVC base layer maps as plain HEVC.
+  `audioTrackFromDecoderConfig` maps AAC (`mp4a.40.*`) with its AudioSpecificConfig as the init data. New `hevcCodecString` and `aacCodecString`, and in the adapter
   `videoTrackFromInputTrack` and `audioTrackFromInputTrack`, which name an `hvc1` file's sample entry that
   Mediabunny's decoder config calls `hev1`. AVC and Opus map as before. The `vod-folder` example now serves HEVC
-  video and AAC audio (it left AAC out), lists the frame rate in its catalog, puts the audio config on each audio
+  video and AAC audio (it left AAC out), lists the frame rate in its catalog, and puts the audio config on each audio
   group's first object. Python follows.
 - `@caprid/relay`, `@caprid/moq-core`: served namespaces (#406). `publisher.serveNamespace({ prefix, resolve,
   maxTracks, idleTimeoutMs })` answers requests beneath a namespace on demand: a SUBSCRIBE, FETCH or TRACK_STATUS that

@@ -9,7 +9,8 @@
  * file fails its request instead of serving other bytes under an old name.
  *
  * Tracks per file, all stored, all ending with End of Track:
- * - `catalog`: one group, one object, the MSF catalog built from the file header (decoder config from the header).
+ * - `catalog`: one group, one object, the MSF catalog built from the file header (decoder config from the header). A
+ *   video track the file says to display turned or mirrored carries `rotation` and `flip` (see videoOrientation).
  * - `video`: AVC or HEVC (`hvc1` or `hev1`, Dolby Vision metadata ignored). Group N is the frames from the Nth keyframe
  *   up to the next one, in decode order, one frame per object, each with its LOC properties (Timestamp, and the decoder
  *   config on the keyframe).
@@ -240,6 +241,47 @@ export function groupsForRange(summary, fromUs, toUs, track = 'video') {
 }
 
 // =============================================================================
+// Orientation
+// =============================================================================
+
+/**
+ * How a video track is to be displayed, from its display matrix: the catalog's `rotation` (clockwise degrees: 0, 90,
+ * 180 or 270) and `flip` (mirror horizontally after rotating), with WebCodecs' `VideoDecoderConfig` meaning, or
+ * `{ refused }` with the reason when the matrix is something else.
+ *
+ * `matrix` is Mediabunny's `getTransformationMatrix()`: the MP4 track header's matrix times the movie header's, row
+ * major, row vectors (`[a, b, u, c, d, v, x, y, w]`, a point `(p, q)` displays at `(a p + c q + x, b p + d q + y)`).
+ * The translation `x, y` only places the frame and is ignored. The linear part must be a quarter turn, optionally
+ * mirrored, with no scaling or shear, and `u, v, w` must be `0, 0, 1`. Mediabunny's own `getRotation()` rounds any
+ * angle to the nearest quarter turn, so a 45° file would be served sideways; this refuses it instead.
+ */
+export function videoOrientation(matrix) {
+  const [a, b, u, c, d, v, , , w] = matrix;
+  const exact = (value, expected) => Math.abs(value - expected) < 1e-6;
+  const unit = (value) => exact(value, 0) || exact(value, 1) || exact(value, -1);
+  const shown = `[${matrix.map((value) => +value.toFixed(5)).join(', ')}]`;
+  if (!exact(u, 0) || !exact(v, 0) || !exact(w, 1)) {
+    return { refused: `its display matrix ${shown} is a perspective transform, not a rotation` };
+  }
+  // A quarter turn, mirrored or not, maps each axis onto one axis: one of a, b and one of c, d is ±1, the other 0.
+  const quarterTurn =
+    [a, b, c, d].every(unit) &&
+    ((exact(a, 0) && exact(d, 0) && !exact(b, 0) && !exact(c, 0)) ||
+      (exact(b, 0) && exact(c, 0) && !exact(a, 0) && !exact(d, 0)));
+  if (!quarterTurn) {
+    return {
+      refused: `its display matrix ${shown} is not a rotation by 0, 90, 180 or 270 degrees with an optional mirror`,
+    };
+  }
+  // Rotate clockwise by r, then mirror: (1, 0) lands on (±cos r, sin r), and a mirror makes the determinant negative.
+  const flip = a * d - b * c < 0;
+  const cos = Math.round(flip ? -a : a);
+  const sin = Math.round(b);
+  const rotation = cos === 1 ? 0 : sin === 1 ? 90 : cos === -1 ? 180 : 270;
+  return { rotation, flip };
+}
+
+// =============================================================================
 // Opening a file
 // =============================================================================
 
@@ -321,6 +363,11 @@ export async function openMediaFile(source, relPath, version, { namespace, maxCa
     if (!videoTrack) throw new Error(`${relPath} has no video track`);
     // Refuse an unmapped codec before reading the sample tables.
     let video = await videoTrackFromInputTrack(videoTrack);
+    const orientation = videoOrientation(await videoTrack.getTransformationMatrix());
+    if (orientation.refused) throw new Error(`${relPath}: ${orientation.refused}`);
+    // A turned or mirrored track keeps its coded size and says how to display it: the catalog never drops it.
+    if (orientation.rotation) video = { ...video, rotation: orientation.rotation };
+    if (orientation.flip) video = { ...video, flip: true };
     const videoSink = new EncodedPacketSink(videoTrack);
     const map = { video: await videoGopMap(videoSink) };
     // Frames per second over the file: frame count over presentation span, to a thousandth (29.97, 23.976).
@@ -430,7 +477,8 @@ export async function readMediaGroup(media, trackName, group, startObject = 0, e
  * Resolve requests beneath the served prefix to files of `source`. Opened files are kept (at most `maxFiles`, each for
  * `idleMs` after its last use) and requests that arrive together for one file share one header read. `onEvent` gets
  * `{ event, ...fields }` for each file opened (`file opened`, with the header's reads and bytes), each group read (`group
- * read`), each refusal (`not found`) and each eviction.
+ * read`), each refusal (`not found`) and each eviction (`file evicted`, with the error when a file failed to open, such as
+ * a display matrix the mapper refuses).
  */
 export function createFolderMapper({
   source,
@@ -452,12 +500,12 @@ export function createFolderMapper({
     void entry.opening.then((media) => media?.close()).catch(() => {});
   };
 
-  const drop = (key, entry, reason) => {
+  const drop = (key, entry, reason, error = undefined) => {
     if (files.get(key) === entry) files.delete(key);
     clearTimeout(entry.timer);
     entry.dropped = true;
     if (entry.pins === 0) close(entry);
-    onEvent({ event: 'file evicted', file: key, reason });
+    onEvent({ event: 'file evicted', file: key, reason, ...(error ? { error: error.message } : {}) });
   };
 
   const trim = () => {
@@ -506,7 +554,7 @@ export function createFolderMapper({
             onEvent({ event: 'file opened', file: key, header: result.header, audioLeftOut: result.audioLeftOut });
           else drop(key, opened, 'not found');
         },
-        () => drop(key, opened, 'failed to open'),
+        (error) => drop(key, opened, 'failed to open', error),
       );
     }
     files.delete(key);

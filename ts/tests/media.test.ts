@@ -501,3 +501,172 @@ describe('findReplacementTrack', () => {
     expect(media.findReplacementTrack(noGroup, [replacement])).toBe(replacement);
   });
 });
+
+describe('video orientation in the catalog', () => {
+  const namespace = ['test'];
+  const text = new TextDecoder();
+  const upright = { codec: 'vp8', width: 64, height: 36 };
+  const build = (video: Record<string, unknown>) =>
+    media.buildMsfCatalog({ namespace, video: video as unknown as media.VideoTrackInfo });
+  const buildViaMedia = (video: Record<string, unknown>) =>
+    media.buildMsfCatalog({ namespace, media: [{ role: 'video', ...video } as unknown as media.MediaTrackInfo] });
+  interface VideoEntry {
+    role: string;
+    rotation?: unknown;
+    flip?: unknown;
+  }
+  const videoEntry = (bytes: Uint8Array) =>
+    (JSON.parse(text.decode(bytes)) as { tracks: VideoEntry[] }).tracks.find(
+      (entry) => entry.role === 'video',
+    ) as VideoEntry;
+  const parsedVideo = (bytes: Uint8Array) =>
+    media.parseMsfCatalog(bytes, { catalogNamespace: namespace }).tracks.find((entry) => entry.role === 'video') as
+      | media.MsfCatalogTrack
+      | undefined;
+  const builders = { video: build, media: buildViaMedia } as const;
+
+  describe.each(Object.entries(builders))('through %s', (_, builder) => {
+    it('emits rotation then flip after the other video fields, and parses them back', () => {
+      const bytes = builder({ ...upright, framerate: 30, rotation: 90, flip: true });
+      const entry = videoEntry(bytes);
+      expect(Object.keys(entry).slice(-5)).toEqual(['width', 'height', 'framerate', 'rotation', 'flip']);
+      expect(entry.rotation).toBe(90);
+      expect(entry.flip).toBe(true);
+      expect(text.decode(bytes)).toContain('"rotation":90,"flip":true');
+      const parsed = parsedVideo(bytes);
+      expect(parsed?.rotation).toBe(90);
+      expect(parsed?.flip).toBe(true);
+      expect(parsed?.width).toBe(64);
+      expect(parsed?.height).toBe(36);
+    });
+
+    it('puts the fields after bitrate', () => {
+      const keys = Object.keys(videoEntry(builder({ ...upright, bitrate: 1000, rotation: 270 })));
+      expect(keys.slice(-3)).toEqual(['height', 'bitrate', 'rotation']);
+      expect(Object.keys(videoEntry(builder({ ...upright, bitrate: 1000, flip: true }))).slice(-3)).toEqual([
+        'height',
+        'bitrate',
+        'flip',
+      ]);
+    });
+
+    it.each([90, 180, 270] as const)('keeps rotation %i alone, without a flip key', (rotation) => {
+      const entry = videoEntry(builder({ ...upright, rotation }));
+      expect(entry.rotation).toBe(rotation);
+      expect('flip' in entry).toBe(false);
+      expect(parsedVideo(builder({ ...upright, rotation }))?.rotation).toBe(rotation);
+    });
+
+    it('keeps a flip alone, without a rotation key', () => {
+      const bytes = builder({ ...upright, flip: true });
+      const entry = videoEntry(bytes);
+      expect(entry.flip).toBe(true);
+      expect('rotation' in entry).toBe(false);
+      expect(parsedVideo(bytes)?.flip).toBe(true);
+      expect(parsedVideo(bytes)?.rotation).toBeUndefined();
+    });
+
+    it('leaves out rotation 0 and flip false: the bytes are those of a track without them', () => {
+      const plain = hex(builder(upright));
+      expect(hex(builder({ ...upright, rotation: 0 }))).toBe(plain);
+      expect(hex(builder({ ...upright, flip: false }))).toBe(plain);
+      expect(hex(builder({ ...upright, rotation: 0, flip: false }))).toBe(plain);
+      expect(text.decode(builder({ ...upright, rotation: 0, flip: false }))).not.toMatch(/rotation|flip/);
+      const parsed = parsedVideo(builder({ ...upright, rotation: 0, flip: false }));
+      expect(parsed?.rotation).toBeUndefined();
+      expect(parsed?.flip).toBeUndefined();
+    });
+
+    it.each([45, -90, 360, 91, 0.5, 1.5, Number.NaN, '90', null])('throws for rotation %j', (rotation) => {
+      expect(() => builder({ ...upright, rotation })).toThrow(
+        'video rotation must be 0, 90, 180 or 270 and flip a boolean',
+      );
+    });
+
+    it.each(['yes', 1, 0, null, 'true'])('throws for flip %j', (flip) => {
+      expect(() => builder({ ...upright, flip })).toThrow(
+        'video rotation must be 0, 90, 180 or 270 and flip a boolean',
+      );
+    });
+  });
+
+  it('gives the same bytes through video and through media', () => {
+    const video = { ...upright, rotation: 180, flip: true };
+    expect(hex(build(video))).toBe(hex(buildViaMedia(video)));
+  });
+
+  it('does not check an audio track for rotation or flip', () => {
+    const bytes = media.buildMsfCatalog({
+      namespace,
+      media: [{ role: 'audio', codec: 'opus', rotation: 45, flip: 'yes' } as unknown as media.MediaTrackInfo],
+    });
+    expect(text.decode(bytes)).not.toMatch(/rotation|flip/);
+  });
+
+  describe('reading', () => {
+    /** A catalog with one video track whose extra fields are as given. */
+    const catalogWith = (fields: Record<string, unknown>) =>
+      new TextEncoder().encode(
+        JSON.stringify({
+          version: 'draft-01',
+          generatedAt: 1,
+          tracks: [
+            {
+              namespace: 'test',
+              name: 'video',
+              packaging: 'loc',
+              isLive: true,
+              role: 'video',
+              codec: 'vp8',
+              width: 64,
+              height: 36,
+              ...fields,
+            },
+          ],
+        }),
+      );
+    const read = (fields: Record<string, unknown>) => {
+      const parsed = parsedVideo(catalogWith(fields));
+      expect(parsed).toBeDefined();
+      return parsed as media.MsfCatalogTrack;
+    };
+
+    it.each([0, 90, 180, 270])('reads rotation %i', (rotation) => {
+      expect(read({ rotation }).rotation).toBe(rotation);
+    });
+
+    it.each([45, -90, 360, 90.5, '90', null, true, [90], {}].map((value) => [value]))(
+      'ignores rotation %j',
+      (rotation) => {
+        const track = read({ rotation });
+        expect(track.rotation).toBeUndefined();
+        expect(track.width).toBe(64);
+        expect(track.height).toBe(36);
+      },
+    );
+
+    it('reads flip true and flip false as declared', () => {
+      expect(read({ flip: true }).flip).toBe(true);
+      expect(read({ flip: false }).flip).toBe(false);
+    });
+
+    it.each(['yes', 'true', 1, 0, null, [], {}].map((value) => [value]))('ignores flip %j', (flip) => {
+      expect(read({ flip }).flip).toBeUndefined();
+    });
+
+    it('keeps a good field beside an ignored one', () => {
+      const track = read({ rotation: 45, flip: true });
+      expect(track.rotation).toBeUndefined();
+      expect(track.flip).toBe(true);
+      const other = read({ rotation: 270, flip: 'yes' });
+      expect(other.rotation).toBe(270);
+      expect(other.flip).toBeUndefined();
+    });
+
+    it('reads neither from a track that declares neither', () => {
+      const track = read({});
+      expect('rotation' in track && track.rotation !== undefined).toBe(false);
+      expect('flip' in track && track.flip !== undefined).toBe(false);
+    });
+  });
+});

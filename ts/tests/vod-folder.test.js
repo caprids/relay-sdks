@@ -17,6 +17,7 @@ import {
   openMediaFile,
   parseAddress,
   readMediaGroup,
+  videoOrientation,
 } from '../examples/vod-folder/mapper.js';
 import { fileRangeSource, versionOf } from '../examples/vod-folder/range-source.js';
 
@@ -911,5 +912,181 @@ describe('the file range source', () => {
       await rm(join(dir, 'link.mp4'), { force: true });
       await rm(outside, { recursive: true, force: true });
     }
+  });
+});
+
+describe('orientation', () => {
+  const ORIENTATION = 'orientation';
+  /** Files with the same stream, with and without a display matrix; the catalog's rotation and flip come from it. */
+  const UPRIGHT = `${ORIENTATION}/upright.mp4`;
+  const TURNED = [
+    ['rotate-90.mp4', 90, false],
+    ['rotate-180.mp4', 180, false],
+    ['rotate-270.mp4', 270, false],
+    ['mirror.mp4', 0, true],
+    ['mirror-rotate-90.mp4', 90, true],
+  ].map(([file, rotation, flip]) => [`${ORIENTATION}/${file}`, rotation, flip]);
+  const REFUSED = `${ORIENTATION}/rotate-45.mp4`;
+  const FIXTURE_FILES = [UPRIGHT, REFUSED, ...TURNED.map(([name]) => name)];
+
+  beforeAll(async () => {
+    await mkdir(join(dir, ORIENTATION));
+    const time = new Date('2024-05-06T07:08:09.000Z');
+    const orientationFixtures = new URL(`${ORIENTATION}/`, FIXTURES);
+    for (const name of FIXTURE_FILES) {
+      await copyFile(new URL(name.slice(ORIENTATION.length + 1), orientationFixtures), join(dir, name));
+      await utimes(join(dir, name), time, time);
+    }
+  });
+
+  const catalogOf = (media) => JSON.parse(decoder.decode(media.catalogBytes));
+  const videoOf = (catalog) => catalog.tracks.find((track) => track.name === 'video');
+  const parsedVideo = (media) =>
+    parseMsfCatalog(media.catalogBytes, { catalogNamespace: ['test'] }).tracks.find((track) => track.name === 'video');
+
+  it('has no rotation or flip in the catalog of an upright file', async () => {
+    const video = videoOf(catalogOf(await open(UPRIGHT)));
+    expect(video).toBeDefined();
+    expect(video.codec).toMatch(/^avc1/);
+    expect(video.width).toBe(64);
+    expect(video.height).toBe(36);
+    expect('rotation' in video).toBe(false);
+    expect('flip' in video).toBe(false);
+  });
+
+  it.each(NAMES)('has no rotation or flip in the catalog of %s', async (name) => {
+    const video = videoOf(catalogOf(await open(name)));
+    expect('rotation' in video).toBe(false);
+    expect('flip' in video).toBe(false);
+  });
+
+  it.each(TURNED)(
+    'says %s is turned by %i degrees, mirrored: %s, and changes nothing else',
+    async (name, rotation, flip) => {
+      const upright = catalogOf(await open(UPRIGHT));
+      const catalog = catalogOf(await open(name));
+      const video = videoOf(catalog);
+      if (rotation === 0) expect('rotation' in video).toBe(false);
+      else expect(video.rotation).toBe(rotation);
+      if (flip) expect(video.flip).toBe(true);
+      else expect('flip' in video).toBe(false);
+      // The coded size stays: the catalog never swaps width and height.
+      expect(video.width).toBe(64);
+      expect(video.height).toBe(36);
+      delete video.rotation;
+      delete video.flip;
+      expect(video).toEqual(videoOf(upright));
+      expect(catalog).toEqual(upright);
+    },
+  );
+
+  it.each(TURNED)('round-trips the orientation of %s through the catalog reader', async (name, rotation, flip) => {
+    const parsed = parsedVideo(await open(name));
+    expect(parsed).toBeDefined();
+    expect(parsed.rotation).toBe(rotation === 0 ? undefined : rotation);
+    expect(parsed.flip).toBe(flip ? true : undefined);
+    expect(parsed.width).toBe(64);
+    expect(parsed.height).toBe(36);
+  });
+
+  it('reads no rotation or flip back from an upright file', async () => {
+    const parsed = parsedVideo(await open(UPRIGHT));
+    expect(parsed.rotation).toBeUndefined();
+    expect(parsed.flip).toBeUndefined();
+    expect(parsed.width).toBe(64);
+    expect(parsed.height).toBe(36);
+  });
+
+  it.each(TURNED)('reads the groups of %s as it reads the upright stream', async (name) => {
+    const upright = await open(UPRIGHT);
+    const media = await open(name);
+    expect(media.map.video.groups).toEqual(upright.map.video.groups);
+    expect(media.map.video.groups).toHaveLength(2);
+    for (const group of [0, 1]) {
+      const objects = await readMediaGroup(media, 'video', group);
+      const expected = await readMediaGroup(upright, 'video', group);
+      expect(objects.length).toBeGreaterThan(0);
+      expect(objects.map((object) => object.payload)).toEqual(expected.map((object) => object.payload));
+      expect(objects.map((object) => object.properties[0].value)).toEqual(
+        expected.map((object) => object.properties[0].value),
+      );
+    }
+  });
+
+  it('refuses to open a file turned by 45 degrees, naming the file', async () => {
+    const error = await openMediaFile(source, REFUSED, await versionFor(REFUSED), { namespace: ['test'] }).then(
+      () => undefined,
+      (reason) => reason,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain(REFUSED);
+    expect(error.message).toMatch(/not a rotation by 0, 90, 180 or 270 degrees/);
+  });
+
+  it('fails the requests for such a file instead of serving it sideways', async () => {
+    const { folder, events } = mapper();
+    for (const track of ['catalog', 'video']) {
+      await expect(folder.resolve(await request(REFUSED, track))).rejects.toThrow(
+        /not a rotation by 0, 90, 180 or 270 degrees/,
+      );
+    }
+    const evicted = events.find((event) => event.event === 'file evicted' && event.reason === 'failed to open');
+    expect(evicted?.error).toMatch(/rotate-45\.mp4: its display matrix .* is not a rotation by 0, 90, 180 or 270/);
+    expect(events.some((event) => event.event === 'file opened')).toBe(false);
+    expect(folder.openFiles).toBe(0);
+    // The folder still serves the other files.
+    expect(await folder.resolve(await request(UPRIGHT, 'catalog'))).not.toBeNull();
+    expect(await folder.resolve(await request(TURNED[0][0], 'catalog'))).not.toBeNull();
+  });
+
+  describe('videoOrientation', () => {
+    const upright = { rotation: 0, flip: false };
+    it.each([
+      ['identity', [1, 0, 0, 0, 1, 0, 0, 0, 1], { rotation: 0, flip: false }],
+      ['90 degrees clockwise', [0, 1, 0, -1, 0, 0, 0, 0, 1], { rotation: 90, flip: false }],
+      ['180 degrees', [-1, 0, 0, 0, -1, 0, 0, 0, 1], { rotation: 180, flip: false }],
+      ['270 degrees clockwise', [0, -1, 0, 1, 0, 0, 0, 0, 1], { rotation: 270, flip: false }],
+      ['a horizontal mirror', [-1, 0, 0, 0, 1, 0, 0, 0, 1], { rotation: 0, flip: true }],
+      ['a vertical mirror', [1, 0, 0, 0, -1, 0, 0, 0, 1], { rotation: 180, flip: true }],
+      ['a mirror turned 270 degrees', [0, -1, 0, -1, 0, 0, 0, 0, 1], { rotation: 270, flip: true }],
+      ['a mirror turned 90 degrees', [0, 1, 0, 1, 0, 0, 0, 0, 1], { rotation: 90, flip: true }],
+      ['a turn with a translation', [0, 1, 0, -1, 0, 0, 36, 0, 1], { rotation: 90, flip: false }],
+      ['an identity with a translation', [1, 0, 0, 0, 1, 0, 10, -20, 1], upright],
+      ['a mirror with a translation', [-1, 0, 0, 0, 1, 0, 64, 0, 1], { rotation: 0, flip: true }],
+      ['values off by float noise', [1e-9, 1 - 1e-9, 0, -1 + 1e-9, 1e-9, 0, 0, 0, 1], { rotation: 90, flip: false }],
+    ])('reads %s', (_, matrix, expected) => {
+      expect(videoOrientation(matrix)).toEqual(expected);
+    });
+
+    const angle = (degrees) => {
+      const radians = (degrees * Math.PI) / 180;
+      return [Math.cos(radians), Math.sin(radians), 0, -Math.sin(radians), Math.cos(radians), 0, 0, 0, 1];
+    };
+    it.each([
+      ['a 45 degree turn', angle(45)],
+      ['a 30 degree turn', angle(30)],
+      ['a 100 degree turn', angle(100)],
+      ['a scale', [2, 0, 0, 0, 2, 0, 0, 0, 1]],
+      ['a scale of one axis', [1, 0, 0, 0, 2, 0, 0, 0, 1]],
+      ['a quarter turn that scales', [0, 2, 0, -2, 0, 0, 0, 0, 1]],
+      ['a shear', [1, 1, 0, 0, 1, 0, 0, 0, 1]],
+      ['a singular matrix', [0, 0, 0, 0, 0, 0, 0, 0, 1]],
+      ['a matrix that flattens one axis', [1, 0, 0, 0, 0, 0, 0, 0, 1]],
+      ['a matrix that maps both axes onto one', [1, 1, 0, 1, 1, 0, 0, 0, 1]],
+      ['a perspective transform', [1, 0, 0.5, 0, 1, 0, 0, 0, 1]],
+      ['a perspective transform in the second column', [1, 0, 0, 0, 1, 0.5, 0, 0, 1]],
+      ['a w that is not 1', [1, 0, 0, 0, 1, 0, 0, 0, 2]],
+      ['a w of 0', [1, 0, 0, 0, 1, 0, 0, 0, 0]],
+    ])('refuses %s', (_, matrix) => {
+      const result = videoOrientation(matrix);
+      expect(typeof result.refused).toBe('string');
+      expect(result.refused.length).toBeGreaterThan(0);
+      expect('rotation' in result).toBe(false);
+      expect('flip' in result).toBe(false);
+    });
+
+    it('says why it refuses an angle that is not a quarter turn', () => {
+      expect(videoOrientation(angle(45)).refused).toMatch(/not a rotation by 0, 90, 180 or 270 degrees/);
+    });
   });
 });

@@ -32,6 +32,17 @@ export interface MsfCatalogTrack {
   height?: number;
   /** Frames per second. */
   framerate?: number;
+  /**
+   * Clockwise degrees a player turns the decoded frame by to display it, before {@link flip}: the custom catalog field
+   * `rotation` (spec/media-layer.md, "Video orientation"), read only when it is 0, 90, 180 or 270. Absent means 0.
+   * `width` and `height` are the coded size: at 90 or 270 the frame is displayed `height` wide and `width` tall.
+   */
+  rotation?: 0 | 90 | 180 | 270;
+  /**
+   * Whether a player mirrors the frame horizontally after {@link rotation}: the custom catalog field `flip`, read only
+   * when it is a boolean. Absent means false.
+   */
+  flip?: boolean;
   /** Audio sample rate in hertz; integral values only. */
   samplerate?: number;
   /** Channel config string, e.g. `'2'` or `'5.1'`. */
@@ -109,6 +120,10 @@ const number = (value: unknown): number | undefined => (typeof value === 'number
 /** Counts (pixels, bits per second, hertz, milliseconds) are read only when integral. */
 const integer = (value: unknown): number | undefined => (Number.isInteger(value) ? (value as number) : undefined);
 const string = (value: unknown): string | undefined => (isString(value) ? value : undefined);
+const boolean = (value: unknown): boolean | undefined => (typeof value === 'boolean' ? value : undefined);
+/** A video rotation is read only when it is a whole quarter turn, as the builder writes it. */
+const rotation = (value: unknown): 0 | 90 | 180 | 270 | undefined =>
+  value === 0 || value === 90 || value === 180 || value === 270 ? value : undefined;
 
 function parseCatalogTrack(
   raw: Record<string, unknown>,
@@ -131,6 +146,8 @@ function parseCatalogTrack(
       width: integer(raw['width']),
       height: integer(raw['height']),
       framerate: number(raw['framerate']),
+      rotation: rotation(raw['rotation']),
+      flip: boolean(raw['flip']),
       samplerate: integer(raw['samplerate']),
       channelConfig: string(raw['channelConfig']),
       bitrate: integer(raw['bitrate']),

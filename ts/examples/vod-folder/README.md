@@ -53,7 +53,11 @@ Each file is a broadcast of four stored tracks, all ending with End of Track:
 - `catalog`: one object, the MSF catalog, built from the file header with Mediabunny and `@caprid/moq-media`'s
   decoder-config mappers (through `@caprid/moq-mediabunny`'s `videoTrackFromInputTrack` and
   `audioTrackFromInputTrack`). Every track says `isLive: false`; the video entry has the file's frame rate (frames over
-  its presentation span).
+  its presentation span). A video track the file says to show turned or mirrored, such as a portrait clip from a
+  phone, keeps its coded `width` and `height` and adds `rotation` (clockwise degrees, 90, 180 or 270) and `flip`
+  (mirror horizontally after the turn), read from the track header's display matrix. A file whose matrix is any other
+  transform, such as a 45° turn, is refused: its requests fail, and `--log` has the reason. See
+  [video orientation](../../../spec/media-layer.md#video-orientation).
 - `video`: group N is the frames from the Nth keyframe to the next one, in decode order, one frame per object, each
   with its LOC Timestamp (and the decoder config on the keyframe). AVC or HEVC, as the mappers are: an iPhone's HEVC
   Main or Main 10 HLG file is served as it is, `hvc1` or `hev1`, with its hvcC as the init data. A Dolby Vision file

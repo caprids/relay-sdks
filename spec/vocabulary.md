@@ -563,6 +563,7 @@ language-specific names of the original examples, and the table maps them.
 | Data description | `DataTrackInfo` | `DataTrackInfo` |
 | Video or audio entry of the catalog's media list | `MediaTrackInfo` (`{ role: 'video' \| 'audio', ... }`), `MsfCatalogInput.media` | `VideoTrackInfo \| AudioTrackInfo`, `build_msf_catalog(media=...)` |
 | Render group / alternate group of a media track (msf-01 §5.2.11, §5.2.12) | `renderGroup`, `altGroup` | `render_group`, `alt_group` |
+| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfCatalogTrack.rotation`, `.flip` | — (not yet) |
 | Catalog input | `MsfCatalogInput` | `build_msf_catalog` keyword arguments |
 | Build independent catalog bytes | `buildMsfCatalog` | `build_msf_catalog` |
 | Build the end-of-broadcast catalog (msf-01 §11.3) | `buildMsfEndCatalog` / `MsfEndCatalogInput` | `build_msf_end_catalog` keyword arguments |
@@ -608,6 +609,13 @@ read track may be any role and any packaging (moq-rs `cmaf`, `legacy`) and carri
 packaging, and live status the builder fixes. The TypeScript parser was internal as
 `parseIndependentCatalog` (with `MoqCatalog` / `MoqCatalogTrack` from Video.js); those names are gone,
 with no alias. Media publishing-handle and object-to-frame reader names remain provisional.
+
+A video track's `rotation` and `flip` keep WebCodecs' names (`VideoDecoderConfig.rotation`, `.flip`)
+and meaning, so a player copies them into its decoder config unchanged. This `rotation` is how a
+frame is turned for display; it has nothing to do with the glossary's **Rotation**, which replaces a
+supervisor's connection. Not adopted: `orientation` (EXIF's 1-8 codes, which nobody decodes into a
+config), `displayMatrix` (the container's 3×3 matrix, which can say things a player cannot show),
+and `mirror` (WebCodecs says `flip`).
 
 The TypeScript-only WebCodecs helpers in `@caprid/moq-media` are `videoTrackFromDecoderConfig`
 (with `VideoTrackFromDecoderConfigOptions`: `sampleEntry`),

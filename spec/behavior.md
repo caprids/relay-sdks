@@ -1479,6 +1479,11 @@ to both languages.
   common fields, and reject the media roles `video`,
   `signlanguage`, `audio`, `audiodescription`, `caption`, and `subtitle`. Track names must be
   non-empty and unique, including tracks temporarily withheld pending init data.
+- Video entries carry the custom fields `rotation` (clockwise degrees: 90, 180 or 270) and `flip`
+  (`true`: mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, when the
+  caller gives them, and leave them out at 0 and `false` ([media-layer.md](media-layer.md#video-orientation),
+  issue #416). The builder refuses any other rotation and a non-boolean flip. TypeScript only so
+  far: Python's builder cannot write them yet.
 - Namespace inputs are sequences of fields, never bare strings. Catalog namespace fields must be
   non-empty and cannot contain `/`: the supported Video.js
   catalog dialect joins/splits namespace fields using that separator. Source URL components
@@ -1527,7 +1532,9 @@ to both languages.
   A track without one inherits the catalog track's namespace (§5.2.2). Packaging is returned as
   declared, `loc` or otherwise, and payloads are not interpreted. Absent packaging reads as the
   empty string and absent `isLive` as false. `initRef` resolves through `initDataList` to bytes.
-  An unresolved reference leaves the track without init data. Every builder document must read
+  An unresolved reference leaves the track without init data. A video `rotation` is read only when
+  it is 0, 90, 180 or 270, and `flip` only when it is a boolean (TypeScript; Python ignores both for
+  now). Every builder document must read
   back as its vector's `parsed` value. `groupMsfTracks` / `group_msf_tracks` groups parsed tracks
   into the sets a viewer picks one track from: tracks sharing a render group and an alternate group
   form one set, every other track is a set of its own, and sets are ordered by their first track.
