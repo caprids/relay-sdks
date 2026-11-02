@@ -7,6 +7,16 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`, `@caprid/moq-mediabunny`: HEVC and AAC. `videoTrackFromDecoderConfig` maps HEVC (`hvc1`,
+  `hev1`) as it maps AVC: the hvcC, with four-byte NAL lengths, is copied as the init data, and the codec string is
+  derived from it (`hvc1.2.4.L153.B0`). It takes a second argument, `{ sampleEntry?, framerate? }`, and for HEVC
+  returns `bitDepth` and the config's `colorSpace`, which the catalog does not carry (msf-01 has no field for them).
+  A Dolby Vision file with an HEVC base layer maps as plain HEVC. `audioTrackFromDecoderConfig` maps AAC (`mp4a.40.*`)
+  with its AudioSpecificConfig as the init data. New `hevcCodecString` and `aacCodecString`, and in the adapter
+  `videoTrackFromInputTrack` and `audioTrackFromInputTrack`, which name an `hvc1` file's sample entry that
+  Mediabunny's decoder config calls `hev1`. AVC and Opus map as before. The `vod-folder` example now serves HEVC
+  video and AAC audio (it left AAC out), lists the frame rate in its catalog, puts the audio config on each audio
+  group's first object, and has `verify-live.mjs`, which checks a serve group by group through a relay. Python follows.
 - `@caprid/relay`, `@caprid/moq-core`: served namespaces (#406). `publisher.serveNamespace({ prefix, resolve,
   maxTracks, idleTimeoutMs })` answers requests beneath a namespace on demand: a SUBSCRIBE, FETCH or TRACK_STATUS that
   no registered track answers is passed to `resolve({ path, track, kind, signal })`, and the stored-track definition it

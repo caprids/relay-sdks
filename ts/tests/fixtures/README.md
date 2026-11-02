@@ -52,3 +52,46 @@ ffmpeg -hide_banner -loglevel error -y $IN $V -c:a aac -b:a 32k \
 ffmpeg -hide_banner -loglevel error -y $IN $V -c:a aac -b:a 32k \
   -movflags +frag_keyframe+empty_moov+default_base_moof+skip_trailer $OUT/frag-nomfra.mp4
 ```
+
+`vod-folder/ac3-audio.mp4` is the same video with AC-3 mono audio, a codec the mappers do not map, so the mapper
+leaves its audio out and says why:
+
+```sh
+ffmpeg -hide_banner -loglevel error -y $IN $V -flags:a +bitexact -c:a ac3 -b:a 32k -ac 1 -movflags +faststart \
+  $OUT/ac3-audio.mp4
+```
+
+## `hevc/`
+
+Four tiny original HEVC MP4s for the HEVC and AAC mappers (`tests/hevc-aac.test.ts`) and the `vod-folder` example
+(`tests/vod-folder.test.js`). Each is a 64×64 FFmpeg test pattern encoded with libx265, 10 fps, 3 seconds (30 frames),
+two B-frames between reference frames and a keyframe every 10 frames (three one-second groups), plus a 440 Hz tone as
+AAC-LC stereo at 48 kHz (AudioSpecificConfig `119056e500`):
+
+- `main-hvc1.mp4`: HEVC Main, 8-bit 4:2:0, `hvc1` sample entry (parameter sets in the `hvcC` only), `moov` first.
+  Codec string `hvc1.1.6.L30.90`.
+- `main10-hlg-hev1.mp4`: HEVC Main 10, 10-bit, BT.2020 primaries and matrix with the HLG transfer (a `colr` box and
+  the SPS VUI), `hev1` sample entry with the parameter sets repeated in every keyframe (`repeat-headers`), `moov`
+  first. Codec string `hev1.2.4.L30.90`.
+- `main10-hlg-hvc1.mp4`: the same picture as `hvc1`, `moov` after `mdat`. Codec string `hvc1.2.4.L30.90`.
+- `main10-hlg-dv84.mp4`: `main10-hlg-hvc1.mp4` with a Dolby Vision configuration box (`dvvC`: profile 8, level 1,
+  base layer compatibility 4, that is HLG) added to its `hvc1` sample entry by [`hevc/add-dvvc.mjs`](hevc/add-dvvc.mjs),
+  the layout an iPhone writes for HDR video. The samples carry no Dolby Vision RPU NAL units: only the box is tested.
+
+x265 writes no version SEI (`info=0`) and runs single-threaded, so the output is byte-for-byte reproducible with the
+same libx265 build (4.1 here). Regenerate from the repository root with FFmpeg, libx265 and the native AAC encoder:
+
+```sh
+OUT=ts/tests/fixtures/hevc
+IN="-f lavfi -i testsrc2=size=64x64:rate=10 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -map 0:v -map 1:a"
+X="bframes=2:keyint=10:min-keyint=10:scenecut=0:b-adapt=0:info=0:pools=none:frame-threads=1:log-level=error"
+HLG="setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc,format=yuv420p10le"
+COMMON="-fflags +bitexact -flags:v +bitexact -flags:a +bitexact -map_metadata -1 -c:a aac -b:a 32k -ac 2"
+ffmpeg -hide_banner -loglevel error -y $IN -pix_fmt yuv420p -c:v libx265 -tag:v hvc1 -x265-params $X $COMMON \
+  -movflags +faststart $OUT/main-hvc1.mp4
+ffmpeg -hide_banner -loglevel error -y $IN -vf $HLG -c:v libx265 -tag:v hev1 -x265-params $X:repeat-headers=1 \
+  $COMMON -movflags +faststart $OUT/main10-hlg-hev1.mp4
+ffmpeg -hide_banner -loglevel error -y $IN -vf $HLG -c:v libx265 -tag:v hvc1 -x265-params $X $COMMON \
+  $OUT/main10-hlg-hvc1.mp4
+node $OUT/add-dvvc.mjs $OUT/main10-hlg-hvc1.mp4 $OUT/main10-hlg-dv84.mp4
+```

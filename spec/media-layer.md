@@ -50,9 +50,9 @@ The optional `@caprid/moq-mediabunny` adapter handles file-input packets, demons
 config mapping, LOC properties, MSF catalogs, and source URLs belong to `@caprid/moq-media`, with
 no Mediabunny dependency. The adapter retains compatibility re-exports of the config mappers.
 
-TypeScript consumes supplied AVC configuration and four-byte-length packets. Annex B splitting,
+TypeScript consumes supplied AVC or HEVC configuration and four-byte-length packets. Annex B splitting,
 SPS/PPS reconstruction, and conversion are Python-only, for the PyAV example. The config mappers
-support AVC and Opus. Grouping, demand, backlog bounding and catalog serving are SDK
+support AVC, HEVC, Opus and AAC ([HEVC and AAC](#hevc-and-aac)). Grouping, demand, backlog bounding and catalog serving are SDK
 code in `@caprid/relay/media` (`createFrameWriter`, `createCatalogService`, `createDocumentService`),
 which both TypeScript examples call. Pacing remains example code: the WebCodecs example skips
 capture while the encoder is busy, the frame writer has a backlog, or video has no demand, and the
@@ -1546,7 +1546,8 @@ UTF-8 JSON, and times are integer microseconds on the file's presentation timeli
   group `i`'s start to group `i + 1`'s, so the two tracks share group numbers. An audio group with no
   frames has its video group's start and a duration of 0, so every `starts` array is sorted.
   `offsetUs` is what was added to every file timestamp so none is negative (an Opus track's pre-skip
-  starts before zero), the same in the LOC Timestamps of the media objects.
+  or an AAC track's priming frame starts before zero: 21333 for AAC at 48 kHz), the same in the LOC
+  Timestamps of the media objects.
 - **Group 1 + i: the frames of media group i.** Object 0 is `{ track: 'video', group: i, pts: […] }`,
   the presentation timestamp of each object of video group `i` in Object ID (decode) order, so B-frame
   reordering shows; object 1, when the catalog lists audio, is the same for audio group `i`.
@@ -1564,6 +1565,60 @@ Considered: the msf-01 Media Timeline track (§7), which maps media time to a gr
 carries no frame counts or per-frame times and costs a whole array of records per object; a binary
 layout, smaller but opaque to a reader without a parser; one index object per frame, which would make
 the index as many objects as the media.
+
+## HEVC and AAC
+
+TypeScript only, so far (job relay-zzdb.36). Most of the recordings the folder mapper is meant for
+are phone videos: HEVC Main, or Main 10 with HLG, often with a Dolby Vision box, plus AAC. The
+config mappers take them the way they take AVC and Opus: they copy the decoder configuration record
+and the packets' bytes, transcode nothing, convert no Annex B, and the configuration goes on key
+frames (for audio in the folder mapper, on each group's first frame). The fixtures in
+`ts/tests/fixtures/hevc/` cover each case below, and a live serve through relay.mux.global matched
+every group with the file
+([receipt](../docs/research/hevc-aac-2026-11-02.md)).
+
+- **Codec string.** Derived from the hvcC header in ISO/IEC 14496-15 Annex E form, the one RFC 6381
+  and the WebCodecs registry use: sample entry, profile space letter and profile, compatibility flags
+  bit-reversed in hex, tier letter and level, then the six constraint bytes in hex without trailing
+  zero bytes. `hvc1.1.6.L93.B0` is Main at level 3.1; `hvc1.2.4.L153.B0` is Main 10 at level 5.1.
+  `hevcCodecString` reads it; nothing parses the SPS.
+- **`hvc1` and `hev1`.** The prefix is the file's sample entry. Mediabunny's decoder config calls
+  every HEVC track `hev1`, so `@caprid/moq-mediabunny`'s `videoTrackFromInputTrack` passes the sample
+  entry from `getInternalCodecId()`. An `hvc1` record must hold a VPS, an SPS and a PPS: `hvc1`
+  promises every parameter set out of band. An `hev1` stream may carry them in band, in its
+  keyframes; its initData is still the hvcC copied from the sample entry as it is, whatever arrays it
+  holds (FFmpeg writes them with `array_completeness` 0). The keyframes keep their in-band parameter
+  sets, since payloads are copied unchanged, and a decoder given the hvcC as its description takes
+  the in-band ones as they come.
+- **NAL length size.** `lengthSizeMinusOne` must be 3, four-byte lengths, as for AVC; 0 and 1 (one-
+  and two-byte lengths) are refused rather than rewritten, and 2 is reserved by the standard.
+- **Frame size, frame rate, bit depth.** Width and height are the config's coded size. The frame rate
+  is the caller's (the folder mapper divides the frame count by the presentation span), or the
+  hvcC's `avgFrameRate` when it is set, which FFmpeg leaves at 0. The luma bit
+  depth comes from the hvcC header.
+- **Colour.** The mapper returns the config's colour primaries, transfer and matrix (Mediabunny
+  reads them from the `colr` box), and the luma bit depth, on `VideoTrackInfo` as `colorSpace` and
+  `bitDepth`. What does not fit: msf-01 has no catalog field for colour, transfer, HDR or bit depth,
+  so `buildMsfCatalog` emits none of them. A player learns them from the codec string's profile
+  (`.2.` is Main 10) and from the SPS VUI in the initData, which every HEVC decoder reads. A custom
+  catalog field (msf-01 §5 allows them) would let a player choose before it decodes; none is
+  invented here.
+- **Dolby Vision.** A file with an HEVC base layer and a Dolby Vision box (`dvvC`, profile 8.4 with
+  HLG compatibility, as an iPhone writes) is served as plain HEVC under its `hvc1` codec string. The
+  box is ignored, the Dolby Vision RPU NAL units (type 62) stay in the payloads, and an HEVC decoder
+  skips them. A `dvh1` or `dvhe` sample entry (profile 5, no HLG-compatible base layer) is not HEVC
+  to Mediabunny, so such a file is refused. The fixture has the box and no RPU NAL units, so RPU
+  pass-through is untested beyond byte-identical payloads.
+- **AAC.** The AudioSpecificConfig from the MP4's `esds` is the initData, the codec string is
+  `mp4a.40.<audio object type>` from it (`mp4a.40.2` for AAC-LC, `mp4a.40.5` for HE-AAC signalled
+  explicitly), and the sample rate and channel count come from the decoder config, else from the
+  AudioSpecificConfig (the extension rate for explicit SBR). ADTS, which has no description, is
+  refused. An AAC track's priming frame starts 1024 samples before zero, so the folder mapper shifts
+  every track by 21333 µs, as it does for Opus pre-skip.
+
+The Python format package has none of this yet: no hvcC or AudioSpecificConfig reader, no HEVC or
+AAC codec strings, and no shared vectors for them. Its decoder-config path is `H264Config` from
+Annex B, for the PyAV publisher, and there is no Python folder mapper.
 
 ## Spec gaps
 
@@ -1678,5 +1733,5 @@ this document says how far each step has gone.
   outcome once the transport accepted it, as `write()` does, and may be called without awaiting.
   The frames waiting meanwhile are a bounded backlog that drops rather than queues.
 - Codec scope at the start. H.264 is what the example needs and what the relay has been tested
-  with. HEVC (`hvcC`), AV1 (`av1C`), and AAC (AudioSpecificConfig) records are the same shape of
-  helper and can follow demand.
+  with. HEVC (`hvcC`) and AAC (AudioSpecificConfig) followed in TypeScript for the folder mapper
+  ([HEVC and AAC](#hevc-and-aac)); AV1 (`av1C`) is the same shape of helper and can follow demand.

@@ -11,7 +11,7 @@ export const MSF_CATALOG_VERSION = 'draft-01';
 export interface VideoTrackInfo {
   /** Track name. Default {@link VIDEO_TRACK}. */
   name?: string;
-  /** WebCodecs registry codec string, e.g. `'avc1.42E01F'` or `'vp8'`. */
+  /** WebCodecs registry codec string, e.g. `'avc1.42E01F'`, `'hvc1.2.4.L153.B0'` or `'vp8'`. */
   codec: string;
   /** Coded width in pixels. */
   width?: number;
@@ -22,8 +22,28 @@ export interface VideoTrackInfo {
   /** Bits per second. */
   bitrate?: number;
   /**
-   * Decoder init data (WebCodecs `decoderConfig.description`, e.g. avcC for `avc`-format H.264) — emitted as an inline
-   * `initDataList` entry referenced by the track's `initRef`.
+   * Luma bit depth, e.g. 8 or 10, as the decoder config record declares it. Not emitted: msf-01 has no catalog field
+   * for it. The codec string's profile (`hvc1.2` is Main 10) and the init data carry it to a player.
+   */
+  bitDepth?: number;
+  /**
+   * Colour primaries, transfer characteristics, matrix and range, in WebCodecs `VideoColorSpaceInit` names (e.g.
+   * `'bt2020'`, `'hlg'`, `'bt2020-ncl'`). Not emitted: msf-01 has no catalog field for colour. An HEVC or AVC
+   * decoder reads it from the SPS in the init data.
+   */
+  colorSpace?: {
+    /** Colour primaries, e.g. `'bt709'` or `'bt2020'`. */
+    primaries?: string;
+    /** Transfer characteristics, e.g. `'bt709'`, `'pq'` or `'hlg'`. */
+    transfer?: string;
+    /** Matrix coefficients, e.g. `'bt709'` or `'bt2020-ncl'`. */
+    matrix?: string;
+    /** Whether samples use the full range rather than the video (limited) range. */
+    fullRange?: boolean;
+  };
+  /**
+   * Decoder init data (WebCodecs `decoderConfig.description`, e.g. avcC for `avc`-format H.264, hvcC for HEVC) —
+   * emitted as an inline `initDataList` entry referenced by the track's `initRef`.
    */
   initData?: Uint8Array;
   /**
@@ -42,7 +62,7 @@ export interface VideoTrackInfo {
 export interface AudioTrackInfo {
   /** Track name. Default {@link AUDIO_TRACK}. */
   name?: string;
-  /** WebCodecs registry codec string, e.g. `'opus'`. */
+  /** WebCodecs registry codec string, e.g. `'opus'` or `'mp4a.40.2'` (AAC-LC). */
   codec?: string;
   /** Output sample rate (§5.2.20). Always 48000 for Opus. */
   samplerate?: number;
