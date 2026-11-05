@@ -289,9 +289,9 @@ table.
 The SDK sends namespace fields verbatim. You can subscribe to a known track directly. The SDK does
 not interpret the payload, and does not assume that a track holds audio, video, or timestamps. An
 accepted data subscription has no application inactivity deadline. The request timeout bounds only
-its initial response. An idle connection still depends on peer traffic or on keepalive from the
-transport, because the SDK schedules no keepalive of its own. You cancel each subscription on its
-own, and the application owns connection shutdown.
+its initial response. An idle connection is kept open by peer traffic and by the connection's
+[keep-alive](#keep-alive): a PADDING stream on WebTransport, the QUIC stack's own keep-alive on native
+QUIC. You cancel each subscription on its own, and the application owns connection shutdown.
 
 A subscription without a location filter (no `parameters.locationFilter`, or `{ type: 'none' }`)
 starts at the live edge on Relay. A subscriber that joins an ongoing track receives only the objects
@@ -467,6 +467,41 @@ pins the 32-field protocol limit, and exceeding it throws a `RangeError`. Track 
 non-empty strings. Both rules apply to publishing and subscribing alike. The SDK checks them before
 it consults the token provider, the transport factory, or any connection state. See the Arguments
 table in [behavior.md](../spec/behavior.md#arguments).
+
+### Keep-alive
+
+A browser page that only listens sends nothing. Chrome's own keep-alive does not fire before its 9 s idle
+timeout, so after a network or address change moq-relay 0.17.x never learns the client's new address. The
+session dies at 9 s, and a supervised subscriber reconnects about 0.4 s later: gaps of 9.4-9.6 s in the voice
+benchmark (R-45-01). A client that has something to send migrates in about 48 ms.
+
+The SDK closes that gap on a WebTransport session. Once the session has neither sent nor received any MoQT
+data for `intervalMs`, it opens one MoQT PADDING unidirectional stream (type `0x132B3E28`, draft-22
+Section 11.5.1: the receiver discards it), and another every `intervalMs` while the session stays silent. A
+session that sends or receives media sends none. It starts after SETUP and stops when the connection ends. It
+never sends PADDING datagrams, because moq-relay 0.17.x ends the session on a datagram that is not an OBJECT.
+moq-relay 0.17.9 and 0.17.10 read a padding stream to its end and drop it. See
+[Keep-alive](../spec/behavior.md#keep-alive) for the contract.
+
+It is on by default, every 1000 ms, on every connect function, including through `withWebSocketFallback()`
+when WebTransport wins. Native QUIC (`@caprid/relay-quic`, which has quinn's 4 s keep-alive) and WebSocket
+send none.
+
+```ts
+await connectSupervisedSubscriber({ url, getToken, keepAlive: { intervalMs: 2000 } }); // 0 < intervalMs <= 2147483647
+await connectSupervisedSubscriber({ url, getToken, keepAlive: false }); // no keep-alive
+```
+
+A bad `intervalMs` throws a `TypeError` or `RangeError` before the SDK dials. Turn it off for a test that
+counts the streams a connection opens.
+
+A PADDING stream is data outstanding until the relay acknowledges it, so on a path that hears nothing at all
+the browser's blackhole detection ends the session about 5 s after the first unanswered one, sooner than the
+9 s idle timeout would ([browser transport limits](#browser-transport-limits)).
+
+The keep-alive keeps the path alive. It does not detect a dead path
+([#403](https://github.com/muxinc/relay-sdks/issues/403)). A browser can run timers less often in a hidden tab,
+and the keep-alive runs with them.
 
 ## Networks without UDP: QMux over WebSocket
 

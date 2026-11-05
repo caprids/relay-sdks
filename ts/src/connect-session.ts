@@ -8,6 +8,7 @@ import {
 } from '@caprid/moq-core';
 
 import { connectedError, connectingError, isCredentialRefusal, RelayError, transportError } from './errors.js';
+import { DEFAULT_KEEP_ALIVE_MS, type KeepAlive, watchTransport } from './keep-alive.js';
 import { DEFAULT_ENDPOINT, endpointUrl, roomEndpoint } from './room-endpoint.js';
 
 /** setTimeout stores its delay in a signed 32-bit integer; a larger one wraps and fires at once. */
@@ -58,6 +59,15 @@ export interface RelayCredential {
   expiresAt: Date;
 }
 
+/** How a WebTransport session keeps its path alive while it carries nothing: {@link ConnectRelayOptions.keepAlive}. */
+export interface RelayKeepAliveOptions {
+  /**
+   * How long the session may go without sending or receiving any MoQT data before it opens a PADDING stream, and how
+   * often it opens another while that stays true. Default 1000, maximum 2147483647.
+   */
+  intervalMs?: number;
+}
+
 /**
  * Connection options shared by connectRelaySubscriber and connectRelayPublisher: endpoint, token,
  * lifetime signal, connection deadline, and transport injection. Each role's options extend this
@@ -91,6 +101,19 @@ export interface ConnectRelayOptions {
    * `webTransport()` to observe or close the transports a connection opens.
    */
   createTransport?: RelayTransportFactory;
+  /**
+   * Keep a WebTransport session's path alive while it carries nothing. Once the session has neither sent nor received
+   * any MoQT data (a stream opened, a chunk read or written, a control message) for `intervalMs`, it opens one MoQT
+   * PADDING stream (type 0x132B3E28, which the relay reads and discards), and another every `intervalMs` while that
+   * stays true. A session that is sending or receiving media sends none. Without it a browser page that only listens
+   * sends nothing, so after a network change the relay never learns its new address, and the session ends at the
+   * browser's idle timeout (about 9 s in Chrome against moq-relay 0.17.x) instead of migrating.
+   *
+   * On by default, every 1000 ms; `{ intervalMs }` sets the interval and `false` turns it off. Only a `'webtransport'`
+   * framing uses it: native QUIC (`@caprid/relay-quic`) has its transport's own keep-alive, and a WebSocket runs over
+   * TCP.
+   */
+  keepAlive?: false | RelayKeepAliveOptions;
 }
 
 /** Options for connectRelaySubscriber: the shared connection options plus the request deadline. */
@@ -197,6 +220,20 @@ function endpointSetupOptions(framing: unknown, url: URL): KeyValuePair[] {
 }
 
 /**
+ * The keep-alive interval the options ask for, or `undefined` for none: {@link DEFAULT_KEEP_ALIVE_MS} when left out. A
+ * value that is neither `false` nor an object is a TypeError; an interval a timer cannot hold, as for any deadline.
+ */
+function keepAliveIntervalMs(option: unknown): number | undefined {
+  if (option === undefined) return DEFAULT_KEEP_ALIVE_MS;
+  if (option === false) return undefined;
+  if (typeof option !== 'object' || option === null)
+    throw new TypeError('keepAlive must be false, or an object such as { intervalMs: 1000 }');
+  const { intervalMs = DEFAULT_KEEP_ALIVE_MS } = option as { intervalMs?: unknown };
+  assertTimeoutMs('keepAlive.intervalMs', intervalMs);
+  return intervalMs as number;
+}
+
+/**
  * Fail the connection unless the transport negotiated one of the offered protocols, `moqt-22` or `moqt-20` (TA-8). It
  * backs up TA-7, which makes `ready` reject on no selection or an unoffered one; Chromium resolves `ready` anyway, with
  * an empty `protocol`.
@@ -251,11 +288,14 @@ export async function openRelaySession<T extends Session>(
 
   const timeoutMs = options.connectTimeoutMs ?? 10_000;
   assertTimeoutMs('connectTimeoutMs', timeoutMs);
+  const keepAliveMs = keepAliveIntervalMs(options.keepAlive);
 
   options.signal?.throwIfAborted();
 
   let transport: MoqtTransport | undefined;
   let session: T | undefined;
+  /** Watches the session's traffic on a WebTransport session with the keep-alive on; started once the session is up. */
+  let keepAlive: KeepAlive | undefined;
   let stopped = false;
   let stopError: unknown;
   let rejectConnect!: (error: unknown) => void;
@@ -277,6 +317,7 @@ export async function openRelaySession<T extends Session>(
     stopError =
       info.error !== undefined ? info.error : new RelayError('CLOSED', 'Relay connection is closed', 'connection');
     clearTimeout(timer);
+    keepAlive?.stop();
     options.signal?.removeEventListener('abort', onAbort);
 
     // Settle before synchronous user callbacks run during session teardown.
@@ -365,9 +406,12 @@ export async function openRelaySession<T extends Session>(
     assertOpen();
     assertNegotiatedProtocol(transport.protocol);
     const setupOptions = endpointSetupOptions(created.framing, url);
+    // endpointSetupOptions admitted the framing: undefined is a WebTransport session.
+    if (keepAliveMs !== undefined && (created.framing ?? 'webtransport') === 'webtransport')
+      keepAlive = watchTransport(transport);
 
     session = createSession(
-      transport,
+      keepAlive?.transport ?? transport,
       {
         onReady: () => {
           setupReceived = true;
@@ -412,6 +456,8 @@ export async function openRelaySession<T extends Session>(
 
   clearTimeout(timer);
   established = true;
+  // Only once the session is up, so the setup exchange is the first thing on the wire.
+  if (keepAliveMs !== undefined) keepAlive?.start(keepAliveMs);
   options[reportEndpoint]?.(connected.endpoint);
 
   return {

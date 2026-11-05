@@ -38,6 +38,7 @@ export type {
   ConnectRelayOptions,
   ConnectRelaySubscriberOptions,
   RelayCredential,
+  RelayKeepAliveOptions,
   RelayTransportFactory,
 } from './connect-session.js';
 export { webTransport } from './connect-session.js';

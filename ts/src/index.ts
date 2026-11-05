@@ -16,6 +16,7 @@ export type {
   ConnectRelayOptions,
   ConnectRelaySubscriberOptions,
   RelayCredential,
+  RelayKeepAliveOptions,
   RelaySubscriber,
   RelaySubscriptionHandlers,
   RelayTrackOptions,

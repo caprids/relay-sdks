@@ -93,6 +93,7 @@ describe('public vocabulary', () => {
       signal: true,
       connectTimeoutMs: true,
       createTransport: true,
+      keepAlive: true,
     } satisfies Record<keyof ConnectRelayOptions, true>;
     const subscriber = { ...shared, requestTimeoutMs: true } satisfies Record<
       keyof ConnectRelaySubscriberOptions,
