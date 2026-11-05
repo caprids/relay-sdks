@@ -7,6 +7,16 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-core`, `@caprid/relay-quic`: a served namespace no longer stalls once the relay holds about 100 of its
+  tracks, with no option. `serveNamespace` raises the connection's bidirectional stream credit to its `maxTracks` plus
+  256 at once, then doubles it whenever the relay has more than half of it open, up to 65535; a connection that serves
+  no namespace keeps 100. The transport seam gains an optional `MoqtTransport.raiseIncomingBidirectionalStreamLimit(count)`
+  (TA-29), which `@caprid/relay-quic` implements with quinn's MAX_STREAMS and which never lowers the limit.
+  `@caprid/relay-websocket` cannot (`@moq/qmux` fixes the limit at 100 when the session is created), so serve over
+  native QUIC. Nothing to change in an application.
+- `@caprid/moq-core`: the publish session finds a subscription by its alias, and counts a served namespace's kept
+  tracks, instead of scanning every track it holds; a busy folder mapper spent about 19% of its main thread on those
+  scans. Behaviour is unchanged.
 - `@caprid/moq-media`: video orientation (#416). `VideoTrackInfo` takes `rotation` (clockwise degrees: 0, 90, 180 or
   270) and `flip` (mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, and `buildMsfCatalog`
   writes them on the video entry as custom catalog fields (msf-01 has none), leaving them out at 0 and `false`, so an

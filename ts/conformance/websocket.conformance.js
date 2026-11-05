@@ -5,11 +5,13 @@
  */
 import { fileURLToPath } from 'node:url';
 import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { startConformancePeer } from '../scripts/conformance-peer.js';
 import { checkProcessLifetime } from './targets/lifetime.js';
 import { createWebSocketTarget } from './targets/websocket.js';
 import { describeConformance } from './vitest.js';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const peer = await startConformancePeer({ framing: 'websocket' });
 afterAll(() => peer.stop());
@@ -31,6 +33,51 @@ it('TA-11 a dial cancelled before ready leaves nothing that keeps the process al
   await peer.call('prepare', { handshake: 'hold' });
   await target.checkProcessLifetime('exits-after-cancel');
 }, 20_000);
+
+it('grants the peer 100 bidirectional streams at once, and a stream that ends returns its credit', async () => {
+  // moq-relay keeps a request stream open for every stored track it caches. @moq/qmux 0.3.3 grants the peer 100
+  // bidirectional streams and returns a stream's credit once the stream is accepted and has ended, not on accept, and
+  // it has no way to raise the limit during a session, so the adapter offers no raiseIncomingBidirectionalStreamLimit
+  // (TA-29) and a publisher serving a namespace over WebSocket holds at most 100 relay requests (Known deviations).
+  await peer.call('prepare');
+  const { transport, ready } = createWebSocketTransport()(`https://localhost:${peer.port}/credit`, ['moqt-22']);
+  transport.closed.catch(() => {});
+  await ready;
+  expect(transport.raiseIncomingBidirectionalStreamLimit).toBeUndefined();
+  const incoming = transport.incomingBidirectionalStreams.getReader();
+  const accepted = [];
+  const accepting = (async () => {
+    // Accept each stream at once, as the publish session does.
+    while (true) {
+      const { done, value } = await incoming.read();
+      if (done) return;
+      const reader = value.readable.getReader();
+      await reader.read();
+      accepted.push({ reader, writable: value.writable });
+    }
+  })().catch(() => {});
+  const opened = [];
+  for (let i = 0; i < 100; i++) {
+    const stream = await peer.call('openBi');
+    await peer.call('write', { stream, data: [7] });
+    opened.push(stream);
+  }
+  await vi.waitFor(() => expect(accepted).toHaveLength(100));
+  const extra = peer.call('openBi');
+  const waited = await Promise.race([extra.then(() => 'opened'), sleep(500).then(() => 'waiting')]);
+  expect(waited).toBe('waiting');
+
+  // One held stream ends both ways: its credit comes back, and the waiting one opens.
+  await peer.call('finish', { stream: opened[0] });
+  expect((await accepted[0].reader.read()).done).toBe(true);
+  await accepted[0].writable.close();
+  const stream = await extra;
+  await peer.call('write', { stream, data: [7] });
+  await vi.waitFor(() => expect(accepted).toHaveLength(101));
+  transport.close();
+  await transport.closed;
+  await accepting;
+}, 30_000);
 
 it('rejects a URL that is not https', () => {
   expect(() => createWebSocketTransport()(`ftp://localhost:${peer.port}/`, ['moqt-22'])).toThrow(TypeError);

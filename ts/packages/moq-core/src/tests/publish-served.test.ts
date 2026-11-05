@@ -27,7 +27,10 @@ import {
 import { type FetchStreamEntry, readFetchEntries, readFetchHeader } from '../protocol/object-stream.js';
 import {
   createMoqtPublishSession,
+  DEFAULT_SERVED_MAX_TRACKS,
+  MAX_REQUEST_STREAM_CREDIT,
   type MoqtPublishSessionCallbacks,
+  SERVED_REQUEST_STREAM_MARGIN,
   type ServedNamespace,
   type ServeNamespaceOptions,
   type StoredTrackDefinition,
@@ -877,6 +880,124 @@ describe.each(MOQT_PROTOCOL_IDS)('served namespaces on %s', (protocol) => {
       await vi.waitFor(() => expect(harness.streamCount()).toBe(1));
       await harness.finish();
     });
+
+    it('trims back to maxTracks once the subscriptions that held tracks past it have ended', async () => {
+      const harness = await makeHarness(protocol);
+      const { resolve } = serve(harness, () => definition({ endOfTrack: false }), { maxTracks: 2 });
+      const status = async (trackName: string) =>
+        (await harness.finished(await harness.send('track-status', [...PREFIX, 'cam'], trackName)))[0];
+      const subscriptions: RawRequest[] = [];
+
+      // Three found tracks, each with a live subscription: all stay, over the bound.
+      for (const name of ['a', 'b', 'c']) {
+        subscriptions.push(await harness.subscribe([...PREFIX, 'cam'], name));
+        expect((await harness.firstMessage(subscriptions.at(-1)!)).kind).toBe('subscribe-ok');
+      }
+
+      expect(resolve).toHaveBeenCalledTimes(3);
+      await status('a');
+      await status('b');
+      await status('c');
+      expect(resolve).toHaveBeenCalledTimes(3);
+
+      // Two subscriptions end; a fourth track is found by FETCH.
+      await subscriptions[0]!.fin();
+      await subscriptions[1]!.fin();
+      await vi.waitFor(() => expect(subscriptions[0]!.ended() && subscriptions[1]!.ended()).toBe(true));
+      expect((await harness.fetchedAll([...PREFIX, 'cam'], 'd', 0)).messages[0]).toMatchObject({ kind: 'fetch-ok' });
+      expect(resolve).toHaveBeenCalledTimes(4);
+
+      // `c` is still subscribed and `d` is the newest; `a` and `b` left.
+      await status('c');
+      await status('d');
+      expect(resolve).toHaveBeenCalledTimes(4);
+      await status('b');
+      expect(resolve).toHaveBeenCalledTimes(5);
+      await status('a');
+      expect(resolve).toHaveBeenCalledTimes(6);
+      expect(requestsOf(resolve).map((request) => request.trackName)).toEqual(['a', 'b', 'c', 'd', 'b', 'a']);
+
+      // The subscription of `c` was never touched.
+      expect(harness.messagesOf(subscriptions[2]!).map((message) => message.kind)).toEqual(['subscribe-ok']);
+      await harness.finish();
+    });
+
+    it('evicts by when a track was last asked for, not by when its last request ended', async () => {
+      const harness = await makeHarness(protocol);
+      const { resolve } = serve(harness, () => definition({ endOfTrack: false }), { maxTracks: 2 });
+      const names = () => requestsOf(resolve).map((request) => request.trackName);
+
+      // `x` is asked for first and held by a subscription; `y` is asked for after it and served at once.
+      const x = await harness.subscribe([...PREFIX, 'cam'], 'x');
+
+      expect((await harness.firstMessage(x)).kind).toBe('subscribe-ok');
+      await harness.fetchedAll([...PREFIX, 'cam'], 'y', 0);
+
+      // `x`'s request ends after `y`'s did, but `x` was asked for first, so it is the least recently used.
+      await x.fin();
+      await vi.waitFor(() => expect(x.ended()).toBe(true));
+      await harness.fetchedAll([...PREFIX, 'cam'], 'z', 1);
+      expect(names()).toEqual(['x', 'y', 'z']);
+
+      await harness.fetchedAll([...PREFIX, 'cam'], 'y', 2);
+      expect(names()).toEqual(['x', 'y', 'z']);
+      await harness.fetchedAll([...PREFIX, 'cam'], 'x', 3);
+      expect(names()).toEqual(['x', 'y', 'z', 'x']);
+      await harness.finish();
+    });
+
+    it('keeps exactly the maxTracks most recently used tracks through many evictions', async () => {
+      const harness = await makeHarness(protocol);
+      const { resolve } = serve(harness, undefined, { maxTracks: 3 });
+      const names = Array.from({ length: 20 }, (_, index) => `t${index}`);
+
+      for (const [index, name] of names.entries()) await harness.fetchedAll([...PREFIX, 'cam'], name, index);
+
+      expect(resolve).toHaveBeenCalledTimes(20);
+
+      // The last three stay.
+      for (const [index, name] of names.slice(-3).entries()) {
+        await harness.fetchedAll([...PREFIX, 'cam'], name, names.length + index);
+      }
+
+      expect(resolve).toHaveBeenCalledTimes(20);
+
+      // The one before them was evicted: it is found again, and the oldest of the three goes for it.
+      await harness.fetchedAll([...PREFIX, 'cam'], 't16', 23);
+      expect(resolve).toHaveBeenCalledTimes(21);
+      await harness.fetchedAll([...PREFIX, 'cam'], 't19', 24);
+      await harness.fetchedAll([...PREFIX, 'cam'], 't18', 25);
+      expect(resolve).toHaveBeenCalledTimes(21);
+      await harness.fetchedAll([...PREFIX, 'cam'], 't17', 26);
+      expect(resolve).toHaveBeenCalledTimes(22);
+      await harness.finish();
+    });
+
+    it('counts a served namespace\u2019s tracks from nothing again once it was closed and served anew', async () => {
+      const harness = await makeHarness(protocol);
+      const first = serve(harness, undefined, { maxTracks: 3 });
+
+      for (let index = 0; index < 8; index += 1) {
+        await harness.fetchedAll([...PREFIX, 'cam'], `t${index}`, index);
+      }
+
+      first.served.close();
+
+      const second = serve(harness, undefined, { maxTracks: 2 });
+
+      for (let index = 0; index < 5; index += 1) {
+        await harness.fetchedAll([...PREFIX, 'cam'], `u${index}`, 8 + index);
+      }
+
+      expect(second.resolve).toHaveBeenCalledTimes(5);
+      await harness.fetchedAll([...PREFIX, 'cam'], 'u4', 13);
+      await harness.fetchedAll([...PREFIX, 'cam'], 'u3', 14);
+      expect(second.resolve).toHaveBeenCalledTimes(5);
+      await harness.fetchedAll([...PREFIX, 'cam'], 'u2', 15);
+      expect(second.resolve).toHaveBeenCalledTimes(6);
+      expect(first.resolve).toHaveBeenCalledTimes(8);
+      await harness.finish();
+    });
   });
 
   describe('registered tracks', () => {
@@ -1221,6 +1342,292 @@ describe.each(MOQT_PROTOCOL_IDS)('served namespaces on %s', (protocol) => {
 
       await vi.waitFor(() => expect(solicitation.received.map((m) => m.kind)).toEqual(['request-ok', 'namespace']));
       expect(announced).toEqual([PREFIX]);
+      await harness.finish();
+    });
+  });
+
+  describe('request stream credit', () => {
+    /** Install a spy for the transport's `raiseIncomingBidirectionalStreamLimit` on the session's end of the pair. */
+    function spyOnCredit(harness: Harness) {
+      const raise = vi.fn<(count: number) => void>();
+
+      harness.pair.client.raiseIncomingBidirectionalStreamLimit = raise;
+      return raise;
+    }
+
+    const valuesOf = (raise: ReturnType<typeof spyOnCredit>) => raise.mock.calls.map(([count]) => count);
+
+    /** A request stream the peer opened and wrote nothing on, so the session's handler waits on it. */
+    async function openIdle(harness: Harness, count: number) {
+      const streams: Awaited<ReturnType<typeof harness.pair.server.createBidirectionalStream>>[] = [];
+
+      for (let i = 0; i < count; i += 1) streams.push(await harness.pair.server.createBidirectionalStream());
+
+      return streams;
+    }
+
+    it.each([
+      { maxTracks: undefined, asked: SERVED_REQUEST_STREAM_MARGIN + DEFAULT_SERVED_MAX_TRACKS, label: 'by default' },
+      { maxTracks: 10, asked: 266, label: 'for maxTracks 10' },
+      { maxTracks: 70_000, asked: MAX_REQUEST_STREAM_CREDIT, label: 'for a maxTracks past the cap' },
+    ])('asks the transport for $asked streams once, $label', async ({ maxTracks, asked }) => {
+      const harness = await makeHarness(protocol);
+      const raise = spyOnCredit(harness);
+
+      expect(raise).not.toHaveBeenCalled();
+      serve(harness, undefined, maxTracks === undefined ? {} : { maxTracks });
+
+      expect(raise).toHaveBeenCalledTimes(1);
+      expect(raise).toHaveBeenCalledWith(asked);
+      expect(raise.mock.contexts[0]).toBe(harness.pair.client);
+      await harness.finish();
+    });
+
+    it('does not ask again for a second namespace with a smaller bound, and asks for a larger one', async () => {
+      const harness = await makeHarness(protocol);
+      const raise = spyOnCredit(harness);
+
+      serve(harness, undefined, { maxTracks: 100 });
+      expect(valuesOf(raise)).toEqual([356]);
+
+      harness.session.serveNamespace({ trackNamespacePrefix: ['live', 'other'], resolve: () => null, maxTracks: 10 });
+      harness.session.serveNamespace({ trackNamespacePrefix: ['live', 'same'], resolve: () => null, maxTracks: 100 });
+      expect(valuesOf(raise)).toEqual([356]);
+
+      harness.session.serveNamespace({ trackNamespacePrefix: ['live', 'big'], resolve: () => null, maxTracks: 2000 });
+      expect(valuesOf(raise)).toEqual([356, 2256]);
+      expect(raise.mock.contexts.every((context) => context === harness.pair.client)).toBe(true);
+      await harness.finish();
+    });
+
+    it('does not lower the credit when a served namespace closes', async () => {
+      const harness = await makeHarness(protocol);
+      const raise = spyOnCredit(harness);
+      const { served } = serve(harness, undefined, { maxTracks: 100 });
+
+      served.close();
+      harness.session.serveNamespace({ trackNamespacePrefix: ['live', 'other'], resolve: () => null, maxTracks: 10 });
+      expect(valuesOf(raise)).toEqual([356]);
+      await harness.finish();
+    });
+
+    it('never asks without a served namespace, however many requests are open', async () => {
+      const harness = await makeHarness(protocol);
+      const raise = spyOnCredit(harness);
+
+      harness.session.registerTrack({
+        trackNamespace: ['registered'],
+        trackName: 'r',
+        getLargestObject: () => LARGEST,
+        storedObjects: definition().storedObjects,
+      });
+
+      const idle = await openIdle(harness, 300);
+
+      // The streams are accepted in order: once this one is answered, the 300 before it were accepted.
+      const status = await harness.finished(await harness.send('track-status', ['registered'], 'r'));
+
+      expect(status[0]).toMatchObject({ kind: 'request-ok' });
+      expect(raise).not.toHaveBeenCalled();
+
+      await Promise.all(idle.map((stream) => stream.writable.abort().catch(() => {})));
+      await harness.finish();
+    });
+
+    it('doubles the credit whenever more than half of it is in use', async () => {
+      const harness = await makeHarness(protocol);
+      const raise = spyOnCredit(harness);
+
+      serve(harness, undefined, { maxTracks: 1 });
+      expect(valuesOf(raise)).toEqual([257]);
+
+      // 127 idle streams and one answered one: 128 requests, which is not more than half of 257.
+      const open = await openIdle(harness, 127);
+
+      expect((await harness.finished(await harness.send('track-status', [...PREFIX, 'cam'], 'a')))[0]).toMatchObject({
+        kind: 'request-ok',
+      });
+      open.push(...(await openIdle(harness, 1)));
+      await sleep(30);
+      expect(valuesOf(raise)).toEqual([257]);
+
+      // The 129th request stream is more than half.
+      open.push(...(await openIdle(harness, 1)));
+      await vi.waitFor(() => expect(valuesOf(raise)).toEqual([257, 514]));
+
+      // 257 are not more than half of 514; the 258th is.
+      open.push(...(await openIdle(harness, 128)));
+      await sleep(30);
+      expect(valuesOf(raise)).toEqual([257, 514]);
+
+      open.push(...(await openIdle(harness, 1)));
+      await vi.waitFor(() => expect(valuesOf(raise)).toEqual([257, 514, 1028]));
+      expect(raise.mock.contexts.every((context) => context === harness.pair.client)).toBe(true);
+
+      // The streams end: nothing lowers the credit, and a new request needs no more.
+      await Promise.all(open.map((stream) => stream.writable.abort().catch(() => {})));
+      await Promise.all(open.map((stream) => stream.readable.cancel().catch(() => {})));
+      expect((await harness.finished(await harness.send('track-status', [...PREFIX, 'cam'], 'b')))[0]).toMatchObject({
+        kind: 'request-ok',
+      });
+      expect(valuesOf(raise)).toEqual([257, 514, 1028]);
+      await harness.finish();
+    });
+
+    it('stops counting a request once it has been answered: FETCHes, refusals and TRACK_STATUS', async () => {
+      const harness = await makeHarness(protocol);
+      const raise = spyOnCredit(harness);
+
+      serve(harness, (request) => (request.trackName.startsWith('gone') ? null : definition()), { maxTracks: 1 });
+
+      // 100 answered requests one after another: were they still counted, the idle ones below would raise sooner.
+      for (let i = 0; i < 40; i += 1) await harness.fetchedAll([...PREFIX, 'cam'], `t${i % 3}`, i);
+      for (let i = 0; i < 30; i += 1) await harness.refused('fetch', [...PREFIX, 'cam'], `gone${i}`);
+      for (let i = 0; i < 30; i += 1)
+        await harness.finished(await harness.send('track-status', [...PREFIX, 'cam'], `t${i}`));
+      await sleep(30);
+      expect(valuesOf(raise)).toEqual([257]);
+
+      // None of them still counts: 128 open now are not more than half, the 129th is.
+      const open = await openIdle(harness, 128);
+
+      await sleep(30);
+      expect(valuesOf(raise)).toEqual([257]);
+      open.push(...(await openIdle(harness, 1)));
+      await vi.waitFor(() => expect(valuesOf(raise)).toEqual([257, 514]));
+      await harness.finish();
+    }, 30_000);
+
+    it('counts a live subscription as an open request until the peer ends it', async () => {
+      const harness = await makeHarness(protocol);
+      const raise = spyOnCredit(harness);
+
+      serve(harness, () => definition({ endOfTrack: false }), { maxTracks: 1 });
+
+      const subscriptions: RawRequest[] = [];
+
+      // Half of 257 is 128.5: 129 live subscriptions are more than half.
+      for (let i = 0; i < 128; i += 1) subscriptions.push(await harness.subscribe([...PREFIX, 'cam'], `t${i}`));
+
+      expect((await harness.firstMessage(subscriptions[127]!)).kind).toBe('subscribe-ok');
+      expect(valuesOf(raise)).toEqual([257]);
+
+      // Ending one makes room for the next without a raise.
+      await subscriptions[0]!.fin();
+      await vi.waitFor(() => expect(subscriptions[0]!.ended()).toBe(true));
+      await sleep(30);
+      subscriptions.push(await harness.subscribe([...PREFIX, 'cam'], 't128'));
+      expect((await harness.firstMessage(subscriptions[128]!)).kind).toBe('subscribe-ok');
+      expect(valuesOf(raise)).toEqual([257]);
+
+      subscriptions.push(await harness.subscribe([...PREFIX, 'cam'], 't129'));
+      await vi.waitFor(() => expect(valuesOf(raise)).toEqual([257, 514]));
+      await harness.finish();
+    });
+
+    it('keeps serving requests when the transport method throws', async () => {
+      const harness = await makeHarness(protocol);
+      const raise = vi.fn(() => {
+        throw new Error('the transport is going away');
+      });
+
+      harness.pair.client.raiseIncomingBidirectionalStreamLimit = raise;
+
+      const { resolve } = serve(harness, undefined, { maxTracks: 1 });
+      const request = await harness.subscribe([...PREFIX, 'cam'], 'video');
+
+      expect((await harness.firstMessage(request)).kind).toBe('subscribe-ok');
+      expect(resolve).toHaveBeenCalledTimes(1);
+
+      // Enough open requests for a raise, which throws too.
+      const open = await openIdle(harness, 129);
+
+      await vi.waitFor(() => expect(raise).toHaveBeenCalledTimes(2));
+
+      const status = await harness.finished(await harness.send('track-status', [...PREFIX, 'cam'], 'other'));
+
+      expect(status[0]).toMatchObject({ kind: 'request-ok' });
+      await Promise.all(open.map((stream) => stream.writable.abort().catch(() => {})));
+      await harness.finish();
+    });
+
+    it('serves a namespace on a transport without the method', async () => {
+      const harness = await makeHarness(protocol);
+
+      expect(harness.pair.client.raiseIncomingBidirectionalStreamLimit).toBeUndefined();
+      serve(harness, undefined, { maxTracks: 1 });
+
+      const open = await openIdle(harness, 200);
+      const status = await harness.finished(await harness.send('track-status', [...PREFIX, 'cam'], 'video'));
+
+      expect(status[0]).toMatchObject({ kind: 'request-ok' });
+      await Promise.all(open.map((stream) => stream.writable.abort().catch(() => {})));
+      await harness.finish();
+    });
+  });
+
+  describe('subscriptions by track alias', () => {
+    it('opens a data stream for the alias asked and for no other, however many subscriptions are live', async () => {
+      const harness = await makeHarness(protocol);
+      const { served } = serve(harness, () => definition({ endOfTrack: false }));
+      const subscriptions: RawRequest[] = [];
+      // The harness numbers the peer's requests 1, 3, 5, ..., and a SUBSCRIBE's request ID is its track alias.
+      const aliasOf = (index: number) => 2 * index + 1;
+
+      for (let i = 0; i < 40; i += 1) subscriptions.push(await harness.subscribe([...PREFIX, 'cam'], `t${i}`));
+      for (const subscription of subscriptions)
+        expect((await harness.firstMessage(subscription)).kind).toBe('subscribe-ok');
+
+      expect(harness.streamCount()).toBe(0);
+
+      const stream = await harness.session.openUniStream(aliasOf(11));
+
+      await stream.close();
+      await vi.waitFor(() => expect(harness.streamCount()).toBe(1));
+
+      await expect(harness.session.openUniStream(aliasOf(40))).rejects.toThrow('no live subscription for track alias');
+      await expect(harness.session.openUniStream(2)).rejects.toThrow('no live subscription for track alias');
+      await expect(harness.session.openUniStream(aliasOf(0) - 1)).rejects.toThrow('no live subscription');
+      await expect(harness.session.openUniStream(1_000_001)).rejects.toThrow('no live subscription');
+
+      // The stream was counted by the subscription of its alias and by no other.
+      served.close();
+      await Promise.all(
+        subscriptions.map((subscription) =>
+          vi.waitFor(() => expect(harness.messagesOf(subscription).map((m) => m.kind)).toContain('publish-done'))
+        )
+      );
+
+      subscriptions.forEach((subscription, index) => {
+        expect(harness.messagesOf(subscription)[1]).toMatchObject({
+          kind: 'publish-done',
+          streamCount: index === 11 ? 1 : 0,
+        });
+      });
+      await harness.finish();
+    });
+
+    it('refuses an alias once its subscription ended, and leaves the others open', async () => {
+      const harness = await makeHarness(protocol);
+
+      serve(harness, () => definition({ endOfTrack: false }));
+
+      const subscriptions: RawRequest[] = [];
+
+      for (let i = 0; i < 25; i += 1) subscriptions.push(await harness.subscribe([...PREFIX, 'cam'], `t${i}`));
+      for (const subscription of subscriptions) await harness.firstMessage(subscription);
+
+      // The peer cancels the subscription of track alias 7 (the fourth request) and finishes the one of alias 21.
+      await (await harness.session.openUniStream(7)).close();
+      await subscriptions[3]!.reset();
+      await vi.waitFor(() => expect(harness.session.openUniStream(7)).rejects.toThrow('no live subscription'));
+      await subscriptions[10]!.fin();
+      await vi.waitFor(() => expect(harness.session.openUniStream(21)).rejects.toThrow('no live subscription'));
+
+      for (const index of [0, 1, 2, 4, 9, 11, 24]) {
+        await (await harness.session.openUniStream(2 * index + 1)).close();
+      }
+
       await harness.finish();
     });
   });

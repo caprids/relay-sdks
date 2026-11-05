@@ -81,6 +81,7 @@ The seam is the factory a connection calls and the transport it returns.
 | `transport.incomingBidirectionalStreams` | `ReadableStream` of the peer's bidirectional streams, each `{ readable, writable }`. |
 | `transport.createUnidirectionalStream(options?)` | Opens a send stream: `Promise<WritableStream<Uint8Array>>`. `options.sendOrder` is its send order (TA-28). |
 | `transport.createBidirectionalStream()` | Opens a bidirectional stream: `Promise<{ readable, writable }>`. |
+| `transport.raiseIncomingBidirectionalStreamLimit(count)` | Optional. Lets the peer have at least `count` bidirectional streams open at once from now on (TA-29). |
 | `transport.close({ closeCode, reason })` | Closes the session. |
 | `transport.closed` | Settles when the session has ended. |
 
@@ -297,6 +298,25 @@ highest `sendOrder` first, round-robin among equals (`scheduler.d.ts`). quinn 0.
 `SendStream::set_priority` takes an `i32`, higher sent first and 0 by default; `@caprid/relay-quic`
 clamps the send order to that range.
 
+**TA-29.** An adapter MAY offer `raiseIncomingBidirectionalStreamLimit(count)`, for `count` an
+integer from 1 to 65535. One that does MUST, from the call on, let the peer have at least `count`
+bidirectional streams open at once: when its limit is lower, it raises the MAX_STREAMS credit it
+grants (RFC 9000 §4.6, §19.11) to `count`, during the session. It MUST NOT lower the limit. Called
+before `ready`, it MUST apply once the session is established. An adapter that cannot change the
+limit during a session leaves the method out, and the core then keeps whatever limit the transport has.
+**Why:** moq-relay keeps a request stream open for every stored track it caches (30 s on 0.17.9), so a
+publisher that serves a namespace needs one bidirectional stream per track the relay asked for lately,
+far more than QUIC's usual 100. The publish session raises the limit while it serves a namespace
+([behavior.md, "Served namespaces"](behavior.md#served-namespaces)), and nowhere else, so every other
+connection keeps the limit its adapter starts with.
+**Evidence:** quinn 0.11's `Connection::set_max_concurrent_bi_streams` raises the limit on a live
+connection and sends MAX_STREAMS. `@caprid/relay-quic` calls it; the conformance suite's peer saw the
+raised credit, opened 150 streams it kept open, and was granted more as they ended. `@moq/qmux` 0.3.3
+fixes its limit when the session is created (`maxStreamsBidi`, 100 by default) and returns a stream's
+credit only once the stream is accepted and has ended, so `@caprid/relay-websocket` cannot offer the
+method (see [Known deviations](#known-deviations)). A browser's `WebTransport`
+has no way to change the limit during a session either.
+
 ### Error shape
 
 **TA-22.** Every error an adapter raises for a stream or session failure MUST be an object with a
@@ -435,6 +455,12 @@ runs it in Node, Chromium, Firefox and WebKit (`conformance/targets/websocket.js
   resolves with the reason as sent. The core's own reasons are far shorter.
 - **Stream credit (TA-21).** A create waits for MAX_STREAMS credit instead of rejecting. moq-relay
   grants far more streams than the core uses at once, so the wait is not seen against the relay.
+- **No `raiseIncomingBidirectionalStreamLimit` (TA-29).** `@moq/qmux` 0.3.3 grants the peer 100
+  bidirectional streams, fixed when the session is created, and returns a stream's credit once the
+  stream is accepted and has ended. So the relay can keep at most 100 requests open to a WebSocket
+  connection, and a publisher serving a namespace over WebSocket stalls once the relay holds about 100
+  of its tracks, as on native QUIC before the publisher raised its credit. The conformance suite checks
+  that the 101st stream the peer keeps open waits, and opens once one ends.
 
 ## Test doubles
 
@@ -484,6 +510,7 @@ stream halves and QUIC plumbing (#232). How the rules map:
 | TA-25, TA-26 | asyncio holds no process open by itself: the application's own `asyncio.run` decides. |
 | TA-27 | `QuicSession` encodes and decodes stream codes in its `_to_wire_code` and `_from_wire_code` hooks (`caprid_relay.quic._errors`). The test suite's native QUIC accepting ends map them the same way, as the relay does. |
 | TA-28 | **Not bound:** `create_unidirectional_stream()` takes no options, since the Python publisher sets no send order and aioquic has no stream priorities. |
+| TA-29 | **Not bound:** aioquic raises the limit itself as streams are used (128 to start, doubled whenever more than half is in use), and the Python SDK has no served namespaces. |
 
 ## Conformance
 

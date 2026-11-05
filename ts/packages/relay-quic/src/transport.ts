@@ -74,6 +74,19 @@ export class NativeQuicTransport implements MoqtTransport {
     return bidirectional(opened);
   }
 
+  /**
+   * Let the relay have at least `count` bidirectional streams open at once from now on (TA-29): quinn raises the
+   * MAX_STREAMS credit when `count` is above the current limit, and the limit never goes down. Before `ready` it applies
+   * once the session is established. Throws a RangeError unless `count` is an integer from 1 to 65535.
+   */
+  raiseIncomingBidirectionalStreamLimit(count: number): void {
+    if (!(Number.isInteger(count) && count >= 1 && count <= 0xffff)) {
+      throw new RangeError(`count must be an integer from 1 to 65535, not ${count}`);
+    }
+    if (this.#established) this.#established.raiseMaxConcurrentBiStreams(count);
+    else this.#session.then((session) => session.raiseMaxConcurrentBiStreams(count)).catch(() => {});
+  }
+
   /** Close with an application CONNECTION_CLOSE (TA-10); before `ready`, cancel the dial instead (TA-11). */
   close({ closeCode = 0, reason = '' }: { closeCode?: number; reason?: string } = {}): void {
     if (this.#closeRequested) return;

@@ -51,9 +51,17 @@ one such track.
 
 quinn sets aside an entry per allowed stream up front, so a higher value costs memory on every connection. Unlike the
 W3C WebTransport option of the same name, which is a hint that the browser may round up, this is the exact limit. A
-value that is not an integer from 1 to 65535 throws a `RangeError` at once, before the addon loads. Bidirectional
-streams keep quinn's default of 100, because the relay opens one per request, not per object. `@caprid/relay/node` uses
-the default and takes no such option. To change it, build the factory yourself:
+value that is not an integer from 1 to 65535 throws a `RangeError` at once, before the addon loads.
+
+Bidirectional streams start at quinn's default of 100, because the relay opens one per request, not per object. The
+relay also keeps a stored track's subscription stream open while it caches the track (30 s on moq-relay 0.17.9), so a
+publisher needs one stream per stored track the relay holds, and at 100 it stalls once about 100 are held: new requests
+hang until one closes. A publisher that serves a namespace (`serveNamespace`) needs no option for that. The transport
+raises the credit during the session when the publisher asks (`raiseIncomingBidirectionalStreamLimit`, which quinn
+announces with MAX_STREAMS and never lowers), and `serveNamespace` asks for its `maxTracks` plus 256 at once, then
+doubles the credit whenever more than half of it is in use, up to 65535 (spec/behavior.md, "Served namespaces").
+
+`@caprid/relay/node` uses the default and takes no such option. To change it, build the factory yourself:
 
 ```ts
 import { connectRelaySubscriber } from '@caprid/relay';

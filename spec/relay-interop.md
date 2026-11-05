@@ -775,6 +775,29 @@ routing. Within one region every FETCH was served.
 Namespace fields carrying `@`, `=`, `-` and `.` (the mapper's `name.mp4@m=<mtimeMs>-<size>`) were
 routed unchanged.
 
+## The folder mapper at scale on 0.17.9
+
+What the relays do with one mapper serving a folder of 100,000 files to 50 subscribers, measured on
+relay.mux.global on 2026-11-02 (UTC): the mapper through relay.mux.global (resolved to oci1.phx), 25
+subscribers through oci1.phx and 25 through oci1.fra, five runs. The load driver and the raw output
+stay on branch `zzdb31-folder-mapper-scale-full` (relay-sdks #411).
+
+- **One route.** HTTP `/announced/<token root>/<run>?jwt=` on relay.mux.global, oci1.phx and oci1.fra
+  listed the served prefix alone before, during and after 2,000 files were served and 10,000 missing
+  names refused; nothing per file was ever announced or listed.
+- **Each stored-track subscription holds a request stream for 30 s.** The relay SUBSCRIBEs to every
+  track it is asked for (with a fill of the newest group) and ends that subscription, FINing its request
+  stream, 30.1 s after opening it (20 of 20 measured, one request each). A publisher therefore holds one
+  bidirectional stream per track asked for in the last 30 s. At QUIC's usual credit of 100 the mapper
+  stalled after about 100 tracks: new requests hung, and a subscriber saw no error until its request
+  timeout. So a served namespace raises the connection's credit as the relay's held requests add up
+  ([behavior](behavior.md#served-namespaces)); with no option set, a mapper first-touching 30 files a
+  second then held up to 3,099 such streams at once (30.5 s each, p50) without a stall.
+- **The cache lives with the subscription.** Asked again after more than 30 s, the relay asked the mapper
+  again, and after a mapper restart it fetched every group from the new mapper.
+- **A restart.** From the publisher's close until its replacement's announce (0.7-1.9 s), and about
+  0.1-0.5 s after, requests got 16 `unroutable`; the relay then routed to the new session.
+
 ## Subscriber max age (MAX_AGE)
 
 moq-dev main enforces one per-subscriber latency budget on SUBSCRIBE: MAX_AGE (`0x915C6`), the subscriber

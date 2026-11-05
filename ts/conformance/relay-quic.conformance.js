@@ -7,7 +7,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { nativeQuicTransport } from '@caprid/relay-quic';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { startConformancePeer } from '../scripts/conformance-peer.js';
 import { createRelayQuicTarget } from './targets/relay-quic.js';
 import { describeConformance } from './vitest.js';
@@ -122,6 +122,68 @@ describe('@caprid/relay-quic incoming stream credit', () => {
     transport.close();
     await transport.closed;
   }, 15_000);
+
+  it('TA-29 raises the bidirectional stream credit during the session, and never lowers it', async () => {
+    // A publisher that serves a namespace raises it as the relay holds a request stream per track it caches.
+    await peer.call('prepare');
+    const transport = await dial();
+    const credit = async () => (await peer.call('dialerStreamCredit')).bidi;
+    expect(await credit()).toBe(100);
+    transport.raiseIncomingBidirectionalStreamLimit(1000);
+    await vi.waitFor(async () => expect(await credit()).toBe(1000));
+    // Lower: ignored.
+    transport.raiseIncomingBidirectionalStreamLimit(50);
+
+    const count = 150;
+    const opened = [];
+    for (let i = 0; i < count; i++) {
+      const stream = await peer.call('openBi');
+      await peer.call('write', { stream, data: [7] });
+      opened.push(stream);
+    }
+    const incoming = transport.incomingBidirectionalStreams.getReader();
+    const streams = [];
+    for (let i = 0; i < count; i++) {
+      const { readable, writable } = (await incoming.read()).value;
+      const reader = readable.getReader();
+      expect((await reader.read()).value).toEqual(Uint8Array.of(7));
+      streams.push({ reader, writable });
+    }
+
+    // Every stream ends both ways. Still at 1000 streams at once, the dialer grants new ones as they end (quinn sends
+    // MAX_STREAMS in batches); lowered to 50, it would grant none, since 1000 had been granted.
+    for (const stream of opened) await peer.call('finish', { stream });
+    for (const { reader, writable } of streams) {
+      expect((await reader.read()).done).toBe(true);
+      await writable.close();
+    }
+    await vi.waitFor(async () => expect(await credit()).toBeGreaterThan(1000), { timeout: 5_000 });
+    transport.close();
+    await transport.closed;
+  }, 30_000);
+
+  it('TA-29 applies a raise made before ready once the session is established', async () => {
+    await peer.call('prepare');
+    const factory = nativeQuicTransport({ serverCertificateHashes: [{ algorithm: 'sha-256', value: hash() }] });
+    const { transport, ready } = factory(`https://localhost:${peer.port}/`, ['moqt-22']);
+    transport.closed.catch(() => {});
+    transport.raiseIncomingBidirectionalStreamLimit(500);
+    await ready;
+    await vi.waitFor(async () => expect((await peer.call('dialerStreamCredit')).bidi).toBe(500));
+    transport.close();
+    await transport.closed;
+  });
+
+  it('throws a RangeError for a raise that is not an integer from 1 to 65535', async () => {
+    await peer.call('prepare');
+    const transport = await dial();
+    for (const count of [0, -1, 1.5, 65536, Number.NaN]) {
+      expect(() => transport.raiseIncomingBidirectionalStreamLimit(count)).toThrow(RangeError);
+    }
+    expect(await peer.call('dialerStreamCredit')).toMatchObject({ bidi: 100 });
+    transport.close();
+    await transport.closed;
+  });
 });
 
 describe('@caprid/relay-quic qlog', () => {

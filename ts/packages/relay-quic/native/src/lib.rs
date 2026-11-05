@@ -44,6 +44,10 @@ const CLOSE_FLUSH: Duration = Duration::from_secs(1);
 /// of credit (relay-dev voice benchmark, P-06). 1,000 covers a 20 s stall of one track; quinn
 /// allocates an entry per allowed stream up front, so it is not set higher.
 const INCOMING_UNI_STREAMS: u32 = 1_000;
+/// quinn's own limit on bidirectional streams the peer may have open at once, which this end grants. The relay opens
+/// one per request it makes, and a publisher that serves a namespace raises it during the session
+/// ([`Session::raise_max_concurrent_bi_streams`]).
+const INCOMING_BIDI_STREAMS: u32 = 100;
 
 /// What a [`Client`] trusts.
 #[napi(object)]
@@ -242,6 +246,7 @@ impl Dial {
             connection,
             endpoint: std::sync::Mutex::new(Some(endpoint)),
             protocol,
+            incoming_bidi_streams: std::sync::Mutex::new(INCOMING_BIDI_STREAMS),
         })
     }
 }
@@ -345,6 +350,9 @@ pub struct Session {
     /// Dropped once `closed()` has settled, so the socket goes with the session (TA-26).
     endpoint: std::sync::Mutex<Option<quinn::Endpoint>>,
     protocol: Option<String>,
+    /// How many bidirectional streams the peer may have open at once now: quinn's default, raised by
+    /// [`Session::raise_max_concurrent_bi_streams`].
+    incoming_bidi_streams: std::sync::Mutex<u32>,
 }
 
 #[napi]
@@ -397,6 +405,26 @@ impl Session {
             .await
             .ok()
             .map(|(send, recv)| BiStream::new(send, recv))
+    }
+
+    /// Let the peer have at least `count` bidirectional streams open at once from now on: quinn raises
+    /// the MAX_STREAMS credit it grants (RFC 9000 §4.6) when `count` is above the current limit, and
+    /// nothing changes otherwise, so the limit never goes down (TA-29). Throws when `count` is 0.
+    #[napi]
+    pub fn raise_max_concurrent_bi_streams(&self, count: u32) -> Result<()> {
+        if count == 0 {
+            return Err(Error::new(Status::InvalidArg, "count must be at least 1".to_string()));
+        }
+        let mut limit = self
+            .incoming_bidi_streams
+            .lock()
+            .map_err(|_| Error::new(Status::GenericFailure, "the stream limit is poisoned".to_string()))?;
+        if count > *limit {
+            *limit = count;
+            self.connection
+                .set_max_concurrent_bi_streams(quinn::VarInt::from_u32(count));
+        }
+        Ok(())
     }
 
     /// Close the connection with an application CONNECTION_CLOSE carrying `code` and `reason` (TA-10).
