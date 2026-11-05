@@ -37,9 +37,8 @@ announced one reaches the announcer, in one region and across regions
   tracks, so an embedder of `@caprid/moq-core` can serve a namespace without the product package.
 - **TypeScript first**, as for stored tracks.
 
-The `vod-folder` example is the mapper: `serve-dir <dir> --prefix <p>` serves every MP4 under a folder,
-or behind an HTTP server that answers Range requests, at the address
-`<prefix>/<relative path>@m=<mtimeMs>-<size>`, with `catalog`, `video`, `audio` (Opus only) and `index`
+The `vod-folder` example is the mapper: `serve-dir <dir> --prefix <p>` serves every MP4 under a folder
+at the address `<prefix>/<relative path>@m=<mtimeMs>-<size>`, with `catalog`, `video`, `audio` (Opus only) and `index`
 tracks per file, reading every byte by range through a Mediabunny custom source.
 
 ## Considered options

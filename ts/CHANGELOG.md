@@ -14,8 +14,8 @@ each section says what changed and what to do about it. How to cut a release is 
   refused with `DOES_NOT_EXIST`, and a throw with `INTERNAL_ERROR` without ending the connection. Requests for one
   track that arrive together share one call, and found tracks are kept within a size bound and an idle timeout. In
   core, `MoqtPublishSession.serveNamespace` does the same one level down. Registered tracks answer exactly as before.
-  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder, or behind an HTTP server answering
-  Range requests, without registering anything per file. Python follows.
+  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder without registering anything per file.
+  Python follows.
 - `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
   largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
   draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and

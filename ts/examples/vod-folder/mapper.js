@@ -1,7 +1,7 @@
 /**
- * The folder mapper: serves the MP4 files of a store (a local folder, or an HTTP server standing in for object
- * storage) as stored tracks, on demand, through `publisher.serveNamespace`. Nothing per file is announced or registered:
- * the publisher announces one namespace, and a relay request for a file's address beneath it is resolved here.
+ * The folder mapper: serves the MP4 files of a store (a range source, such as a local folder) as stored tracks, on
+ * demand, through `publisher.serveNamespace`. Nothing per file is announced or registered: the publisher announces one
+ * namespace, and a relay request for a file's address beneath it is resolved here.
  *
  * Addresses. A file at `<relative path>` with modification time `mtimeMs` (whole milliseconds) and `size` bytes has
  * the address `<prefix>/<relative path>@m=<mtimeMs>-<size>`: one namespace field per path segment, the last carrying

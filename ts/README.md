@@ -135,8 +135,8 @@ const served = publisher.serveNamespace({
 registered stored track. Requests for one track that arrive together share one `resolve` call, and a track it found is
 kept for later requests (`maxTracks`, default 1024; `idleTimeoutMs`, default 60000). A registered track still answers
 its own name first. `examples/vod-folder` serves every MP4 in a folder this way, with an index track that maps time to
-groups; its [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod-folder/README.md) has the
-measurements. The behavior contract is in
+groups; its [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod-folder/README.md) says what the
+relay does with it. The behavior contract is in
 [served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
 
 ## Node

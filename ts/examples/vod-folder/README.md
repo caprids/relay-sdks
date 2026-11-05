@@ -9,10 +9,6 @@ announcing or registering anything per file. It announces one namespace, `--pref
 beneath it with [`publisher.serveNamespace`](../../README.md#serve-a-namespace-on-demand). The relays learn a file's
 name only when someone asks for it, and a request for a file that moved or changed fails.
 
-The same works over HTTP: give an `http(s)://` base URL instead of a folder, and every read becomes a `Range` request,
-which is how object storage such as S3 is read. [range-server.js](range-server.js) is a local stand-in with an added
-delay per request.
-
 ## Build and run
 
 From a checkout, build the SDK and the native QUIC addon once (the addon needs a Rust toolchain):
@@ -26,8 +22,6 @@ Then, from `ts/`:
 ```sh
 node examples/vod-folder/serve-dir.mjs /srv/videos --room <your token root> --prefix vod/library
 node examples/vod-folder/serve-dir.mjs /srv/videos --prefix vod/library --print-addresses   # no connection
-node examples/vod-folder/range-server.js /srv/videos --port 8787 --latency-ms 20 &
-node examples/vod-folder/serve-dir.mjs http://127.0.0.1:8787/ --room <your token root> --prefix vod/library
 ```
 
 Options: `--prefix` (required, relative to the endpoint's path), `--url`, `--room` (as in the
@@ -44,14 +38,13 @@ A file at `<relative path>` is addressed as
 ```
 
 one namespace field per path segment, the last carrying the file's version: its modification time in whole
-milliseconds (whole seconds, as milliseconds, for the HTTP source, from `Last-Modified`) and its size in bytes.
+milliseconds and its size in bytes.
 `--print-addresses` lists them. Whoever hands out jobs carries these addresses; the mapper never lists them to a relay.
 A request whose file is missing or has another version is refused (the relay passes on 16 `not found`), so a moved or
 changed file fails instead of serving other bytes under its old name. A file that changes after it was opened fails its
-next group read from a folder; over HTTP, its next read from the store (what the mapper already holds, such as the
-catalog, the index or a group still in its read-ahead, is served until the file is evicted). Names are checked before
-anything is read: a field may not be empty, `.`, `..` or hold a `/`, and a path may not leave the folder, through a
-symbolic link either, or the HTTP base URL.
+next group read, and so does a group read during which it changes: the mapper checks the version before and after each
+group read. Names are checked before anything is read: a field may not be empty, `.`, `..` or hold a `/`, and a path
+may not leave the folder, through a symbolic link either.
 
 ## Tracks
 
@@ -79,30 +72,14 @@ store sees exactly the header bytes; once the GOP map is known, each read is wid
 group costs one or two reads instead of one per frame. Requests that arrive together for one file share one header
 read, across tracks, and opened files are kept (`--max-files`, and 120 s after last use).
 
-## Measured
+## What the relay does
 
-On relay.mux.global (moq-relay 0.17.9) on 2026-10-30, with [measure.mjs](measure.mjs). The full table and the method
-are in [the relay interop notes](../../../spec/relay-interop.md#served-namespaces-on-0179), and the raw output in the
-[receipt](../../../docs/research/served-namespaces-2026-10-30.md).
+On relay.mux.global (moq-relay 0.17.9), measured on 2026-10-30; the details are in
+[the relay interop notes](../../../spec/relay-interop.md#served-namespaces-on-0179).
 
 - The relay routes a request for any name beneath the announced prefix to the mapper, in one region and across
-  regions. Across regions it forwards the subscription and its fill but not a FETCH of an older group (request error 0
-  `dropped`), for any stored track: history is readable through the publisher's region only.
-- First access to a file (the catalog) from local disk: 74-124 ms to the first object for 60 s files, 1.1 s for a
-  one-hour 1080p file, whose 3.5 MB `moov` takes about 1 s to read and map. Over HTTP with 20 ms per request a
-  progressive MP4 costs 250-290 ms, and a fragmented one 2.4 s, because its 96-98 `moof` reads are sequential.
-- The relay's first request for each track SUBSCRIBEs with a fill of the newest group, which the mapper reads whole:
-  0.53 MB for the 60 s files and 0.77 MB for the hour file.
-- A middle group of a file nobody had touched: first object in 100-230 ms, from one or two store reads.
-- Ten simultaneous first requests for one file: one header read.
-- An opened one-hour file holds about 22 MB of heap and 9 MB of external memory, mostly Mediabunny's sample tables.
-- Every group fetched back was byte-identical to the file's packets.
-
-To re-measure, generate test media with ffmpeg (the receipt has the commands) and run:
-
-```sh
-RELAY_TOKEN=... node --expose-gc examples/vod-folder/measure.mjs <media dir> --room <your token root> \
-  --files a.mp4,b.mp4 --concurrent --failures [--http-latency-ms 20] [--memory a.mp4]
-```
-
-`--concurrent` and `--failures` copy `header-start.mp4` and `header-end.mp4` from the media folder, which must exist.
+  regions, with the address's `@`, `=`, `-` and `.` unchanged. Across regions it forwards the subscription and its fill
+  but not a FETCH of an older group (request error 0 `dropped`), for any stored track: history is readable through the
+  publisher's region only.
+- The relay's first request for each track SUBSCRIBEs with a fill of the newest group, which the mapper reads whole,
+  then FETCHes the group asked for.

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 /**
- * Serve every MP4 under a folder (or behind an HTTP base URL that answers Range requests) over MoQ, on demand: one
- * announcement, nothing registered per file. A request for `<prefix>/<relative path>@m=<mtimeMs>-<size>` and one of the
+ * Serve every MP4 under a folder over MoQ, on demand: one announcement, nothing registered per file. A request for `<prefix>/<relative path>@m=<mtimeMs>-<size>` and one of the
  * tracks `catalog`, `video`, `audio`, `index` is answered from the file. See README.md.
  *
  *   cd ts && pnpm build && pnpm --filter @caprid/relay-quic build:native
@@ -15,9 +14,9 @@ import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { connectRelayPublisher, DEFAULT_ENDPOINT, roomEndpoint } from '@caprid/relay/node';
 import { addressOf, createFolderMapper } from './mapper.js';
-import { rangeSourceFor, versionOf } from './range-source.js';
+import { fileRangeSource, versionOf } from './range-source.js';
 
-const usage = `Usage: node examples/vod-folder/serve-dir.mjs <dir | http(s)://base/> --prefix <a/b> [options]
+const usage = `Usage: node examples/vod-folder/serve-dir.mjs <dir> --prefix <a/b> [options]
 
   --prefix <a/b>        The namespace to announce, relative to the endpoint's path (required)
   --url <https url>     Relay endpoint (default RELAY_URL or ${DEFAULT_ENDPOINT})
@@ -58,7 +57,7 @@ if (args.help) {
   process.exit(0);
 }
 const location = positionals[0];
-if (!location) fail('Give the folder (or HTTP base URL) to serve');
+if (!location) fail('Give the folder to serve');
 if (!args.prefix) fail('--prefix is required');
 const fields = (value) => value.split('/').filter(Boolean);
 const prefix = fields(args.prefix);
@@ -83,7 +82,6 @@ async function mp4Files(dir) {
 }
 
 if (args['print-addresses']) {
-  if (/^https?:\/\//.test(location)) fail('--print-addresses lists a local folder');
   for (const relPath of await mp4Files(location)) {
     const address = [...prefix, ...addressOf(relPath, versionOf(await stat(join(location, relPath))))];
     console.log(address.join('/'));
@@ -106,7 +104,7 @@ const token = await readToken();
 const endpoint = args.url ?? process.env.RELAY_URL ?? DEFAULT_ENDPOINT;
 const url = args.room ? roomEndpoint(endpoint, fields(args.room)) : endpoint;
 
-const source = rangeSourceFor(location);
+const source = fileRangeSource(location);
 const mapper = createFolderMapper({
   source,
   maxFiles,

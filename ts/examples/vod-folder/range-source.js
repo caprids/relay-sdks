@@ -1,14 +1,13 @@
 /**
- * Where the folder mapper's files live, read by byte range only. A range source opens a file by its path relative to
- * the store's root and answers `read(start, end)` (end exclusive) for it; nothing is read whole and nothing is chunked
- * ahead of time. Two sources ship: a local folder, and an HTTP server that honours Range requests, which stands in for
- * object storage (S3 answers the same requests). Both check that the file is still the version the address names.
+ * Where the folder mapper's files live, read by byte range only: a local folder. A range source opens a file by its
+ * path relative to the store's root and answers `read(start, end)` (end exclusive) for it; nothing is read whole and
+ * nothing is chunked ahead of time. Another store, such as object storage read with HTTP Range requests, fits behind the
+ * same shape.
  *
  * An opened file:
  *   { size, mtimeMs, read(start, end) -> Promise<Uint8Array>, check() -> Promise<boolean>, close() }
- * `check()` says whether the file at the path is still that version (the local source stats it; the HTTP source answers
- * true and checks every range response instead, so over HTTP a change shows at the next read from the store); a read
- * of a changed file throws.
+ * `check()` says whether the file at the path is still that version (it stats the path); a read past the end of a file
+ * that shrank throws.
  */
 import { open, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -105,76 +104,4 @@ export function fileRangeSource(root) {
       };
     },
   };
-}
-
-/** A Last-Modified header as whole milliseconds; HTTP dates have whole seconds. */
-function lastModifiedMs(response) {
-  const value = response.headers.get('last-modified');
-  const ms = value ? Date.parse(value) : Number.NaN;
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-/**
- * Files behind an HTTP base URL that answers HEAD and `Range: bytes=a-b` GETs (206 with Content-Range). The version is
- * Last-Modified (whole seconds, as milliseconds) and the size; every range response is checked against it, so a file
- * changed while being served fails its read. `relPath` segments are percent-encoded.
- */
-export function httpRangeSource(baseUrl) {
-  const base = new URL(baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
-  /** The URL of `relPath` beneath the base, or undefined for a path that would leave it. */
-  const urlOf = (relPath) => {
-    const segments = relPath.split('/');
-    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) return undefined;
-    const url = new URL(segments.map(encodeURIComponent).join('/'), base);
-    return url.origin === base.origin && url.pathname.startsWith(base.pathname) ? url : undefined;
-  };
-  const head = async (relPath) => {
-    const url = urlOf(relPath);
-    if (!url) return undefined;
-    const response = await fetch(url, { method: 'HEAD' });
-    if (!response.ok) return undefined;
-    const size = Number(response.headers.get('content-length'));
-    if (!Number.isSafeInteger(size)) return undefined;
-    return { mtimeMs: lastModifiedMs(response), size };
-  };
-  return {
-    kind: 'http',
-    describe: () => base.href,
-    stat: head,
-    async open(relPath) {
-      const version = await head(relPath);
-      if (!version) return undefined;
-      const url = urlOf(relPath);
-      return {
-        ...version,
-        async read(start, end) {
-          const response = await fetch(url, { headers: { range: `bytes=${start}-${end - 1}` } });
-          const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') ?? '');
-          if (
-            response.status !== 206 ||
-            !range ||
-            Number(range[1]) !== start ||
-            Number(range[3]) !== version.size ||
-            lastModifiedMs(response) !== version.mtimeMs
-          ) {
-            await response.body?.cancel();
-            throw new FileChangedError(relPath);
-          }
-          const bytes = new Uint8Array(await response.arrayBuffer());
-          if (bytes.length !== end - start) throw new FileChangedError(relPath);
-          return bytes;
-        },
-        // Every range response is checked instead, since a HEAD per group would cost a round trip each. So a changed
-        // file fails at its next read from the store; what the mapper already holds (the catalog, the index, a group
-        // still in its read-ahead) is served until the file is evicted.
-        check: async () => true,
-        close: () => {},
-      };
-    },
-  };
-}
-
-/** A range source for a CLI argument: an http(s) URL, or a local directory. */
-export function rangeSourceFor(location) {
-  return /^https?:\/\//.test(location) ? httpRangeSource(location) : fileRangeSource(location);
 }
