@@ -1157,6 +1157,8 @@ async function follow(
   let catchUpTimer: ReturnType<typeof setTimeout> | undefined;
   /** Catch-ups in a row whose late subscription never left its first group, or whose replacement failed. */
   let catchUpFailures = 0;
+  /** A rotation took a catch-up over and its replacement failed: the rotation's retry still owes the catch-up. */
+  let catchUpOwed = false;
   /** The target of the latest move, whose failures `moveFailures` counts. */
   let moveTarget: string | undefined;
   let lastObjectAt = 0;
@@ -1267,6 +1269,7 @@ async function follow(
       catchUpFailures += 1;
       return;
     }
+    if (slot.catchUp) catchUpOwed = true;
     // The active subscription keeps delivering; the move is retried after the backoff.
     const key = slot.key;
     const on = slot.connection;
@@ -1308,6 +1311,7 @@ async function follow(
     clearRetry();
     clearTimeout(catchUpTimer);
     catchUpTimer = undefined;
+    catchUpOwed = false;
     moveFailures = 0;
     active = slot;
     want.namespace = slot.namespace;
@@ -1565,8 +1569,9 @@ async function follow(
       settle({ kind: 'moved', accepted: false });
       return;
     }
-    // A rotation that replaces a catch-up's replacement with the same target takes over the catch-up.
-    const catchingUp = pending?.catchUp === true && key === active.key;
+    // A rotation (the same target on another connection) takes over a catch-up under way: its replacement, one still
+    // waiting out its backoff, or one a failed rotation's retry still owes.
+    const catchingUp = key === active.key && (pending?.catchUp === true || catchUpTimer !== undefined || catchUpOwed);
     if (pending) {
       pending.subscription.cancel();
       pending = undefined;
@@ -1576,7 +1581,11 @@ async function follow(
     moveTarget = key;
     try {
       pending = open(target, targetGeneration, on);
-      if (catchingUp) pending.catchUp = true;
+      if (catchingUp) {
+        pending.catchUp = true;
+        clearTimeout(catchUpTimer);
+        catchUpTimer = undefined;
+      }
     } catch (error) {
       settle(scope.aborted || !refusedForGood(error) ? cancelledOrConnection(true) : { kind: 'fatal', error });
     }

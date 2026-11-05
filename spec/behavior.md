@@ -942,8 +942,10 @@ taken over.
   slow for the track cannot make it spin. A replacement the relay refuses is dropped, a refusal no
   wait fixes excepted, and the late subscription carries on. It is ignored for an unknown key,
   while no subscription is accepted, and while a catch-up, a move or a rotation is under way, since
-  each of those opens a replacement at the live edge already; a rotation that replaces a pending
-  catch-up's replacement takes the catch-up over. Through relay-sdks 0.2.0 it was break-before-make:
+  each of those opens a replacement at the live edge already. A rotation that starts during a
+  catch-up, whether its replacement is open or it is still waiting out its backoff, takes the
+  catch-up over: its cutover reports `catch-up`, and so does the cutover of its retry if the relay
+  refuses its replacement. Through relay-sdks 0.2.0 it was break-before-make:
   with no subscriber left, moq-dev main dropped its subscription upstream at once, the publisher
   reset the group in flight, and the relay then refused to FETCH that group (`unsupported`) in
   relay-dev's voice benchmark (findings A-17, C-8 and C-FETCH; reproduced locally with 0 refusals

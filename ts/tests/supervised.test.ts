@@ -3236,7 +3236,31 @@ describe('SupervisedSubscriber.catchUp', () => {
     retried.accept();
     retried.object(5);
     expect(first.cancelled).toBe(true);
-    expect(seen).toEqual(['subscribed', 'object 1', 'object 2', 'object 5']);
+    // The retry still owes the catch-up: the skipped backlog is reported.
+    expect(seen).toEqual(['subscribed', 'object 1', 'object 2', 'restarted catch-up', 'subscribed', 'object 5']);
+  });
+
+  it('hands a catch-up still waiting out its backoff to a rotation, whose cutover reports it', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    // Still in its first group: the catch-up waits out the 60 s backoff.
+    subscriber.catchUp('video');
+    await pause(20);
+    expect(connections[0]!.subscriptions).toHaveLength(1);
+    subscriber.rotate();
+    await until(() => connections[1]?.subscriptions.length === 1, 'the rotation takes the waiting catch-up over');
+    const rotated = connections[1]!.subscriptions[0]!;
+    rotated.accept();
+    rotated.object(9);
+    expect(first.cancelled).toBe(true);
+    expect(seen).toEqual(['subscribed', 'object 3', 'restarted catch-up', 'subscribed', 'object 9']);
+    // The waiting catch-up was taken over, not left to open a second replacement later.
+    expect(connections[0]!.subscriptions).toHaveLength(1);
+    expect(connections[1]!.subscriptions).toHaveLength(1);
   });
 
   it('keeps a pending replacement when the key is wanted again with the same options', async () => {
