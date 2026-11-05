@@ -1,7 +1,7 @@
 /**
  * The `vod-folder` example's folder mapper over four tiny real MP4s (see tests/fixtures/README.md): addresses, the GOP
  * map, group reads against Mediabunny's own packets, the catalog and index tracks, version checks, the open-file cache,
- * and the HTTP range source. Everything is real; the files are copied to a temp folder so their mtimes are ours.
+ * and the file range source. Everything is real; the files are copied to a temp folder so their mtimes are ours.
  */
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,7 +17,7 @@ import {
   parseAddress,
   readMediaGroup,
 } from '../examples/vod-folder/mapper.js';
-import { fileRangeSource, httpRangeSource, versionOf } from '../examples/vod-folder/range-source.js';
+import { fileRangeSource, versionOf } from '../examples/vod-folder/range-source.js';
 
 const FIXTURES = new URL('./fixtures/vod-folder/', import.meta.url);
 const NAMES = ['header-start.mp4', 'header-end.mp4', 'frag-mfra.mp4', 'frag-nomfra.mp4'];
@@ -37,7 +37,7 @@ beforeAll(async () => {
   source = fileRangeSource(dir);
   await mkdir(join(dir, 'sub'));
   for (const name of NAMES) await copyFile(new URL(name, FIXTURES), join(dir, name));
-  // Fixed, whole-second mtimes: the HTTP source sees whole seconds only.
+  // Fixed mtimes, the same on every run.
   const time = new Date('2024-05-06T07:08:09.000Z');
   for (const name of NAMES) await utimes(join(dir, name), time, time);
 });
@@ -274,6 +274,42 @@ describe('what a mapper refuses', () => {
     expect(folder.openFiles).toBe(0);
   });
 
+  it('fails a group read when the file changes while the group is read (#421)', async () => {
+    await copyFile(new URL('header-end.mp4', FIXTURES), join(dir, 'rewritten.mp4'));
+    // A store whose file is rewritten in place just after the check before a group read passes: the read then runs on
+    // a changed file, as when a rewrite lands between two of a group's reads.
+    let rewrite = false;
+    const rewriting = {
+      ...source,
+      async open(relPath) {
+        const file = await source.open(relPath);
+        return (
+          file && {
+            ...file,
+            async check() {
+              const unchanged = await file.check();
+              if (rewrite) {
+                rewrite = false;
+                const later = new Date(Date.now() + 60_000);
+                await utimes(join(dir, 'rewritten.mp4'), later, later);
+              }
+              return unchanged;
+            },
+          }
+        );
+      },
+    };
+    const events = [];
+    const folder = createFolderMapper({ source: rewriting, onEvent: (event) => events.push(event) });
+    toClose.push(() => folder.close());
+    const definition = await folder.resolve(await request('rewritten.mp4', 'video'));
+    rewrite = true;
+    await expect(read(definition, 1)).rejects.toThrow(/moved or changed/);
+    expect(rewrite).toBe(false);
+    expect(events.filter((event) => event.event === 'group read')).toEqual([]);
+    expect(events.some((event) => event.event === 'file evicted' && event.reason === 'moved or changed')).toBe(true);
+  });
+
   it('fails the reads of a file that was removed after it was opened', async () => {
     await copyFile(new URL('header-end.mp4', FIXTURES), join(dir, 'removed.mp4'));
     const { folder } = mapper();
@@ -355,6 +391,67 @@ describe('sharing and caching opened files', () => {
     expect(groupRead.reads).toBeGreaterThanOrEqual(0);
     expect(groupRead.bytes).toBeGreaterThanOrEqual(0);
     expect(groupRead.ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it('counts only its own store reads for a group read while another group of the file is read', async () => {
+    // A store that holds its reads until two wait or 50 ms pass, so the two group reads overlap.
+    let waiting = [];
+    let gated = false;
+    const releaseAll = () => {
+      gated = false;
+      for (const release of waiting) release();
+      waiting = [];
+    };
+    const gatedSource = {
+      ...source,
+      async open(relPath) {
+        const file = await source.open(relPath);
+        return (
+          file && {
+            ...file,
+            async read(start, end) {
+              if (gated) {
+                await new Promise((resolve) => {
+                  waiting.push(resolve);
+                  if (waiting.length === 2) releaseAll();
+                  else setTimeout(releaseAll, 50);
+                });
+              }
+              return file.read(start, end);
+            },
+          }
+        );
+      },
+    };
+    const events = [];
+    const folder = createFolderMapper({ source: gatedSource, onEvent: (event) => events.push(event) });
+    toClose.push(() => folder.close());
+    // The file whose group reads go to the store (the others are small enough to be read whole with their header).
+    const asked = await request(OPUS, 'video');
+    const definition = await folder.resolve(asked);
+    const media = await folder.media(asked.path);
+    gated = true;
+    const [first, last] = await Promise.all([read(definition, 0), read(definition, GROUPS - 1)]);
+    expect(first.length + last.length).toBeGreaterThan(0);
+    const groupReads = events.filter((event) => event.event === 'group read');
+    expect(groupReads.map((event) => event.group).sort()).toEqual([0, GROUPS - 1]);
+    // Each store read is counted once, by the group read that made it; one that also served the other group read (both
+    // wait on Mediabunny's same read) is not counted again there.
+    expect(sum(groupReads.map((event) => event.reads))).toBeGreaterThan(0);
+    expect(sum(groupReads.map((event) => event.reads))).toBe(media.counters.reads - media.header.reads);
+    expect(sum(groupReads.map((event) => event.bytes))).toBe(media.counters.bytes - media.header.bytes);
+  });
+
+  it('reads a group in a handful of store reads, not one per frame', async () => {
+    const { folder, events } = mapper();
+    const definition = await folder.resolve(await request(OPUS, 'video'));
+    const media = await folder.media((await request(OPUS, 'video')).path);
+    for (let group = 0; group < GROUPS; group += 1) await read(definition, group);
+    const reads = sum(events.filter((event) => event.event === 'group read').map((event) => event.reads));
+    // Three group reads of 30 frames between them, through read-ahead windows of an average group's span.
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThan(10);
+    expect(media.header.reads).toBeLessThan(15);
   });
 });
 
@@ -490,65 +587,6 @@ describe('time range to groups with an audio group that has no frames', () => {
     expect(groupsForRange(summary, 100_000, 200_000, 'audio')).toEqual({ first: 0, last: 0 });
     expect(groupsForRange(summary, 1_100_000, 1_200_000, 'audio')).toEqual({ first: 1, last: 1 });
     expect(groupsForRange(summary, 2_100_000, 2_200_000, 'audio')).toBeUndefined();
-  });
-});
-
-describe('the HTTP range source', () => {
-  let served;
-
-  beforeAll(async () => {
-    const { startRangeServer } = await import('../examples/vod-folder/range-server.js');
-    served = await startRangeServer({ dir, port: 0, latency: 0 });
-  });
-
-  afterAll(async () => {
-    await new Promise((done) => served.server.close(done));
-  });
-
-  it('serves the same groups as the file source in a handful of ranges', async () => {
-    const http = httpRangeSource(served.url);
-    const name = 'frag-nomfra.mp4';
-    const local = await open(name);
-    const before = served.counts.ranges;
-    const remote = await open(name, http);
-    // Whole seconds only: the address names the file as HTTP sees it.
-    expect((await http.stat(name)).mtimeMs % 1000).toBe(0);
-    expect(remote.map.video.pts).toEqual(local.map.video.pts);
-    expect(remote.catalogBytes).toEqual(local.catalogBytes);
-    for (let group = 0; group < GROUPS; group += 1) {
-      const fromHttp = await readMediaGroup(remote, 'video', group);
-      const fromFile = await readMediaGroup(local, 'video', group);
-      expect(fromHttp.map((object) => object.payload)).toEqual(fromFile.map((object) => object.payload));
-      expect(fromHttp.map((object) => object.properties)).toEqual(fromFile.map((object) => object.properties));
-    }
-    const ranges = served.counts.ranges - before;
-    expect(ranges).toBeGreaterThan(0);
-    // Header walk plus three group reads: nowhere near one range per frame (30 video + 140 audio frames).
-    expect(ranges).toBeLessThan(25);
-    expect(remote.header.reads).toBeLessThan(15);
-  });
-
-  it('maps through the HTTP source and refuses a wrong version', async () => {
-    const http = httpRangeSource(served.url);
-    const { folder } = mapper({ source: http });
-    const version = await versionFor(OPUS, http);
-    const definition = await folder.resolve({ path: addressOf(OPUS, version), track: 'audio', kind: 'subscribe' });
-    expect(definition).not.toBeNull();
-    expect((await read(definition, 1)).length).toBeGreaterThan(0);
-    const wrong = { ...version, size: version.size + 1 };
-    expect(await folder.resolve({ path: addressOf(OPUS, wrong), track: 'video', kind: 'subscribe' })).toBeNull();
-    expect(
-      await folder.resolve({ path: addressOf('missing.mp4', version), track: 'video', kind: 'subscribe' }),
-    ).toBeNull();
-  });
-
-  it('never builds a URL outside its base', async () => {
-    const base = new URL('nested/', served.url).href;
-    const http = httpRangeSource(base);
-    for (const relPath of ['../header-start.mp4', 'a/../../header-start.mp4', './x.mp4', 'a//b.mp4']) {
-      expect(await http.stat(relPath)).toBeUndefined();
-      expect(await http.open(relPath)).toBeUndefined();
-    }
   });
 });
 
