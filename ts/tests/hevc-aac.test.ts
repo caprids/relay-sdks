@@ -31,15 +31,14 @@ const HEV1 = 'main10-hlg-hev1.mp4';
 const HVC1 = 'main10-hlg-hvc1.mp4';
 const DV = 'main10-hlg-dv84.mp4';
 
-const HLG = { primaries: 'bt2020', transfer: 'hlg', matrix: 'bt2020-ncl', fullRange: false };
 const ASC = Uint8Array.from(Buffer.from('119056e500', 'hex'));
 
-/** What each fixture should map to: codec string, luma bit depth, colour fields. */
+/** What each fixture should map to: its codec string. */
 const EXPECTED = [
-  { name: MAIN, codec: 'hvc1.1.6.L30.90', bitDepth: 8, colorSpace: { fullRange: false } },
-  { name: HEV1, codec: 'hev1.2.4.L30.90', bitDepth: 10, colorSpace: HLG },
-  { name: HVC1, codec: 'hvc1.2.4.L30.90', bitDepth: 10, colorSpace: HLG },
-  { name: DV, codec: 'hvc1.2.4.L30.90', bitDepth: 10, colorSpace: HLG },
+  { name: MAIN, codec: 'hvc1.1.6.L30.90' },
+  { name: HEV1, codec: 'hev1.2.4.L30.90' },
+  { name: HVC1, codec: 'hvc1.2.4.L30.90' },
+  { name: DV, codec: 'hvc1.2.4.L30.90' },
 ] as const;
 
 interface Opened {
@@ -97,31 +96,12 @@ function hvccInFile(bytes: Uint8Array): Uint8Array {
 const hex = (bytes: Uint8Array | undefined) => Buffer.from(bytes ?? []).toString('hex');
 
 describe('HEVC fixtures through videoTrackFromInputTrack', () => {
-  it.each(EXPECTED)('maps $name to $codec', async ({ name, codec, bitDepth, colorSpace }) => {
+  it.each(EXPECTED)('maps $name to $codec', async ({ name, codec }) => {
     await withFixture(name, async ({ video, hvcc }) => {
       const track = await videoTrackFromInputTrack(video);
-      expect(track.codec).toBe(codec);
-      expect(track.width).toBe(64);
-      expect(track.height).toBe(64);
-      expect(track.bitDepth).toBe(bitDepth);
-      expect(track.colorSpace).toEqual(colorSpace);
-      expect(track.framerate).toBeUndefined();
-      expect(track.initData).toEqual(hvcc);
-    });
-  });
-
-  it('declares no primaries or transfer for the plain Main file', async () => {
-    await withFixture(MAIN, async ({ video }) => {
-      const { colorSpace } = await videoTrackFromInputTrack(video);
-      expect(colorSpace?.primaries).toBeUndefined();
-      expect(colorSpace?.transfer).toBeUndefined();
-    });
-  });
-
-  it('passes a framerate option through', async () => {
-    await withFixture(MAIN, async ({ video }) => {
-      expect((await videoTrackFromInputTrack(video, { framerate: 10 })).framerate).toBe(10);
-      await expect(videoTrackFromInputTrack(video, { framerate: 0 })).rejects.toThrow(RangeError);
+      // Nothing more: no frame rate (FFmpeg leaves the hvcC's at 0), and no bit depth or colour, which msf-01 has no
+      // catalog field for.
+      expect(track).toEqual({ codec, width: 64, height: 64, initData: hvcc });
     });
   });
 
@@ -385,43 +365,19 @@ describe('synthetic hvcC records', () => {
     expect(flags([0xff, 0xff, 0xff, 0xff])).toBe('hvc1.1.FFFFFFFF.L93.B0');
   });
 
-  it('takes the framerate from the option, else from the hvcC average frame rate, else leaves it out', async () => {
+  it('takes the framerate from the hvcC average frame rate, else leaves it out', async () => {
     const hvcc = await main();
     expect(videoTrackFromDecoderConfig(config(hvcc)).framerate).toBeUndefined();
-    expect(videoTrackFromDecoderConfig(config(hvcc), { framerate: 29.97 }).framerate).toBe(29.97);
     const rated = hvcc.slice();
     rated[19] = 0x0a;
     rated[20] = 0x00; // 2560 / 256 = 10
     expect(videoTrackFromDecoderConfig(config(rated)).framerate).toBe(10);
-    expect(videoTrackFromDecoderConfig(config(rated), { framerate: 24 }).framerate).toBe(24);
-    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(() => videoTrackFromDecoderConfig(config(hvcc), { framerate: bad }), `${bad}`).toThrow(RangeError);
-    }
   });
 
   it('requires positive integer dimensions', async () => {
     const hvcc = await main();
     expect(() => videoTrackFromDecoderConfig({ ...config(hvcc), codedWidth: 0 })).toThrow(/codedWidth/);
     expect(() => videoTrackFromDecoderConfig({ ...config(hvcc), codedHeight: 1.5 })).toThrow(/codedHeight/);
-  });
-
-  it('maps the colour fields that are defined, and none when none is', async () => {
-    const hvcc = await main();
-    expect(videoTrackFromDecoderConfig(config(hvcc)).colorSpace).toBeUndefined();
-    expect(
-      videoTrackFromDecoderConfig({ ...config(hvcc), colorSpace: { primaries: null, fullRange: true } }).colorSpace,
-    ).toEqual({ fullRange: true });
-    expect(
-      videoTrackFromDecoderConfig({ ...config(hvcc), colorSpace: { primaries: null, matrix: null } }).colorSpace,
-    ).toBeUndefined();
-  });
-
-  it('reports the luma bit depth from the record', () => {
-    const record = header((bytes) => {
-      bytes[17] = 0xf8 | 2; // luma 10 bits
-      bytes[18] = 0xf8 | 0; // chroma 8 bits
-    });
-    expect(videoTrackFromDecoderConfig(config(record, 'hev1.1.6.L93')).bitDepth).toBe(10);
   });
 
   it('copies the description: changing it afterwards leaves the init data alone', async () => {
@@ -601,7 +557,7 @@ describe('AAC', () => {
 describe('the catalog of an HEVC and AAC file', () => {
   it.each(EXPECTED)('round-trips $name through buildMsfCatalog and parseMsfCatalog', async ({ name, codec }) => {
     await withFixture(name, async ({ video, audio, hvcc }) => {
-      const videoInfo = await videoTrackFromInputTrack(video, { framerate: 10 });
+      const videoInfo = { ...(await videoTrackFromInputTrack(video)), framerate: 10 };
       const audioInfo = await audioTrackFromInputTrack(audio);
       const namespace = ['demo', 'hevc'];
       const bytes = buildMsfCatalog({

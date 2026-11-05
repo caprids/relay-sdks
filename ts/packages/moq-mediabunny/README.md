@@ -42,7 +42,7 @@ The config mappers and the `LocFrame` type belong to `@caprid/moq-media`. This p
 
 See the [media package](https://github.com/caprids/relay-sdks/blob/main/ts/packages/moq-media/README.md) for the config-mapper contract.
 
-- `videoTrackFromInputTrack(track, { framerate? })` and `audioTrackFromInputTrack(track)` read a Mediabunny track's
+- `videoTrackFromInputTrack(track)` and `audioTrackFromInputTrack(track)` read a Mediabunny track's
   decoder config and map it with `videoTrackFromDecoderConfig` and `audioTrackFromDecoderConfig`. Mediabunny's decoder
   config names every HEVC track `hev1`; `videoTrackFromInputTrack` passes the file's own sample entry
   (`getInternalCodecId()`), so an `hvc1` file keeps `hvc1` in its codec string. They throw when the track has no

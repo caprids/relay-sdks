@@ -22,8 +22,6 @@ export interface VideoTrackFromDecoderConfigOptions {
    * `getInternalCodecId()`), which `@caprid/moq-mediabunny`'s `videoTrackFromInputTrack` does.
    */
   sampleEntry?: 'avc1' | 'avc3' | 'hvc1' | 'hev1';
-  /** Frames per second, when the caller knows it (a file's frame count over its duration). */
-  framerate?: number;
 }
 
 function positiveDimensions(config: VideoDecoderConfig, codec: string): { width: number; height: number } {
@@ -31,24 +29,6 @@ function positiveDimensions(config: VideoDecoderConfig, codec: string): { width:
   if (!width || !Number.isSafeInteger(width) || width < 1 || !height || !Number.isSafeInteger(height) || height < 1)
     throw new Error(`${codec} requires positive integer codedWidth and codedHeight`);
   return { width, height };
-}
-
-function checkedFramerate(framerate: number | undefined): number | undefined {
-  if (framerate === undefined) return undefined;
-  if (!Number.isFinite(framerate) || framerate <= 0) throw new RangeError('framerate must be a positive number');
-  return framerate;
-}
-
-/** The colour fields the config declares, or undefined when it declares none. */
-function colorSpaceOf(config: VideoDecoderConfig): VideoTrackInfo['colorSpace'] {
-  const space = config.colorSpace;
-  if (!space) return undefined;
-  const fields = Object.fromEntries(
-    (['primaries', 'transfer', 'matrix', 'fullRange'] as const)
-      .map((key) => [key, space[key]] as const)
-      .filter(([, value]) => value !== undefined && value !== null)
-  );
-  return Object.keys(fields).length > 0 ? fields : undefined;
 }
 
 function avcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderConfigOptions): VideoTrackInfo {
@@ -59,8 +39,7 @@ function avcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderConf
   const sampleEntry = options.sampleEntry ?? config.codec.slice(0, 4);
   if (sampleEntry !== 'avc1' && sampleEntry !== 'avc3') throw new Error(`AVC cannot come from a ${sampleEntry} entry`);
   const codec = sampleEntry + avcCodecString(initData).slice(4);
-  const framerate = checkedFramerate(options.framerate);
-  return { codec, ...positiveDimensions(config, 'AVC'), ...(framerate ? { framerate } : {}), initData };
+  return { codec, ...positiveDimensions(config, 'AVC'), initData };
 }
 
 function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderConfigOptions): VideoTrackInfo {
@@ -76,16 +55,12 @@ function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderCon
   if (sampleEntry === 'hvc1' && !hevcHasParameterSets(record)) {
     throw new Error('hvc1 requires a VPS, an SPS and a PPS in the hvcC; parameter sets in the stream need hev1');
   }
-  const framerate = checkedFramerate(
-    options.framerate ?? (record.avgFrameRate > 0 ? record.avgFrameRate / 256 : undefined)
-  );
-  const colorSpace = colorSpaceOf(config);
+  // The record's average frame rate, in frames per 256 s, when it states one (0 means unspecified).
+  const framerate = record.avgFrameRate > 0 ? record.avgFrameRate / 256 : undefined;
   return {
     codec: hevcCodecString(initData, sampleEntry),
     ...positiveDimensions(config, 'HEVC'),
     ...(framerate ? { framerate } : {}),
-    bitDepth: record.bitDepthLuma,
-    ...(colorSpace ? { colorSpace } : {}),
     initData,
   };
 }
@@ -93,9 +68,9 @@ function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderCon
 /**
  * Map a WebCodecs (or Mediabunny) video decoder config for AVC (`avc1`, `avc3`) or HEVC (`hvc1`, `hev1`). The
  * description, an avcC or hvcC with four-byte NAL lengths, is copied as the init data and the codec string is derived
- * from it; encoded packets must already be length-prefixed, since nothing converts Annex B. For HEVC the result also
- * carries the luma bit depth and the config's colour fields, which msf-01 has no catalog field for (see
- * {@link VideoTrackInfo}). An HEVC stream with Dolby Vision metadata maps as plain HEVC: the Dolby Vision
+ * from it; encoded packets must already be length-prefixed, since nothing converts Annex B. For HEVC the framerate
+ * comes from the hvcC's average frame rate when it states one; otherwise, as for AVC, the result has none, and a caller
+ * that knows it spreads it in. An HEVC stream with Dolby Vision metadata maps as plain HEVC: the Dolby Vision
  * configuration box is not read, and its RPU NAL units stay in the payloads for a decoder to skip.
  */
 export function videoTrackFromDecoderConfig(

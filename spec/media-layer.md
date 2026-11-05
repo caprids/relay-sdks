@@ -1574,8 +1574,7 @@ config mappers take them the way they take AVC and Opus: they copy the decoder c
 and the packets' bytes, transcode nothing, convert no Annex B, and the configuration goes on key
 frames (for audio in the folder mapper, on each group's first frame). The fixtures in
 `ts/tests/fixtures/hevc/` cover each case below, and a live serve through relay.mux.global matched
-every group with the file
-([receipt](../docs/research/hevc-aac-2026-11-02.md)).
+every group with the file.
 
 - **Codec string.** Derived from the hvcC header in ISO/IEC 14496-15 Annex E form, the one RFC 6381
   and the WebCodecs registry use: sample entry, profile space letter and profile, compatibility flags
@@ -1592,14 +1591,11 @@ every group with the file
   the in-band ones as they come.
 - **NAL length size.** `lengthSizeMinusOne` must be 3, four-byte lengths, as for AVC; 0 and 1 (one-
   and two-byte lengths) are refused rather than rewritten, and 2 is reserved by the standard.
-- **Frame size, frame rate, bit depth.** Width and height are the config's coded size. The frame rate
-  is the caller's (the folder mapper divides the frame count by the presentation span), or the
-  hvcC's `avgFrameRate` when it is set, which FFmpeg leaves at 0. The luma bit
-  depth comes from the hvcC header.
-- **Colour.** The mapper returns the config's colour primaries, transfer and matrix (Mediabunny
-  reads them from the `colr` box), and the luma bit depth, on `VideoTrackInfo` as `colorSpace` and
-  `bitDepth`. What does not fit: msf-01 has no catalog field for colour, transfer, HDR or bit depth,
-  so `buildMsfCatalog` emits none of them. A player learns them from the codec string's profile
+- **Frame size, frame rate.** Width and height are the config's coded size. The frame rate is the
+  hvcC's `avgFrameRate` when it is set, which FFmpeg leaves at 0; otherwise a caller that knows it
+  spreads it in (the folder mapper divides the frame count by the presentation span).
+- **Colour and bit depth.** msf-01 has no catalog field for colour, transfer, HDR or bit depth, so
+  the mapper returns none of them and `buildMsfCatalog` emits none. A player learns them from the codec string's profile
   (`.2.` is Main 10) and from the SPS VUI in the initData, which every HEVC decoder reads. A custom
   catalog field (msf-01 §5 allows them) would let a player choose before it decodes; none is
   invented here.

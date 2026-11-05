@@ -22,26 +22,6 @@ export interface VideoTrackInfo {
   /** Bits per second. */
   bitrate?: number;
   /**
-   * Luma bit depth, e.g. 8 or 10, as the decoder config record declares it. Not emitted: msf-01 has no catalog field
-   * for it. The codec string's profile (`hvc1.2` is Main 10) and the init data carry it to a player.
-   */
-  bitDepth?: number;
-  /**
-   * Colour primaries, transfer characteristics, matrix and range, in WebCodecs `VideoColorSpaceInit` names (e.g.
-   * `'bt2020'`, `'hlg'`, `'bt2020-ncl'`). Not emitted: msf-01 has no catalog field for colour. An HEVC or AVC
-   * decoder reads it from the SPS in the init data.
-   */
-  colorSpace?: {
-    /** Colour primaries, e.g. `'bt709'` or `'bt2020'`. */
-    primaries?: string;
-    /** Transfer characteristics, e.g. `'bt709'`, `'pq'` or `'hlg'`. */
-    transfer?: string;
-    /** Matrix coefficients, e.g. `'bt709'` or `'bt2020-ncl'`. */
-    matrix?: string;
-    /** Whether samples use the full range rather than the video (limited) range. */
-    fullRange?: boolean;
-  };
-  /**
    * Decoder init data (WebCodecs `decoderConfig.description`, e.g. avcC for `avc`-format H.264, hvcC for HEVC) —
    * emitted as an inline `initDataList` entry referenced by the track's `initRef`.
    */

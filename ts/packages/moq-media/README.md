@@ -80,17 +80,16 @@ timescale on the track, and keep the init data in the catalog too.
 The primary browser input is native WebCodecs. The helpers use WebCodecs types but need no browser globals at import
 time.
 
-- `videoTrackFromDecoderConfig(config, { sampleEntry?, framerate? })` maps an AVC (`avc1`, `avc3`) or HEVC (`hvc1`,
+- `videoTrackFromDecoderConfig(config, { sampleEntry? })` maps an AVC (`avc1`, `avc3`) or HEVC (`hvc1`,
   `hev1`) decoder config whose description, the avcC or hvcC, declares four-byte NAL lengths. It derives the codec
   string from that record (`hvc1.2.4.L153.B0` for HEVC Main 10, level 5.1), keeping the config's sample entry unless
   `sampleEntry` names the file's own. An `hvc1` record must hold a VPS, an SPS and a PPS, because `hvc1` promises them
-  out of band; an `hev1` stream may carry them in its keyframes, and its record, copied as it is, may hold none. For
-  HEVC the result also has `bitDepth` and the config's `colorSpace`, which `buildMsfCatalog` does not emit because
-  msf-01 has no field for them; a decoder reads both from the SPS in the init data. A Dolby Vision file whose base
+  out of band; an `hev1` stream may carry them in its keyframes, and its record, copied as it is, may hold none.
+  msf-01 has no catalog field for bit depth or colour; a decoder reads both from the SPS in the init data. A Dolby Vision file whose base
   layer is HEVC (profile 8.4, as an iPhone writes) maps as plain HEVC: the Dolby Vision box is not read, and its
   metadata NAL units stay in the payloads for the decoder to skip. A decoder config carries no bitrate, and HEVC's
-  framerate only when the hvcC's `avgFrameRate` is set, so a caller that knows them passes `framerate` or spreads
-  them into the returned `VideoTrackInfo`.
+  framerate only when the hvcC's `avgFrameRate` is set, so a caller that knows them spreads them into the returned
+  `VideoTrackInfo`.
 - `audioTrackFromDecoderConfig` maps an Opus or AAC (`mp4a.40.*`) decoder config. For AAC the description is the
   AudioSpecificConfig, from an MP4's `esds`; it becomes the init data, the codec string is `mp4a.40.<object type>` from
   it (`mp4a.40.2` for AAC-LC), and the sample rate and channel count come from the config, else from the

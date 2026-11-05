@@ -610,13 +610,10 @@ packaging, and live status the builder fixes. The TypeScript parser was internal
 with no alias. Media publishing-handle and object-to-frame reader names remain provisional.
 
 The TypeScript-only WebCodecs helpers in `@caprid/moq-media` are `videoTrackFromDecoderConfig`
-(with `VideoTrackFromDecoderConfigOptions`: `sampleEntry`, `framerate`),
+(with `VideoTrackFromDecoderConfigOptions`: `sampleEntry`),
 `audioTrackFromDecoderConfig`, `chunkToLocFrame`, `LocFrame`, and `ChunkToLocFrameOptions`.
-They consume standard decoder configs and native encoded video/audio chunks. `VideoTrackInfo`'s
-`bitDepth` and `colorSpace` (WebCodecs `VideoColorSpaceInit` names) are TypeScript-only and never
-reach the catalog. The optional `@caprid/moq-mediabunny` file-input integration exports
-`packetToLocFrame`, `PacketToLocFrameOptions`, `videoTrackFromInputTrack` (with
-`VideoTrackFromInputTrackOptions`) and `audioTrackFromInputTrack`; it retains compatibility
+They consume standard decoder configs and native encoded video/audio chunks. The optional `@caprid/moq-mediabunny` file-input integration exports
+`packetToLocFrame`, `PacketToLocFrameOptions`, `videoTrackFromInputTrack` and `audioTrackFromInputTrack`; it retains compatibility
 re-exports of the config mappers and `LocFrame`.
 Python keeps its PyAV Annex B conversion helpers.
 
