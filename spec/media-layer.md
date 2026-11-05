@@ -1585,8 +1585,7 @@ track, and the mapper refuses it already. Mediabunny does not read them, and FFm
 into an MP4 video track, so no test file has them. FFmpeg's own "rotation" (`ffprobe`'s side data,
 `-display_rotation`) counts counterclockwise: an iPhone portrait clip that `ffprobe` shows as −90 is
 `rotation: 90` here. The test files were checked pixel for pixel: each catalog's `rotation` and `flip`
-applied to the coded frame give FFmpeg's auto-rotated frame
-([receipt](../docs/research/video-orientation-2026-11-02.md)).
+applied to the coded frame give FFmpeg's auto-rotated frame.
 
 **Python** does not have the fields yet. `parse_msf_catalog` ignores them (msf-01 §5), so a Python
 reader sees a turned track's coded frames, and `build_msf_catalog` cannot write them. `vectors/media.json`
