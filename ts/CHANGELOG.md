@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-core`: a FETCH is removed from its session once its data stream has ended (`onEnd`) or reset (`onReset`)
+  and its response has arrived (#419). Before, only a REQUEST_ERROR or `cancel()` removed it, so its handlers, and every
+  payload they had collected, stayed in memory for the session's life: each group a VOD consumer fetched through
+  `trackSource.fetch` stayed. Through relay.mux.global (moq-relay 0.17.9), 30 FETCHes of 2 MiB groups whose results were
+  dropped left 60 MiB of `arrayBuffers` after `gc()` in Node; now 2 MiB. No API change: `cancel()` after the end is
+  still allowed, and code that called it to free the fetch can stop.
 - `@caprid/moq-media`, `@caprid/moq-mediabunny`: HEVC and AAC. `videoTrackFromDecoderConfig` maps HEVC (`hvc1`,
   `hev1`) as it maps AVC: the hvcC, with four-byte NAL lengths, is copied as the init data, and the codec string is
   derived from it (`hvc1.2.4.L153.B0`). It takes a second argument, `{ sampleEntry? }`, and takes HEVC's frame rate
