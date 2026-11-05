@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-core`: a FETCH is removed from its session once its data stream has ended (`onEnd`) or reset (`onReset`)
+  and its response has arrived (#419). Before, only a REQUEST_ERROR or `cancel()` removed it, so its handlers, and every
+  payload they had collected, stayed in memory for the session's life: each group a VOD consumer fetched through
+  `trackSource.fetch` stayed. Through relay.mux.global (moq-relay 0.17.9), 30 FETCHes of 2 MiB groups whose results were
+  dropped left 60 MiB of `arrayBuffers` after `gc()` in Node; now 2 MiB. No API change: `cancel()` after the end is
+  still allowed, and code that called it to free the fetch can stop.
 - `@caprid/relay`: a frame writer on a supervised publisher's track asks for a keyframe (`onKeyframeNeeded`) when a
   rotation moves the track to the new generation (#444). Before, it waited for the encoder's next scheduled keyframe,
   so viewers switched up to one keyframe interval late. An encoder that makes keyframes only on request switched only
@@ -35,6 +41,21 @@ each section says what changed and what to do about it. How to cut a release is 
     counts as progress. Before, it reset the backoff, so a want whose publisher ended a track but stayed connected
     re-subscribed about three times a second, receiving the track's last object again each time.
   - A plain subscription is unchanged: it reports the done (`onPublisherDone`) and never subscribes again.
+- Docs only, no code change:
+  - [GUIDE.md](GUIDE.md#content-security-policy) lists the Content Security Policy a page needs (#385): `connect-src`
+    for each relay's `https:` and `wss:` origins, and `blob:` and `'wasm-unsafe-eval'` in `script-src`. Without
+    `'wasm-unsafe-eval'` the audio player loses Opus loss concealment with no error; only
+    `player.joinPhases.opusLoadedUs === null` shows it.
+  - The GUIDE's `openGroup()` example carries on after `SUBSCRIPTION_CHANGED`, which a first viewer on another relay
+    causes, instead of rethrowing it.
+  - The GUIDE points at caprid.com's [credentials guide](https://www.caprid.com/docs/guides/credentials/) for Client
+    tokens.
+  - `spec/relay-interop.md` adds two notes on publisher restarts: after a crash, the gap until a want reaches the
+    replacement is moq-relay's idle timeout, 10.8-13.1 s through relay.mux.global; and restarting a track under the
+    same name with Group IDs from 0 is outside the draft's model on other relays.
+  - Corrected: frame grouping no longer drops the oldest frame by default (`spec/media-layer.md`, the WebCodecs
+    example); `SequencedFrame.key` is set on a group's first frame; `@caprid/relay/node` loads `@caprid/relay-quic`
+    when no `createTransport` is given.
 - `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
   `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
   opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
