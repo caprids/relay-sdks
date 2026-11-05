@@ -58,6 +58,8 @@ Options every mode takes:
 - `--room`: slash-separated fields appended to the `--url` path with `roomEndpoint`, your token's root.
 - `--namespace`: slash-separated fields, relative to the endpoint's path. Required.
 - `--dir`: the recording's directory. Required.
+- `--catalog`: the catalog track, default `catalog`. `record` reads it to find the tracks; `serve` and `fetch` treat
+  its objects as MSF catalogs.
 
 ### record
 
@@ -70,6 +72,11 @@ catalog track and every track the catalog lists. A track with no complete group 
 
 Connects as a publisher on `--namespace`, registers one stored track per track in the manifest, and serves them until
 Ctrl-C or `--duration`. Each track's `largestObject` and track properties come from the manifest.
+
+The recording holds the catalog as it arrived, so each of its tracks names the namespace it was recorded from (`live/tv`
+above). `serve` rewrites the `namespace` of every track entry to `--namespace` before it sends the catalog, so a player
+that reads it subscribes to the recording, not to the live broadcast. Everything else in the catalog, and every other
+track's objects, are served byte for byte as recorded. `fetch` compares the catalog with the same rewrite.
 
 - `--log <file>` appends JSON lines to a file, and to stdout. They show every request the relay sends, decoded
   (`relay request`: its kind, request ID, track and parameters, so you can see the SUBSCRIBE, its fill, each FETCH and

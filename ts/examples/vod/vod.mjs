@@ -14,7 +14,15 @@ import { parseArgs } from 'node:util';
 import { ControlMessageDeframer, decodeControlMessage } from '@caprid/moq-core/wire';
 import { connectRelayPublisher, connectRelaySubscriber, DEFAULT_ENDPOINT, roomEndpoint } from '@caprid/relay/node';
 import { nativeQuicTransport } from '@caprid/relay-quic';
-import { propertiesFromJson, propertiesToJson, readGroup, readManifest, writeGroup, writeManifest } from './layout.js';
+import {
+  catalogForNamespace,
+  propertiesFromJson,
+  propertiesToJson,
+  readGroup,
+  readManifest,
+  writeGroup,
+  writeManifest,
+} from './layout.js';
 
 const usage = `Usage: node examples/vod/vod.mjs <record|serve|fetch> [options]
 
@@ -22,11 +30,11 @@ const usage = `Usage: node examples/vod/vod.mjs <record|serve|fetch> [options]
   --room <a/b/c>        Root --url at these slash-separated fields with roomEndpoint (the token's root)
   --namespace <a/b/c>   The broadcast's namespace, relative to the endpoint's path (required)
   --dir <path>          The recording's directory (required)
+  --catalog <name>      The catalog track (default catalog): serve and fetch give its catalog --namespace
 
 record: subscribe to a live broadcast and write each complete group to --dir
   --duration <s>        How long to record (default 20)
   --tracks <a,b>        Tracks to record (default: the catalog track and every track its MSF catalog lists)
-  --catalog <name>      The catalog track (default catalog)
 
 serve: publish the recording in --dir as a broadcast of stored tracks, until Ctrl-C or --duration
   --duration <s>        Stop after this long (default: run until interrupted)
@@ -305,6 +313,16 @@ function tappedTransport() {
   };
 }
 
+/**
+ * A recorded group's objects as this broadcast serves them: the catalog track's catalog names `--namespace`, not the
+ * namespace it was recorded from. `undefined` when the recording has no file for the group.
+ */
+async function servedGroup(track, group) {
+  const objects = await readGroup(args.dir, track, group);
+  if (objects === undefined || track !== args.catalog) return objects;
+  return objects.map((object) => ({ ...object, payload: catalogForNamespace(object.payload, namespace) }));
+}
+
 async function serve() {
   const manifest = await readManifest(args.dir);
   const publisher = await connectRelayPublisher({ url, namespace, getToken, createTransport: tappedTransport() });
@@ -325,7 +343,7 @@ async function serve() {
             logRequest('group read', { track, group, startObject, endObject, objects: group < first ? 0 : 'unknown' });
             return group < first ? [] : undefined;
           }
-          const objects = await readGroup(args.dir, track, group);
+          const objects = await servedGroup(track, group);
           if (objects === undefined) {
             logRequest('group read', { track, group, startObject, endObject, objects: 'unknown' });
             return undefined;
@@ -439,7 +457,7 @@ async function fetchAll() {
         const results = await pool(entry.groups, concurrency, async (group) => {
           const begun = performance.now();
           const fetched = await fetchGroup(subscriber, track, group);
-          const disk = await readGroup(args.dir, track, group);
+          const disk = await servedGroup(track, group);
           const ms = Math.round(performance.now() - begun);
           if (fetched.error || fetched.reset)
             return { group, identical: false, why: fetched.error ?? fetched.reset, ms };
@@ -479,7 +497,7 @@ async function fetchAll() {
           request.searchParams.set('jwt', token);
           const response = await fetch(request);
           const body = new Uint8Array(await response.arrayBuffer());
-          const disk = Buffer.concat(((await readGroup(args.dir, track, group)) ?? []).map(({ payload }) => payload));
+          const disk = Buffer.concat(((await servedGroup(track, group)) ?? []).map(({ payload }) => payload));
           const identical = response.ok && sameBytes(body, disk);
           if (!identical) failures += 1;
           log('http fetched', { track, group, status: response.status, bytes: body.length, identical });

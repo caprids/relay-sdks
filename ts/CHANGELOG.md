@@ -14,7 +14,7 @@ each section says what changed and what to do about it. How to cut a release is 
   `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
   takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
   nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
-  and fetches it back through the relay. Python follows.
+  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
 - `@caprid/relay`: a frame writer on a supervised publisher's track asks for a keyframe (`onKeyframeNeeded`) when a
   rotation moves the track to the new generation (#444). Before, it waited for the encoder's next scheduled keyframe,
   so viewers switched up to one keyframe interval late. An encoder that makes keyframes only on request switched only

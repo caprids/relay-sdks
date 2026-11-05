@@ -28,7 +28,9 @@
  *     }
  *   }
  *
- * Group IDs keep the values they had live; a group the recording missed has no file.
+ * Group IDs keep the values they had live; a group the recording missed has no file. The catalog track's group files
+ * hold the catalog as it arrived, so it names the namespace it was recorded from; `serve` and `fetch` pass it through
+ * {@link catalogForNamespace}.
  */
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -121,4 +123,28 @@ export async function readManifest(dir) {
   const manifest = JSON.parse(await readFile(join(dir, MANIFEST), 'utf8'));
   if (manifest.format !== FORMAT) throw new Error(`${join(dir, MANIFEST)} is not a ${FORMAT} manifest`);
   return manifest;
+}
+
+/**
+ * A catalog payload whose track entries name `namespace` (an array of fields) instead of the one it was recorded from.
+ *
+ * The catalog dialect writes each track's `namespace` slash-joined (see `buildMsfCatalog`), and a recording keeps the
+ * catalog as it arrived. `serve` publishes every recorded track under its own `--namespace`, so the catalog it serves
+ * must name that namespace, or a player would subscribe to the live one. Every entry with a `namespace` gets the new
+ * one; an entry without it inherits the catalog's own and is left alone. A payload that is not a JSON catalog with a
+ * `tracks` array, or already names `namespace` everywhere, comes back unchanged, the same bytes.
+ */
+export function catalogForNamespace(payload, namespace) {
+  let catalog;
+  try {
+    catalog = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
+  } catch {
+    return payload;
+  }
+  if (!Array.isArray(catalog?.tracks)) return payload;
+  const joined = namespace.join('/');
+  const named = (entry) => entry !== null && typeof entry === 'object' && typeof entry.namespace === 'string';
+  if (!catalog.tracks.some((entry) => named(entry) && entry.namespace !== joined)) return payload;
+  catalog.tracks = catalog.tracks.map((entry) => (named(entry) ? { ...entry, namespace: joined } : entry));
+  return new TextEncoder().encode(JSON.stringify(catalog));
 }
