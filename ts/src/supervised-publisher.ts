@@ -5,8 +5,8 @@
  * turn. Nothing written is replayed onto a new generation; a write made while no generation is up fails at once with
  * `RECONNECTING`. See spec/behavior.md, "Supervised connections".
  */
-import type { ConnectRelayOptions } from './connect-session.js';
-import { assertTimeoutMs } from './connect-session.js';
+import type { ConnectRelayOptions, RelaySessionHooks } from './connect-session.js';
+import { assertTimeoutMs, reportEndpoint } from './connect-session.js';
 import { RelayError } from './errors.js';
 import {
   type ConnectRelayPublisherOptions,
@@ -33,7 +33,7 @@ import {
   sleep,
 } from './supervision.js';
 import { namespaceFields, objectPropertyPairs, payloadBytes, trackName, trackPropertyPairs } from './validation.js';
-import { CALL_STARTED_AT, type CallStarted, now } from './write-slot.js';
+import { CALL_STARTED_AT, type CallStarted, type MaybeMovedOff, MOVED_OFF, now } from './write-slot.js';
 
 /** Options for `connectSupervisedPublisher`: the shared connection options, the root namespace and the policy. */
 export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
@@ -114,7 +114,7 @@ export function connectSupervisedPublisher(options: ConnectSupervisedPublisherOp
 }
 
 /** How a supervisor opens one generation's connection. */
-export type ConnectPublisher = (options: ConnectRelayPublisherOptions) => Promise<RelayPublisher>;
+export type ConnectPublisher = (options: ConnectRelayPublisherOptions & RelaySessionHooks) => Promise<RelayPublisher>;
 
 /** One generation as the supervisor holds it. */
 interface Generation {
@@ -272,6 +272,9 @@ export async function superviseRelayPublisher(
         ...connection,
         namespace,
         signal: signal ? AbortSignal.any([signal, attemptInProgress.signal]) : attemptInProgress.signal,
+        [reportEndpoint]: (endpoint) => {
+          connection.url ??= endpoint;
+        },
       });
     } finally {
       attemptInProgress = undefined;
@@ -679,7 +682,13 @@ class SupervisedTrack {
           // A group its signal aborted is closed without the wrapper hearing of it: release then, or now if already so.
           if (group.closed) release();
           else signal?.addEventListener('abort', onAbort, { once: true });
-          return supervisedGroup(group, () => track.#closed, generation, release);
+          return supervisedGroup(
+            group,
+            () => track.#closed,
+            generation,
+            release,
+            () => track.#binding?.generation !== generation,
+          );
         });
       },
       write: async (payload, options?: WriteOptions) => {
@@ -901,7 +910,8 @@ function supervisedGroup(
   trackClosed: () => boolean,
   generation: Generation,
   release: () => void,
-): RelayGroupWriter {
+  movedOff: () => boolean,
+): RelayGroupWriter & MaybeMovedOff {
   let aborted = false;
   const mapped = async <T>(operation: () => Promise<T>): Promise<T> => {
     try {
@@ -915,6 +925,9 @@ function supervisedGroup(
     }
   };
   return {
+    get [MOVED_OFF]() {
+      return movedOff();
+    },
     get groupId() {
       return group.groupId;
     },

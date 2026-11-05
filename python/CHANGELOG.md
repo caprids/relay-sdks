@@ -6,6 +6,30 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: a `FrameWriter` on a supervised publisher's track asks for a keyframe (`on_keyframe_needed`) when a
+  rotation moves the track to the new generation (#444), as in the TypeScript SDK. Before, it waited for the
+  encoder's next scheduled keyframe. The open group still finishes on the old generation.
+- `caprid-moq-media`: the frame sequencer counts a frame dropped for arriving behind what was already delivered or
+  passed over in the new `stats.behind`, no longer in `stats.late` (#431), as in the TypeScript SDK. `late` keeps the
+  frames too late against the clock's position and those dropped past the held bound. A reader that reported `late`
+  as one number adds `behind` to keep the old total.
+- `caprid-relay`: under frame grouping the frame writer no longer drops the oldest frame once 25 wait; the backlog has
+  no default bound. Those drops were all of a no-limit voice talker's loss in uplink outages of 2 s or more (A-14).
+  Pass `max_backlog=25` for the old behavior. Keyframe grouping keeps its default of 8. The memory bound is tracked in
+  [#412](https://github.com/muxinc/relay-sdks/issues/412).
+- `caprid-relay`: a supervised subscriber's want follows a restarted publisher sooner, and no longer loops on a finished
+  track (`connect_supervised_subscriber().want()`; no API change). Measured through relay.mux.global (moq-relay 0.17.9), relay-sdks #402:
+  - A want on a fixed namespace that waits out its backoff watches the namespace (SUBSCRIBE_NAMESPACE) and
+    subscribes as soon as it is announced again: 60-145 ms after the new publisher announced, where the grown backoff
+    took 1.6-7.2 s. The backoff stays as the fallback. After PUBLISH_DONE `TRACK_ENDED` only an announcement after a
+    withdrawal wakes it, since the namespace may still be announced for the publisher that ended the track.
+  - A status object (the end-of-track marker a relay sends after replaying a finished track's last group) no longer
+    counts as progress. Before, it reset the backoff, so a want whose publisher ended a track but stayed connected
+    re-subscribed about three times a second, receiving the track's last object again each time.
+  - A plain subscription is unchanged: it reports the done (`on_publisher_done`) and never subscribes again.
+
+## 0.3.0
+
 - `caprid-relay`, `caprid-moq-media`: track replacement for barge-in, as in the TypeScript SDK.
   `caprid_relay.media.ReplaceableTrack(publisher, track=..., catalog_service=..., build_catalog=...)` publishes a track
   whose `replace()` registers `audio-2`, `audio-3`, ..., lists it in the catalog in the old one's place, drops what the
@@ -18,6 +42,17 @@ is in [docs/releasing.md](../docs/releasing.md).
   SUBSCRIBE_NAMESPACE, and leaves it off otherwise: moq-dev main declares it, moq-relay 0.17.x does not.
   `RelaySubscriber.max_age_supported` and `MoqtSession.max_age_supported` report whether the relay did. Nothing changes
   for an application that sets no `max_age`.
+- `caprid-relay`: `url` is optional on every connect call: `connect_relay_subscriber`, `connect_relay_publisher`,
+  `connect_supervised_subscriber` and `connect_supervised_publisher`. Left out, the connection dials
+  `DEFAULT_ENDPOINT` rooted at the token's `root` claim, which it reads without verifying the token: the URL
+  `room_endpoint` would build from that root (#374). A quickstart is now `connect_supervised_subscriber(get_token=...)`,
+  with namespaces relative to the token's root. `get_token` is then required. A token that is not a JWT, has no string
+  `root` claim, or has a root `room_endpoint` refuses raises `TypeError` or `ValueError` before the transport is used.
+  A supervisor keeps the endpoint its first connection dialed for every reconnect and rotation. A call that passes
+  `url` is unchanged.
+- `caprid-relay`: a token's claims are read only from a JWT payload in unpadded base64url that is strict JSON, as in
+  TypeScript. A payload with padding or another character, or with `NaN` or `Infinity`, has no claims, so its
+  `expires_at` is `None` instead of its `exp`. The relay refuses such a token anyway.
 
 ## 0.2.0
 

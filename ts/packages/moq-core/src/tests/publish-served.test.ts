@@ -3,6 +3,8 @@
  * registered track answers, beneath a served prefix, is answered from the stored track `resolve` finds. The peer is raw,
  * acting as the relay, and every test runs on both protocol versions.
  */
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 import { StreamReader } from '../protocol/bytes.js';
@@ -154,8 +156,12 @@ async function decodeFetchStream(bytes: Uint8Array) {
 }
 
 /** A publish session with a raw peer, which reads every unidirectional stream the session opens after its control one. */
-async function makeHarness(protocol: MoqtProtocolId, callbacks: MoqtPublishSessionCallbacks = {}) {
-  const pair = createTransportPair({ protocol });
+async function makeHarness(
+  protocol: MoqtProtocolId,
+  callbacks: MoqtPublishSessionCallbacks = {},
+  options: { forgetStreams?: boolean } = {}
+) {
+  const pair = createTransportPair({ protocol, ...options });
   const session = createMoqtPublishSession(pair.client, { callbacks });
   const streams = pair.server.incomingUnidirectionalStreams.getReader();
   const uni: Promise<Uint8Array>[] = [];
@@ -1218,4 +1224,57 @@ describe.each(MOQT_PROTOCOL_IDS)('served namespaces on %s', (protocol) => {
       await harness.finish();
     });
   });
+});
+
+describe('a refused request leaves nothing behind', () => {
+  /** A full collection, through `gc` exposed at run time, since vitest starts Node without --expose-gc. */
+  function collect(): void {
+    setFlagsFromString('--expose-gc');
+    (runInNewContext('gc') as () => void)();
+  }
+
+  it('keeps the heap flat over 20,000 requests that resolve refuses', async () => {
+    const protocol = MOQT_PROTOCOL_IDS[0]!;
+    // The pair forgets each stream it hands out, and the resolver is no vi.fn, which would keep every call's arguments.
+    const harness = await makeHarness(protocol, {}, { forgetStreams: true });
+    harness.session.serveNamespace({ trackNamespacePrefix: PREFIX, resolve: () => null });
+    let requestId = -1;
+
+    /** `count` TRACK_STATUS requests for tracks resolve refuses, 200 at a time, each read to its end. */
+    async function refuse(count: number): Promise<void> {
+      for (let sent = 0; sent < count; sent += 200) {
+        await Promise.all(
+          Array.from({ length: 200 }, async (_, index) => {
+            requestId += 2;
+            const request = {
+              requestId,
+              trackNamespace: [...PREFIX, 'cam'],
+              trackName: `t${sent + index}`,
+              parameters: {},
+            };
+            const stream = await harness.pair.server.createBidirectionalStream();
+            const writer = stream.writable.getWriter();
+
+            await writer.write(encodeTrackStatus(request, protocol));
+            await drain(stream.readable);
+            await writer.close().catch(() => {});
+          })
+        );
+      }
+    }
+
+    // Warm up first, so what the session allocates once is in the baseline.
+    await refuse(2_000);
+    collect();
+    const before = process.memoryUsage().heapUsed;
+
+    await refuse(20_000);
+    collect();
+    const grown = process.memoryUsage().heapUsed - before;
+
+    // A resolve that left a reaction on a promise living as long as the served namespace kept about 300 bytes per
+    // request, 6 MB here; without it the heap grows by under 1 MB.
+    expect(grown).toBeLessThan(3_000_000);
+    await harness.finish();
+  }, 60_000);
 });

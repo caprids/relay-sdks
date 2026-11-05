@@ -562,10 +562,11 @@ interface ServedNamespaceRecord {
   idleTimeoutMs: number;
   /** Found and pending tracks by track key, least recently used first. A track that was not found leaves at once. */
   tracks: Map<string, ServedTrack>;
-  /** Aborts every pending resolve's signal when the served namespace closes or the session ends. */
+  /**
+   * Aborts every pending resolve's signal when the served namespace closes or the session ends; requests waiting on a
+   * resolve that ignores its signal end at the same moment.
+   */
   controller: AbortController;
-  /** Settles (to `undefined`) at the same moment, so requests waiting on a resolve that ignores its signal end too. */
-  ended: Promise<undefined>;
   /** `close()` ran: no new request is resolved here; the record leaves once its last held track is released. */
   closed: boolean;
 }
@@ -1061,13 +1062,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       idleTimeoutMs,
       tracks: new Map(),
       controller: new AbortController(),
-      ended: undefined as unknown as Promise<undefined>,
       closed: false,
     };
-
-    served.ended = new Promise((resolve) => {
-      served.controller.signal.addEventListener('abort', () => resolve(undefined), { once: true });
-    });
 
     this.#served.add(served);
 
@@ -1176,12 +1172,23 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       resolving.catch(() => {});
 
       let definition: StoredTrackDefinition | null | undefined;
+      // The race's own abort listener, removed once it settles: racing a promise that lives as long as the served
+      // namespace would leave a reaction on it for every resolve until the namespace closed.
+      const { signal } = served.controller;
+      let onAbort: (() => void) | undefined;
+      const aborted = new Promise<undefined>((resolve) => {
+        onAbort = () => resolve(undefined);
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      });
 
       try {
-        definition = await Promise.race([resolving, served.ended]);
+        definition = await Promise.race([resolving, aborted]);
       } catch (error) {
         if (this.#servedGone(served)) return undefined;
         throw error;
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
       }
 
       if (definition === null || definition === undefined || this.#servedGone(served)) return undefined;

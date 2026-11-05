@@ -24,8 +24,8 @@ each section says what changed and what to do about it. How to cut a release is 
   refused with `DOES_NOT_EXIST`, and a throw with `INTERNAL_ERROR` without ending the connection. Requests for one
   track that arrive together share one call, and found tracks are kept within a size bound and an idle timeout. In
   core, `MoqtPublishSession.serveNamespace` does the same one level down. Registered tracks answer exactly as before.
-  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder, or behind an HTTP server answering
-  Range requests, without registering anything per file. Python follows.
+  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder without registering anything per file.
+  Python follows.
 - `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
   largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
   draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
@@ -33,7 +33,50 @@ each section says what changed and what to do about it. How to cut a release is 
   `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
   takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
   nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
-  and fetches it back through the relay. Python follows.
+  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
+- `@caprid/relay`: a frame writer on a supervised publisher's track asks for a keyframe (`onKeyframeNeeded`) when a
+  rotation moves the track to the new generation (#444). Before, it waited for the encoder's next scheduled keyframe,
+  so viewers switched up to one keyframe interval late. An encoder that makes keyframes only on request switched only
+  when the 10 s overlap ran out. The open group still finishes on the old generation, so its viewers lose nothing.
+- `@caprid/relay`: `webTransport()` returns the transport factory the connect functions use when `createTransport` is
+  left out (#445). Wrap it to watch or close the transports a connection opens, for example to test recovery
+  ([Test recovery by dropping the transport](GUIDE.md#test-recovery-by-dropping-the-transport)), instead of
+  re-implementing it. The wrapper keeps the default's `TRANSPORT_UNAVAILABLE` checks and needs no casts.
+- `@caprid/moq-media`: the frame sequencer counts a frame dropped for arriving behind what was already delivered or
+  passed over in the new `stats.behind`, no longer in `stats.late` (#431). `late` keeps the frames too late against the
+  clock's position and those dropped past the held bound. The two need different fixes: `late` a deeper buffer or a
+  later target, `behind` a longer `reorderWindowUs`. In a two-browser call with frame-grouped audio and no reorder
+  window, nearly all of the 1.9% counted as late was frames swapped with the next one within 5 ms. A reader that
+  reported `late` as one number adds `behind` to keep the old total.
+- `@caprid/relay`: under frame grouping the frame writer no longer drops the oldest frame once 25 wait; the backlog has
+  no default bound. Those drops were all of a no-limit voice talker's loss in uplink outages of 2 s or more (A-14).
+  Pass `maxBacklog: 25` for the old behavior. Keyframe grouping keeps its default of 8. The memory bound is tracked in
+  [#412](https://github.com/muxinc/relay-sdks/issues/412).
+- `@caprid/relay`: a supervised subscriber's want follows a restarted publisher sooner, and no longer loops on a finished
+  track (`connectSupervisedSubscriber().want()`; no API change). Measured through relay.mux.global (moq-relay 0.17.9), relay-sdks #402:
+  - A want on a fixed namespace that waits out its backoff watches the namespace (SUBSCRIBE_NAMESPACE) and
+    subscribes as soon as it is announced again: 60-145 ms after the new publisher announced, where the grown backoff
+    took 1.6-7.2 s. The backoff stays as the fallback. After PUBLISH_DONE `TRACK_ENDED` only an announcement after a
+    withdrawal wakes it, since the namespace may still be announced for the publisher that ended the track.
+  - A status object (the end-of-track marker a relay sends after replaying a finished track's last group) no longer
+    counts as progress. Before, it reset the backoff, so a want whose publisher ended a track but stayed connected
+    re-subscribed about three times a second, receiving the track's last object again each time.
+  - A plain subscription is unchanged: it reports the done (`onPublisherDone`) and never subscribes again.
+
+## 0.3.0
+
+- `@caprid/relay-websocket`: `withWebSocketFallback()` races the two transports instead of waiting out WebTransport
+  (#392). WebTransport dials first; if its handshake has not completed within the new `webSocketDelayMs` (default
+  250 ms, as Happy Eyeballs, RFC 8305), the WebSocket dial starts alongside it, the first ready carries the session,
+  and the other is closed. On a network that silently drops UDP, a connect no longer waits 4 s. **Breaking:**
+  `handshakeTimeoutMs` is gone, and passing it throws a `TypeError`; use `webSocketDelayMs`. `onFallback` now runs when
+  a connection ends up on WebSocket, and the transport's `carrier` is undefined until a dial wins.
+- `@caprid/relay-quic`: `nativeQuicTransport({ qlogDir })`, or the `RELAY_QUIC_QLOG_DIR` environment variable, writes a
+  qlog trace of every connection attempt into that directory, one `relay-quic-<ms>-<pid>-<n>.sqlog` file each, from
+  quinn's `qlog` feature. Off by default. A trace holds packet numbers and types, sent packets' sizes, losses, and RTT and
+  congestion metrics, but no frames, stream data or token. A file that cannot be created is skipped and the dial goes on; a
+  directory that cannot be created throws at once. The linux-x64-gnu addon grew from 2,766,896 to 2,912,848 bytes
+  (+5.3%; gzip -9: 1,306,675 to 1,372,739 bytes). Nothing to change in an application.
 - `@caprid/relay-quic`: a native QUIC connection now lets the relay have 1000 unidirectional streams open at once, up
   from quinn's default of 100, and the new `nativeQuicTransport` option
   `anticipatedConcurrentIncomingUnidirectionalStreams` sets it. The relay sends each group on a stream of its own, and
@@ -81,6 +124,17 @@ each section says what changed and what to do about it. How to cut a release is 
   the extension's `SETUP_OPTION.MAX_AGE` (`0x915C4`), never on FETCH, TRACK_STATUS or SUBSCRIBE_NAMESPACE, and leaves it
   off otherwise: moq-dev main declares it, moq-relay 0.17.x does not. `RelaySubscriber.maxAgeSupported` and
   `MoqtSession.maxAgeSupported` report whether the relay did. Nothing changes for an application that sets no `maxAge`.
+- `@caprid/relay`: `url` is optional on every connect call: `connectRelaySubscriber`, `connectRelayPublisher`,
+  `connectSupervisedSubscriber` and `connectSupervisedPublisher`, from `@caprid/relay` and `@caprid/relay/node`. Left
+  out, the connection dials `DEFAULT_ENDPOINT` rooted at the token's `root` claim, which it reads without verifying
+  the token: the URL `roomEndpoint` would build from that root (#374). A quickstart is now
+  `connectSupervisedSubscriber({ getToken })`, with namespaces relative to the token's root. `getToken` is then
+  required. A token that is not a JWT, has no string `root` claim, or has a root `roomEndpoint` refuses throws a
+  `TypeError` or `RangeError` before the transport is used. A supervisor keeps the endpoint its first connection
+  dialed for every reconnect and rotation. A call that passes `url` is unchanged.
+- `@caprid/relay`: a token's claims are read only from a JWT payload in unpadded base64url whose JSON starts at its
+  first byte. A padded payload, one in standard base64 with `+` or `/`, or one with a byte order mark has no claims,
+  so its `expiresAt` is `undefined` instead of its `exp`. The relay refuses such a token anyway.
 
 ## 0.2.0
 

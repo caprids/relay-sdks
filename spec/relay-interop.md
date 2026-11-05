@@ -171,6 +171,32 @@ and `internal error` (0) occur, and a crash ends with 0; neither identifies a ne
 generation. Preserve actual errors rather than interpreting all status-0 responses as harmless
 shutdowns.
 
+### On 0.17.9 behind relay.mux.global
+
+Measured on 2026-10-30 through `relay.mux.global` (moq-relay 0.17.9) with Switchboard tokens, Node
+over native QUIC, three runs per case (relay-sdks #402, comment "Validation: following a restart"):
+
+- **Only two done codes were sent.** A clean close of the track or of the session gave done(2)
+  `track ended` 47-134 ms later. A lost publisher connection gave done(0) `internal error`: after a
+  crash (SIGKILL) only at the relay's QUIC idle timeout, 10.8-13.1 s later; after an expired token
+  141-222 ms before the publisher saw its own close. A freeze shorter than the idle timeout sent
+  nothing, and every subscriber resumed when the publisher did.
+- **Nothing reaches a subscriber sooner after a crash.** An always-open SUBSCRIBE_NAMESPACE on the
+  namespace saw neither a withdrawal nor the replacement's announcement before that done.
+- **A track that ends while its publisher stays connected** is replayed on every re-subscribe, as on
+  0.17.0: the cached last group, an end-of-track status object one group later, and done(2). The
+  supervised subscriber up to 0.3.0 counted that status object as progress, so it re-subscribed
+  about three times a second for as long as the publisher stayed (57-60 dones and about 56
+  repeated objects in 20 s). It now waits for the namespace to be announced again
+  ([behavior.md](behavior.md#supervised-subscriber)).
+- **Waking on the announcement.** Once the supervised subscriber's backoff had grown during a long
+  outage, a replacement was picked up 1.6-7.2 s after it announced. Watching the namespace picks it
+  up 60-145 ms after its announcement.
+- **Group IDs.** A replacement publisher that numbers from Group 0 again lost no group to its
+  numbering in 42 runs, at the relay, across the mesh, or in a subscriber (comment "Validation:
+  Group IDs"): each publisher connection is a route of its own, and the next subscription starts on
+  a fresh cache.
+
 ## Duplicate announce
 
 When two publishers announce the same namespace, moq-relay 0.17.0 routes new subscribes to one of
@@ -663,6 +689,19 @@ MAX_AGE onto it instead, per subscriber, and still ignores the timeouts
 subscriber's timeout goes on the SUBSCRIBE either way, and the late drop, reorder window and
 catch-up act on whatever the relay sends.
 
+**On production, superseded groups are delivered too.** Re-measured against ord.relay.mux.global on
+2026-11-04 ([#446](https://github.com/muxinc/relay-sdks/issues/446)). The relay does not report its
+version, and the fleet's deployment config named moq-relay 0.17.9 that day. The probe below ran with
+`VOICE_PAYLOAD=1000` (about 400 kbit/s of one-object groups) and the subscriber's downlink only went
+through a userspace UDP shaper at 300 kbit/s with a 1 s FIFO. The publisher's path was not shaped.
+There were three runs: one with 100 ms subscriber delivery timeouts, one with GROUP_ORDER Descending
+and no timeouts, and one with neither. Every run delivered 700 of 700 groups with no subgroup reset.
+Lateness was p50 2.7-2.8 s, p99 11.2-11.9 s, and max 13.6-15.6 s. In each run 602-606 arrivals came
+before a group older than them (`out_of_order`). A newer group never replaced an older one: the relay
+sent every superseded group, late. An application that wants only the newest value drops older group
+IDs itself and moves to the live edge when the backlog grows. The TypeScript and Python guides show
+how.
+
 To re-measure, against a local relay as in [Reproduce against a local relay](#reproduce-against-a-local-relay)
 or a deployed one, and through an impairer for the slow-link rows (`RELAY_SUB_URL` is the
 subscriber's endpoint, `VOICE_*` set the payload, timing, delivery timeouts and group order; the
@@ -709,13 +748,11 @@ GETs three per track, and exits nonzero on any difference.
 ## Served namespaces on 0.17.9
 
 Whether moq-relay routes a request for a namespace nobody announced to the publisher that announced a
-namespace covering it, which is what a [served namespace](behavior.md#served-namespaces) relies on, and
-what the `vod-folder` mapper costs on first access. Measured on relay.mux.global on 2026-10-30 (UTC)
-with Switchboard tokens (account `moq-tools`, token root `moq-tools/moq-ws-relay-sdks`). From the
-measuring host relay.mux.global resolved to `oci1.phx.relay.mux.global` (144.24.8.249); the
-cross-region runs used `oci1.fra.relay.mux.global` (141.147.3.24). Both are the OCI fleet's
-moq-relay 0.17.9. The commands, the raw results and the test media are in the
-[receipt](../docs/research/served-namespaces-2026-10-30.md).
+namespace covering it, which is what a [served namespace](behavior.md#served-namespaces) relies on.
+Measured on relay.mux.global on 2026-10-30 (UTC) with Switchboard tokens (account `moq-tools`, token
+root `moq-tools/moq-ws-relay-sdks`). From the measuring host relay.mux.global resolved to
+`oci1.phx.relay.mux.global` (144.24.8.249); the cross-region runs used `oci1.fra.relay.mux.global`
+(141.147.3.24). Both are the OCI fleet's moq-relay 0.17.9.
 
 **Prefix routing.** The publisher (the core's publish session) announced `<run>/pfx` and held a stored
 track at `<run>/pfx/f1` only; the relay never heard `<run>/pfx/f1` announced.
@@ -737,59 +774,6 @@ routing. Within one region every FETCH was served.
 
 Namespace fields carrying `@`, `=`, `-` and `.` (the mapper's `name.mp4@m=<mtimeMs>-<size>`) were
 routed unchanged.
-
-**First access through the mapper** (`examples/vod-folder/measure.mjs`, one process holding the mapper and a
-subscriber, both to relay.mux.global; every number a file nobody had asked for; two runs, `a / b`).
-Test media from ffmpeg/libx264 on the measuring host: 60 s 1280x720 30 fps with B-frames (2) and a 2 s
-GOP (30 groups of 60 frames), as MP4 with its header at the start (Opus audio), at the end (AAC), and
-fragmented per keyframe with and without `mfra` (AAC); plus one hour of 1920x1080 30 fps, header at the
-start, Opus (1800 groups, 108000 video and 180001 audio frames, 1.4 GB). "HTTP" is the HTTP range source
-reading from a local range server that waits the stated time before every answer.
-
-| source | file | catalog, first object (ms) | header: reads, bytes, ms | middle group, first object / all (ms) | middle group read: reads, bytes | newest-group fill read: reads, bytes |
-| --- | --- | --- | --- | --- | --- | --- |
-| local | header at start | 84 / 112 | 5, 60 867, 21 / 22 | 100 / 167, 156 / 192 | 2, 1 067 514 | 1, 531 460 |
-| local | header at end | 74 / 104 | 7, 64 670, 11 / 11 | 108 / 156, 135 / 182 | 2, 1 070 800 | 1, 535 400 |
-| local | fragmented, mfra | 88 / 124 | 98, 34 780, 25 / 34 | 114 / 152, 142 / 181 | 1, 534 396 | 1, 533 851 |
-| local | fragmented, no mfra | 91 / 112 | 96, 33 572, 28 / 22 | 103 / 156, 129 / 192 | 1, 534 355 | 1, 532 639 |
-| local | one hour 1080p | 1118 / 1100 | 5, 3 478 967, 1052 / 1004 | 101 / 147, 139 / 186 | 1, 775 109 | 1, 773 005 |
-| HTTP +20 ms | header at start | 253 / 258 | 5, 60 867, 163 / 168 | 213 / 226, 240 / 250 | 2, 1 067 514 | 1, 531 460 |
-| HTTP +20 ms | header at end | 289 / 286 | 7, 64 670, 199 / 197 | 214 / 224, 238 / 252 | 2, 1 070 800 | 1, 535 400 |
-| HTTP +20 ms | fragmented, mfra | 2429 / 2425 | 98, 34 780, 2338 / 2335 | 188 / 188, 215 / 216 | 1, 534 396 | 1, 533 851 |
-| HTTP +20 ms | fragmented, no mfra | 2377 / 2391 | 96, 33 572, 2283 / 2302 | 182 / 193, 205 / 217 | 1, 534 355 | 1, 532 639 |
-| HTTP +20 ms | one hour 1080p | 1254 / 1344 | 5, 3 478 967, 1164 / 1251 | 182 / 183, 217 / 218 | 1, 775 109 | 1, 773 005 |
-| HTTP +50 ms | header at start | 437 / 440 | 5, 60 867, 346 / 349 | 280 / 289, 302 / 317 | 2, 1 067 514 | 2, 1 065 217 |
-| HTTP +50 ms | header at end | 528 / 537 | 7, 64 670, 438 / 447 | 283 / 280, 306 / 301 | 2, 1 070 800 | 2, 1 070 800 |
-| HTTP +50 ms | fragmented, mfra | 5402 / 5400 | 98, 34 780, 5312 / 5309 | 217 / 230, 242 / 254 | 1, 534 396 | 2, 1 068 247 |
-| HTTP +50 ms | fragmented, no mfra | 5288 / 5318 | 96, 33 572, 5199 / 5227 | 221 / 231, 247 / 256 | 1, 534 355 | 2, 1 066 994 |
-| HTTP +50 ms | one hour 1080p | 1461 / 1655 | 5, 3 478 967, 1371 / 1558 | 213 / 212, 248 / 242 | 1, 775 109 | 2, 1 548 114 |
-
-- **What first access costs upstream.** The catalog's first FETCH opened the file (the header read) and
-  answered after it; each track's first request made the relay SUBSCRIBE with a fill of the newest group
-  before it FETCHed the group asked for (`subscribe+fill`, then `fetch g15`), as for registered stored
-  tracks. The fill read the last group whole: about 0.53 MB for the 60 s files and 0.77 MB for the hour
-  file (its payload 0.50 and 0.75 MB), once per track per relay subscription.
-- **Header bytes follow the layout only in reads.** The mapper asks the store for exactly what the
-  demuxer parses: 61-65 kB in 5-7 reads for a progressive MP4, header first or last alike, and 3.5 MB in
-  5 reads for the hour file's `moov`. A fragmented file needs every `moof` (34-35 kB, but 96-98 reads),
-  `mfra` or not, because the index lists every frame; over a store with 20 ms per request that is 2.3 s,
-  and 5.3 s at 50 ms. Mediabunny's own prefetch profiles read more: `fileSystem` 6 MB and `network` the
-  whole 16 MB of a fragmented file, so the mapper reads with none and widens group reads itself.
-- **A middle group of a file nobody touched** came back first object in 100-230 ms, whole in 130-320 ms,
-  from 1-2 store reads of 0.53-1.07 MB (one group's span, about twice when the group starts mid-window).
-- **Failures.** A file moved, or changed (mtime), before the request: 16 `not found` (63-143 ms). A file
-  moved after it was opened: the next uncached group's FETCH got request error 0 `remote error: code=0`
-  (the publisher refused it `INTERNAL_ERROR`). A name outside the prefix: 16 `unroutable` from the relay
-  (41-47 ms). A name inside it that is no address: 16 `not found`.
-- **Ten simultaneous first requests for one file** (catalog, index, six video groups, two audio groups,
-  at once): all served, one header read (5 reads, 61 kB), slowest 306-354 ms locally, 588-639 ms at +20 ms,
-  918-1061 ms at +50 ms. The relay sent one SUBSCRIBE per track and one FETCH per group.
-- **Memory per opened file**, the hour file (three opened, heap measured after GC): 22.4 MB of heap and
-  9.3 MB of external memory per file, nearly all of it Mediabunny's parsed sample tables; the mapper's own
-  map is 2.3 MB of timestamps (288 001 frames) and the index summary 104 kB.
-- **Bytes.** Every fetched video and audio group was byte-identical to the file's packets as Mediabunny
-  reads them from the file independently, and every timestamp the index carries matched the packet's
-  (plus the file's offset, 6.5 ms for the Opus files' pre-skip).
 
 ## Subscriber max age (MAX_AGE)
 
@@ -999,8 +983,10 @@ The crash rows had the subscriber on WebSocket in every run; only the publisher'
 A dial that falls back to WebSocket costs the time the WebTransport attempt took: in Chromium 147
 against the local relay, a connect took 8–14 ms over WebTransport, 48–60 ms straight over WebSocket,
 64–72 ms through `withWebSocketFallback` when UDP to the port was rejected (ICMP port unreachable),
-and 4.05–4.08 s when it was silently dropped, the default `handshakeTimeoutMs` plus the WebSocket
-connect (3 of 3 each, UDP filtered with nftables on the relay host).
+and 4.05–4.08 s when it was silently dropped, the then-default 4 s handshake timeout plus the
+WebSocket connect (3 of 3 each, UDP filtered with nftables on the relay host). Since #392 the
+WebSocket dial races WebTransport after a 250 ms head start, so a silently dropped UDP path should
+cost about 250 ms plus the WebSocket connect; that has not been measured yet.
 
 The live scenario ([behavior](behavior.md#live-smoke-test)) passed over WebSocket in Node 24,
 Chromium 147, Firefox 148 and Playwright's WebKit (Safari 26.4's engine, on Linux), and through the

@@ -1,7 +1,7 @@
 /**
- * The folder mapper: serves the MP4 files of a store (a local folder, or an HTTP server standing in for object
- * storage) as stored tracks, on demand, through `publisher.serveNamespace`. Nothing per file is announced or registered:
- * the publisher announces one namespace, and a relay request for a file's address beneath it is resolved here.
+ * The folder mapper: serves the MP4 files of a store (a range source, such as a local folder) as stored tracks, on
+ * demand, through `publisher.serveNamespace`. Nothing per file is announced or registered: the publisher announces one
+ * namespace, and a relay request for a file's address beneath it is resolved here.
  *
  * Addresses. A file at `<relative path>` with modification time `mtimeMs` (whole milliseconds) and `size` bytes has
  * the address `<prefix>/<relative path>@m=<mtimeMs>-<size>`: one namespace field per path segment, the last carrying
@@ -23,6 +23,7 @@
  * range. Opening a file reads its header (the `moov`, or for fragmented MP4 every `moof`) and builds the GOP map from
  * packet metadata, without payloads; a group read asks Mediabunny for that group's packets, which reads their bytes.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildMsfCatalog, locTrackProperties } from '@caprid/moq-media';
 import { audioTrackFromInputTrack, packetToLocFrame, videoTrackFromInputTrack } from '@caprid/moq-mediabunny';
 import { ALL_FORMATS, CustomSource, EncodedPacketSink, Input } from 'mediabunny';
@@ -32,6 +33,8 @@ export const TRACKS = Object.freeze({ catalog: 'catalog', video: 'video', audio:
 
 const VERSION_FIELD = /^(.+)@m=(\d+)-(\d+)$/;
 const encoder = new TextEncoder();
+/** The store reads and bytes of the group read in progress, so concurrent group reads of one file count their own. */
+const groupReads = new AsyncLocalStorage();
 
 // =============================================================================
 // Addresses
@@ -279,6 +282,11 @@ function countedSource(file, counters, state, maxCacheSize) {
       const stop = Math.min(file.size, Math.max(end, start + state.readAhead));
       counters.reads += 1;
       counters.bytes += stop - start;
+      const group = groupReads.getStore();
+      if (group) {
+        group.reads += 1;
+        group.bytes += stop - start;
+      }
       const bytes = await file.read(start, stop);
       if (state.readAhead > 0 && bytes.length <= WINDOW_BYTES) {
         windows.push({ start, bytes });
@@ -517,28 +525,34 @@ export function createFolderMapper({
   const media = (path) => withMedia(path, (opened) => opened);
 
   /**
-   * Read a group through `read`, holding the file, after checking it against the store (a moved or changed file fails
-   * the read), and report the read and byte counts.
+   * Read a group through `read`, holding the file, after checking it against the store, and again after the read: a
+   * moved or changed file fails the read, and a file rewritten in place while its group was read would otherwise serve
+   * a group mixing two versions (#421). Reports the store reads and bytes this group read made: each store read is
+   * counted once, by the group read that made it, even while other groups of the file are read at the same time, so
+   * a group served from reads already made (a read-ahead window, or a read another group read is waiting on too)
+   * reports none.
    */
   function counted(path, track, group, read) {
     return withMedia(path, async (opened) => {
-      if (!opened || !(await opened.file.check())) {
-        const key = path.join('/');
+      const key = path.join('/');
+      const changed = () => {
         const entry = files.get(key);
         if (entry) drop(key, entry, 'moved or changed');
-        throw new Error(`${key} moved or changed`);
-      }
-      const before = { ...opened.counters };
+        return new Error(`${key} moved or changed`);
+      };
+      if (!opened || !(await opened.file.check())) throw changed();
+      const own = { reads: 0, bytes: 0 };
       const started = performance.now();
-      const objects = await read(opened);
+      const objects = await groupReads.run(own, () => read(opened));
+      if (!(await opened.file.check())) throw changed();
       onEvent({
         event: 'group read',
-        file: path.join('/'),
+        file: key,
         track,
         group,
         objects: objects.length,
-        reads: opened.counters.reads - before.reads,
-        bytes: opened.counters.bytes - before.bytes,
+        reads: own.reads,
+        bytes: own.bytes,
         ms: performance.now() - started,
       });
       return objects;
