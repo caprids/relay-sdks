@@ -213,6 +213,11 @@ export interface FillIo {
 
 /** A fill's requests while they run. */
 export interface FillRun {
+  /**
+   * Send the first FETCHes. Throws, having sent nothing, when the first one cannot be sent. Callbacks may run inside
+   * it, `stop()` included, so the run's owner holds it before it starts.
+   */
+  start(): void;
   /** Objects delivered so far. */
   readonly objects: number;
   /** Groups failed so far. */
@@ -222,9 +227,8 @@ export interface FillRun {
 }
 
 /**
- * Ask for a fill's range one FETCH per group, ascending, with at most `maxInFlight` open at once; `onDone` hears how
- * it ended once every group has finished or failed, and never after `stop()`. Throws, having sent nothing, when the
- * first FETCH cannot be sent.
+ * Ask for a fill's range one FETCH per group, ascending, with at most `maxInFlight` open at once, from `start()`;
+ * `onDone` hears how it ended once every group has finished or failed, and never after `stop()`.
  *
  * This is the fill's only strategy, because moq-relay through 0.17.11 serves one group per FETCH and refuses a
  * longer range on purpose. A relay that serves a range in one request (moq-dev main's multi-group FETCH,
@@ -239,6 +243,7 @@ export function fetchGroupByGroup(request: FillRequest, io: FillIo, onDone: (end
   let inFlight = 0;
   let objects = 0;
   let stopped = false;
+  let stopReason: unknown;
   let launching = false;
 
   const parameters = (group: number): MessageParameters => ({
@@ -272,7 +277,10 @@ export function fetchGroupByGroup(request: FillRequest, io: FillIo, onDone: (end
       onReset: ({ error }) => settle({ group, cause: 'reset', error }),
       onError: (error) => settle({ group, cause: 'request-error', error }),
     });
-    if (!settled) open.add(handle);
+    if (settled) return;
+    // Stopped by a callback that ran while this FETCH was being sent: `stop()` could not reach it.
+    if (stopped) handle.cancel(stopReason);
+    else open.add(handle);
   };
 
   /** Send what the window allows, then report the end once nothing is left to send or open. */
@@ -305,8 +313,8 @@ export function fetchGroupByGroup(request: FillRequest, io: FillIo, onDone: (end
     );
   };
 
-  advance();
   return {
+    start: advance,
     get objects() {
       return objects;
     },
@@ -316,6 +324,7 @@ export function fetchGroupByGroup(request: FillRequest, io: FillIo, onDone: (end
     stop(reason) {
       if (stopped) return;
       stopped = true;
+      stopReason = reason;
       for (const handle of [...open]) handle.cancel(reason);
       open.clear();
     },

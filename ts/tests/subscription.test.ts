@@ -811,6 +811,61 @@ describe('subscription: fills', () => {
     expect(fillObjects(r.events)).toEqual([0, 1, 3]);
   });
 
+  it('ends the fill, and sends no more, when a callback inside a FETCH send ends the subscription', async () => {
+    const cancels: unknown[] = [];
+    let sent = 0;
+    const deps = {
+      subscribe: () => ({ requestId: 1, cancel() {}, update() {} }),
+      fetch: (parameters: MessageParameters, handlers: FetchHandlers) => {
+        sent += 1;
+        const group = (parameters.locationFilter as { start: { group: number } }).start.group;
+        handlers.onEntry?.(entry(group));
+        return { requestId: sent, cancel: (reason?: unknown) => cancels.push(reason) };
+      },
+      protocol: MOQT_PROTOCOL_ID,
+      observeClosed: () => () => {},
+    };
+    let subscription: ReturnType<typeof createSubscription> | undefined;
+    const consumer = {
+      event: (event: SubscriptionEvent) => {
+        if (event.type === 'fillObject') subscription?.cancel('enough');
+      },
+      ended: () => {},
+    };
+    subscription = createSubscription(deps, [consumer]);
+    const fill = subscription.fill({ startGroup: 0, endGroup: 5 });
+    await expect(fill.ended).resolves.toMatchObject({ kind: 'failed', cause: 'subscription-ended', objects: 1 });
+    expect(sent).toBe(1);
+    // The FETCH whose object ended the subscription was cancelled as soon as its send returned.
+    expect(cancels).toEqual(['enough']);
+  });
+
+  it('cancels a FETCH sent while the window advances when the fill is cancelled before the send returns', async () => {
+    const h = harness();
+    const subscription = createSubscription(h.deps);
+    h.core().onOk?.(ok);
+    let fill: ReturnType<typeof subscription.fill> | undefined;
+    const fetch = h.deps.fetch.getMockImplementation()!;
+    h.deps.fetch.mockImplementation((parameters, handlers) => {
+      const group = (parameters.locationFilter as { start: { group: number } }).start.group;
+      if (group === 1) handlers.onEntry?.(entry(group));
+      return fetch(parameters, handlers);
+    });
+    const r = recorder();
+    subscription.attach({
+      event: (event) => {
+        r.consumer.event(event);
+        if (event.type === 'fillObject') fill?.cancel('stop');
+      },
+      ended: r.consumer.ended,
+    });
+    fill = subscription.fill({ startGroup: 0, endGroup: 3 }, { maxInFlight: 1 });
+    h.fetches[0]?.handlers.onEnd?.();
+    await expect(fill.ended).resolves.toEqual({ kind: 'cancelled', error: 'stop', objects: 1, failedGroups: [] });
+    expect(h.fetches).toHaveLength(2);
+    expect(h.fetches[1]?.cancel).toHaveBeenCalledExactlyOnceWith('stop');
+  });
+
   it('checks its arguments before anything is sent, and refuses an ended subscription or a closed connection', () => {
     const h = harness();
     const subscription = createSubscription(h.deps);

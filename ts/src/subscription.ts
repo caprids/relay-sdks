@@ -443,31 +443,35 @@ export function createSubscription(
     const fillEnded = new Promise<FillEnd>((resolve) => {
       resolveFill = resolve;
     });
-    let run: FillRun | undefined;
     let settled = false;
     const settle = (fillEnd: FillEnd) => {
       if (settled) return;
       settled = true;
-      if (run) fills.delete(run);
+      fills.delete(run);
       resolveFill(fillEnd);
     };
-    // Throws CLOSED on a closed connection, having sent nothing.
-    run = fetchGroupByGroup(
+    const run: FillRun = fetchGroupByGroup(
       request,
       { fetch: deps.fetch, deliver: (value) => deliver({ type: 'fillObject', value }) },
       settle,
     );
-    // A range whose every FETCH settled while it was sent has ended already.
-    if (!settled) fills.set(run, settle);
-    const started = run;
+    // Owned before it starts: a callback inside start() can end the subscription, which ends the fill.
+    fills.set(run, settle);
+    try {
+      run.start();
+    } catch (error) {
+      // The first FETCH could not be sent (CLOSED on a closed connection): nothing was sent.
+      fills.delete(run);
+      throw error;
+    }
     return {
       via: request.via,
       range: Object.freeze({ ...request.range }),
       ended: fillEnded,
       cancel(reason) {
         if (settled) return;
-        started.stop(reason);
-        settle({ kind: 'cancelled', error: reason, objects: started.objects, failedGroups: started.failedGroups });
+        run.stop(reason);
+        settle({ kind: 'cancelled', error: reason, objects: run.objects, failedGroups: run.failedGroups });
       },
     };
   };
