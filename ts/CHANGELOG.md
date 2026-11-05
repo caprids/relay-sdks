@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-core`: a FETCH is removed from its session once its data stream has ended (`onEnd`) or reset (`onReset`)
+  and its response has arrived (#419). Before, only a REQUEST_ERROR or `cancel()` removed it, so its handlers, and every
+  payload they had collected, stayed in memory for the session's life: each group a VOD consumer fetched through
+  `trackSource.fetch` stayed. Through relay.mux.global (moq-relay 0.17.9), 30 FETCHes of 2 MiB groups whose results were
+  dropped left 60 MiB of `arrayBuffers` after `gc()` in Node; now 2 MiB. No API change: `cancel()` after the end is
+  still allowed, and code that called it to free the fetch can stop.
 - `@caprid/relay`, `@caprid/moq-core`: served namespaces (#406). `publisher.serveNamespace({ prefix, resolve,
   maxTracks, idleTimeoutMs })` answers requests beneath a namespace on demand: a SUBSCRIBE, FETCH or TRACK_STATUS that
   no registered track answers is passed to `resolve({ path, track, kind, signal })`, and the stored-track definition it
