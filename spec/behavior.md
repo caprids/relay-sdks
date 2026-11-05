@@ -331,7 +331,12 @@ Messages are not a compatibility contract. The class and the point of rejection 
   moq-relay 0.17.0 a publisher's clean close, or its connection closing, reaches existing
   subscriptions within 0.1 s, as status 2 after `close()` and as 0 when the connection drops without
   MoQ cleanup. A crashed publisher's arrives as status 0 only after the relay's QUIC idle timeout,
-  about 11 s (it was about 30-35 s on 0.15.8, whose idle timeout was 30 s).
+  about 11 s (it was about 30-35 s on 0.15.8, whose idle timeout was 30 s). Through relay.mux.global
+  (0.17.9) only those two codes were seen: 2 within about 0.1 s of a clean close, and 0 for a lost
+  publisher connection, 10.8-13.1 s after a crash
+  ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)). To follow a publisher that
+  restarts, use the [supervised subscriber](#supervised-subscriber): a plain subscription reports
+  the done and never subscribes again.
 - Replacing a publisher on the same namespace does not hand off existing subscriptions: moq-relay
   0.15.8 and 0.17.0 never move them to the replacement. After a clean end, new subscriptions fail
   with request error 16 `unroutable` until the replacement announces, and are served by it at once
@@ -755,7 +760,10 @@ taken over.
   to the new one when it is announced, which creates its demand. `hasDemand` and `demandChanges()`
   follow the generation the writer is on, and report no `false` when demand carries over. They report
   `true` again on the move, as they do when the relay replaces its upstream subscription, so state an
-  application writes on demand (a catalog) reaches the new generation. When the
+  application writes on demand (a catalog) reaches the new generation. A frame writer on the track
+  needs a keyframe on the move. Its open group keeps finishing on the old generation, and the
+  keyframe lets the encoder start the new generation's first group at once rather than at its next
+  scheduled keyframe ([#444](https://github.com/muxinc/relay-sdks/issues/444)). When the
   overlap runs out, every track moves regardless of demand, and the old generation closes as
   `close()` closes it.
 - **Subscriber.** The replacement is a new connection, and every want **moves** its subscription to
@@ -818,10 +826,26 @@ taken over.
     subscription was accepted.
   - **Retried after backoff** (from 250 ms, doubling up to 8 s, with jitter): the announce race
     (16 `unroutable`, or the older 404), every other rejection not listed below, `PUBLISH_DONE`,
-    a REQUEST_ERROR after acceptance, and a subscription that went stale. Only an object from a
-    later group than the subscription's first resets the backoff. Cached objects followed by a
-    done are not progress, so a finished track still announced is replayed no faster than the
-    backoff allows ([issue #21](https://github.com/muxinc/relay-sdks/issues/21)).
+    a REQUEST_ERROR after acceptance, and a subscription that went stale. Only an object with a
+    payload from a later group than the subscription's first resets the backoff. Cached objects
+    followed by a done are not progress, and neither is a status object such as the end-of-track
+    marker a relay sends one group after the cached last group, so a finished track still
+    announced is replayed no faster than the backoff allows
+    ([issue #21](https://github.com/muxinc/relay-sdks/issues/21)).
+  - **Woken by the namespace being announced again.** A want on a fixed namespace (not following
+    generations) that waits out a backoff watches its namespace with SUBSCRIBE_NAMESPACE on the
+    namespace itself, and subscribes at once when the namespace is announced after its latest
+    attempt started, in the request's first answer or later. The backoff then starts again from
+    its shortest delay, for the new publisher's announce race. The want holds one such watch from
+    its first wait until a subscription is accepted, so an announcement between two attempts is
+    not missed; one watch per namespace per connection is shared by every want on it. After
+    `PUBLISH_DONE` 0x2 `TRACK_ENDED` the namespace may still be announced for the publisher that
+    ended the track, so only an announcement the watch saw follow a withdrawal wakes the wait. In
+    every case the backoff still runs as the fallback. A watch that cannot open (another followed
+    root overlaps it) or that ends leaves the backoff alone, and a followed root's discovery
+    closes an overlapping watch rather than be refused `PREFIX_OVERLAP`. Measured through
+    relay.mux.global, this picks up a replacement 60-145 ms after it announces, against 1.6-7.2 s
+    once the backoff has grown ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)).
   - **Surfaced, after which the want stops and is forgotten:** a rejection that no wait fixes.
     These are REQUEST_ERROR 0x1 `UNAUTHORIZED`, 0x3 `NOT_SUPPORTED`, 0x4 `MALFORMED_AUTH_TOKEN`,
     0x5 `EXPIRED_AUTH_TOKEN`, 0x11 `INVALID_RANGE` and 0x12 `MALFORMED_TRACK`, reported as
@@ -1578,16 +1602,18 @@ Implemented in both SDKs.
 - Writes on one writer are served one at a time, in the order they were called, so an encoder whose
   output callback cannot await may call `write` without waiting for the previous one. Frames waiting
   behind the one being written are the writer's backlog, bounded by `maxBacklog` / `max_backlog` (a
-  positive integer, default 8 under keyframe grouping and 25 under frame grouping). A caller that awaits
-  every write never has a backlog. A waiting write that is cancelled (in Python only, because a TypeScript
+  positive integer, default 8 under keyframe grouping). Under frame grouping there is no bound unless
+  one is given, so no frame is dropped for the backlog, and memory is then unbounded while delivery is
+  blocked ([#412](https://github.com/muxinc/relay-sdks/issues/412), open). A caller that awaits every
+  write never has a backlog. A waiting write that is cancelled (in Python only, because a TypeScript
   promise cannot be cancelled) leaves the backlog, and under keyframe grouping leaves a gap: the frame after it is
   treated as following a discontinuity, and a keyframe is needed.
 - A frame that arrives at a full backlog means the transport has fallen behind, and the writer drops
   rather than queues. Under keyframe grouping every waiting frame is dropped and the open group is
   reset at once. The frame being written into it, if any, is dropped too. The arriving frame then
   opens the next group if it is a keyframe, and is dropped otherwise, as is every delta after it
-  until the next keyframe. Under frame grouping the oldest waiting frame is dropped and the arriving
-  frame takes its place at the back.
+  until the next keyframe. Under frame grouping, when a bound is set, the oldest waiting frame is
+  dropped and the arriving frame takes its place at the back.
 - A frame the relay has no subscription for when its turn comes is skipped at once. The writer never
   waits on the write deadline, because an encoder loop cannot block. A relay demand change (a new or
   replacement subscription, or its end) ends the open group in the write slot at once. The writer
@@ -1596,8 +1622,9 @@ Implemented in both SDKs.
 - Under keyframe grouping a writer says when it needs a keyframe (`keyframeNeeded` /
   `keyframe_needed`): from its start until a keyframe arrives, and again from each demand change,
   interruption, stale or discontinuous frame, or drop until the next keyframe arrives. A keyframe
-  arrives when `write` is called with it, whether or not it is later sent. The optional
-  `onKeyframeNeeded` / `on_keyframe_needed` callback runs synchronously on every entry into that
+  arrives when `write` is called with it, whether or not it is later sent. A supervised track's
+  [move](#rotation) to a new generation counts as a demand change, though it ends no group. The
+  optional `onKeyframeNeeded` / `on_keyframe_needed` callback runs synchronously on every entry into that
   state after the start, so an encoder can force a keyframe instead of waiting out its interval. An
   exception from it is reported (to `console.error`, or to the asyncio loop's exception handler) and does not
   touch the writer. The writer watches the track's demand from its creation until it closes or the
@@ -1768,7 +1795,7 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
 - When the next group ID has not been seen, the lowest group holding its keyframe waits while that
   keyframe is not yet due (its timestamp ahead of the position), since the missing group may still
   arrive or may never have been sent (a failed group's ID is not reused). Groups and objects behind
-  what was delivered or passed over, or below the group being delivered, are dropped as late.
+  what was delivered or passed over, or below the group being delivered, are dropped as behind.
 - Frame grouping (audio): every frame stands alone and goes out at once in group and object order. A
   group may hold several frames, one per object, as a group opened with `openGroup()` /
   `open_group()` writes them. The position is then a group and an object, so a group's later objects
@@ -1776,7 +1803,7 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   object ID skips within the last delivered group, or that opens a newer group past its object 0,
   carries `gap`. A frame more than the clock's `lateDropUs` behind the position is dropped, so a
   burst after a stall cannot build a lasting backlog in the player. One behind what was delivered
-  (an earlier group, or an earlier object of the same group) is dropped too. Nothing waits
+  (an earlier group, or an earlier object of the same group) is dropped as behind. Nothing waits
   unless a reorder window is set (below).
 - Per-track delivery policy is TypeScript only. Python keeps the defaults. Three sequencer options
   tune one track without touching the clock its other tracks share. Each default leaves the
@@ -1863,8 +1890,9 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   iterated and takes one frame per read, so a slow reader gets fresh frames, not a backlog. Both treat
   each group as one subgroup, as the frame writer sends it. A want read through a reader keeps
   `drainMs` / `drain` at 0, the default: a drained old subscription's groups would arrive after the
-  Move, indistinguishable from the new subscription's. Counters: delivered, late,
-  skipped groups, resyncs, untimed, and in TypeScript early. The decisions are pinned by
+  Move, indistinguishable from the new subscription's. Counters: delivered, late (too late against
+  the clock's position, or dropped past the held bound), behind (arrived behind what was delivered or
+  passed over), skipped groups, resyncs, untimed, and in TypeScript early. The decisions are pinned by
   `vectors/frame-sequencer.json`.
 - A listener follows a track replacement by the catalog: `findReplacementTrack` /
   `find_replacement_track` returns nothing while a newer catalog still lists the track playing (its
