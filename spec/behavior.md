@@ -301,6 +301,36 @@ Messages are not a compatibility contract. The class and the point of rejection 
   REQUEST_UPDATE carries no track either, so it cannot change tracks against any relay. A
   [switchable subscription](#switching-tracks) changes the track, the filter or the priority with
   a new subscription, make-before-break.
+- **Fills** (TypeScript only). `subscription.fill(range, options)`, with `range` = `{ startGroup, endGroup }`, asks the
+  relay again for whole groups the subscription missed while it keeps delivering. A fill is opt-in per call and is
+  for completeness (speech-to-text, recording, agents), never for live playout: fetched frames arrive seconds after
+  capture (a median of about 2 s in relay-dev's voice benchmark), while the live audio player drops audio more than
+  40 ms late, so the live player never uses fills. It sends one standalone FETCH of the same track per group
+  ([draft-22 Section 3.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2)), ascending,
+  with at most `maxInFlight` open at once (default 8, a positive integer); a finished group starts the next. Each
+  FETCH has an absolute Location filter for its one group, `priority` as its SUBSCRIBER_PRIORITY (default 255, the
+  lowest, so a relay that ranks FETCH streams against live ones by priority sends live first) and `fillTimeoutMs`
+  as FILL_TIMEOUT. `via` accepts only `'fetch'`; anything else throws a `TypeError`. The subscription is untouched,
+  and a FETCH needs no acceptance, so a fill works before the subscription is accepted. moq-relay through 0.17.11
+  serves one group per FETCH and refuses a wider range on purpose, so the SDK never asks for one
+  ([relay-interop.md](relay-interop.md#fills-fetch)). A fill's objects reach `onFillObject` (the `fillObject`
+  event), never `onObject`: each group's objects in order, but groups fetched at once can interleave, and they can
+  repeat objects the subscription delivered. FETCH objects from moq-relay 0.17.x carry no properties, so no LOC
+  timestamp, and an application places them by group ID. The returned `RelayFill` has `via`, `range`, `ended` and
+  `cancel()`. `ended` settles once with a `FillEnd`, never rejecting. Every `FillEnd` has `objects` (how many it
+  delivered) and `failedGroups`, an array of `FillGroupFailure` (`group`, `cause`, `error`) with cause
+  `request-error` (REQUEST_ERROR, or a timeout; `error` is a `RequestError`), `reset` (the stream reset or failed)
+  or `not-sent` (the FETCH could not be sent, the connection was closing). A failed group does not stop the others.
+  The kinds: `complete` (every group's FETCH finished, `failedGroups` empty; a relay skips objects it no longer
+  holds, so that can be fewer objects than the range held), `failed` with `cause` `groups` (every group was asked
+  for and at least one failed) or `subscription-ended` (with `end`, the `SubscriptionEnd`), and `cancelled` (with
+  `error`) after the fill's `cancel()`. Groups not yet asked for when a fill stops are in no list. A fill belongs to
+  its subscription: when the subscription ends, every open fill stops and ends `subscription-ended`. Arguments are
+  checked first (whole non-negative group numbers with the end at or after the start, a priority from 0 to 255, a
+  non-negative fill timeout, a positive `maxInFlight`); a fill on an ended subscription or a closed connection
+  raises `CLOSED`. A subscriber does not accept the fill streams a relay sends for a SUBSCRIBE (a FETCH_HEADER keyed
+  by a SUBSCRIBE's Request ID, [Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4));
+  [issue #407](https://github.com/muxinc/relay-sdks/issues/407) tracks it.
 - A subscribe for a namespace the relay has not seen announced is rejected, not parked: moq-relay
   0.15.8 and 0.17.0 answer request error 16 (0x10, `DOES_NOT_EXIST`) with reason `unroutable`, and
   moq-relay through 0.15.1 answered its literal 404. The same code 16 with reason `not found` means the
@@ -896,14 +926,28 @@ taken over.
     cancels the pending one. A move before the current subscription is accepted replaces it at
     once, since there is nothing to overlap. The connection's end takes both subscriptions, and
     the want restarts with `connection`.
-- **Catch-up** (TypeScript only). `catchUp(key)` replaces the want's accepted subscription at once,
-  break-before-make: it cancels it, which makes the relay drop what it still holds queued for it,
-  and subscribes again with the want's options, so a want with no location filter starts at the
-  newest group. `onRestarted` reports `catch-up`. The replacement opens without delay when the
-  cancelled subscription had progressed (delivered an object from a later group than its first),
-  and otherwise after the retry backoff, so a link too slow for the track cannot make it spin. It
-  is ignored for an unknown key and while no subscription is accepted. During a move it ends both
-  subscriptions, and the replacement is made for whatever the want asks for then. It exists
+- **Catch-up** (TypeScript only). `catchUp(key)` replaces the want's accepted subscription
+  make-before-break: it subscribes again with the want's options while the late subscription keeps
+  delivering, so a want with no location filter starts at the newest group, and cancels the late
+  one at the replacement's first object it had not delivered, which makes the relay drop what it
+  still holds queued for it. Objects the late subscription already delivered are dropped when the
+  replacement repeats them, and skipped if they arrive late afterwards
+  ([draft-22 Section 3.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.1)
+  allows the two subscriptions; [Section 7.4.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-7.4.1)
+  is the same make-before-break). At that cutover `onRestarted` reports `catch-up` (or the late
+  subscription's own ending, if it ended meanwhile), then `onSubscribed` the replacement's
+  acceptance, before its first object, as after any restart. The late subscription is not drained.
+  The replacement opens without delay when the late subscription had progressed (delivered an
+  object from a later group than its first), and otherwise after the retry backoff, so a link too
+  slow for the track cannot make it spin. A replacement the relay refuses is dropped, a refusal no
+  wait fixes excepted, and the late subscription carries on. It is ignored for an unknown key,
+  while no subscription is accepted, and while a catch-up, a move or a rotation is under way, since
+  each of those opens a replacement at the live edge already; a rotation that replaces a pending
+  catch-up's replacement takes the catch-up over. Through relay-sdks 0.2.0 it was break-before-make:
+  with no subscriber left, moq-dev main dropped its subscription upstream at once, the publisher
+  reset the group in flight, and the relay then refused to FETCH that group (`unsupported`) in
+  relay-dev's voice benchmark (findings A-17, C-8 and C-FETCH; reproduced locally with 0 refusals
+  made before the break). It exists
   because moq-relay 0.17.5 (measured) and 0.17.7 (read in source) drop nothing for a late
   subscriber, whatever delivery timeout the subscriber sends
   ([relay-interop.md](relay-interop.md#voice-delivery-on-0175-deadlines-fetch-and-group-order)). It
@@ -926,10 +970,17 @@ taken over.
   a withdrawal with none newer announced. Decoders drop state that assumed continuity there, and at
   `onSwitched`. Rejections before acceptance, the announce race included, never reach
   a handler unless they are surfaced.
-- **Nothing is fetched to fill a gap.** A replacement subscription after a restart starts live with
-  the want's parameters, so objects published between two subscriptions are not delivered. A move
-  leaves no gap only as far as its `until` and drain allow. Trailing objects
-  after a `PUBLISH_DONE` are discarded when the subscription is cancelled for its replacement.
+- **Nothing is fetched to fill a gap on its own.** A replacement subscription after a restart starts
+  live with the want's parameters, so objects published between two subscriptions are not delivered
+  unless the application asks. A move leaves no gap only as far as its `until` and drain allow.
+  Trailing objects after a `PUBLISH_DONE` are discarded when the subscription is cancelled for its
+  replacement.
+- **Fills** (TypeScript only). `fill(key, range, options)` makes a [fill](#subscribing) on the want's
+  current subscription and returns its `RelayFill`, or `undefined` for an unknown key or while no
+  subscription is accepted; its arguments are checked either way. Its objects reach `onFillObject`.
+  The fill belongs to the subscription it was made on and ends with it (`subscription-ended`), so
+  after `onRestarted` or `onSwitched` the application fills again on the new one: the usual use is
+  to fill the groups a catch-up skipped.
 - `close()` cancels every want and closes the connection.
 
 ## Publishing
