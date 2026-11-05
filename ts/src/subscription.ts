@@ -7,10 +7,13 @@
  * (`RelaySubscriber.subscribe` with handlers) and the bounded events iterator; both attach through
  * {@link SubscriptionConsumer} and see the same events and the same ending. Its public face is
  * {@link RelaySubscription}: the core handle plus `subscribed` and `ended`, the readiness and
- * termination awaitables. The pre-acceptance `update()` queue lives here too.
+ * termination awaitables. The pre-acceptance `update()` queue lives here too, and so do the subscription's fills
+ * (`fill()`), which end with it.
  */
 import {
   encodeRequestUpdate,
+  type FetchHandle,
+  type FetchHandlers,
   type Goaway,
   isStreamFailure,
   type MessageParameters,
@@ -24,6 +27,15 @@ import {
   type SubscriptionHandlers,
 } from '@caprid/moq-core';
 import { RelayError } from './errors.js';
+import {
+  type FillEnd,
+  type FillOptions,
+  type FillRange,
+  type FillRun,
+  fetchGroupByGroup,
+  fillRequest,
+  type RelayFill,
+} from './fill.js';
 
 /** Delivery order is callback arrival order, with no ordering guarantee across streams. */
 export type SubscriptionEvent =
@@ -86,6 +98,12 @@ export type SubscriptionEvent =
       type: 'updateOk';
       /** Always `undefined`; the acknowledgment carries nothing. */
       value: undefined;
+    }
+  | {
+      /** One object a `fill()` delivered. */
+      type: 'fillObject';
+      /** The object; its payload is uninterpreted bytes. */
+      value: MoqtObject;
     };
 
 /**
@@ -134,7 +152,7 @@ export type SubscriptionEnd =
       error: unknown;
     };
 
-/** The handle `RelaySubscriber.subscribe()` returns: the core handle plus readiness and termination. */
+/** The handle `RelaySubscriber.subscribe()` returns: the core handle plus readiness, termination and fills. */
 export interface RelaySubscription extends Subscription {
   /**
    * Settles when the relay answers. Resolves with the acceptance info `onSubscribed` receives.
@@ -150,6 +168,16 @@ export interface RelaySubscription extends Subscription {
    * exactly-once or gap-free delivery.
    */
   readonly ended: Promise<SubscriptionEnd>;
+  /**
+   * Ask the relay again for groups this subscription missed, while it keeps delivering: `range` names whole groups,
+   * `startGroup` through `endGroup`. For completeness (a transcriber, a recording, an agent), not live playout: the
+   * objects arrive late, as `onFillObject` (a `fillObject` event), never as `onObject`, and may repeat objects the
+   * subscription delivered. The fill asks with standalone FETCHes beside the subscription (draft-22 §3.2), one per
+   * group, at most `maxInFlight` at once, so whatever the relay answers the subscription is untouched; the returned
+   * handle's `ended` says how the fill ended and lists every group that failed. Every open fill ends when the
+   * subscription ends. Throws at once for invalid arguments, an ended subscription or a closed connection (`CLOSED`).
+   */
+  fill(range: FillRange, options?: FillOptions): RelayFill;
 }
 
 /** One consumer of a subscription: the handler object or an events iterator. */
@@ -164,6 +192,8 @@ export interface SubscriptionConsumer {
 export interface SubscriptionDependencies {
   /** The core session's subscribe, already bound to the track options. */
   subscribe(handlers: SubscriptionHandlers): Subscription;
+  /** The core session's FETCH of the same track, with these parameters, for `fill()`. Throws `CLOSED` once the connection has closed. */
+  fetch(parameters: MessageParameters, handlers: FetchHandlers): FetchHandle;
   /** The connection's negotiated MOQT version, which `update()` encodes for. */
   protocol: MoqtProtocolId;
   /**
@@ -303,6 +333,8 @@ export function createSubscription(
   let removeClosed: () => void = () => {};
   let cancelGrace: () => void = () => {};
   const queuedUpdates: MessageParameters[] = [];
+  /** Fills still open, each settled once with how it ended. */
+  const fills = new Map<FillRun, (end: FillEnd) => void>();
 
   let resolveSubscribed!: (info: SubscribeOk) => void;
   let rejectSubscribed!: (error: unknown) => void;
@@ -324,6 +356,17 @@ export function createSubscription(
     removeClosed();
     cancelGrace();
     if (!accepted) rejectSubscribed(endError(next));
+    // A fill belongs to its subscription: each one still open ends with it.
+    for (const [run, settle] of [...fills]) {
+      run.stop(next.error);
+      settle({
+        kind: 'failed',
+        cause: 'subscription-ended',
+        end: next,
+        objects: run.objects,
+        failedGroups: run.failedGroups,
+      });
+    }
     resolveEnded(next);
     // Every ending cancels the core handle: after a REQUEST_ERROR or closure the core has already
     // dropped the request, and cancelling then is harmless; after a local cancel it is the point.
@@ -394,6 +437,41 @@ export function createSubscription(
       : new RelayError('CLOSED', 'Subscription ended before its request was sent', 'subscription');
   };
 
+  /** Start one checked fill; its objects reach the consumers as `fillObject` events. */
+  const startFill = (request: ReturnType<typeof fillRequest>): RelayFill => {
+    let resolveFill!: (end: FillEnd) => void;
+    const fillEnded = new Promise<FillEnd>((resolve) => {
+      resolveFill = resolve;
+    });
+    let run: FillRun | undefined;
+    let settled = false;
+    const settle = (fillEnd: FillEnd) => {
+      if (settled) return;
+      settled = true;
+      if (run) fills.delete(run);
+      resolveFill(fillEnd);
+    };
+    // Throws CLOSED on a closed connection, having sent nothing.
+    run = fetchGroupByGroup(
+      request,
+      { fetch: deps.fetch, deliver: (value) => deliver({ type: 'fillObject', value }) },
+      settle,
+    );
+    // A range whose every FETCH settled while it was sent has ended already.
+    if (!settled) fills.set(run, settle);
+    const started = run;
+    return {
+      via: request.via,
+      range: Object.freeze({ ...request.range }),
+      ended: fillEnded,
+      cancel(reason) {
+        if (settled) return;
+        started.stop(reason);
+        settle({ kind: 'cancelled', error: reason, objects: started.objects, failedGroups: started.failedGroups });
+      },
+    };
+  };
+
   removeClosed = deps.observeClosed(connectionClosed);
   if (!end) {
     try {
@@ -451,6 +529,14 @@ export function createSubscription(
       // an immediate send would have serialized it at once.
       encodeRequestUpdate(handle().requestId, parameters, deps.protocol);
       queuedUpdates.push(structuredClone(parameters));
+    },
+    fill(range, options) {
+      // Arguments before state, as on every entry point.
+      const request = fillRequest(range, options);
+      if (ending()) {
+        throw new RelayError('CLOSED', 'Subscription has ended; open a new one and fill on it', 'subscription');
+      }
+      return startFill(request);
     },
     cancel(reason) {
       cancelWith(reason);

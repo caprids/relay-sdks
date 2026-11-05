@@ -2,9 +2,12 @@
  * The supervised subscriber: one subscriber connection at a time, replaced with backoff whenever it ends, and one
  * supervisor per wanted track that keeps a subscription to it open across connections, publisher restarts and
  * generations. Each want retries the announce race, backs off after a publisher's done or a rejection (cut short when
- * its namespace is announced again), resubscribes a subscription that went stale, and follows a supervised publisher's newest generation through namespace discovery.
- * Objects are never fetched to fill a gap: a replacement subscription starts live, and `onRestarted` tells the
- * application to drop state that assumed continuity. A move to a newer generation, or to another track or parameters
+ * its namespace is announced again), resubscribes a subscription that went stale, and follows a supervised publisher's
+ * newest generation through namespace discovery. Objects are never fetched to fill a gap on their own: a replacement
+ * subscription starts live, and `onRestarted` tells the application to drop state that assumed continuity; the
+ * application asks for a gap with `fill(key, range)`. A catch-up (`catchUp(key)`) opens its replacement before it
+ * cancels the late subscription, so the relay keeps its own subscription upstream throughout. A move to a newer
+ * generation, or to another track or parameters
  * on a re-want, is made before the break instead, as `switchTo` makes one (issue #282): the replacement opens while the
  * current subscription keeps delivering, and `onSwitched` marks the cutover. Before the connection's credential
  * expires, the supervisor rotates to a new connection the same way (issue #261): every want's subscription moves to it
@@ -22,6 +25,7 @@ import {
 import { type ConnectRelaySubscriberOptions, connectRelaySubscriber, type RelaySubscriber } from './connect.js';
 import { assertTimeoutMs, type RelaySessionHooks, reportEndpoint } from './connect-session.js';
 import { RelayError } from './errors.js';
+import { type FillOptions, type FillRange, fillRequest, type RelayFill } from './fill.js';
 import type { NamespaceEvents } from './namespace-events.js';
 import type { ProductSubscription, RelaySubscription, SubscriptionEnd } from './subscription.js';
 import { SubscriptionConnectionClosedError, SubscriptionRequestError, synchronousCallback } from './subscription.js';
@@ -150,6 +154,11 @@ export interface WantHandlers {
   onSubscribed?(info: SubscribeOk, context: { namespace: string[] }): void;
   /** One object, from whichever subscription is current. */
   onObject?(object: MoqtObject): void;
+  /**
+   * One object a `fill(key, range)` delivered, never also reported as `onObject`. It can repeat an object `onObject`
+   * delivered. Each group's objects arrive in order, but groups fetched at the same time can interleave.
+   */
+  onFillObject?(object: MoqtObject): void;
   /** A subgroup stream ended cleanly. */
   onSubgroupEnd?(info: { groupId: number; subgroupId: number; endOfGroup: boolean }): void;
   /** A subgroup stream was reset. */
@@ -192,14 +201,28 @@ export interface SupervisedSubscriber {
   /** Cancel a want's subscription and forget it. Unknown keys are ignored. */
   unwant(key: string): void;
   /**
-   * Replace a want's accepted subscription at once, break-before-make, because it delivers too late to use: cancel it,
-   * which makes the relay drop what it still holds queued for it, and subscribe again with the same options, so a
-   * want without a location filter starts at the newest group. `onRestarted` reports `'catch-up'`. A frame reader's
-   * `onCatchUp` is the usual caller. The new subscription opens without delay when the old one had moved past its
-   * first group, and otherwise after the want's `retry` backoff, so a link too slow for the track cannot make it spin.
-   * Ignored for an unknown key and while no subscription is accepted.
+   * Replace a want's accepted subscription because it delivers too late to use, make-before-break: subscribe again with
+   * the same options while the late subscription keeps delivering, so a want without a location filter starts at the
+   * newest group, then cancel the late one at the replacement's first object, which makes the relay drop what it still
+   * held queued for it. Objects the late subscription already delivered are not delivered again (draft-22 §3.1).
+   * `onRestarted` reports `'catch-up'` at that cutover, then `onSubscribed` the replacement's acceptance, before its
+   * first object. Cancelling first instead left the relay with no subscriber, so it dropped its own subscription
+   * upstream and the publisher reset the group in flight (voice benchmark finding A-17). A frame reader's `onCatchUp` is
+   * the usual caller. The replacement opens without delay when the late subscription had moved past its first group,
+   * and otherwise after the want's `retry` backoff, so a link too slow for the track cannot make it spin. A replacement
+   * the relay refuses is dropped, and the late subscription carries on. Ignored for an unknown key, while no subscription
+   * is accepted, and while a catch-up or a move is already under way.
    */
   catchUp(key: string): void;
+  /**
+   * Ask the relay again for groups the want's current subscription missed, as `RelaySubscription.fill` does: the objects
+   * arrive as `onFillObject`, and the returned handle's `ended` says how the fill ended. For completeness (a
+   * transcriber, a recording), not the live player: fetched objects arrive late. The fill
+   * belongs to the subscription it was made on and ends with it: after `onRestarted` or `onSwitched`, fill again on
+   * the new one. Returns `undefined` for an unknown key and while no subscription is accepted. Throws at once for
+   * invalid arguments.
+   */
+  fill(key: string, range: FillRange, options?: FillOptions): RelayFill | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
@@ -296,7 +319,7 @@ interface Want {
   connection?: Connection | undefined;
   /** A discovery failure no wait fixes, seen while backing off, for the loop to surface. */
   deferred?: { error: unknown };
-  /** Ends the running attempt for a catch-up; set while an attempt runs. */
+  /** Starts a make-before-break catch-up; set while an attempt runs. */
   catchUp?: (() => void) | undefined;
   /** The PUBLISH_DONE status that ended the running attempt's subscription, if one did. */
   doneStatus?: number | undefined;
@@ -307,6 +330,8 @@ interface Want {
   wake?: { connection: Connection; watch: NamespaceWake; release(): void } | undefined;
   /** The watch's count of changes when the latest attempt started: only an announcement after it wakes a wait. */
   wakeMark?: { watch: NamespaceWake; seen: number } | undefined;
+  /** Fills on the current subscription; set while an attempt runs. */
+  fill?: ((range: FillRange, options: FillOptions | undefined) => RelayFill | undefined) | undefined;
 }
 
 /**
@@ -719,6 +744,12 @@ export async function superviseRelaySubscriber(
       if (typeof key !== 'string') throw new TypeError('want key must be a string');
       wants.get(key)?.catchUp?.();
     },
+    fill(key, range, options) {
+      if (typeof key !== 'string') throw new TypeError('want key must be a string');
+      // Arguments before state, as everywhere: a bad range throws whether or not anything is subscribed.
+      fillRequest(range, options);
+      return wants.get(key)?.fill?.(range, options);
+    },
     rotate() {
       requestRotation();
     },
@@ -849,11 +880,6 @@ async function superviseWant(
         continue;
       }
       if (outcome.kind !== 'retry' || want.target !== asked) continue;
-      // A catch-up replaces a subscription that was delivering: the replacement is wanted now, not after a backoff.
-      if (outcome.reason === 'catch-up' && outcome.progressed) {
-        failures = 0;
-        continue;
-      }
       // Cached objects followed by a done are not progress: only a later group resets the backoff.
       if (outcome.progressed) failures = 0;
       // After TRACK_ENDED the namespace may still be announced for the publisher that ended the track: only its being
@@ -1046,6 +1072,11 @@ interface Slot {
   ended?: RestartReason;
   /** While pending: its events held until the cutover, as a switchable holds them. */
   held: HeldEvent[];
+  /**
+   * A catch-up's replacement: the same target on the same connection, cutting over at its first object the active
+   * subscription had not delivered, with `onRestarted('catch-up')`.
+   */
+  catchUp?: boolean;
 }
 
 /**
@@ -1122,6 +1153,10 @@ async function follow(
     | { key: string; connection: Connection; timer: ReturnType<typeof setTimeout>; unobserve(): void }
     | undefined;
   let moveFailures = 0;
+  /** A catch-up waiting out its backoff before its replacement opens. */
+  let catchUpTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Catch-ups in a row whose late subscription never left its first group, or whose replacement failed. */
+  let catchUpFailures = 0;
   /** The target of the latest move, whose failures `moveFailures` counts. */
   let moveTarget: string | undefined;
   let lastObjectAt = 0;
@@ -1226,6 +1261,12 @@ async function follow(
       settle({ kind: 'retry', accepted: true, progressed: active.progressed, reason: active.ended });
       return;
     }
+    // A failed catch-up leaves the late subscription delivering; the next one waits out the backoff. A rotation's
+    // replacement that took a catch-up over is still the rotation's, retried as any move is.
+    if (slot.catchUp && slot.connection === active.connection) {
+      catchUpFailures += 1;
+      return;
+    }
     // The active subscription keeps delivering; the move is retried after the backoff.
     const key = slot.key;
     const on = slot.connection;
@@ -1254,15 +1295,19 @@ async function follow(
 
   const cutover = (slot: Slot, object: MoqtObject) => {
     const from = active;
-    // A rotation that keeps the target continues the same stream: nothing to mark, and no drain to repeat objects.
-    const silent = rotating(slot);
+    const catchingUp = slot.catchUp === true;
+    // A rotation that keeps the target continues the same stream: nothing to mark, and no drain to repeat objects. A
+    // catch-up does too, but it skips the backlog, which the application hears of.
+    const silent = rotating(slot) && !catchingUp;
     // Same stream, same numbering: what the old subscription delivered stays delivered, even arriving late here.
-    if (silent && !endedTargets.has(slot.key) && from.ended !== 'publisher-done') {
+    if ((silent || catchingUp) && !endedTargets.has(slot.key) && from.ended !== 'publisher-done') {
       slot.skipThrough = later(from.latest, from.skipThrough);
     }
     endedTargets.clear();
     pending = undefined;
     clearRetry();
+    clearTimeout(catchUpTimer);
+    catchUpTimer = undefined;
     moveFailures = 0;
     active = slot;
     want.namespace = slot.namespace;
@@ -1278,7 +1323,8 @@ async function follow(
       rotationTo = undefined;
       unwatch = watch?.onChange(reconcile);
     }
-    if (!silent && !from.ended && want.drainMs > 0 && from.largestGroup !== undefined) {
+    // A catch-up drops the late subscription's backlog at once: draining it would deliver what was too late.
+    if (!silent && !catchingUp && !from.ended && want.drainMs > 0 && from.largestGroup !== undefined) {
       from.drainThrough = from.largestGroup;
       draining.set(
         from,
@@ -1289,7 +1335,17 @@ async function follow(
     slot.firstGroup = object.groupId;
     slot.largestGroup = object.groupId;
     lastObjectAt = performance.now();
-    if (!silent) {
+    if (catchingUp) {
+      try {
+        // As a restart: the gap the catch-up skipped is never filled on its own.
+        handlers().onRestarted?.({ reason: from.ended ?? 'catch-up', namespace: [...slot.namespace] });
+        handlers().onSubscribed?.(slot.accepted as SubscribeOk, { namespace: [...slot.namespace] });
+      } catch (error) {
+        // A delivery callback's failure is the application's; the want keeps delivering.
+        // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
+        console.error(new Error('A want handler threw at a catch-up; the want delivers regardless', { cause: error }));
+      }
+    } else if (!silent) {
       try {
         handlers().onSwitched?.({
           from: { namespace: [...from.namespace], track: from.track },
@@ -1361,11 +1417,12 @@ async function follow(
     // Only PUBLISH_DONE says the publisher may number from 0 again; a stale, terminated or disconnected subscription
     // does not.
     const continues = !endedTargets.has(slot.key) && active.ended !== 'publisher-done';
-    if (rotation && continues && atOrBefore(object, active.latest)) return;
+    // A catch-up's replacement is the same track too: an object the late subscription delivered is a duplicate (§3.1).
+    if ((rotation || slot.catchUp) && continues && atOrBefore(object, active.latest)) return;
     // With the active subscription gone there is nothing left to compare with: the next object cuts over. A rotation's
-    // replacement continues the same stream, so its first new object does too.
+    // or a catch-up's replacement continues the same stream, so its first new object does too.
     let passed = true;
-    if (!active.ended && !rotation) {
+    if (!active.ended && !rotation && !slot.catchUp) {
       try {
         passed = want.until(object);
       } catch (error) {
@@ -1420,6 +1477,11 @@ async function follow(
           handlers().onSubscribed?.(info, { namespace: [...slot.namespace] });
         },
         onObject: (object) => onObject(slot, object),
+        onFillObject: (object) => {
+          // A fill was made on the active subscription; it ends with it, so only the active or a draining one has one.
+          if (!slot || over() || (slot !== active && !draining.has(slot))) return;
+          handlers().onFillObject?.(object);
+        },
         onSubgroupEnd: (info) => {
           if (slot && slot === pending && !over()) holdEvent(slot.held, { type: 'subgroupEnd', value: info });
           else if (reaches(slot, info.groupId)) handlers().onSubgroupEnd?.(info);
@@ -1485,10 +1547,10 @@ async function follow(
     }
     const key = targetKey(target, want.options.track, want.options.parameters);
     if (key === active.key && on === active.connection) {
-      // Asked for what is active again: a pending move is no longer wanted.
+      // Asked for what is active again: a pending move is no longer wanted. A catch-up's replacement still is.
       clearRetry();
       moveTarget = undefined;
-      if (pending) {
+      if (pending && !pending.catchUp) {
         pending.subscription.cancel();
         pending = undefined;
       }
@@ -1503,6 +1565,8 @@ async function follow(
       settle({ kind: 'moved', accepted: false });
       return;
     }
+    // A rotation that replaces a catch-up's replacement with the same target takes over the catch-up.
+    const catchingUp = pending?.catchUp === true && key === active.key;
     if (pending) {
       pending.subscription.cancel();
       pending = undefined;
@@ -1512,6 +1576,7 @@ async function follow(
     moveTarget = key;
     try {
       pending = open(target, targetGeneration, on);
+      if (catchingUp) pending.catchUp = true;
     } catch (error) {
       settle(scope.aborted || !refusedForGood(error) ? cancelledOrConnection(true) : { kind: 'fatal', error });
     }
@@ -1586,11 +1651,43 @@ async function follow(
     watchStale();
     reconcile();
   };
+  /** Open a catch-up's replacement beside the late subscription, unless something else replaces it already. */
+  const openCatchUp = () => {
+    catchUpTimer = undefined;
+    if (over() || !accepted() || active.ended || pending || retryMove || rotationTo) return;
+    try {
+      const replacement = open(active.namespace, active.generation, active.connection);
+      replacement.catchUp = true;
+      pending = replacement;
+    } catch (error) {
+      // As for a move: the connection ending under the call, or a request the wire can never carry.
+      settle(scope.aborted || !refusedForGood(error) ? cancelledOrConnection(true) : { kind: 'fatal', error });
+    }
+  };
   const catchUp = () => {
-    if (over() || !accepted()) return;
-    settle({ kind: 'retry', accepted: true, progressed: active.progressed, reason: 'catch-up' });
+    // A move, a rotation or another catch-up under way replaces the late subscription already, at the live edge.
+    if (over() || !accepted() || active.ended || pending || retryMove || rotationTo || catchUpTimer !== undefined)
+      return;
+    if (active.progressed) {
+      catchUpFailures = 0;
+      openCatchUp();
+      return;
+    }
+    // A subscription still in its first group may be a catch-up's replacement that is late in turn: wait first.
+    catchUpTimer = setTimeout(openCatchUp, backoffDelay(catchUpFailures++, want.retry));
   };
   want.catchUp = catchUp;
+  const fill = (range: FillRange, options: FillOptions | undefined): RelayFill | undefined => {
+    if (over() || !accepted()) return undefined;
+    try {
+      return active.subscription.fill(range, options);
+    } catch (error) {
+      // The subscription or its connection ending under the call: nothing to fill from, as before acceptance.
+      if (error instanceof RelayError && error.code === 'CLOSED') return undefined;
+      throw error;
+    }
+  };
+  want.fill = fill;
   watchStale();
   want.changes.add(changed);
   let unwatch = watch?.onChange(reconcile);
@@ -1603,6 +1700,8 @@ async function follow(
     // Settles the attempt, so nothing reaches the handlers from here on.
     settle({ kind: 'cancelled' });
     if (want.catchUp === catchUp) want.catchUp = undefined;
+    if (want.fill === fill) want.fill = undefined;
+    clearTimeout(catchUpTimer);
     clearInterval(stale);
     clearRetry();
     unwatch?.();

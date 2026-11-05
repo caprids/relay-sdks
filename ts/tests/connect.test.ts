@@ -847,3 +847,91 @@ describe('connectRelaySubscriber', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 });
+
+/** A fetch stream for `requestId` carrying one object in each of `groups` (first group absolute, then deltas). */
+function encodeFetchObjects(requestId: number, groups: readonly number[]): Uint8Array {
+  const bytes: number[] = [0x05, requestId];
+  let prior: number | undefined;
+  for (const group of groups) {
+    // Group + object + priority present; one-byte varints suffice for these small values.
+    bytes.push(0x1c, prior === undefined ? group : group - prior - 1, 0, 128, 1, group);
+    prior = group;
+  }
+  return new Uint8Array(bytes);
+}
+
+describe('RelaySubscription.fill over a connection', () => {
+  it('fetches each group on the same track with its own FETCH, beside the live subscription', async () => {
+    const fake = await connectFake();
+    const live: number[] = [];
+    const filled: number[] = [];
+    const subscription = fake.connection.subscribe(
+      { namespace: ['room'], track: 'audio' },
+      { onObject: (object) => live.push(object.groupId), onFillObject: (object) => filled.push(object.groupId) },
+    );
+    const request = await fake.nextRequestStream();
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    await subscription.subscribed;
+
+    const fill = subscription.fill({ startGroup: 4, endGroup: 5 });
+    for (const [requestId, group] of [
+      [2, 4],
+      [4, 5],
+    ] as const) {
+      const fetch = await fake.nextRequestStream();
+      expect(await fetch.firstMessage).toEqual({
+        kind: 'fetch',
+        request: {
+          requestId,
+          trackNamespace: ['room'],
+          trackName: 'audio',
+          parameters: {
+            locationFilter: { type: 'absolute', start: { group, object: 0 }, endGroupDelta: 0 },
+            groupOrder: 'ascending',
+            subscriberPriority: 255,
+          },
+        },
+      });
+    }
+    fake.openDataStream(encodeSubgroup(11, 9, new Uint8Array([9])));
+    fake.openDataStream(encodeFetchObjects(2, [4]));
+    fake.openDataStream(encodeFetchObjects(4, [5]));
+    await expect(fill.ended).resolves.toEqual({ kind: 'complete', objects: 2, failedGroups: [] });
+    await vi.waitFor(() => expect(live).toEqual([9]));
+    expect(filled.sort()).toEqual([4, 5]);
+    // The live subscription's request stream carried nothing after SUBSCRIBE.
+    expect(request.messages).toHaveLength(1);
+  });
+
+  it('lists a group the relay refuses and still delivers the others, leaving the subscription alone', async () => {
+    const fake = await connectFake();
+    const filled: number[] = [];
+    const subscription = fake.connection.subscribe(
+      { namespace: ['room'], track: 'audio' },
+      { onFillObject: (object) => filled.push(object.groupId) },
+    );
+    const request = await fake.nextRequestStream();
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    await subscription.subscribed;
+
+    const fill = subscription.fill({ startGroup: 4, endGroup: 5 });
+    const first = await fake.nextRequestStream();
+    await first.firstMessage;
+    const second = await fake.nextRequestStream();
+    await second.firstMessage;
+    await first.send(encodeRequestError(REQUEST_ERROR_CODE.NOT_SUPPORTED, 'unsupported'));
+    fake.openDataStream(encodeFetchObjects(4, [5]));
+    await expect(fill.ended).resolves.toMatchObject({
+      kind: 'failed',
+      cause: 'groups',
+      objects: 1,
+      failedGroups: [{ group: 4, cause: 'request-error', error: { errorCode: REQUEST_ERROR_CODE.NOT_SUPPORTED } }],
+    });
+    expect(filled).toEqual([5]);
+    // The live subscription's request stream carried nothing after SUBSCRIBE, and it is still open.
+    expect(request.messages).toHaveLength(1);
+    expect(await Promise.race([subscription.ended, Promise.resolve('open')])).toBe('open');
+  });
+});

@@ -23,6 +23,7 @@ export type {
 } from './connect.js';
 export { connectRelaySubscriber, webTransport } from './connect.js';
 export { RelayError, type RelayErrorCode, type RelayErrorPhase } from './errors.js';
+export type { FillEnd, FillGroupFailure, FillOptions, FillRange, FillVia, RelayFill } from './fill.js';
 export type { NamespaceEvent, NamespaceEventOptions, NamespaceEvents } from './namespace-events.js';
 export { readJSON, readText } from './payload.js';
 export type {
