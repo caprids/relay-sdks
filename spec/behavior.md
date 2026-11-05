@@ -23,6 +23,9 @@ against that file.
   (`?jwt=` or a bare `?jwt`), including one among several `jwt` parameters, is an argument error
   (see "Arguments") rather than a way to connect with no credential. The SDK does not treat it as
   absent. A whitespace-only value is not empty and is sent as given, as a token callback's would be.
+- The endpoint is optional. A connect call given none dials the hosted Relay rooted at its token's
+  root, the [token-rooted endpoint](#token-rooted-endpoint). A connection given an endpoint is
+  unchanged.
 - SDK-generated logs and error text do not include the token, and SDK tooling does not persist it
   to disk. Tooling redacts the supplied token from browser diagnostics it forwards. The browser
   itself is outside that guarantee: Chromium can log the full authenticated WebTransport URL on
@@ -42,11 +45,12 @@ against that file.
 - The TypeScript SDK's opt-in `@caprid/relay-websocket` package carries MOQT on QMux over a WebSocket,
   TCP to the same host and port as the endpoint (`https:` becomes `wss:`), for networks that block
   UDP and browsers without a usable WebTransport. `createWebSocketTransport()` always dials it.
-- `withWebSocketFallback()` dials WebTransport first, and QMux over WebSocket when that handshake
-  fails or has not completed within `handshakeTimeoutMs` (default 4 s, about when Chromium itself gives
-  up on a silent handshake). The two dials run one after the other, never at once, and the abandoned
-  WebTransport dial is closed. Where the runtime has no WebTransport that can negotiate protocols, it
-  dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
+- `withWebSocketFallback()` dials WebTransport first. If that handshake has not completed within
+  `webSocketDelayMs` (default 250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it
+  dials QMux over WebSocket alongside it, and a WebTransport handshake that fails sooner starts the
+  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. The
+  connection fails only once both dials have failed, with the WebSocket dial's failure. Where the
+  runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
   afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
   then refused (for example over its credentials) is not retried over WebSocket.
 - Both transports run the same session. The differences come from the relay and from TCP
@@ -178,6 +182,8 @@ container, copied once, and only then used. Both roles apply the same rules, so 
 publisher accepts is one the subscriber accepts. Arguments are checked before connection or slot
 state at every entry point: a bad argument is reported the same way on a closed connection or a busy
 track, and it never reaches the token provider, the transport factory, a request id or a stream. The
+token root is the exception: the provider supplies it, so it is checked after the provider runs, and
+still before the transport factory. The
 portable cases live in `vectors/arguments.json` and run in every SDK's suite. The table also lists
 the local checks that stay where they are consumed (deadlines, track registration, object status,
 event capacity). They follow the same class rule, and only track registration is checked after
@@ -188,7 +194,8 @@ connection state, because it depends on the connection's registry.
 | Namespace | 1 to 32 non-empty string fields in an array (TypeScript) or a list or tuple (Python); sent verbatim, never split or joined on `/`. The 32-field limit is `limits.maxNamespaceFields` in `protocol.json`. A discovery prefix follows the same rule. | any other container, including a single string; no fields; a field that is not a non-empty string | more than 32 fields | `connectRelayPublisher` / `connect_relay_publisher`; `subscribe`, `subscribeEvents` / `subscribe_events`, `trackSource.subscribe` / `track_source.subscribe`; the prefix of `namespaceEvents` / `namespace_events` |
 | Track name | A non-empty string, in both roles. | anything else | | `registerTrack` / `register_track`; the three subscriber entry points |
 | Properties | A list of `{type, value}` pairs. `type` is a non-negative integer; an even type carries a non-negative integer, an odd type carries bytes, which are copied. Integers are bounded by what the language's core varint carries: 2^53-1 in TypeScript, 2^64-1 in Python. Each byte value is at most `limits.maxPropertyValueBytes` (its 16-bit wire length). A track's properties encode to at most `limits.maxTrackPropertiesBytes` (65,525 bytes, the room SUBSCRIBE_OK leaves them), hold at most `relay.limits.maxTrackProperties` (64) pairs, and keep Default Publisher Priority (`0x0E`) at most 255 and Default Publisher Group Order (`0x22`) at 1 or 2 (`trackProperties`, draft-22 §10.4 and §10.5), because otherwise the track registers but every subscribe to it fails while the publisher's writes time out. An object's properties on `write` encode to at most `relay.limits.maxObjectPropertiesBytes` (64 KiB), because the relay drops a larger object without an error to either side. The SDK measures the encoding with the core's own encoder before any slot or stream is taken. | not a list; a pair without the shape; a type or integer value that is not a non-negative integer the varint carries; bytes where an integer belongs or an integer where bytes belong | a byte value longer than its wire length; a list whose encoding exceeds its bound; track properties with more than 64 pairs, or a `0x0E` or `0x22` value draft-22 rules out | `registerTrack` / `register_track`; `write` on a track or group writer |
-| Endpoint | A string holding an absolute `https` URL with a host and no fragment or userinfo. A `jwt` query parameter, when present, is not empty; this holds for every `jwt` parameter when there are several. | not a string; a string that does not parse as an absolute URL, including an `https` URL with no host | another scheme; a fragment or userinfo; an empty `jwt` parameter | `connectRelaySubscriber` / `connect_relay_subscriber`, `connectRelayPublisher` / `connect_relay_publisher` |
+| Endpoint | A string holding an absolute `https` URL with a host and no fragment or userinfo. A `jwt` query parameter, when present, is not empty; this holds for every `jwt` parameter when there are several. Or no endpoint at all (`undefined` in TypeScript, `None` in Python), when the token roots it (Token root). | not a string, including `null` in TypeScript; a string that does not parse as an absolute URL, including an `https` URL with no host | another scheme; a fragment or userinfo; an empty `jwt` parameter | `connectRelaySubscriber` / `connect_relay_subscriber`, `connectRelayPublisher` / `connect_relay_publisher` |
+| Token root | With no endpoint, a token provider whose token is a JWT: three `.`-separated parts whose second is a JSON object in unpadded base64url, read without verifying the token. Its `root` claim is a string. The root without its leading and trailing `/`, split on `/`, follows the Room rule; an empty root roots nothing ([token-rooted endpoint](#token-rooted-endpoint)). Checked after the provider runs, before the transport factory. | no token provider; no token or an empty one; a token that is not such a JWT; a `root` claim missing or not a string; as Room, such as an empty field (`acme//rooms`) | as Room: a field with a character the Room rule refuses, `.` or `..`, or more than 32 fields | the four connect calls with no endpoint |
 | Room | The endpoint follows the Endpoint rule and the room the Namespace rule. Each room field is also made only of the characters a URL path carries unchanged and the relay reads back as the same field, `A`–`Z`, `a`–`z`, `0`–`9` and `-._~!$&'()+,;=:@`, and is not `.` or `..` ([room-rooted endpoints](#room-rooted-endpoints)). Checked endpoint first, then room. | as Endpoint and Namespace | as Endpoint and Namespace; a room field with any other character, such as a space, `%`, `/`, `*`, `?`, `#`, `\` or a non-ASCII character, or a field that is `.` or `..` | `roomEndpoint` / `room_endpoint` |
 | Deadline | A number in (0, 2147483647] milliseconds in TypeScript, (0, 2147483.647] seconds in Python: the largest delay a JavaScript timer holds, and the same bound in both SDKs. The connection, request and write deadlines share one check. | not a number, including a boolean | zero, negative, NaN, infinite, or above the bound | `connectTimeoutMs` / `connect_timeout` on both connect calls; `requestTimeoutMs` / `request_timeout`; `writeTimeoutMs` / `write_timeout` on `registerTrack` / `register_track` |
 | Track registration | A track name not yet registered on this publisher connection, including after its writer closed. Checked after the track name, properties and deadline, and after connection state. | | a name already registered | `registerTrack` / `register_track` |
@@ -228,7 +235,9 @@ Messages are not a compatibility contract. The class and the point of rejection 
   before connecting a publisher or sending a subscription.
 - `roomEndpoint(endpoint, room)` / `room_endpoint(endpoint, room)` builds the room-rooted endpoint,
   so an application does not assemble the URL itself. Given only the room, it roots
-  `DEFAULT_ENDPOINT` ([room-rooted endpoints](#room-rooted-endpoints)).
+  `DEFAULT_ENDPOINT` ([room-rooted endpoints](#room-rooted-endpoints)). A connect call given no
+  endpoint dials the room-rooted endpoint of its token's root on `DEFAULT_ENDPOINT`
+  ([token-rooted endpoint](#token-rooted-endpoint)), so the shortest call is the recommended form.
 - A known track can be subscribed directly. The SDK does not interpret payloads and does not
   assume a track carries audio, video, or timestamps.
 - Object callbacks run as the stream layer delivers objects. The callback path adds no application queue, no
@@ -322,7 +331,12 @@ Messages are not a compatibility contract. The class and the point of rejection 
   moq-relay 0.17.0 a publisher's clean close, or its connection closing, reaches existing
   subscriptions within 0.1 s, as status 2 after `close()` and as 0 when the connection drops without
   MoQ cleanup. A crashed publisher's arrives as status 0 only after the relay's QUIC idle timeout,
-  about 11 s (it was about 30-35 s on 0.15.8, whose idle timeout was 30 s).
+  about 11 s (it was about 30-35 s on 0.15.8, whose idle timeout was 30 s). Through relay.mux.global
+  (0.17.9) only those two codes were seen: 2 within about 0.1 s of a clean close, and 0 for a lost
+  publisher connection, 10.8-13.1 s after a crash
+  ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)). To follow a publisher that
+  restarts, use the [supervised subscriber](#supervised-subscriber): a plain subscription reports
+  the done and never subscribes again.
 - Replacing a publisher on the same namespace does not hand off existing subscriptions: moq-relay
   0.15.8 and 0.17.0 never move them to the replacement. After a clean end, new subscriptions fail
   with request error 16 `unroutable` until the replacement announces, and are served by it at once
@@ -418,6 +432,36 @@ token, opens no connection and changes nothing about `connect*`. The cases live 
 - **Query.** The endpoint's query is kept unchanged after the new path, including a present but
   empty `?`. A `jwt` parameter stays in the query, never in the path, and the connect calls read it
   there as usual. The endpoint has no fragment to keep, because the Endpoint rule refuses one.
+
+### Token-rooted endpoint
+
+A connect call given no endpoint (`url` left out in TypeScript, `None` in Python) dials the hosted
+Relay rooted at its token's root ([issue #374](https://github.com/muxinc/relay-sdks/issues/374)).
+This holds for `connectRelaySubscriber`, `connectRelayPublisher`, `connectSupervisedSubscriber` and
+`connectSupervisedPublisher`, and their Python spellings. The cases live in
+`vectors/token-rooted-endpoint.json` and run in every SDK's suite.
+
+- **Endpoint.** The connection runs the token provider as usual, then reads the token's `root`
+  claim without verifying the token. The relay verifies it, so a root the token was not signed
+  with fails at connect with `UNAUTHORIZED`, as a wrong path does. The root is a `/`-separated path:
+  without its leading and trailing `/`, its fields are the room, and the connection dials what
+  `roomEndpoint(DEFAULT_ENDPOINT, fields)` / `room_endpoint(DEFAULT_ENDPOINT, fields)` returns, with
+  the token in `jwt`. Namespaces are then relative to the root, as on any room-rooted endpoint. An
+  empty root, a grant of the whole relay, dials the bare `DEFAULT_ENDPOINT`: namespaces relative to
+  an empty root are absolute.
+- **Credential.** A `RelayCredential` roots the endpoint at its `token`'s root. The token's expiry
+  is read as on any connection ([credential lifetime](#credential-lifetime)).
+- **Failures.** A missing token provider, no token, a token that is not a JWT with a JSON object
+  payload, a `root` claim that is missing or not a string, and a root the Room rule refuses all
+  fail locally, before the transport factory runs, by the Token root row of the
+  [Arguments](#arguments) table. The message says to pass the endpoint instead.
+- **Supervisors.** A supervised connection given no endpoint keeps the endpoint its first
+  connection dialed once that connection is up, and every reconnect and [rotation](#rotation) dials
+  it with a fresh token. A later token whose grant does not cover that path fails `UNAUTHORIZED`
+  instead of moving the connection to another room. Until the first connection is up, nothing has
+  joined a room, so each attempt roots the endpoint at its own token.
+- **Scope.** `root` is moq-token's claim, which the hosted Relay's tokens carry. Any other relay, or
+  a room other than the token's root, takes an explicit endpoint, which the connection uses as given.
 
 ## Async subscription consumption
 
@@ -684,6 +728,9 @@ Both supervisors:
   attempt that is not retried (that failure). It never rejects. A [rotation](#rotation) reports
   nothing: the status stays `live`.
 - Replace their connection before its credential expires, make-before-break ([rotation](#rotation)).
+- Given no endpoint, dial the [token-rooted endpoint](#token-rooted-endpoint) their first connection
+  dialed, once it is up, for every later connection, so a later token whose grant does not cover it
+  fails `UNAUTHORIZED` instead of moving to another room.
 
 ### Rotation
 
@@ -713,7 +760,10 @@ taken over.
   to the new one when it is announced, which creates its demand. `hasDemand` and `demandChanges()`
   follow the generation the writer is on, and report no `false` when demand carries over. They report
   `true` again on the move, as they do when the relay replaces its upstream subscription, so state an
-  application writes on demand (a catalog) reaches the new generation. When the
+  application writes on demand (a catalog) reaches the new generation. A frame writer on the track
+  needs a keyframe on the move. Its open group keeps finishing on the old generation, and the
+  keyframe lets the encoder start the new generation's first group at once rather than at its next
+  scheduled keyframe ([#444](https://github.com/muxinc/relay-sdks/issues/444)). When the
   overlap runs out, every track moves regardless of demand, and the old generation closes as
   `close()` closes it.
 - **Subscriber.** The replacement is a new connection, and every want **moves** its subscription to
@@ -776,10 +826,26 @@ taken over.
     subscription was accepted.
   - **Retried after backoff** (from 250 ms, doubling up to 8 s, with jitter): the announce race
     (16 `unroutable`, or the older 404), every other rejection not listed below, `PUBLISH_DONE`,
-    a REQUEST_ERROR after acceptance, and a subscription that went stale. Only an object from a
-    later group than the subscription's first resets the backoff. Cached objects followed by a
-    done are not progress, so a finished track still announced is replayed no faster than the
-    backoff allows ([issue #21](https://github.com/muxinc/relay-sdks/issues/21)).
+    a REQUEST_ERROR after acceptance, and a subscription that went stale. Only an object with a
+    payload from a later group than the subscription's first resets the backoff. Cached objects
+    followed by a done are not progress, and neither is a status object such as the end-of-track
+    marker a relay sends one group after the cached last group, so a finished track still
+    announced is replayed no faster than the backoff allows
+    ([issue #21](https://github.com/muxinc/relay-sdks/issues/21)).
+  - **Woken by the namespace being announced again.** A want on a fixed namespace (not following
+    generations) that waits out a backoff watches its namespace with SUBSCRIBE_NAMESPACE on the
+    namespace itself, and subscribes at once when the namespace is announced after its latest
+    attempt started, in the request's first answer or later. The backoff then starts again from
+    its shortest delay, for the new publisher's announce race. The want holds one such watch from
+    its first wait until a subscription is accepted, so an announcement between two attempts is
+    not missed; one watch per namespace per connection is shared by every want on it. After
+    `PUBLISH_DONE` 0x2 `TRACK_ENDED` the namespace may still be announced for the publisher that
+    ended the track, so only an announcement the watch saw follow a withdrawal wakes the wait. In
+    every case the backoff still runs as the fallback. A watch that cannot open (another followed
+    root overlaps it) or that ends leaves the backoff alone, and a followed root's discovery
+    closes an overlapping watch rather than be refused `PREFIX_OVERLAP`. Measured through
+    relay.mux.global, this picks up a replacement 60-145 ms after it announces, against 1.6-7.2 s
+    once the backoff has grown ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)).
   - **Surfaced, after which the want stops and is forgotten:** a rejection that no wait fixes.
     These are REQUEST_ERROR 0x1 `UNAUTHORIZED`, 0x3 `NOT_SUPPORTED`, 0x4 `MALFORMED_AUTH_TOKEN`,
     0x5 `EXPIRED_AUTH_TOKEN`, 0x11 `INVALID_RANGE` and 0x12 `MALFORMED_TRACK`, reported as
@@ -1593,16 +1659,18 @@ Implemented in both SDKs.
 - Writes on one writer are served one at a time, in the order they were called, so an encoder whose
   output callback cannot await may call `write` without waiting for the previous one. Frames waiting
   behind the one being written are the writer's backlog, bounded by `maxBacklog` / `max_backlog` (a
-  positive integer, default 8 under keyframe grouping and 25 under frame grouping). A caller that awaits
-  every write never has a backlog. A waiting write that is cancelled (in Python only, because a TypeScript
+  positive integer, default 8 under keyframe grouping). Under frame grouping there is no bound unless
+  one is given, so no frame is dropped for the backlog, and memory is then unbounded while delivery is
+  blocked ([#412](https://github.com/muxinc/relay-sdks/issues/412), open). A caller that awaits every
+  write never has a backlog. A waiting write that is cancelled (in Python only, because a TypeScript
   promise cannot be cancelled) leaves the backlog, and under keyframe grouping leaves a gap: the frame after it is
   treated as following a discontinuity, and a keyframe is needed.
 - A frame that arrives at a full backlog means the transport has fallen behind, and the writer drops
   rather than queues. Under keyframe grouping every waiting frame is dropped and the open group is
   reset at once. The frame being written into it, if any, is dropped too. The arriving frame then
   opens the next group if it is a keyframe, and is dropped otherwise, as is every delta after it
-  until the next keyframe. Under frame grouping the oldest waiting frame is dropped and the arriving
-  frame takes its place at the back.
+  until the next keyframe. Under frame grouping, when a bound is set, the oldest waiting frame is
+  dropped and the arriving frame takes its place at the back.
 - A frame the relay has no subscription for when its turn comes is skipped at once. The writer never
   waits on the write deadline, because an encoder loop cannot block. A relay demand change (a new or
   replacement subscription, or its end) ends the open group in the write slot at once. The writer
@@ -1611,8 +1679,9 @@ Implemented in both SDKs.
 - Under keyframe grouping a writer says when it needs a keyframe (`keyframeNeeded` /
   `keyframe_needed`): from its start until a keyframe arrives, and again from each demand change,
   interruption, stale or discontinuous frame, or drop until the next keyframe arrives. A keyframe
-  arrives when `write` is called with it, whether or not it is later sent. The optional
-  `onKeyframeNeeded` / `on_keyframe_needed` callback runs synchronously on every entry into that
+  arrives when `write` is called with it, whether or not it is later sent. A supervised track's
+  [move](#rotation) to a new generation counts as a demand change, though it ends no group. The
+  optional `onKeyframeNeeded` / `on_keyframe_needed` callback runs synchronously on every entry into that
   state after the start, so an encoder can force a keyframe instead of waiting out its interval. An
   exception from it is reported (to `console.error`, or to the asyncio loop's exception handler) and does not
   touch the writer. The writer watches the track's demand from its creation until it closes or the
@@ -1783,7 +1852,7 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
 - When the next group ID has not been seen, the lowest group holding its keyframe waits while that
   keyframe is not yet due (its timestamp ahead of the position), since the missing group may still
   arrive or may never have been sent (a failed group's ID is not reused). Groups and objects behind
-  what was delivered or passed over, or below the group being delivered, are dropped as late.
+  what was delivered or passed over, or below the group being delivered, are dropped as behind.
 - Frame grouping (audio): every frame stands alone and goes out at once in group and object order. A
   group may hold several frames, one per object, as a group opened with `openGroup()` /
   `open_group()` writes them. The position is then a group and an object, so a group's later objects
@@ -1791,7 +1860,7 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   object ID skips within the last delivered group, or that opens a newer group past its object 0,
   carries `gap`. A frame more than the clock's `lateDropUs` behind the position is dropped, so a
   burst after a stall cannot build a lasting backlog in the player. One behind what was delivered
-  (an earlier group, or an earlier object of the same group) is dropped too. Nothing waits
+  (an earlier group, or an earlier object of the same group) is dropped as behind. Nothing waits
   unless a reorder window is set (below).
 - Per-track delivery policy is TypeScript only. Python keeps the defaults. Three sequencer options
   tune one track without touching the clock its other tracks share. Each default leaves the
@@ -1878,8 +1947,9 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   iterated and takes one frame per read, so a slow reader gets fresh frames, not a backlog. Both treat
   each group as one subgroup, as the frame writer sends it. A want read through a reader keeps
   `drainMs` / `drain` at 0, the default: a drained old subscription's groups would arrive after the
-  Move, indistinguishable from the new subscription's. Counters: delivered, late,
-  skipped groups, resyncs, untimed, and in TypeScript early. The decisions are pinned by
+  Move, indistinguishable from the new subscription's. Counters: delivered, late (too late against
+  the clock's position, or dropped past the held bound), behind (arrived behind what was delivered or
+  passed over), skipped groups, resyncs, untimed, and in TypeScript early. The decisions are pinned by
   `vectors/frame-sequencer.json`.
 - A listener follows a track replacement by the catalog: `findReplacementTrack` /
   `find_replacement_track` returns nothing while a newer catalog still lists the track playing (its

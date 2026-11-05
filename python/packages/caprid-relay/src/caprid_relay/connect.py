@@ -111,7 +111,9 @@ class RelaySubscriptionHandlers:
     later. Back off, and do not resubscribe to a track the publisher ended. A done that follows this
     subscription's own ``update()`` is different: moq-relay ends the subscription on any update, the
     track is still live, and resubscribing is how to apply the change. After a publisher crash the
-    done arrives only at the relay's QUIC idle timeout, about 11 s later on moq-relay 0.17.0. See
+    done arrives only at the relay's QUIC idle timeout, as status 0 about 11 s later (10.8-13.1 s
+    through relay.mux.global, moq-relay 0.17.9); a clean close arrives as status 2 within about
+    0.1 s. To follow a publisher that restarts, use the supervised subscriber's ``want()``. See
     spec/relay-interop.md, "Publisher restarts".
     """
     on_update_ok: Callable[[], None] | None = None
@@ -413,7 +415,7 @@ class RelaySubscriber:
 
 
 async def connect_relay_subscriber(
-    url: str,
+    url: str | None = None,
     *,
     get_token: TokenProvider | None = None,
     cancellation: CancellationToken | None = None,
@@ -426,7 +428,9 @@ async def connect_relay_subscriber(
     One deadline (``connect_timeout``) covers token resolution and both handshakes. ``cancellation``
     controls the connection's entire lifetime. An explicit ``jwt`` query parameter on ``url`` takes
     precedence over ``get_token``, matching the Relay authentication convention; an empty one is a
-    ``ValueError``. Publishing uses a separate connection; see :func:`connect_relay_publisher`.
+    ``ValueError``. With no ``url``, the connection dials ``DEFAULT_ENDPOINT`` rooted at the token's
+    ``root`` claim, which ``get_token`` must then supply. Publishing uses a separate connection; see
+    :func:`connect_relay_publisher`.
     """
     # The request deadline is subscriber-only, so the subscriber checks it; the shared opener checks
     # the rest before anything connects.
