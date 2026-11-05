@@ -31,9 +31,9 @@ const ignore = (): void => {};
 const watched = new WeakSet<object>();
 
 /**
- * Watch a transport's MoQT traffic for a keep-alive (spec/behavior.md, "Keep-alive"). Every chunk read from a stream,
- * every stream the peer opens, and every write, FIN or reset on a stream the session opens or accepts counts as
- * traffic.
+ * Watch a transport's MoQT traffic for a keep-alive (spec/behavior.md, "Keep-alive"). Every chunk, FIN or reset read from a
+ * stream, every stream the peer opens, and every write, FIN or reset on a stream the session opens or accepts counts as
+ * traffic. Opening a stream does not: it sends nothing until the first write.
  *
  * The streams stay the transport's own objects: only `getReader` and `getWriter` are replaced on each instance, and the
  * readers and writers they return are the native ones with `read`, or `write`, `close` and `abort`, wrapped. Everything
@@ -43,8 +43,11 @@ const watched = new WeakSet<object>();
  */
 export function watchTransport(transport: MoqtTransport): KeepAlive {
   let lastTraffic = performance.now();
+  /** Whether the session carried anything since the pending PADDING stream was asked for. */
+  let heard = false;
   const traffic = (): void => {
     lastTraffic = performance.now();
+    heard = true;
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
@@ -82,10 +85,15 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
     },
   };
 
-  /** Open one PADDING stream on the transport itself, so it is no traffic of the session's. One open at a time. */
+  /**
+   * Open one PADDING stream on the transport itself, so it is no traffic of the session's. One open at a time. An open
+   * the transport holds back (no stream credit) is written only if the session is still silent when it completes, and
+   * the silence then counts from that write.
+   */
   const sendPadding = (): void => {
     if (opening) return;
     opening = true;
+    heard = false;
     let opened: Promise<WritableStream<Uint8Array>>;
     try {
       opened = transport.createUnidirectionalStream();
@@ -96,10 +104,11 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
     opened.then(
       (stream) => {
         opening = false;
-        if (stopped) {
+        if (stopped || heard) {
           stream.abort().catch(ignore);
           return;
         }
+        lastTraffic = performance.now();
         const writer = stream.getWriter();
         writer.write(PADDING_STREAM).catch(ignore);
         writer.close().catch(ignore);
@@ -122,6 +131,7 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
         const silent = now - lastTraffic;
         if (silent >= intervalMs) {
           sendPadding();
+          // Counted from the attempt, so a held-back open is not retried before another interval.
           lastTraffic = now;
           timer = setTimeout(tick, intervalMs);
         } else {
@@ -139,7 +149,7 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
 }
 
 /**
- * Count every chunk read from `stream` as traffic, and hand each one to `each` first (used to watch the streams an
+ * Count every chunk, FIN and reset read from `stream` as traffic, and hand each chunk to `each` first (used to watch the streams an
  * incoming-streams stream yields). Returns the same stream.
  */
 function watchReadable<T>(
@@ -156,14 +166,19 @@ function watchReadable<T>(
     value: (...args: unknown[]) => {
       const reader = getReader.apply(stream, args);
       const read = reader.read;
+      // A chunk, a FIN (done) and a reset (a rejected read) each came from the peer.
       reader.read = (...readArgs: unknown[]) =>
-        (read as (...a: unknown[]) => Promise<ReadableStreamReadResult<T>>).apply(reader, readArgs).then((result) => {
-          if (!result.done) {
-            each?.(result.value);
+        (read as (...a: unknown[]) => Promise<ReadableStreamReadResult<T>>).apply(reader, readArgs).then(
+          (result) => {
+            if (!result.done) each?.(result.value);
             traffic();
-          }
-          return result;
-        });
+            return result;
+          },
+          (error: unknown) => {
+            traffic();
+            throw error;
+          },
+        );
       return reader;
     },
   });

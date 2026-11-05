@@ -127,6 +127,89 @@ describe('keep-alive', () => {
     expect(paddingStreams(fake)).toHaveLength(1);
   });
 
+  it('counts a reset read from a stream', async () => {
+    const fake = await connectFake();
+    fake.connection.subscribe({ namespace: ['live'], track: 'audio' });
+    const request = await fake.nextRequestStream();
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    const subgroup = encodeSubgroup(11, 0, Uint8Array.of(1, 2, 3));
+    const stream = fake.openControlledDataStream();
+    void stream.write(subgroup.subarray(0, subgroup.length - 3));
+    await vi.advanceTimersByTimeAsync(900);
+    stream.reset(new Error('relay reset the subgroup'));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(paddingStreams(fake)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(899);
+    expect(paddingStreams(fake)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(paddingStreams(fake)).toHaveLength(1);
+  });
+
+  describe('a PADDING stream the transport holds back', () => {
+    /** A subscriber whose next stream open waits for `release()`, as one without stream credit does. */
+    async function connectHeld() {
+      vi.useFakeTimers();
+      const fake = createFakeTransport();
+      let held: Promise<void> | undefined;
+      let release = (): void => {};
+      const transport: MoqtTransport = {
+        ...fake.transport,
+        async createUnidirectionalStream(...args) {
+          if (held) await held;
+          return fake.transport.createUnidirectionalStream(...args);
+        },
+      };
+      const connecting = connectRelaySubscriber({
+        url: endpoint,
+        createTransport: () => ({ transport, ready: Promise.resolve() }),
+      });
+      fake.sendServerSetup();
+      const connection = await connecting;
+      cleanup.push(() => connection.close());
+      const hold = () => {
+        held = new Promise((resolve) => {
+          release = () => {
+            held = undefined;
+            resolve();
+          };
+        });
+      };
+      return { ...fake, connection, hold, release: () => release() };
+    }
+
+    it('is reset, not written, when the session carried something meanwhile', async () => {
+      const fake = await connectHeld();
+      fake.hold();
+      await vi.advanceTimersByTimeAsync(1000);
+      fake.connection.subscribe({ namespace: ['live'], track: 'audio' });
+      await (await fake.nextRequestStream()).firstMessage;
+      fake.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(paddingStreams(fake)).toHaveLength(1);
+      const outcome = await readAll(paddingStreams(fake)[0]!).then(
+        () => 'written',
+        () => 'reset',
+      );
+      expect(outcome).toBe('reset');
+    });
+
+    it('counts the silence from its write, not from the attempt', async () => {
+      const fake = await connectHeld();
+      fake.hold();
+      await vi.advanceTimersByTimeAsync(1999);
+      fake.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(paddingStreams(fake)).toHaveLength(1);
+      // The attempt was at 1000 ms and the write at 1999 ms: the next is due at 2999 ms, not 2000 ms.
+      await vi.advanceTimersByTimeAsync(999);
+      expect(paddingStreams(fake)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(paddingStreams(fake)).toHaveLength(2);
+      for (const stream of paddingStreams(fake)) expect(await readAll(stream)).toEqual(PADDING);
+    });
+  });
+
   it('counts what the session sends: a request resets the silence', async () => {
     const fake = await connectFake();
     await vi.advanceTimersByTimeAsync(600);

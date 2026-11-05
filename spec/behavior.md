@@ -121,8 +121,8 @@ against that file.
 - So on a WebTransport session (the transport factory's `'webtransport'` framing, the default)
   the TypeScript SDK sends its own keep-alive. Once the session has neither sent nor received any
   MoQT data for the keep-alive interval, it opens one unidirectional PADDING stream and another
-  every interval while that stays true. MoQT data is a stream either end opens, a chunk read, or a
-  write, FIN or reset on a stream; the SDK's sessions carry no datagrams. The PADDING stream holds
+  every interval while that stays true. MoQT data is a stream the peer opens, or a chunk, FIN or
+  reset in either direction; the SDK's sessions carry no datagrams. The PADDING stream holds
   only its stream type, `0x132B3E28`, and FIN. The receiver must discard it
   ([draft-22 Section 11.5.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.5.1)),
   and moq-relay 0.17.9 and 0.17.10 read it to its end and drop it, on `moqt-20` and `moqt-22`. A
@@ -133,7 +133,8 @@ against that file.
   turns it off. Any other value is an argument error, raised before anything connects. The
   keep-alive starts once SETUP has completed, counts silence from the last data, and stops when the
   connection ends. A PADDING stream that cannot be opened is skipped and never ends the
-  connection, and at most one open is pending at a time.
+  connection. At most one open is pending at a time, and one the transport holds back (no stream
+  credit) is written only if the session is still silent when it opens.
 - A PADDING stream is data outstanding until the relay acknowledges it. So in Chromium a listener
   whose path hears nothing at all is closed by blackhole detection, about 5 s after the first
   unanswered PADDING stream ([browser QUIC limits](relay-interop.md#browser-quic-limits)), rather
