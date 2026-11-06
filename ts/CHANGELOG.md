@@ -7,12 +7,34 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- Voice bot and WebCodecs examples: `listenAudio`, `watchVideo` and `talkToBot` take a supervised subscriber
+  (`connectSupervisedSubscriber`) instead of a plain one, and keep playing when the talker restarts (#404). Before, a
+  listener built on `connectRelaySubscriber` went silent for good when its talker restarted. Each track is now a want:
+  a start waits for a publisher that has not announced yet instead of failing on the announce race, so the callers'
+  retry loops are gone. A restart cuts what the player held, and the new subscription plays live. `listenAudio`'s new
+  `onRestarted({ reason, namespace })` reports it. The new `generations: true` option follows a supervised publisher's
+  newest generation under the namespace, which `talkToBot` turns on. `talkToBot` replaces #442's own discovery loop
+  with it and calls `onListening` once, then `onRestarted` on each move. The page no longer waits up to 5 s on a
+  crashed generation that is still announced. To update a copy: pass a supervised subscriber, drop the start retries,
+  and handle `onRestarted` where you handled a second `onListening`. One window remains in the supervised subscriber:
+  after discovery ends or a reconnect, it can play an older generation that is still announced until the newer one is
+  announced again (#482).
+- `@caprid/relay/media`: `createLatestValueReader({ onValue, late, onCatchUp })` reads a latest-wins track, such as
+  telemetry or a control, as its newest values (#447). Spread it into `subscribe` or `want` handlers. It drops an
+  object that arrives after a newer one, drops a value the `late` predicate rejects, and calls `onCatchUp` once when
+  values start arriving late, typically to call a supervised subscriber's `catchUp(key)`. A want's restart or move
+  starts it over. `reader.stats` counts what it delivered and dropped. Before, a viewer kept its own "newest group
+  applied" marker and had no trigger to skip past a relay backlog.
 - `@caprid/moq-core`: a FETCH is removed from its session once its data stream has ended (`onEnd`) or reset (`onReset`)
   and its response has arrived (#419). Before, only a REQUEST_ERROR or `cancel()` removed it, so its handlers, and every
   payload they had collected, stayed in memory for the session's life: each group a VOD consumer fetched through
   `trackSource.fetch` stayed. Through relay.mux.global (moq-relay 0.17.9), 30 FETCHes of 2 MiB groups whose results were
   dropped left 60 MiB of `arrayBuffers` after `gc()` in Node; now 2 MiB. No API change: `cancel()` after the end is
   still allowed, and code that called it to free the fetch can stop.
+- Voice bot example: `talkToBot` follows the bot's newest generation (#442). The Python bot now publishes through a
+  supervised publisher, one generation below `botNamespace`, so it survives a lost connection. The page finds the
+  newest generation with namespace discovery and moves to each new one, calling `onListening` again. A page copied
+  from an earlier version listens at `botNamespace` itself and does not hear this bot.
 - `@caprid/relay`: a frame writer on a supervised publisher's track asks for a keyframe (`onKeyframeNeeded`) when a
   rotation moves the track to the new generation (#444). Before, it waited for the encoder's next scheduled keyframe,
   so viewers switched up to one keyframe interval late. An encoder that makes keyframes only on request switched only
