@@ -99,8 +99,10 @@ function reverseBits32(value: number): number {
 /**
  * The codec string an `hvcC` declares, in ISO/IEC 14496-15 Annex E form (also RFC 6381 and the WebCodecs registry):
  * `<sample entry>.<profile space letter><profile idc>.<compatibility flags, bit-reversed hex>.<L|H><level idc>` and
- * then the constraint bytes in hex, dot-separated, trailing zero bytes left out. For example `hvc1.1.6.L93.B0` (Main,
- * level 3.1) or `hvc1.2.4.L153.B0` (Main 10, level 5.1). This reads the record's header only.
+ * then the constraint bytes in hex, dot-separated, trailing zero bytes left out. Every number is written without
+ * leading zeroes, which the syntax allows ("in all numeric encodings, leading zeroes may be omitted"; 3GPP TS 26.244
+ * A.2.2 restates Annex E.3 so), so a constraint byte 0x01 is `1`, not `01`. For example `hvc1.1.6.L93.B0` (Main, level
+ * 3.1) or `hvc1.2.4.L153.B0` (Main 10, level 5.1). This reads the record's header only.
  */
 export function hevcCodecString(hvcc: Uint8Array, sampleEntry: 'hvc1' | 'hev1' = 'hvc1'): string {
   const record = parseHevcConfigurationRecord(hvcc);
