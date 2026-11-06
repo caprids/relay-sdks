@@ -340,7 +340,8 @@ describe('synthetic hvcC records', () => {
     record[22] = 0;
     expect(hevcCodecString(record, 'hev1')).toBe('hev1.A2.4.H153.B0');
     expect(hevcCodecString(record)).toBe('hvc1.A2.4.H153.B0');
-    // Constraint bytes after a zero byte stay, in hex without padding; only trailing zeros go.
+    // Constraint bytes after a zero byte stay, in hex without leading zeroes (Annex E.3 allows leaving them out in every
+    // numeric encoding); only trailing zero bytes go.
     record.set([0x90, 0, 0, 0, 0x01, 0], 6);
     expect(hevcCodecString(record)).toBe('hvc1.A2.4.H153.90.0.0.0.1');
     // Profile spaces 2 and 3 are B and C.
