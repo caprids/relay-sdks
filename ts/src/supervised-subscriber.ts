@@ -1340,14 +1340,20 @@ async function follow(
     slot.largestGroup = object.groupId;
     lastObjectAt = performance.now();
     if (catchingUp) {
+      // As a restart: the gap the catch-up skipped is never filled on its own. Each handler runs whatever the other did,
+      // so a failing onRestarted cannot keep the replacement's acceptance from the application.
       try {
-        // As a restart: the gap the catch-up skipped is never filled on its own.
         handlers().onRestarted?.({ reason: from.ended ?? 'catch-up', namespace: [...slot.namespace] });
-        handlers().onSubscribed?.(slot.accepted as SubscribeOk, { namespace: [...slot.namespace] });
       } catch (error) {
         // A delivery callback's failure is the application's; the want keeps delivering.
         // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
-        console.error(new Error('A want handler threw at a catch-up; the want delivers regardless', { cause: error }));
+        console.error(new Error('onRestarted threw at a catch-up; the want delivers regardless', { cause: error }));
+      }
+      try {
+        handlers().onSubscribed?.(slot.accepted as SubscribeOk, { namespace: [...slot.namespace] });
+      } catch (error) {
+        // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
+        console.error(new Error('onSubscribed threw at a catch-up; the want delivers regardless', { cause: error }));
       }
     } else if (!silent) {
       try {

@@ -3114,6 +3114,40 @@ describe('SupervisedSubscriber.catchUp', () => {
     ]);
   });
 
+  it('still reports the replacement acceptance at a catch-up cutover when onRestarted throws', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    const logged: unknown[] = [];
+    const original = console.error;
+    console.error = (error: unknown) => logged.push(error);
+    try {
+      subscriber.want(
+        'video',
+        { namespace: ['room'], track: 'video', retry: slow },
+        {
+          ...handlers,
+          onRestarted: (info) => {
+            handlers.onRestarted?.(info);
+            throw new Error('the application failed');
+          },
+        },
+      );
+      await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+      const first = connections[0]!.subscriptions[0]!;
+      first.accept();
+      first.object(3);
+      first.object(4);
+      subscriber.catchUp('video');
+      await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+      const second = connections[0]!.subscriptions[1]!;
+      second.accept();
+      second.object(9);
+      expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'restarted catch-up', 'subscribed', 'object 9']);
+      expect(logged).toHaveLength(1);
+    } finally {
+      console.error = original;
+    }
+  });
+
   it('drops objects the late subscription already delivered, and skips them arriving late (§3.1)', async () => {
     const { subscriber, connections, seen, handlers } = await start();
     subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
