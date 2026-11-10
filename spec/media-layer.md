@@ -1742,7 +1742,9 @@ did before.
 rotation and a non-boolean flip. `parseMsfCatalog` returns them on `MsfCatalogTrack`, reading
 `rotation` only when it is one of the four values and `flip` only when it is a boolean, and ignoring
 them otherwise as it ignores any field of the wrong type. `videoTrackFromDecoderConfig` keeps a
-WebCodecs decoder config's `rotation` and `flip`. A track's orientation does not change: msf-01 §5.3
+WebCodecs decoder config's `rotation` and `flip`, and `videoDecoderConfigFromTrack` puts a catalog
+track's back on the decoder config it builds, so `createVideoPlayer` and `canvasRenderer` show the
+clip upright where the browser supports the fields. A track's orientation does not change: msf-01 §5.3
 fixes a track's attributes to its name, so a publisher whose source turns starts a new track.
 
 The names are WebCodecs' own, not a reverse-domain name such as `com.example-billing-code` in msf-01's

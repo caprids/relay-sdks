@@ -1,10 +1,12 @@
 import {
+  buildMsfCatalog,
   canvasRenderer,
   createFrameSequencer,
   createPlayoutClock,
   createVideoPlayer,
   LOC_TIMESTAMP,
   type PlayoutClock,
+  parseMsfCatalog,
   type SequencedFrame,
   type VideoCanvas,
   type VideoPlayer,
@@ -631,6 +633,37 @@ describe('videoDecoderConfigFromTrack', () => {
     });
     const { codec: _, ...uncoded } = track;
     expect(() => videoDecoderConfigFromTrack(uncoded)).toThrow(/codec/);
+  });
+
+  it("carries the catalog's orientation, which WebCodecs puts on every decoded frame", () => {
+    const track = { namespace: ['a'], name: 'video', packaging: 'loc', isLive: true, codec: 'hvc1.1.6.L93.B0' };
+    expect(videoDecoderConfigFromTrack({ ...track, rotation: 90 })).toEqual({
+      codec: 'hvc1.1.6.L93.B0',
+      rotation: 90,
+      optimizeForLatency: true,
+    });
+    expect(videoDecoderConfigFromTrack({ ...track, rotation: 270, flip: true })).toMatchObject({
+      rotation: 270,
+      flip: true,
+    });
+    // An upright track's config says nothing about orientation, as before.
+    const upright = videoDecoderConfigFromTrack({ ...track, rotation: 0, flip: false });
+    expect(upright).not.toHaveProperty('rotation');
+    expect(upright).not.toHaveProperty('flip');
+  });
+
+  it('round-trips a turned track from the catalog the folder mapper writes', () => {
+    const catalog = buildMsfCatalog({
+      namespace: ['vod', 'clip'],
+      video: { codec: 'hvc1.1.6.L93.B0', width: 1920, height: 1080, rotation: 90, flip: true },
+    });
+    const [video] = parseMsfCatalog(catalog, { catalogNamespace: ['vod', 'clip'] }).tracks;
+    expect(videoDecoderConfigFromTrack(video!)).toMatchObject({
+      codedWidth: 1920,
+      codedHeight: 1080,
+      rotation: 90,
+      flip: true,
+    });
   });
 });
 

@@ -153,18 +153,27 @@ export function audioDecoderConfigFromTrack(track: MsfCatalogTrack): AudioDecode
 }
 
 /**
- * The decoder config for a catalog's video track: its codec, its init data as the description (an AVC track's avcC),
- * and its width and height as the coded size when it declares both. `optimizeForLatency` is set, since a live player
- * wants each frame as soon as it decodes.
+ * The decoder config for a catalog's video track: its codec, its init data as the description (an AVC track's avcC or
+ * an HEVC track's hvcC), its width and height as the coded size when it declares both, and its orientation (`rotation`
+ * and `flip`) when it declares one. WebCodecs puts those two on every decoded frame, and a browser that implements them
+ * turns and mirrors the frame when it draws it, so a portrait phone clip shows upright: `displayWidth` and
+ * `displayHeight` are then the turned size. `optimizeForLatency` is set, since a live player wants each frame as soon
+ * as it decodes.
  */
 export function videoDecoderConfigFromTrack(track: MsfCatalogTrack): VideoDecoderConfig {
   if (!track.codec) throw new Error(`Track ${track.name} declares no codec`);
+  // `rotation` and `flip` are newer than the DOM typings; a browser without them ignores them.
+  const orientation: { rotation?: number; flip?: boolean } = {
+    ...(track.rotation ? { rotation: track.rotation } : {}),
+    ...(track.flip ? { flip: true } : {}),
+  };
   return {
     codec: track.codec,
     ...(track.initData ? { description: track.initData } : {}),
     ...(track.width !== undefined && track.height !== undefined
       ? { codedWidth: track.width, codedHeight: track.height }
       : {}),
+    ...orientation,
     optimizeForLatency: true,
   };
 }
