@@ -442,11 +442,19 @@ export function createFolderMapper({
    * last use. An entry dropped while held (its file moved) is closed once the last holder lets go.
    */
   const files = new Map();
+  /** Every entry whose file is not closed yet, in `files` or dropped while held: what `close()` waits for. */
+  const unclosed = new Set();
 
   const close = (entry) => {
     if (entry.closed) return;
     entry.closed = true;
-    void entry.opening.then((media) => media?.close()).catch(() => {});
+    void entry.opening
+      .then((media) => media?.close())
+      .catch(() => {})
+      .then(() => {
+        unclosed.delete(entry);
+        entry.markClosed();
+      });
   };
 
   const drop = (key, entry, reason) => {
@@ -489,13 +497,20 @@ export function createFolderMapper({
     const key = path.join('/');
     let entry = files.get(key);
     if (!entry) {
+      let markClosed;
       entry = {
         opening: openMediaFile(source, address.relPath, address.version, { namespace: namespaceOf(path) }),
         pins: 0,
         timer: undefined,
         dropped: false,
         closed: false,
+        /** Settles once the file is closed (its handle and Mediabunny's input released). */
+        whenClosed: new Promise((resolve) => {
+          markClosed = resolve;
+        }),
+        markClosed: () => markClosed(),
       };
+      unclosed.add(entry);
       const opened = entry;
       opened.opening.then(
         (result) => {
@@ -617,9 +632,13 @@ export function createFolderMapper({
     get openFiles() {
       return files.size;
     },
-    /** Close every open file. */
+    /**
+     * Close every open file. Resolves once each is closed: its handle and Mediabunny's input released. A file a group
+     * read holds closes when that read ends, so this waits for the reads in flight.
+     */
     async close() {
       for (const [key, entry] of [...files]) drop(key, entry, 'mapper closed');
+      await Promise.all([...unclosed].map((entry) => entry.whenClosed));
     },
   };
 }
