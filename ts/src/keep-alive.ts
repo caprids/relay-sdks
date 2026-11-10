@@ -52,6 +52,19 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let opening = false;
+  const stop = (): void => {
+    stopped = true;
+    clearTimeout(timer);
+    timer = undefined;
+  };
+  // A transport that is ending must not be asked for another stream: Chromium has been seen to crash when a torn-down
+  // WebTransport is. So the keep-alive stops at the first sign of the end, before the session's own teardown reaches
+  // stop(): `closed` settling, or the peer's incoming streams ending or failing.
+  try {
+    Promise.resolve(transport.closed).then(stop, stop);
+  } catch {
+    stop();
+  }
 
   const watchBidirectional = (stream: BidirectionalStreamLike): void => {
     watchReadable(stream.readable, traffic);
@@ -64,12 +77,15 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
     },
     // Read through, like `closed`, as a transport's own getters may answer differently over its life.
     get incomingUnidirectionalStreams() {
-      return watchReadable(transport.incomingUnidirectionalStreams, traffic, (stream) =>
-        watchReadable(stream, traffic),
+      return watchReadable(
+        transport.incomingUnidirectionalStreams,
+        traffic,
+        (stream) => watchReadable(stream, traffic),
+        stop,
       );
     },
     get incomingBidirectionalStreams() {
-      return watchReadable(transport.incomingBidirectionalStreams, traffic, watchBidirectional);
+      return watchReadable(transport.incomingBidirectionalStreams, traffic, watchBidirectional, stop);
     },
     async createUnidirectionalStream(...args) {
       return watchWritable(await transport.createUnidirectionalStream(...args), traffic);
@@ -91,7 +107,7 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
    * the silence then counts from that write.
    */
   const sendPadding = (): void => {
-    if (opening) return;
+    if (stopped || opening) return;
     opening = true;
     heard = false;
     let opened: Promise<WritableStream<Uint8Array>>;
@@ -109,9 +125,18 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
           return;
         }
         lastTraffic = performance.now();
-        const writer = stream.getWriter();
-        writer.write(PADDING_STREAM).catch(ignore);
-        writer.close().catch(ignore);
+        // A stream the transport errored meanwhile can refuse even a writer; the keep-alive never fails the session.
+        try {
+          const writer = stream.getWriter();
+          writer.write(PADDING_STREAM).catch(ignore);
+          writer.close().catch(ignore);
+        } catch {
+          try {
+            stream.abort().catch(ignore);
+          } catch {
+            // Locked or already errored: the transport's end disposes of it.
+          }
+        }
       },
       () => {
         // A closing transport refuses streams; the session reports the closure, not the keep-alive.
@@ -140,22 +165,19 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
       };
       timer = setTimeout(tick, Math.max(0, intervalMs - (performance.now() - lastTraffic)));
     },
-    stop() {
-      stopped = true;
-      clearTimeout(timer);
-      timer = undefined;
-    },
+    stop,
   };
 }
 
 /**
- * Count every chunk, FIN and reset read from `stream` as traffic, and hand each chunk to `each` first (used to watch the streams an
- * incoming-streams stream yields). Returns the same stream.
+ * Count every chunk, FIN and reset read from `stream` as traffic, and hand each chunk to `each` first (used to watch the
+ * streams an incoming-streams stream yields). `ended` hears the stream end or fail. Returns the same stream.
  */
 function watchReadable<T>(
   stream: ReadableStream<T>,
   traffic: () => void,
   each?: (value: T) => void,
+  ended?: () => void,
 ): ReadableStream<T> {
   if (watched.has(stream)) return stream;
   watched.add(stream);
@@ -170,11 +192,13 @@ function watchReadable<T>(
       reader.read = (...readArgs: unknown[]) =>
         (read as (...a: unknown[]) => Promise<ReadableStreamReadResult<T>>).apply(reader, readArgs).then(
           (result) => {
-            if (!result.done) each?.(result.value);
+            if (result.done) ended?.();
+            else each?.(result.value);
             traffic();
             return result;
           },
           (error: unknown) => {
+            ended?.();
             traffic();
             throw error;
           },

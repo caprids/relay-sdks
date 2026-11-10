@@ -12,6 +12,7 @@ import {
   connectSupervisedSubscriber,
   type RelayTransportFactory,
 } from '../src/index.js';
+import { watchTransport } from '../src/keep-alive.js';
 import { createFakeTransport, encodeSubgroup, type FakeTransport } from './helpers/relay.js';
 
 const endpoint = 'https://relay.example.com/moq';
@@ -385,5 +386,69 @@ describe('keep-alive', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(fakes).toHaveLength(1);
     expect(paddingStreams(fakes[0]!)).toHaveLength(1);
+  });
+
+  describe('a transport that is ending', () => {
+    /** The keep-alive alone on a fake transport, with every stream open counted. */
+    function watchFake(incomingUnidirectionalStreams?: ReadableStream<ReadableStream<Uint8Array>>) {
+      vi.useFakeTimers();
+      const fake = createFakeTransport();
+      const opens = vi.fn(fake.transport.createUnidirectionalStream);
+      const keepAlive = watchTransport({
+        ...fake.transport,
+        ...(incomingUnidirectionalStreams ? { incomingUnidirectionalStreams } : {}),
+        createUnidirectionalStream: opens,
+      });
+      cleanup.push(() => keepAlive.stop());
+      keepAlive.start(1000);
+      return { fake, opens, keepAlive };
+    }
+
+    it('is asked for no stream once its closed has settled, before the session tears down', async () => {
+      const { fake, opens } = watchFake();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(opens).toHaveBeenCalledTimes(1);
+      fake.dropTransport();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(opens).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['end', 'fail'] as const)("is asked for no stream once the peer's incoming streams %s", async (how) => {
+      let controller!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>;
+      const incoming = new ReadableStream<ReadableStream<Uint8Array>>({
+        start: (c) => {
+          controller = c;
+        },
+      });
+      const { opens, keepAlive } = watchFake(incoming);
+      // The session's accept loop.
+      const read = keepAlive.transport.incomingUnidirectionalStreams.getReader().read();
+      read.catch(() => {});
+      if (how === 'end') controller.close();
+      else controller.error(new Error('The session is closed.'));
+      await read.catch(() => {});
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(opens).not.toHaveBeenCalled();
+    });
+
+    it('fails nothing when a stream it opened refuses a writer', async () => {
+      vi.useFakeTimers();
+      const fake = createFakeTransport();
+      const refusing = {
+        getWriter: () => {
+          throw new TypeError('the stream is errored');
+        },
+        abort: () => Promise.reject(new TypeError('the stream is errored')),
+      } as unknown as WritableStream<Uint8Array>;
+      const opens = vi.fn(async () => refusing);
+      const keepAlive = watchTransport({ ...fake.transport, createUnidirectionalStream: opens });
+      cleanup.push(() => keepAlive.stop());
+      keepAlive.start(1000);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(opens).toHaveBeenCalledTimes(1);
+      // Nothing thrown or left unhandled, and the next interval tries again.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(opens).toHaveBeenCalledTimes(2);
+    });
   });
 });

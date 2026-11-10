@@ -131,9 +131,11 @@ against that file.
   supervised or not, and through `withWebSocketFallback()` when WebTransport wins.
   `keepAlive: { intervalMs }` sets it, from 0 (exclusive) to 2147483647, and `keepAlive: false`
   turns it off. Any other value is an argument error, raised before anything connects. The
-  keep-alive starts once SETUP has completed, counts silence from the last data, and stops when the
-  connection ends. A PADDING stream that cannot be opened is skipped and never ends the
-  connection. At most one open is pending at a time, and one the transport holds back (no stream
+  keep-alive starts once SETUP has completed, counts silence from the last data, and stops at the first sign
+  the connection is ending: the transport's closure settling, the peer's incoming streams ending or
+  failing, or the connection closing. It never asks an ending transport for a stream (Chromium has
+  crashed when asked for one on a torn-down WebTransport). A PADDING stream that cannot be opened
+  or written is skipped and never ends the connection. At most one open is pending at a time, and one the transport holds back (no stream
   credit) is written only if the session is still silent when it opens.
 - A PADDING stream is data outstanding until the relay acknowledges it. So in Chromium a listener
   whose path hears nothing at all is closed by blackhole detection, about 5 s after the first
