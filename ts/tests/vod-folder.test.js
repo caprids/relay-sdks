@@ -463,6 +463,53 @@ describe('sharing and caching opened files', () => {
     expect(events.filter((event) => event.event === 'file opened')).toHaveLength(3);
   });
 
+  it('close() resolves once every file is closed, after the group reads in flight end', async () => {
+    // A store whose file handles close slowly, and whose reads wait until released once `slow` is set.
+    const open = new Set();
+    let hold;
+    const held = new Promise((resolve) => {
+      hold = resolve;
+    });
+    let slow = false;
+    const slowSource = {
+      ...source,
+      async open(relPath) {
+        const file = await source.open(relPath);
+        if (!file) return undefined;
+        open.add(relPath);
+        return {
+          ...file,
+          read: async (start, end) => (slow ? held.then(() => file.read(start, end)) : file.read(start, end)),
+          close: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            await file.close();
+            open.delete(relPath);
+          },
+        };
+      },
+    };
+    const folder = createFolderMapper({ source: slowSource });
+    expect(await folder.resolve(await request('header-end.mp4', 'video'))).not.toBeNull();
+    const reading = await folder.resolve(await request(OPUS, 'video'));
+    expect([...open].sort()).toEqual(['header-end.mp4', OPUS].sort());
+    slow = true;
+    const read = reading.readObjects({ group: 2, startObject: 0, signal: new AbortController().signal });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    let closed = false;
+    const closing = folder.close().then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // The idle file is closed; the one a read holds stays open, and close() waits for it.
+    expect([...open]).toEqual([OPUS]);
+    expect(closed).toBe(false);
+    hold();
+    expect((await read).length).toBeGreaterThan(0);
+    await closing;
+    expect(open.size).toBe(0);
+    expect(folder.openFiles).toBe(0);
+  });
+
   it('does not close a file while a group is being read from it, however small the bound', async () => {
     // A store whose reads wait until released, so a group read is in flight while another file opens.
     let hold;
