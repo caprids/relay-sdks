@@ -48,8 +48,9 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/moq-media`: video orientation (#416). `VideoTrackInfo` takes `rotation` (clockwise degrees: 0, 90, 180 or
   270) and `flip` (mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, and `buildMsfCatalog`
   writes them on the video entry as custom catalog fields (msf-01 has none), leaving them out at 0 and `false`, so an
-  upright track's catalog is unchanged. `parseMsfCatalog` returns them on `MsfCatalogTrack`, and
-  `videoTrackFromDecoderConfig` keeps a decoder config's. `examples/vod-folder` reads them from each file's display
+  upright track's catalog is unchanged. `parseMsfCatalog` returns them on `MsfCatalogTrack`,
+  `videoTrackFromDecoderConfig` keeps a decoder config's, and `videoDecoderConfigFromTrack` passes a catalog track's to
+  the decoder, so the video player shows a turned clip upright where the browser supports them. `examples/vod-folder` reads them from each file's display
   matrix, so a portrait phone clip is no longer listed as landscape, and refuses a file turned by any other angle.
   Python follows.
 - `@caprid/moq-core`, `@caprid/relay-quic`: a served namespace no longer stalls once the relay holds about 100 of its

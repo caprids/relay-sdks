@@ -261,7 +261,8 @@ subscriber.subscribe({ namespace, track: 'video', parameters: mediaSubscribePara
 - `render` borrows the frame. The player closes it when `render` returns, so a hardware decoder never runs out of
   frames. Keep `frame.clone()` to hold one longer.
 - `canvasRenderer(canvas)` draws onto an `HTMLCanvasElement` or an `OffscreenCanvas`, sized to the frame.
-- `videoDecoderConfigFromTrack(track)` reads the decoder config from a catalog track.
+- `videoDecoderConfigFromTrack(track)` reads the decoder config from a catalog track, with its `rotation` and `flip`
+  when the catalog has them, so a browser that supports them draws a portrait clip upright.
 - The player waits for a keyframe at the start, after a decoder error, and after a `resync` or `restart`, which also
   reset the decoder and close the frames waiting. `player.reset()` does the same at once, for a restart the app hears
   of before the next frame, such as a supervised want's `onRestarted`. `player.configure(decoderConfig)` switches the config from the next
