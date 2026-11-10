@@ -7,6 +7,72 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: a headless video player (#478). `createVideoPlayer({ clock, decoderConfig, render })` decodes a
+  frame reader's frames with WebCodecs and calls `render(frame)` when the playout clock says each is due. Video then
+  follows the audio that drives the clock, or the wall clock without audio. `render` borrows the frame: the player
+  closes it when `render` returns, and a sink that keeps one keeps `frame.clone()`. `canvasRenderer(canvas)` draws onto
+  an `HTMLCanvasElement` or an `OffscreenCanvas`, and `videoDecoderConfigFromTrack(track)` reads the decoder config from
+  the catalog. A decoder that fails before its first frame, or with `NotSupportedError`, fails for good. The player
+  reports it once and decodes nothing until `configure()`. `reset()` drops the frames waiting and what the decoder holds
+  at once, as at a restart the app learns of before the next frame. A gap flushes the decoder, so the frames before it
+  still come out, and a frame marked key that the decoder finds is not one is reported and skipped to the next keyframe.
+  The player runs in a dedicated worker as it is. The WebCodecs example's `watchVideo` is built on it. Through the
+  in-memory hub in headless Chromium, players paced by the wall clock, by audio, and in a worker each showed all 241
+  frames published over 8 s (`mise run ts:test:video-player`).
+- `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
+  largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
+  draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
+  with `endOfTrack` (the default) sends one End of Track object after the last object. In core,
+  `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
+  takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
+  nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
+  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
+- `@caprid/relay`, `@caprid/moq-core`: served namespaces (#406). `publisher.serveNamespace({ prefix, resolve,
+  maxTracks, idleTimeoutMs })` answers requests beneath a namespace on demand: a SUBSCRIBE, FETCH or TRACK_STATUS that
+  no registered track answers is passed to `resolve({ path, track, kind, signal })`, and the stored-track definition it
+  answers (`registerStoredTrack`'s options less `track`) is served as a registered stored track would be; `null` is
+  refused with `DOES_NOT_EXIST`, and a throw with `INTERNAL_ERROR` without ending the connection. Requests for one
+  track that arrive together share one call, and found tracks are kept within a size bound and an idle timeout. In
+  core, `MoqtPublishSession.serveNamespace` does the same one level down. Registered tracks answer exactly as before.
+  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder without registering anything per file.
+  Python follows.
+- `@caprid/moq-media`, `@caprid/moq-mediabunny`: HEVC and AAC. `videoTrackFromDecoderConfig` maps HEVC (`hvc1`,
+  `hev1`) as it maps AVC: the hvcC, with four-byte NAL lengths, is copied as the init data, and the codec string is
+  derived from it (`hvc1.2.4.L153.B0`). It takes a second argument, `{ sampleEntry? }`, and takes HEVC's frame rate
+  from the hvcC when it states one. A Dolby Vision file with an HEVC base layer maps as plain HEVC. `audioTrackFromDecoderConfig` maps AAC (`mp4a.40.*`)
+  with its AudioSpecificConfig as the init data. New `hevcCodecString` and `aacCodecString`, and in the adapter
+  `videoTrackFromInputTrack` and `audioTrackFromInputTrack`, which name an `hvc1` file's sample entry that
+  Mediabunny's decoder config calls `hev1`. AVC and Opus map as before. The `vod-folder` example now serves HEVC
+  video and AAC audio (it left AAC out), lists the frame rate in its catalog, puts the audio config on each audio
+  group's first object. Python follows.
+- `@caprid/moq-media`: video orientation (#416). `VideoTrackInfo` takes `rotation` (clockwise degrees: 0, 90, 180 or
+  270) and `flip` (mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, and `buildMsfCatalog`
+  writes them on the video entry as custom catalog fields (msf-01 has none), leaving them out at 0 and `false`, so an
+  upright track's catalog is unchanged. `parseMsfCatalog` returns them on `MsfCatalogTrack`, and
+  `videoTrackFromDecoderConfig` keeps a decoder config's. `examples/vod-folder` reads them from each file's display
+  matrix, so a portrait phone clip is no longer listed as landscape, and refuses a file turned by any other angle.
+  Python follows.
+
+## 0.4.0
+
+- Voice bot and WebCodecs examples: `listenAudio`, `watchVideo` and `talkToBot` take a supervised subscriber
+  (`connectSupervisedSubscriber`) instead of a plain one, and keep playing when the talker restarts (#404). Before, a
+  listener built on `connectRelaySubscriber` went silent for good when its talker restarted. Each track is now a want:
+  a start waits for a publisher that has not announced yet instead of failing on the announce race, so the callers'
+  retry loops are gone. A restart cuts what the player held, and the new subscription plays live. `listenAudio`'s new
+  `onRestarted({ reason, namespace })` reports it. The new `generations: true` option follows a supervised publisher's
+  newest generation under the namespace, which `talkToBot` turns on. `talkToBot` replaces #442's own discovery loop
+  with it and calls `onListening` once, then `onRestarted` on each move. The page no longer waits up to 5 s on a
+  crashed generation that is still announced. To update a copy: pass a supervised subscriber, drop the start retries,
+  and handle `onRestarted` where you handled a second `onListening`. One window remains in the supervised subscriber:
+  after discovery ends or a reconnect, it can play an older generation that is still announced until the newer one is
+  announced again (#482).
+- `@caprid/relay/media`: `createLatestValueReader({ onValue, late, onCatchUp })` reads a latest-wins track, such as
+  telemetry or a control, as its newest values (#447). Spread it into `subscribe` or `want` handlers. It drops an
+  object that arrives after a newer one, drops a value the `late` predicate rejects, and calls `onCatchUp` once when
+  values start arriving late, typically to call a supervised subscriber's `catchUp(key)`. A want's restart or move
+  starts it over. `reader.stats` counts what it delivered and dropped. Before, a viewer kept its own "newest group
+  applied" marker and had no trigger to skip past a relay backlog.
 - `@caprid/moq-core`: a FETCH is removed from its session once its data stream has ended (`onEnd`) or reset (`onReset`)
   and its response has arrived (#419). Before, only a REQUEST_ERROR or `cancel()` removed it, so its handlers, and every
   payload they had collected, stayed in memory for the session's life: each group a VOD consumer fetched through
@@ -17,39 +83,6 @@ each section says what changed and what to do about it. How to cut a release is 
   supervised publisher, one generation below `botNamespace`, so it survives a lost connection. The page finds the
   newest generation with namespace discovery and moves to each new one, calling `onListening` again. A page copied
   from an earlier version listens at `botNamespace` itself and does not hear this bot.
-- `@caprid/moq-media`: video orientation (#416). `VideoTrackInfo` takes `rotation` (clockwise degrees: 0, 90, 180 or
-  270) and `flip` (mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, and `buildMsfCatalog`
-  writes them on the video entry as custom catalog fields (msf-01 has none), leaving them out at 0 and `false`, so an
-  upright track's catalog is unchanged. `parseMsfCatalog` returns them on `MsfCatalogTrack`, and
-  `videoTrackFromDecoderConfig` keeps a decoder config's. `examples/vod-folder` reads them from each file's display
-  matrix, so a portrait phone clip is no longer listed as landscape, and refuses a file turned by any other angle.
-  Python follows.
-- `@caprid/moq-media`, `@caprid/moq-mediabunny`: HEVC and AAC. `videoTrackFromDecoderConfig` maps HEVC (`hvc1`,
-  `hev1`) as it maps AVC: the hvcC, with four-byte NAL lengths, is copied as the init data, and the codec string is
-  derived from it (`hvc1.2.4.L153.B0`). It takes a second argument, `{ sampleEntry? }`, and takes HEVC's frame rate
-  from the hvcC when it states one. A Dolby Vision file with an HEVC base layer maps as plain HEVC.
-  `audioTrackFromDecoderConfig` maps AAC (`mp4a.40.*`) with its AudioSpecificConfig as the init data. New `hevcCodecString` and `aacCodecString`, and in the adapter
-  `videoTrackFromInputTrack` and `audioTrackFromInputTrack`, which name an `hvc1` file's sample entry that
-  Mediabunny's decoder config calls `hev1`. AVC and Opus map as before. The `vod-folder` example now serves HEVC
-  video and AAC audio (it left AAC out), lists the frame rate in its catalog, and puts the audio config on each audio
-  group's first object. Python follows.
-- `@caprid/relay`, `@caprid/moq-core`: served namespaces (#406). `publisher.serveNamespace({ prefix, resolve,
-  maxTracks, idleTimeoutMs })` answers requests beneath a namespace on demand: a SUBSCRIBE, FETCH or TRACK_STATUS that
-  no registered track answers is passed to `resolve({ path, track, kind, signal })`, and the stored-track definition it
-  answers (`registerStoredTrack`'s options less `track`) is served as a registered stored track would be; `null` is
-  refused with `DOES_NOT_EXIST`, and a throw with `INTERNAL_ERROR` without ending the connection. Requests for one
-  track that arrive together share one call, and found tracks are kept within a size bound and an idle timeout. In
-  core, `MoqtPublishSession.serveNamespace` does the same one level down. Registered tracks answer exactly as before.
-  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder without registering anything per file.
-  Python follows.
-- `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
-  largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
-  draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
-  with `endOfTrack` (the default) sends one End of Track object after the last object. In core,
-  `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
-  takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
-  nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
-  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
 - `@caprid/relay`: a frame writer on a supervised publisher's track asks for a keyframe (`onKeyframeNeeded`) when a
   rotation moves the track to the new generation (#444). Before, it waited for the encoder's next scheduled keyframe,
   so viewers switched up to one keyframe interval late. An encoder that makes keyframes only on request switched only
