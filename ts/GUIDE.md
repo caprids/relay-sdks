@@ -1060,12 +1060,17 @@ first frame after a skip, a resync, or a restart carries `discontinuity`, so res
 `sequencer.stats` counts delivered, late, and untimed frames, skipped groups, and resyncs.
 
 The reader paces decoding, not display. Audio is the master. Report what is audible with
-`clock.reportAudio(timestampUs, atUs)`. Before you show each decoded video frame, ask
-`clock.due(frame.timestamp)` whether to `wait` (for `waitUs`), `show`, or `drop` it. Until audio is
+`clock.reportAudio(timestampUs, atUs)`. The [video player](#playing-video) asks
+`clock.due(frame.timestamp)` before it shows each decoded video frame, whether to `wait` (for `waitUs`), `show`, or
+`drop` it. A player of your own asks the same. Until audio is
 reported or `due` is first asked, the clock is idle and nothing is late. With no audio, it paces by
 the wall clock. The [@caprid/moq-media README](packages/moq-media/README.md) shows how to compute the
 audible timestamp. See [media subscribing](../spec/behavior.md#media-subscribing) for the
 sequencer's contract.
+
+For a complete player to copy, see the [WebCodecs example](examples/webcodecs/README.md#watch-the-video)'s
+`watch-video.ts`. It reads the catalog, plays the video with the [video player](#playing-video), and
+shares the playout clock with `listen-audio.ts`.
 
 A broadcast with no video never reports a keyframe interval, so its clock would keep the 2 s
 default. A lasting delay increase would then cost 2 s of silence before the reader resyncs. Create
@@ -1220,6 +1225,47 @@ sync with the audio. The [WebCodecs example](examples/webcodecs/README.md)'s `li
 plays its microphone track this way. The [voice bot page](examples/voice-bot/README.md) plays a
 Python bot through the loopback while it publishes the microphone.
 
+### Playing video
+
+`createVideoPlayer({ clock, decoderConfig, render })` from `@caprid/moq-media` plays one video track, with no UI. It
+decodes the frames you push to it with WebCodecs and calls `render(frame)` when `clock` says each is due. Share the
+broadcast's clock with the audio input, so audio drives the video. Without audio it follows the wall clock. Pass
+`player.push` as a frame reader's `onFrame`:
+
+```ts
+import {
+  canvasRenderer,
+  createFrameSequencer,
+  createPlayoutClock,
+  createVideoPlayer,
+  videoDecoderConfigFromTrack,
+} from '@caprid/moq-media';
+import { createFrameReader, mediaSubscribeParameters } from '@caprid/relay/media';
+
+const clock = createPlayoutClock(); // one per broadcast, shared with the audio input
+const player = createVideoPlayer({
+  clock,
+  decoderConfig: videoDecoderConfigFromTrack(videoTrack),
+  render: canvasRenderer(canvas), // an HTMLCanvasElement or an OffscreenCanvas
+});
+const reader = createFrameReader(createFrameSequencer({ clock }), { onFrame: player.push });
+subscriber.subscribe({ namespace, track: 'video', parameters: mediaSubscribeParameters('video') }, { ...reader, onError });
+// Later: reader.close(), cancel the subscription, player.close().
+```
+
+`render` borrows the frame. The player closes it when `render` returns, because a hardware decoder stops when all of
+its frames are held. To keep a frame, keep `frame.clone()` and close the clone yourself. An exception from `render`
+goes to `onError`, or to `console.error`. A decoder that fails before its first frame, or with `NotSupportedError`,
+is reported once, and the player decodes nothing more until `player.configure(decoderConfig)`. For a rendition switch,
+call `player.configure(decoderConfig)` before the new track's first keyframe arrives. Frames before that keyframe still
+decode with the old config. The player uses only `VideoDecoder`, `EncodedVideoChunk` and timers, so it also runs in a
+dedicated worker, drawing onto an `OffscreenCanvas` the page transferred to it. Video there follows a clock of the worker's own, since the audio clock
+lives on the main thread. See [spec/media-layer.md](../spec/media-layer.md#video-player) for the rules.
+
+The [WebCodecs example](examples/webcodecs/README.md#watch-the-video)'s `watchVideo` is a complete player built on it.
+It subscribes to the video track with the catalog, holds the frames until the catalog gives the decoder config, and
+draws with `canvasRenderer` on the clock it shares with `listenAudio`.
+
 ### Voice: delivery per direction
 
 Voice needs different things in each direction. Each track's sequencer takes its own policy without
@@ -1340,7 +1386,7 @@ subscribing under the other's.
 
 ```ts
 import { connectRelayPublisher, connectSupervisedSubscriber, readJSON } from '@caprid/relay';
-import { createDocumentService } from '@caprid/relay/media';
+import { createDocumentService, createLatestValueReader } from '@caprid/relay/media';
 
 // On the robot.
 const publisher = await connectRelayPublisher({ url, getToken, namespace: ['room', 'robot'] });
@@ -1349,22 +1395,20 @@ telemetry.serve({ signal }).catch(onError);
 setInterval(() => telemetry.update(new TextEncoder().encode(JSON.stringify(readSensors()))), 50);
 
 const subscriber = await connectSupervisedSubscriber({ url, getToken });
-let newest = -1; // the newest control group applied
+const control = createLatestValueReader({
+  onValue: (object) => applyControl(readJSON(object)),
+  late: (object) => Date.now() - (readJSON(object) as { sentAt: number }).sentAt > 500,
+  onCatchUp: () => subscriber.catchUp('control'),
+});
 subscriber.want(
   'control',
   { namespace: ['room', 'cockpit'], track: 'control', parameters: { subscriberPriority: 0 } },
-  {
-    onObject(object) {
-      if (object.groupId <= newest) return; // superseded: a newer value already arrived
-      newest = object.groupId;
-      applyControl(readJSON(object));
-    },
-    onRestarted: () => (newest = -1), // the new subscription numbers its groups afresh
-    onSwitched: () => (newest = -1),
-    onError,
-  },
+  { ...control, onError },
 );
 ```
+
+The reader delivers a value only when it is newer than every value before it. The `late` and
+`onCatchUp` options are optional. The next section explains them.
 
 ### Latest-wins values
 
@@ -1394,13 +1438,17 @@ Delivery timeouts do not change this. The relay ignores the subscriber's, and th
 bound the publisher's own link to the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)).
 So the viewer does the dropping:
 
-- Ignore any group older than the newest one applied, as in the example above. Group IDs rise within
-  one subscription. They start over when a want restarts or moves to a new generation, so reset the
-  marker in `onRestarted` and `onSwitched`.
-- To know when a value is too old to act on, put the time it was taken in the payload. Comparing
-  that time with the viewer's clock assumes the two machines' clocks agree. When every value arrives
-  too late, call the supervised subscriber's `catchUp(key)`. It replaces the subscription at the live
-  edge, which drops the relay's backlog, and runs `onRestarted` with reason `'catch-up'`.
+- `createLatestValueReader` from `@caprid/relay/media` drops any value older than the newest one it
+  has seen, as in the example above. Group IDs rise within one subscription and start over when a
+  want restarts or moves to a new generation, so the reader starts over there too. Spread it into the
+  want's handlers, and keep the want's `drainMs` at 0.
+- To know when a value is too old to act on, put the time it was taken in the payload and pass a
+  `late` predicate. Comparing that time with the viewer's clock assumes the two machines' clocks
+  agree. The reader drops a late value. On the first late value after a value it delivered, it calls
+  `onCatchUp`. Set the limit above the lateness the viewer's link can reach. Below it, the values after a
+  catch-up are late too, and the reader delivers nothing until the link speeds up. There, call the supervised subscriber's `catchUp(key)`. It replaces the subscription at
+  the live edge, which drops the relay's backlog, and runs `onRestarted` with reason `'catch-up'`.
+  `reader.stats` counts the values delivered, superseded and late, and the catch-ups.
   `staleAfterMs` does not help here, because a backlog is not silence.
 - Give control and telemetry a subscriber priority ahead of the video on the same connection. The
   relay orders what it sends you by your subscriber priority alone, where a lower number is more
@@ -1424,6 +1472,7 @@ The publisher and the viewer set different things, under similar names:
 | `createPlayoutClock({ targetLatencyUs })` | viewer | The viewer's lateness budget. It does not add a playout delay: the clock anchors on the first frame. Under keyframe grouping (video) it is how late a frame may be before the sequencer drops it with its group, and it sets when a resync happens. Frame-grouped audio is dropped once it is later than the clock's `lateDropUs` (40 ms by default) instead. The default target is twice the longest recent keyframe interval, or 2 s before there is one. The audio-only constant is 500 ms ([subscribing to media](#subscribing-to-media)). |
 | Resync | viewer, automatic | When no frame has arrived within the budget for a whole target latency and the lateness is steady (a growing stall or a draining backlog restarts the wait), or the next keyframe is more than one target latency ahead, the sequencer re-anchors the clock and marks the frame `resync`. A lasting increase in delay then costs about one target latency, not a stall ([media subscribing](../spec/behavior.md#media-subscribing)). |
 | `catchUpAfterUs` with `catchUp(key)` | viewer | Replaces the subscription at the live edge once frames keep arriving late. The want restarts with reason `'catch-up'` ([voice](#voice-delivery-per-direction)). |
+| `late` with `onCatchUp` on `createLatestValueReader` | viewer | Drops values your predicate calls late, and on the first one calls `onCatchUp`, where `catchUp(key)` replaces the subscription ([latest-wins values](#latest-wins-values)). |
 | `staleAfterMs` on `want` | viewer | Resubscribes a track that has been silent that long. The want restarts with reason `'stale'`. Use it only for tracks that are never silent while live. |
 | `mediaTrackProperties(kind, { targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
