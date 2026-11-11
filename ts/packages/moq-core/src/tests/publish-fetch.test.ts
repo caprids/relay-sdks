@@ -710,6 +710,32 @@ describe.each(MOQT_PROTOCOL_IDS)('FETCH of a stored track on %s', (protocol) => 
       await harness.finish();
     });
 
+    it('ends the request stream normally when a read fails after FETCH_OK: no reset, no STOP_SENDING', async () => {
+      const harness = await makeHarness(protocol);
+
+      register(harness, makeStore({ groups: { 3: new Error('disk gone') } }));
+
+      // The peer's own request stream, so its writer can be checked after the failure.
+      const stream = await harness.pair.server.createBidirectionalStream();
+      const writer = stream.writable.getWriter();
+      const parameters = {
+        locationFilter: { type: 'absolute' as const, start: { group: 1, object: 0 }, endGroupDelta: 3, endObject: 2 },
+      };
+
+      await writer.write(
+        encodeFetch({ requestId: 1, trackNamespace: NAMESPACE, trackName: TRACK, parameters }, harness.protocol)
+      );
+      expect(await outcomeOf(stream.readable)).toEqual({ fin: true });
+      expect(await (await harness.dataStream(0)).outcome()).toEqual({
+        fin: false,
+        code: STREAM_RESET_CODE.UNKNOWN_OBJECT_STATUS,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // A cancellation would have stopped the peer's side too (STOP_SENDING), failing this FIN.
+      await expect(writer.close()).resolves.toBeUndefined();
+      await harness.finish();
+    });
+
     it('resets the fetch stream with UNKNOWN_OBJECT_STATUS when a read answers objects outside its range', async () => {
       const harness = await makeHarness(protocol);
 
