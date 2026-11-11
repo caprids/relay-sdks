@@ -1977,8 +1977,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       if (controller.signal.aborted) throw controller.signal.reason;
 
       const data = dataWriter;
+      // Set once this end resets the fetch stream itself (a read failed): that reset is the failure signal, not a
+      // cancellation, so the request stream still ends with a FIN.
+      let failing = false;
 
-      data.closed.catch(() => cancel());
+      data.closed.catch(() => {
+        if (!failing) cancel();
+      });
       await data.write(encodeFetchHeader(request.requestId));
 
       try {
@@ -1994,6 +1999,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
         // Keep the objects written ahead of the reset where the transport can, then end the request: FETCH_OK has
         // gone out, so the stream reset is the whole failure signal (§3.2.2).
         commitWritten(data);
+        failing = true;
         data.abort(unknownObjectReset(error)).catch(() => {});
         await writer.close().catch(() => {});
         return;
