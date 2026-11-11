@@ -157,8 +157,8 @@ export function audioDecoderConfigFromTrack(track: MsfCatalogTrack): AudioDecode
  * an HEVC track's hvcC), its width and height as the coded size when it declares both, and its orientation (`rotation`
  * and `flip`) when it declares one. WebCodecs puts those two on every decoded frame, and a browser that implements them
  * turns and mirrors the frame when it draws it, so a portrait phone clip shows upright: `displayWidth` and
- * `displayHeight` are then the turned size. `optimizeForLatency` is set, since a live player wants each frame as soon
- * as it decodes.
+ * `displayHeight` are then the turned size. It sets `optimizeForLatency`, because a live player needs each frame as
+ * soon as it decodes.
  */
 export function videoDecoderConfigFromTrack(track: MsfCatalogTrack): VideoDecoderConfig {
   if (!track.codec) throw new Error(`Track ${track.name} declares no codec`);
