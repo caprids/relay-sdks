@@ -7,9 +7,20 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
+  largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
+  draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
+  with `endOfTrack` (the default) sends one End of Track object after the last object. In core,
+  `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
+  takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
+  nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
+  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
+
+## 0.4.1
+
 - `@caprid/moq-media`: a headless video player (#478). `createVideoPlayer({ clock, decoderConfig, render })` decodes a
   frame reader's frames with WebCodecs and calls `render(frame)` when the playout clock says each is due. Video then
-  follows the audio that drives the clock, or the wall clock without audio. `render` borrows the frame: the player
+  follows the audio that drives the clock, or the wall clock without audio. `render` borrows the frame. The player
   closes it when `render` returns, and a sink that keeps one keeps `frame.clone()`. `canvasRenderer(canvas)` draws onto
   an `HTMLCanvasElement` or an `OffscreenCanvas`, and `videoDecoderConfigFromTrack(track)` reads the decoder config from
   the catalog. A decoder that fails before its first frame, or with `NotSupportedError`, fails for good. The player
@@ -19,14 +30,6 @@ each section says what changed and what to do about it. How to cut a release is 
   The player runs in a dedicated worker as it is. The WebCodecs example's `watchVideo` is built on it. Through the
   in-memory hub in headless Chromium, players paced by the wall clock, by audio, and in a worker each showed all 241
   frames published over 8 s (`mise run ts:test:video-player`).
-- `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
-  largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
-  draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
-  with `endOfTrack` (the default) sends one End of Track object after the last object. In core,
-  `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
-  takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
-  nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
-  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
 
 ## 0.4.0
 
