@@ -1694,7 +1694,7 @@ payloads are not decompressed.
 
 ## VOD index track (folder mapper)
 
-[Issue #406](https://github.com/muxinc/relay-sdks/issues/406). The `vod-folder` example's mapper serves
+The `vod-folder` example's mapper serves
 each recording with a track named `index`, listed in its MSF catalog with role `metadata`. It exists
 because a fetched recording has no timestamps of its own: FETCH answers from moq-relay 0.17.9 carry no
 object properties, so the LOC Timestamp a frame was stored with does not reach the viewer
