@@ -1057,7 +1057,7 @@ and reads back on request: video on demand over MoQ FETCH. It is registered with
 and properties as `registerTrack` does, the track's Largest Object, whether that is the track's last
 object (`endOfTrack`, default true), and `readObjects`, the reader. It returns a `RelayStoredTrack`,
 which has no writer: nothing is written to a stored track. TypeScript only; Python follows once the
-design settles ([issue #395](https://github.com/muxinc/relay-sdks/issues/395)). The decision is
+design settles. The decision is
 [ADR 0007](../docs/adr/0007-stored-tracks-serve-fetch-from-an-application-reader.md).
 
 - Registration sends nothing, and the name is unique on the connection across stored and written
