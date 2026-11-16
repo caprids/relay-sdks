@@ -11,7 +11,7 @@ boundaries"). That is right for a live track, whose objects are gone once writte
 way to offer video on demand over MoQ: a client that holds a recording cannot let viewers pull its
 past groups through the relay. moq-relay is ready for it. When a viewer asks for a track the relay
 does not hold, it SUBSCRIBEs upstream with a fill of the current group, and fills each cache miss
-with one FETCH per group ([#395](https://github.com/muxinc/relay-sdks/issues/395)). We decided:
+with one FETCH per group (#395). We decided:
 
 - **A stored track is registered on its own, with `publisher.registerStoredTrack`.** The application
   gives the track's properties, its Largest Object, whether that is the track's last object
