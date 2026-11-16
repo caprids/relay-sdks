@@ -1694,7 +1694,7 @@ payloads are not decompressed.
 
 ## Video orientation
 
-[Issue #416](https://github.com/muxinc/relay-sdks/issues/416). A phone records portrait video as landscape
+A phone records portrait video as landscape
 frames plus a display matrix in the MP4 track header (`tkhd`) that says to turn them. A catalog without it
 makes every consumer show or process the clip sideways, as the operator's renditions did. The
 catalog carries it instead.
