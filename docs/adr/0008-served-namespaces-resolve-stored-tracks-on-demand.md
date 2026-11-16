@@ -18,7 +18,7 @@ claims capability, not inventory", `rs/moq-net/src/model/origin.rs` at `moq-rela
 request for a namespace nobody announced falls back to the announced namespace that covers it. We
 measured it on relay.mux.global on 2026-10-30: a SUBSCRIBE for a never-announced namespace beneath an
 announced one reaches the announcer, in one region and across regions
-([relay-interop.md](../../spec/relay-interop.md#served-namespaces-on-0179)). We decided ([#406](https://github.com/muxinc/relay-sdks/issues/406)):
+([relay-interop.md](../../spec/relay-interop.md#served-namespaces-on-0179)). We decided (#406):
 
 - **`publisher.serveNamespace({ prefix, resolve })` answers requests beneath a prefix on demand.**
   A request no registered track answers, beneath the publisher's namespace and the prefix, is passed to
