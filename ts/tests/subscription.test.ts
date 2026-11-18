@@ -148,6 +148,84 @@ describe('subscription: translating the core once', () => {
     h.core().onUpdateOk?.();
     expect(first.events).toHaveLength(1);
   });
+
+  it('contains a consumer that throws during delivery, so one throwing consumer does not escape into the reader or starve the rest', () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = harness();
+    // A throwing consumer in the middle of the fan-out must not stop the second consumer from
+    // receiving the event, and must not escape into the caller (the core's request-stream reader).
+    const throwing: SubscriptionConsumer = {
+      event: () => {
+        throw new Error('application event handler failed');
+      },
+      ended: () => {},
+    };
+    const first = recorder();
+    const second = recorder();
+    const subscription = createSubscription(h.deps, [first.consumer, throwing]);
+    subscription.attach(second.consumer);
+    expect(() => h.core().onDone?.({ statusCode: 0, streamCount: 1, reason: '' })).not.toThrow();
+    expect(first.events.map((event) => event.type)).toEqual(['publisherDone']);
+    expect(second.events.map((event) => event.type)).toEqual(['publisherDone']);
+    expect(diagnostic).toHaveBeenCalledOnce();
+    expect(diagnostic.mock.calls[0]?.[0]).toBeInstanceOf(Error);
+    expect((diagnostic.mock.calls[0]![0] as Error).cause).toBeInstanceOf(Error);
+    expect(subscription.accepted).toBe(false);
+    expect(subscription.end).toBeUndefined();
+  });
+
+  it('keeps delivering later events to every consumer after one throws, so the request stream keeps reading control frames', () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = harness();
+    let throwOn = 'publisherDone';
+    const throwing: SubscriptionConsumer = {
+      event: (event) => {
+        if (event.type === throwOn) throw new Error('application event handler failed');
+      },
+      ended: () => {},
+    };
+    const other = recorder();
+    createSubscription(h.deps, [throwing, other.consumer]);
+    h.core().onOk?.(ok);
+    h.core().onDone?.({ statusCode: 0, streamCount: 1, reason: 'first' });
+    // A later control frame after the throwing one: without containment, the read loop is gone.
+    h.core().onGoaway?.({ newSessionUri: 'https://moved.example' } as never);
+    h.core().onUpdateOk?.();
+    throwOn = 'never';
+    h.core().onStateNotify?.({});
+    expect(other.events.map((event) => event.type)).toEqual([
+      'subscribed',
+      'publisherDone',
+      'goaway',
+      'updateOk',
+      'stateNotify',
+    ]);
+    // The throwing consumer logged once per throw.
+    expect(diagnostic).toHaveBeenCalledTimes(1);
+  });
+
+  it('contains a consumer whose event() throws on the first delivery but recovers on later ones, logging each throw independently', () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = harness();
+    let throwOnNext = true;
+    const intermittent: SubscriptionConsumer = {
+      event: () => {
+        if (throwOnNext) {
+          throwOnNext = false;
+          throw new Error('intermittent failure');
+        }
+      },
+      ended: () => {},
+    };
+    const other = recorder();
+    createSubscription(h.deps, [intermittent, other.consumer]);
+    h.core().onOk?.(ok);
+    expect(() => h.core().onUpdateOk?.()).not.toThrow();
+    h.core().onUpdateOk?.();
+    h.core().onUpdateOk?.();
+    expect(other.events.filter((event) => event.type === 'updateOk')).toHaveLength(3);
+    expect(diagnostic).toHaveBeenCalledOnce();
+  });
 });
 
 describe('subscription: endings', () => {
@@ -165,6 +243,76 @@ describe('subscription: endings', () => {
     h.core().onError?.(requestError);
     expect(r.events).toEqual([{ type: 'subscribed', value: ok }]);
     expect(r.endings).toHaveLength(1);
+  });
+
+  it('contains a consumer that throws on ended in the synchronous post-acceptance REQUEST_ERROR path (issue #94)', () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = harness();
+    const throwing: SubscriptionConsumer = {
+      event: () => {},
+      ended: () => {
+        throw new Error('application ended handler failed');
+      },
+    };
+    const other = recorder();
+    const subscription = createSubscription(h.deps, [throwing, other.consumer]);
+    h.core().onOk?.(ok);
+    // A post-acceptance REQUEST_ERROR calls finish synchronously from the request-stream reader.
+    // Without per-consumer containment this throws out of finish and deafens the subscription.
+    expect(() => h.core().onError?.(requestError)).not.toThrow();
+    expect(subscription.end).toEqual({
+      kind: 'terminated',
+      cause: 'request-error',
+      accepted: true,
+      error: requestError,
+    });
+    expect(other.endings).toEqual([subscription.end]);
+    expect(h.cancel).toHaveBeenCalledExactlyOnceWith(requestError);
+    expect(diagnostic).toHaveBeenCalledOnce();
+    expect((diagnostic.mock.calls[0]![0] as Error).cause).toBeInstanceOf(Error);
+  });
+
+  it('contains a consumer that throws on ended in the synchronous cancel path, and still tells the rest', () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = harness();
+    const throwing: SubscriptionConsumer = {
+      event: () => {},
+      ended: () => {
+        throw new Error('application ended handler failed');
+      },
+    };
+    const other = recorder();
+    const subscription = createSubscription(h.deps, [throwing, other.consumer]);
+    h.core().onOk?.(ok);
+    const reason = new Error('done');
+    expect(() => subscription.cancel(reason)).not.toThrow();
+    expect(subscription.end).toMatchObject({ kind: 'cancelled', cause: 'cancelled', error: reason });
+    expect(other.endings).toEqual([subscription.end]);
+    expect(diagnostic).toHaveBeenCalledOnce();
+  });
+
+  it('contains a consumer that throws on ended in the synchronous connection-closure path', () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = harness();
+    const throwing: SubscriptionConsumer = {
+      event: () => {},
+      ended: () => {
+        throw new Error('application ended handler failed');
+      },
+    };
+    const other = recorder();
+    const subscription = createSubscription(h.deps, [throwing, other.consumer]);
+    h.core().onOk?.(ok);
+    const lost = new Error('connection lost');
+    expect(() => h.closeConnection(lost)).not.toThrow();
+    expect(subscription.end).toEqual({
+      kind: 'terminated',
+      cause: 'connection-closed',
+      accepted: true,
+      error: lost,
+    });
+    expect(other.endings).toEqual([subscription.end]);
+    expect(diagnostic).toHaveBeenCalledOnce();
   });
 
   it('records a REQUEST_ERROR before acceptance when the turn ends, as rejected, then drops later events', async () => {
@@ -186,6 +334,7 @@ describe('subscription: endings', () => {
   });
 
   it('contains a consumer that throws while a deferred rejection is recorded, as the core does', async () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
     const h = harness();
     const throwing: SubscriptionConsumer = {
       event: () => {},
@@ -200,6 +349,9 @@ describe('subscription: endings', () => {
     expect(subscription.end).toMatchObject({ kind: 'rejected' });
     await expect(subscription.subscribed).rejects.toBeInstanceOf(SubscriptionRequestError);
     expect(h.cancel).toHaveBeenCalledExactlyOnceWith(requestError);
+    // The throw is contained inside the finish fan-out and reported once, not dropped silently.
+    expect(diagnostic).toHaveBeenCalledOnce();
+    expect((diagnostic.mock.calls[0]![0] as Error).cause).toBeInstanceOf(Error);
   });
 
   it('lets a closure reported in the same turn as a pending request failure win, as the core orders them', async () => {

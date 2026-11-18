@@ -3,6 +3,7 @@ import {
   encodeGoaway,
   encodePublishDone,
   encodeRequestError,
+  encodeRequestOk,
   encodeSetup,
   encodeSubscribeOk,
   PUBLISH_DONE_STATUS,
@@ -227,6 +228,62 @@ describe('connectRelaySubscriber', () => {
     const other = fake.connection.subscribe({ namespace: ['room'], track: 'present' });
     await (await fake.nextRequestStream()).send(encodeSubscribeOk(11));
     await expect(other.subscribed).resolves.toMatchObject({ trackAlias: 11 });
+  });
+
+  it('contains a throwing onPublisherDone so later control frames on the request stream keep arriving (issue #94)', async () => {
+    // Regression: before per-consumer containment in deliver(), a synchronous throw from an
+    // application handler escaped into the core's request-stream read loop and ended it, so every
+    // later control frame (GOAWAY, REQUEST_OK, post-acceptance REQUEST_ERROR) was silently lost
+    // while the subscription appeared healthy. The fake transport drives the real core session.
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = await connectFake();
+    const onSubscribed = vi.fn();
+    const onPublisherDone = vi.fn(() => {
+      throw new Error('application onPublisherDone failed');
+    });
+    const onGoaway = vi.fn();
+    const onUpdateOk = vi.fn();
+    const onError = vi.fn();
+    const subscription = fake.connection.subscribe(
+      { namespace: ['live'], track: 'events' },
+      { onSubscribed, onPublisherDone, onGoaway, onUpdateOk, onError },
+    );
+    const request = await fake.nextRequestStream();
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    await vi.waitFor(() => expect(onSubscribed).toHaveBeenCalledOnce());
+    await expect(subscription.subscribed).resolves.toMatchObject({ trackAlias: 11 });
+    expect(onError).not.toHaveBeenCalled();
+
+    // PUBLISH_DONE: the handler throws. Without containment the read loop dies here.
+    await request.send(encodePublishDone(PUBLISH_DONE_STATUS.TRACK_ENDED, 0, 'track ended'));
+    await vi.waitFor(() => expect(onPublisherDone).toHaveBeenCalledOnce());
+    expect(diagnostic).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+
+    // GOAWAY on the same request stream afterwards: with the bug, onGoaway never fires.
+    await request.send(encodeGoaway(1000));
+    await vi.waitFor(() => expect(onGoaway).toHaveBeenCalledOnce());
+
+    // REQUEST_OK acknowledgement of a REQUEST_UPDATE: with the bug, onUpdateOk never fires.
+    subscription.update({ forward: 0 });
+    await request.send(encodeRequestOk());
+    await vi.waitFor(() => expect(onUpdateOk).toHaveBeenCalledOnce());
+
+    // Post-acceptance REQUEST_ERROR (issue #94): with the bug, the dead read loop could not deliver
+    // it, so the subscription would never end. With the fix it ends loudly as `terminated`.
+    await request.send(encodeRequestError(REQUEST_ERROR_CODE.INTERNAL_ERROR, 'gone'));
+    await expect(subscription.ended).resolves.toMatchObject({
+      kind: 'terminated',
+      cause: 'request-error',
+      accepted: true,
+    });
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ errorCode: REQUEST_ERROR_CODE.INTERNAL_ERROR }));
+    // The deferred-rejection's outer microtask containment did not log; the deliver() throw did,
+    // once. The post-acceptance REQUEST_ERROR's onError did not throw, so it added no log of its own.
+    expect(diagnostic).toHaveBeenCalledOnce();
+    expect(fake.getCloseInfo()).toBeUndefined();
   });
 
   it('reports a transport drop before SUBSCRIBE_OK as a closure with the connection error, not as a rejection', async () => {

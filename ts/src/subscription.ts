@@ -330,7 +330,14 @@ export function createSubscription(
     core?.cancel(next.error);
     const consumersToTell = [...consumers];
     consumers.clear();
-    for (const consumer of consumersToTell) consumer.ended(next);
+    for (const consumer of consumersToTell) {
+      try {
+        consumer.ended(next);
+      } catch (error) {
+        // biome-ignore lint/suspicious/noConsole: the application's handler failed and has no caller to report to
+        console.error(new Error('A consumer threw on ending; the subscription ends regardless', { cause: error }));
+      }
+    }
   };
   const failRequest = (error: RequestError) => {
     if (accepted) {
@@ -382,7 +389,16 @@ export function createSubscription(
         return;
       }
     }
-    for (const consumer of [...consumers]) consumer.event(event);
+    for (const consumer of [...consumers]) {
+      try {
+        consumer.event(event);
+      } catch (error) {
+        // biome-ignore lint/suspicious/noConsole: the application's handler failed and has no caller to report to
+        console.error(
+          new Error('A consumer threw during delivery; the subscription delivers regardless', { cause: error }),
+        );
+      }
+    }
   };
   /** Read through a call: the core's callbacks can end the subscription inside deps.subscribe(). */
   const ending = (): SubscriptionEnd | undefined => end;
