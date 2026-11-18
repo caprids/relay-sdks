@@ -478,7 +478,8 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
               passOver(cursor.groupId);
               // Any group in between started without its keyframe: pass it over too, or the recursive poll re-enters a
               // gap-wait on it with the clock idle and never reaches this keyframe.
-              for (const id of [...groups.keys()]) if (id < keyed) passOver(id);
+              const intervening = [...groups.keys()].filter((id) => id < keyed);
+              if (intervening.length > 0) passOver(Math.max(...intervening));
               resyncForward();
               return pollKeyframes(out);
             }
@@ -508,7 +509,8 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
               passOver(next);
               // Any group in between started without its keyframe: pass it over too, or the recursive poll re-enters a
               // gap-wait on it with the clock idle and never reaches this keyframe.
-              for (const id of [...groups.keys()]) if (id < keyed) passOver(id);
+              const intervening = [...groups.keys()].filter((id) => id < keyed);
+              if (intervening.length > 0) passOver(Math.max(...intervening));
               resyncForward();
               return pollKeyframes(out);
             }
