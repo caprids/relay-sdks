@@ -211,6 +211,9 @@ export async function* readSubgroupObjects(reader: StreamReader, header: Subgrou
     const properties = header.hasProperties ? await readObjectProperties(reader) : [];
     const payloadLength = checkPayloadLength(await reader.readVarint());
     const status = payloadLength === 0 ? readObjectStatus(await reader.readVarint()) : 'normal';
+    if (status !== 'normal' && properties.length > 0) {
+      throw new MoqtProtocolError('object with non-Normal status carries properties');
+    }
     const payload = payloadLength > 0 ? await reader.readBytes(payloadLength) : new Uint8Array(0);
 
     yield {

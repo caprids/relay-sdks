@@ -1654,6 +1654,49 @@ describe('createMoqtSession', () => {
     expect(harness.getCloseInfo()).toMatchObject({ closeCode: 0x3 });
   });
 
+  it('closes the session with PROTOCOL_VIOLATION when a subgroup object carries properties on a non-Normal status', async () => {
+    const onClosed = vi.fn();
+    const harness = createSessionHarness({ onClosed });
+
+    harness.sendServerSetup();
+    const onObject = vi.fn();
+    const onSubgroupReset = vi.fn();
+
+    harness.session.subscribe(
+      { trackNamespace: ['live'], trackName: 'video' },
+      { onOk: vi.fn(), onObject, onSubgroupReset }
+    );
+    const request = await harness.nextRequestStream();
+
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+
+    // 0x39 = 0x38 | PROPERTIES: the subgroup header promises a per-object Properties block.
+    const writer = new ByteWriter();
+
+    writer.writeVarint(0x39);
+    writer.writeVarint(11); // track alias
+    writer.writeVarint(7); // group id
+    writer.writeVarint(0); // first object id (absolute)
+    // Non-empty Properties block: one KVP, type 0x06 (Timestamp) with varint value 90000.
+    const props = new ByteWriter();
+
+    props.writeVarint(0x06);
+    props.writeVarint(90_000);
+    writer.writeVarint(props.length);
+    writer.writeBytes(props.toBytes());
+    writer.writeVarint(0); // payload length 0
+    writer.writeVarint(0x3); // status 3 = end-of-group, not Normal — illegal with properties above.
+    harness.openDataStream(writer.toBytes());
+
+    await vi.waitFor(() => expect(onClosed).toHaveBeenCalled());
+    expect(harness.getCloseInfo()).toMatchObject({ closeCode: 0x3 });
+    // The violation is fatal — it closes the session and is not surfaced as a per-subgroup reset, nor is the
+    // offending object delivered.
+    expect(onObject).not.toHaveBeenCalled();
+    expect(onSubgroupReset).not.toHaveBeenCalled();
+  });
+
   it('surfaces PUBLISH_STATE_NOTIFY to the subscription without replying', async () => {
     const harness = createSessionHarness();
 
