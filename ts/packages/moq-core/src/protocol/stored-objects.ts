@@ -285,15 +285,26 @@ export async function writeStoredRange(
       // Bound by the End Location even where a whole-group read answered more (it cannot: the plan read it).
       if (group === endLocation.group && object.objectId > endLocation.object) break;
 
-      await options.write(
-        encoder.object({
+      let encoded: Uint8Array;
+
+      try {
+        encoded = encoder.object({
           groupId: group,
           objectId: object.objectId,
           priority: options.priority,
           ...(object.properties ? { properties: object.properties } : {}),
           payload: object.payload,
-        })
-      );
+        });
+      } catch (error) {
+        // An object the stream cannot carry (a payload over the limit, an invalid priority): the publisher cannot
+        // send the next object, which is a read failure to the requester, not a cancellation (§12.5).
+        throw new StoredObjectReadError(
+          `stored object ${group}/${object.objectId} cannot be sent: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error }
+        );
+      }
+
+      await options.write(encoded);
 
       if (signal.aborted) return;
     }
