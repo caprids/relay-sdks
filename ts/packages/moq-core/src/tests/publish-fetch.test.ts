@@ -23,6 +23,7 @@ import {
 import {
   type FetchStreamEntry,
   isSubgroupHeaderType,
+  MAX_OBJECT_PAYLOAD_LENGTH,
   type MoqtObject,
   readFetchEntries,
   readFetchHeader,
@@ -736,6 +737,24 @@ describe.each(MOQT_PROTOCOL_IDS)('FETCH of a stored track on %s', (protocol) => 
       await harness.finish();
     });
 
+    it('resets the fetch stream with UNKNOWN_OBJECT_STATUS for an object the stream cannot carry, and FINs the request', async () => {
+      const harness = await makeHarness(protocol);
+      const oversize = { objectId: 0, payload: new Uint8Array(MAX_OBJECT_PAYLOAD_LENGTH + 1) };
+
+      register(harness, makeStore({ groups: { 3: [oversize] } }));
+
+      const { request, messages, outcome, entries } = await fetchAll(harness, {
+        locationFilter: { type: 'absolute', start: { group: 1, object: 0 }, endGroupDelta: 3, endObject: 2 },
+      });
+
+      expect(messages).toMatchObject([{ kind: 'fetch-ok', endLocation: LARGEST }]);
+      expect(locations(entries)).toEqual(allOf(1, 2));
+      // Not CANCELLED: the publisher could not send the next object.
+      expect(outcome).toEqual({ fin: false, code: STREAM_RESET_CODE.UNKNOWN_OBJECT_STATUS });
+      expect(request.failure()).toBeUndefined();
+      await harness.finish();
+    });
+
     it('resets the fetch stream with UNKNOWN_OBJECT_STATUS when a read answers objects outside its range', async () => {
       const harness = await makeHarness(protocol);
 
@@ -1027,6 +1046,40 @@ describe.each(MOQT_PROTOCOL_IDS)('fills of a stored track on %s', (protocol) => 
     // The subscription itself carries on.
     expect(subscription.ended()).toBe(false);
     expect(messagesOf(subscription, protocol).map((message) => message.kind)).toEqual(['subscribe-ok']);
+    await harness.finish();
+  });
+
+  it('tries the End of Track object again when its stream cannot be opened', async () => {
+    const harness = await makeHarness(protocol);
+
+    register(harness, makeStore());
+
+    // The first stream for the subscription's alias fails to open, as under a transient transport error.
+    const open = harness.session.openUniStream.bind(harness.session);
+    let failures = 0;
+
+    harness.session.openUniStream = async (trackAlias, options) => {
+      if (failures === 0) {
+        failures += 1;
+        throw new Error('stream refused for now');
+      }
+
+      return open(trackAlias, options);
+    };
+
+    const subscription = await subscribeForFill(harness, 7);
+    const { fetches, subgroups } = await classifyStreams(harness, 2);
+
+    expect(failures).toBe(1);
+    expect(fetches).toHaveLength(1);
+    expect(subgroups).toHaveLength(1);
+
+    const end = await decodeSubgroupStream(subgroups[0]!.bytes());
+
+    expect(end.objects).toHaveLength(1);
+    expect(end.objects[0]).toMatchObject({ groupId: 4, objectId: 3, status: 'end-of-track' });
+    expect(await subgroups[0]!.outcome()).toEqual({ fin: true });
+    expect(subscription.ended()).toBe(false);
     await harness.finish();
   });
 

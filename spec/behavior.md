@@ -1218,8 +1218,10 @@ design settles. The decision is
   ([Section 11.1.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.1)),
   on a subgroup stream of Largest Object's group that is then FINed. moq-relay finishes the group
   its fill delivered only when such a stream arrives; without it the relay never finishes the
-  track's last group ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)). The subscription
-  stays open until the relay ends it or the track is closed.
+  track's last group ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)). A stream that
+  fails to open or to write is tried again, up to three times in all with 100 ms and 200 ms waits
+  between, while the subscription still forwards; after that a later REQUEST_UPDATE tries again. The
+  subscription stays open until the relay ends it or the track is closed.
 - A FETCH ([Section 3.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2),
   [Section 9.11](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.11)) is
   answered from `readObjects`, on `moqt-22` and `moqt-20` alike. Its range is the Location filter with
@@ -1243,7 +1245,8 @@ design settles. The decision is
   is reset with `UNKNOWN_OBJECT_STATUS` (0x6) once the objects before it are written, the draft's other
   choice; in Descending order every unknown group is handled that way. A whole end group of unknown
   status leaves End Location unknown, so the FETCH gets REQUEST_ERROR `INTERNAL_ERROR`. A reader that
-  rejects, or answers an object outside its request or out of order, resets the stream with
+  rejects, or answers an object outside its request or out of order, or an object the stream cannot
+  carry (a payload over 16 MiB), resets the stream with
   `UNKNOWN_OBJECT_STATUS` too: the publisher cannot determine the next object
   ([Section 12.5](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-12.5)).
   For a fill, either reset is the fill's failure signal and the subscription carries on.
