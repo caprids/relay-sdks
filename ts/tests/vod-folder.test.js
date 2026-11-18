@@ -425,6 +425,21 @@ describe('what a mapper refuses', () => {
     expect(events.some((event) => event.event === 'file evicted' && event.reason === 'moved or changed')).toBe(true);
   });
 
+  it('refuses a new request for a kept file that changed since it was opened', async () => {
+    await copyFile(new URL('header-end.mp4', FIXTURES), join(dir, 'kept.mp4'));
+    const { folder, events } = mapper();
+    const asked = await request('kept.mp4', 'video');
+    expect(await folder.resolve(asked)).not.toBeNull();
+    expect(folder.openFiles).toBe(1);
+    const later = new Date(Date.now() + 60_000);
+    await utimes(join(dir, 'kept.mp4'), later, later);
+    // The old address, for another track: the file is still kept open, but no longer the version it names.
+    expect(await folder.resolve({ ...asked, track: 'index' })).toBeNull();
+    expect(events.at(-1)).toMatchObject({ event: 'not found', track: 'index' });
+    expect(events.some((event) => event.event === 'file evicted' && event.reason === 'moved or changed')).toBe(true);
+    expect(folder.openFiles).toBe(0);
+  });
+
   it('fails the reads of a file that was removed after it was opened', async () => {
     await copyFile(new URL('header-end.mp4', FIXTURES), join(dir, 'removed.mp4'));
     const { folder } = mapper();

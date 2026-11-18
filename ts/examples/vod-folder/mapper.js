@@ -624,7 +624,15 @@ export function createFolderMapper({
 
   /** `serveNamespace`'s resolve: a stored-track definition for the track the request names, or null. */
   async function resolve({ path, track, kind }) {
-    const opened = await media(path);
+    // A file kept open may have changed since: check it against the store, so a request for its old address is
+    // refused (not found) rather than accepted and then failed on its first group read.
+    const opened = await withMedia(path, async (media) => {
+      if (!media || (await media.file.check())) return media;
+      const key = path.join('/');
+      const entry = files.get(key);
+      if (entry) drop(key, entry, 'moved or changed');
+      return undefined;
+    });
     if (!opened) {
       onEvent({ event: 'not found', file: path.join('/'), track, kind });
       return null;
