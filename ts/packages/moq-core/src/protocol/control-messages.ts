@@ -317,11 +317,6 @@ export function compareLocations(a: Location, b: Location): number {
 /** Track namespace as an ordered tuple of UTF-8 fields. Byte strings on the wire; MSF constrains them to UTF-8 text. */
 export type TrackNamespace = string[];
 
-export interface FullTrackName {
-  namespace: TrackNamespace;
-  name: string;
-}
-
 function writeTrackNamespace(writer: ByteWriter, namespace: TrackNamespace): void {
   if (namespace.length > MAX_NAMESPACE_FIELDS) {
     throw new MoqtProtocolError(`track namespace has more than ${MAX_NAMESPACE_FIELDS} fields`);
@@ -1045,23 +1040,6 @@ export function decodeMessageParameters(
   }
 
   return parameters;
-}
-
-// ============================================================================
-// Authorization tokens (§9.20.2)
-// ============================================================================
-
-/**
- * Serialize a Token structure with Alias Type USE_VALUE (0x3) — the stateless form the engine uses to attach an
- * MSF-provided token to a request without alias registration.
- */
-export function encodeAuthTokenUseValue(tokenType: number, value: Uint8Array): Uint8Array {
-  const writer = new ByteWriter(value.length + 8);
-
-  writer.writeVarint(0x3);
-  writer.writeVarint(tokenType);
-  writer.writeBytes(value);
-  return writer.toBytes();
 }
 
 // ============================================================================
