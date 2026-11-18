@@ -17,10 +17,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
-from relay_helpers.supervision_fakes import FakePublisher, FakeSubscriber, FakeSubscription, until
+from relay_helpers.supervision_fakes import FakeDiscovery, FakePublisher, FakeSubscriber, FakeSubscription, until
 
 from caprid_relay import (
     CancellationToken,
+    PublishingRootsHandlers,
     RelayError,
     RequestError,
     SubscriptionConnectionClosedError,
@@ -679,7 +680,7 @@ async def test_surfaces_a_discovery_that_fails_for_good_while_subscribed(cleanup
     assert s.first.subscriptions[0].cancelled
 
 
-async def test_an_overlapping_root_replaces_one_whose_last_want_went_away(
+async def test_serves_a_want_on_a_narrower_root_from_the_request_its_last_want_left_behind(
     cleanup: list[Callable[[], object]],
 ) -> None:
     subscriber, s = await start_subscriber(cleanup)
@@ -687,9 +688,100 @@ async def test_an_overlapping_root_replaces_one_whose_last_want_went_away(
     subscriber.want("a", ["room"], "v", r.handlers, generations=True)
     await until(lambda: len(s.first.discoveries) == 1, "first discovery")
     subscriber.want("a", ["room", "alice"], "v", r.handlers, generations=True)
-    await until(lambda: len(s.first.discoveries) == 2, "second discovery")
-    assert s.first.discoveries[0].closed
+    generation = new_generation()
+    s.first.discoveries[0].push("announced", ["room", "alice", generation])
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribe under the new root")
+    assert s.first.subscriptions[0].namespace == ("room", "alice", generation)
+    assert len(s.first.discoveries) == 1
+    assert not s.first.discoveries[0].closed
     assert r.errors == []
+
+
+async def test_serves_a_want_under_another_wants_root_from_the_same_request(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    room, alice = Recorder(), Recorder()
+    subscriber.want("room", ["room"], "v", room.handlers, generations=True)
+    await until(lambda: len(s.first.discoveries) == 1, "discovery")
+    subscriber.want("alice", ["room", "alice"], "audio", alice.handlers, generations=True)
+    rooms, alices = new_generation(1_000), new_generation(2_000)
+    s.first.discoveries[0].push("announced", ["room", rooms])
+    s.first.discoveries[0].push("announced", ["room", "alice", alices])
+    await until(lambda: len(s.first.subscriptions) == 2, "both subscribed")
+    assert {subscription.namespace for subscription in s.first.subscriptions} == {
+        ("room", rooms),
+        ("room", "alice", alices),
+    }
+    assert len(s.first.discoveries) == 1
+    assert room.errors == alice.errors == []
+
+
+class _Covered:
+    """A want on a narrower root, subscribed and delivering, whose request a wider want's request just replaced."""
+
+    def __init__(self, s: Subscribers, alice: Recorder, generation: str) -> None:
+        self.s = s
+        self.alice = alice
+        self.generation = generation
+
+    @property
+    def covering(self) -> FakeDiscovery:
+        return self.s.first.discoveries[1]
+
+    @property
+    def subscription(self) -> FakeSubscription:
+        return self.s.first.subscriptions[0]
+
+
+async def _covered(cleanup: list[Callable[[], object]]) -> _Covered:
+    subscriber, s = await start_subscriber(cleanup)
+    alice = Recorder()
+    subscriber.want("alice", ["room", "alice"], "audio", alice.handlers, generations=True, retry=FAST)
+    await until(lambda: len(s.first.discoveries) == 1, "the narrower discovery")
+    narrow = s.first.discoveries[0]
+    generation = new_generation()
+    narrow.push("announced", ["room", "alice", generation])
+    narrow.push("loaded")
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribe")
+    s.first.subscriptions[0].accept()
+    s.first.subscriptions[0].send_object(0)
+    subscriber.want("room", ["room"], "video", generations=True, retry=FAST)
+    await until(lambda: len(s.first.discoveries) == 2, "the covering discovery")
+    assert s.first.discoveries[1].prefix == ("room",)
+    assert narrow.closed
+    s.first.subscriptions[0].send_object(1)
+    await asyncio.sleep(0.01)
+    assert not s.first.subscriptions[0].cancelled
+    return _Covered(s, alice, generation)
+
+
+async def test_keeps_a_want_on_a_narrower_root_subscribed_when_a_covering_request_confirms_its_generation(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    c = await _covered(cleanup)
+    c.covering.push("announced", ["room", "alice", c.generation])
+    c.covering.push("loaded")
+    await asyncio.sleep(0.02)
+    assert c.alice.seen == [f"subscribed room/alice/{c.generation}", "object 0", "object 1"]
+    assert not c.subscription.cancelled
+    assert len(c.s.first.subscriptions) == 1
+
+
+async def test_restarts_a_want_on_a_narrower_root_once_the_covering_request_loads_without_its_generation(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    c = await _covered(cleanup)
+    c.covering.push("loaded")
+    await until(lambda: "restarted generation" in c.alice.seen, "the withdrawal reported at the load")
+    assert c.alice.seen == [
+        f"subscribed room/alice/{c.generation}",
+        "object 0",
+        "object 1",
+        "restarted generation",
+    ]
+    assert c.subscription.cancelled
+    assert len(c.s.first.discoveries) == 2
 
 
 async def test_a_newer_generation_cuts_a_retry_delay_short(cleanup: list[Callable[[], object]]) -> None:
@@ -1063,7 +1155,9 @@ async def test_does_not_wake_on_what_another_wants_shared_watch_saw_before_its_l
     await until(lambda: len(of("b")) == 2, "b woken by a later return")
 
 
-async def test_closes_an_unused_overlapping_watch_kept_for_reuse(cleanup: list[Callable[[], object]]) -> None:
+async def test_waits_on_the_watch_kept_for_reuse_when_it_covers_the_namespace(
+    cleanup: list[Callable[[], object]],
+) -> None:
     subscriber, s = await start_subscriber(cleanup)
 
     def of(track: str) -> list[FakeSubscription]:
@@ -1083,9 +1177,11 @@ async def test_closes_an_unused_overlapping_watch_kept_for_reuse(cleanup: list[C
     await until(lambda: len(of("y")) == 1, "y subscribed")
     of("y")[0].accept()
     done_with(of("y")[0], 0)
-    await until(lambda: len(s.first.discoveries) == 2, "y watches its namespace")
-    assert s.first.discoveries[0].closed
-    assert s.first.discoveries[1].prefix == ("room", "alice")
+    await asyncio.sleep(0.01)
+    assert len(s.first.discoveries) == 1
+    assert not s.first.discoveries[0].closed
+    s.first.discoveries[0].push("announced", ["room", "alice"])
+    await until(lambda: len(of("y")) == 2, "y woken by the shared watch")
 
 
 async def test_falls_back_to_the_backoff_when_the_watch_fails(cleanup: list[Callable[[], object]]) -> None:
@@ -1099,7 +1195,9 @@ async def test_falls_back_to_the_backoff_when_the_watch_fails(cleanup: list[Call
     await until(lambda: len(s.first.subscriptions) == 2, "resubscribed after the backoff")
 
 
-async def test_the_watch_gives_way_to_a_followed_roots_discovery(cleanup: list[Callable[[], object]]) -> None:
+async def test_the_watch_moves_under_a_followed_roots_discovery_and_still_wakes(
+    cleanup: list[Callable[[], object]],
+) -> None:
     subscriber, s = await start_subscriber(cleanup)
     r = Recorder()
     subscriber.want("v", ["room", "alice"], "v", retry=WAKE_SLOW)
@@ -1112,6 +1210,51 @@ async def test_the_watch_gives_way_to_a_followed_roots_discovery(cleanup: list[C
     assert s.first.discoveries[0].closed
     assert s.first.discoveries[1].prefix == ("room",)
     assert r.errors == []
+
+    def v() -> list[FakeSubscription]:
+        return [sub for sub in s.first.subscriptions if sub.track == "v"]
+
+    s.first.discoveries[1].push("announced", ["room", "alice"])
+    await until(lambda: len(v()) == 2, "v woken through the root discovery")
+
+
+async def test_a_publishing_roots_view_and_a_wake_on_the_namespace_share_one_request(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    changes: list[tuple[list[str], list[str]]] = []
+    errors: list[BaseException] = []
+    subscriber.publishing_roots(
+        ["room"],
+        PublishingRootsHandlers(
+            on_changed=lambda change: changes.append(([m.id for m in change.added], [m.id for m in change.removed])),
+            on_error=errors.append,
+        ),
+    )
+    await until(lambda: len(s.first.discoveries) == 1, "the view discovers the root")
+    s.first.discoveries[0].push("announced", ["room", "alice"])
+    s.first.discoveries[0].push("loaded")
+    await until(lambda: len(changes) == 1, "the view loads")
+
+    def v() -> list[FakeSubscription]:
+        return [sub for sub in s.first.subscriptions if sub.track == "v"]
+
+    subscriber.want("v", ["room", "alice"], "v", retry=WAKE_SLOW)
+    await until(lambda: len(v()) == 1, "subscribed")
+    v()[0].accept()
+    v()[0].done()  # TRACK_ENDED
+    await asyncio.sleep(0.01)
+    assert len(s.first.discoveries) == 1
+    assert len(v()) == 1
+    s.first.discoveries[0].push("unannounced", ["room", "alice"])
+    await until(lambda: len(changes) == 2, "alice leaves")
+    assert len(v()) == 1
+    s.first.discoveries[0].push("announced", ["room", "alice"])
+    await until(lambda: len(v()) == 2, "v woken by the return")
+    await until(lambda: len(changes) == 3, "alice returns")
+    assert changes == [(["alice"], []), ([], ["alice"]), (["alice"], [])]
+    assert errors == []
+    assert not s.first.discoveries[0].closed
 
 
 # Make-before-break moves (#282)
@@ -1859,12 +2002,12 @@ async def test_rotation_moves_a_want_to_the_new_connection_with_no_callback_and_
     old.send_object(2)
     assert not old.cancelled
     assert len(s.first.subscriptions) == 1
-    # The replacement starts at the latest group, which the old subscription already delivered: not repeated.
+    # The replacement starts at the latest group, which the old subscription already delivered: it takes over
+    # there, and the group is not repeated.
     replacement.send_object(2)
-    assert not old.cancelled
+    assert old.cancelled
     replacement.send_object(3)
     old.send_object(4)
-    await until(lambda: old.cancelled, "old subscription cancelled")
     assert seen == ["subscribed", "object 1", "object 2", "object 3"]
     assert s.statuses == ["live"]
     # The old connection closes once every want moved; nothing reconnects after it.
@@ -1901,6 +2044,153 @@ async def test_rotation_carries_on_to_the_replacement_when_the_old_connection_en
     s.connections[1].subscriptions[0].send_object(4)  # already delivered
     s.connections[1].subscriptions[0].send_object(5)
     assert seen == ["subscribed", "object 4", "object 5"]
+
+
+def _send_end(subscription: FakeSubscription, group_id: int) -> None:
+    assert subscription.handlers.on_subgroup_end is not None
+    subscription.handlers.on_subgroup_end(SubgroupEnd(group_id=group_id, subgroup_id=0, end_of_group=True))
+
+
+def _send_group(subscription: FakeSubscription, group_id: int) -> None:
+    subscription.send_object(group_id)
+    _send_end(subscription, group_id)
+
+
+async def _rotated_want(
+    cleanup: list[Callable[[], object]],
+) -> tuple[ExpiringSubscribers, list[str], FakeSubscription, FakeSubscription]:
+    """A want rotated to a second connection (#430): what it reported, the old subscription and the replacement."""
+    s, seen, old, replacement, _move = await _rotated_movable_want(cleanup)
+    return s, seen, old, replacement
+
+
+async def _rotated_movable_want(
+    cleanup: list[Callable[[], object]],
+) -> tuple[ExpiringSubscribers, list[str], FakeSubscription, FakeSubscription, Callable[[], Awaitable[None]]]:
+    """As :func:`_rotated_want`, with a call that moves the want to another track, draining the old one, and
+    cuts over at the new track's first object."""
+    subscriber, s = await start_rotating_subscriber(cleanup)
+    seen: list[str] = []
+    handlers = WantHandlers(
+        on_subscribed=lambda _info, _namespace: seen.append("subscribed"),
+        on_object=lambda obj: seen.append(f"object {obj.group_id}.{obj.object_id}"),
+        on_subgroup_end=lambda info: seen.append(f"end {info.group_id}"),
+        on_restarted=lambda reason, _namespace: seen.append(f"restarted {reason}"),
+        on_switched=lambda _info: seen.append("switched"),
+    )
+    subscriber.want("video", ["room"], "video", handlers, retry=FAST)
+
+    async def move_to_another_track() -> None:
+        subscriber.want("video", ["room"], "other", handlers, retry=FAST, drain=0.2)
+        await until(lambda: len(s.connections[1].subscriptions) == 2, "subscribe to the other track")
+        s.connections[1].subscriptions[1].accept()
+        s.connections[1].subscriptions[1].send_object(0)
+
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribe")
+    old = s.first.subscriptions[0]
+    old.accept()
+    _send_group(old, 1)
+    subscriber.rotate()
+    await until(lambda: len(s.connections) == 2 and len(s.connections[1].subscriptions) == 1, "resubscribe")
+    replacement = s.connections[1].subscriptions[0]
+    replacement.accept()
+    return s, seen, old, replacement, move_to_another_track
+
+
+async def test_rotation_closes_the_old_connection_well_before_the_overlap_when_it_delivers_every_group_first(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, old, replacement = await _rotated_want(cleanup)
+    for group_id in (2, 3, 4):
+        _send_group(old, group_id)
+        _send_group(replacement, group_id)
+    await until(lambda: s.first.closed.done(), "old connection closed well within the 10 s overlap", timeout=1)
+    _send_group(replacement, 5)
+    assert seen == ["subscribed", *(event for g in range(1, 6) for event in (f"object {g}.0", f"end {g}"))]
+    assert s.statuses == ["live"]
+    assert len(s.connections) == 2
+
+
+async def test_rotation_closes_the_old_connection_at_the_cached_group_of_a_track_that_sends_nothing_new(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, _old, replacement = await _rotated_want(cleanup)
+    _send_group(replacement, 1)
+    await until(lambda: s.first.closed.done(), "old connection closed at the cached group", timeout=1)
+    _send_group(replacement, 2)
+    assert seen == ["subscribed", "object 1.0", "end 1", "object 2.0", "end 2"]
+
+
+async def test_rotation_reports_a_subgroup_end_the_old_connection_had_not_of_a_group_before_its_latest(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _s, seen, old, replacement = await _rotated_want(cleanup)
+    old.send_object(2)
+    _send_group(old, 3)
+    replacement.send_object(3)
+    _send_end(replacement, 2)
+    _send_end(replacement, 3)
+    assert seen == ["subscribed", "object 1.0", "end 1", "object 2.0", "object 3.0", "end 3", "end 2"]
+
+
+async def test_rotation_repeats_nothing_while_the_replacement_drains_after_a_move_to_another_track(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _s, seen, old, replacement, move_to_another_track = await _rotated_movable_want(cleanup)
+    old.send_object(4)
+    old.send_object(4, 1)
+    replacement.send_object(4)
+    await move_to_another_track()
+    replacement.send_object(4, 1)
+    assert seen == ["subscribed", "object 1.0", "end 1", "object 4.0", "object 4.1", "switched", "object 0.0"]
+
+
+async def test_rotation_drains_a_replacement_that_started_behind_through_what_the_old_connection_delivered(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _s, seen, old, replacement, move_to_another_track = await _rotated_movable_want(cleanup)
+    old.send_object(4)
+    replacement.send_object(2)
+    await move_to_another_track()
+    replacement.send_object(4, 1)
+    _send_end(replacement, 4)
+    assert seen == [
+        "subscribed",
+        "object 1.0",
+        "end 1",
+        "object 4.0",
+        "switched",
+        "object 0.0",
+        "object 4.1",
+        "end 4",
+    ]
+
+
+async def test_rotation_skips_what_the_old_connection_delivered_when_the_replacement_is_groups_behind_it(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, old, replacement = await _rotated_want(cleanup)
+    _send_group(old, 2)
+    _send_group(old, 3)
+    old.send_object(4)
+    _send_group(replacement, 2)
+    await until(lambda: s.first.closed.done(), "old connection closed at the first object", timeout=1)
+    _send_group(replacement, 3)
+    replacement.send_object(4)
+    replacement.send_object(4, 1)
+    _send_end(replacement, 4)
+    assert seen == [
+        "subscribed",
+        "object 1.0",
+        "end 1",
+        "object 2.0",
+        "end 2",
+        "object 3.0",
+        "end 3",
+        "object 4.0",
+        "object 4.1",
+        "end 4",
+    ]
 
 
 async def test_subscriber_rotates_on_its_own_before_the_credential_expires(

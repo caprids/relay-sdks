@@ -34,7 +34,7 @@ without a row here is a bug.
 | Move it, and learn of the cutover | `switchable.switchTo(track, SwitchOptions)` (`parameters`, `until`, `drainMs`, `signal`) resolves `SwitchedInfo` (`from`, `to`, `subscribed`); `onSwitched(info)`; `switchable.track`, `switchable.pending` | `switchable.switch_to(track, parameters=..., until=..., drain=..., cancellation=...)` returns `RelayAwaitable[SwitchedInfo]` (`from_track`, `to_track`, `subscribed`); `on_switched(info)`; `switchable.track`, `switchable.pending` |
 | Learn which namespaces under a prefix are announced | `subscriber.namespaceEvents({ prefix })` (`NamespaceEventOptions`) returns `NamespaceEvents`, yielding `NamespaceEvent` | `subscriber.namespace_events(prefix)` returns `NamespaceEvents`, yielding `NamespaceEvent` |
 | A namespace was announced, or its announce withdrawn | `{ type: 'announced' \| 'unannounced', namespace }` | `NamespaceEvent(type='announced' \| 'unannounced', namespace=...)` |
-| The relay's initial snapshot of a namespace request is complete | `{ type: 'loaded' }`; `SNAPSHOT_QUIET_MS`, `SNAPSHOT_LIMIT_MS` | not yet (TypeScript only) |
+| The relay's initial snapshot of a namespace request is complete | `{ type: 'loaded' }`; `SNAPSHOT_QUIET_MS`, `SNAPSHOT_LIMIT_MS` | `NamespaceEvent(type='loaded')` (`namespace=None`); `SNAPSHOT_QUIET`, `SNAPSHOT_LIMIT` (seconds) |
 | Register a track this publisher will serve | `publisher.registerTrack(options)` (`RegisterTrackOptions`, each track property a `PublishProperty`) returns `RelayTrackWriter` | `publisher.register_track(track, ...)` returns `RelayTrackWriter` |
 | Await the namespace announce reaching the wire | `publisher.announced` resolves `void` | `await publisher.announced` returns `None` |
 | Send one object as its own group | `writer.write(bytes, options)` | `await writer.write(payload, properties=...)` |
@@ -72,9 +72,9 @@ without a row here is a bug.
 | Where a supervisor stands | `SupervisedStatus`: `'connecting' \| 'live' \| 'reconnecting' \| 'closed'`, reported to `onStatus(status, error)` | `SupervisedStatus`, the same strings, to `on_status(status, error)` |
 | Keep a track subscribed until told otherwise | `subscriber.want(key, WantOptions, WantHandlers)`, `subscriber.unwant(key)` | `subscriber.want(key, namespace, track, WantHandlers, ...)`, `subscriber.unwant(key)` |
 | Follow a supervised publisher's newest generation | `generations: true` on `WantOptions` | `generations=True` |
-| Follow the roots publishing under a prefix, across reconnects and rotations | `subscriber.publishingRoots(PublishingRootsOptions, PublishingRootsHandlers)` (`prefix`) returns `PublishingRoots` (`loaded`, `present`, `close()`) | not yet (TypeScript only) |
-| One root publishing under a prefix | `PublishingRoot` (`id`, `namespace`) | not yet (TypeScript only) |
-| A publishing-roots view loaded, or roots were added or removed | `onChanged(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `onError(error)` | not yet (TypeScript only) |
+| Follow the roots publishing under a prefix, across reconnects and rotations | `subscriber.publishingRoots(PublishingRootsOptions, PublishingRootsHandlers)` (`prefix`) returns `PublishingRoots` (`loaded`, `present`, `close()`) | `subscriber.publishing_roots(prefix, PublishingRootsHandlers)` returns `PublishingRoots` (`loaded`, `present` as a tuple, `close()`) |
+| One root publishing under a prefix | `PublishingRoot` (`id`, `namespace`) | `PublishingRoot` (`id`, `namespace`) |
+| A publishing-roots view loaded, or roots were added or removed | `onChanged(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `onError(error)` | `on_changed(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `on_error(error)` |
 | Resubscribe a track that went silent | `staleAfterMs` | `stale_after` (seconds) |
 | Replace a want's subscription at the live edge because it delivers too late | `subscriber.catchUp(key)`; `onRestarted` reason `'catch-up'` | `subscriber.catch_up(key)`; `on_restarted` reason `"catch-up"` |
 | Ask again for groups a want's current subscription missed | `subscriber.fill(key, FillRange, FillOptions)` returns `RelayFill \| undefined`; `onFillObject(object)` on `WantHandlers` | not yet (TypeScript only) |
@@ -991,8 +991,7 @@ already rejected as the name of a step that does not send); `MediaTrackWriter.wr
 (redundant on a type named for frames); an events iterator for the catalog service (two counters
 answer what the example's `finished` line asks); exceptions for interrupted and ended frames (see
 above); `update()` on `CatalogService` (its document is fixed, and the media timeline, which
-changes, gets `DocumentService` instead of a mode). The `register_media` handle in
-[media-layer.md](media-layer.md) remains a proposal.
+changes, gets `DocumentService` instead of a mode).
 
 "Latest-value reader" pairs with the frame reader and with the document service it reads. The
 publisher sends the latest value, and the reader delivers it. "Superseded", not "stale" or "old",
@@ -1002,3 +1001,30 @@ extension's subscription parameter, which a relay acts on); `stale` (a want's `s
 silence, not lateness); the reader calling `catchUp` itself (it would need the subscriber and the
 key, and a plain subscription has no catch-up, so `onCatchUp` stays the application's, as on a frame
 reader).
+
+## Presence: `publishPresence`, `createPresenceView`, `PRESENCE_TRACK`
+
+The [presence track](media-layer.md#presence-track) convention and its TypeScript helpers in
+`@caprid/relay/media` ([issue #422](https://github.com/muxinc/relay-sdks/issues/422)). Presence is
+the per-participant document that the publishing-roots section above leaves to a later helper. Here a
+member is a publishing root with a presence document, so the helper keeps `PresenceMember` and the
+roster words `joined` and `left`. The publisher side is a verb, because the call starts serving at
+once and has no `serve()` to run. The listener side is a factory that returns a view, as the other
+media helpers do, and it reports through one synchronous `onChanged`, as `publishingRoots` does.
+
+| Concept | TypeScript | Python |
+| --- | --- | --- |
+| The presence track's default name | `PRESENCE_TRACK` (`'presence'`) | not yet (TypeScript only) |
+| The default heartbeat | `PRESENCE_HEARTBEAT_MS` (2000) | not yet (TypeScript only) |
+| Serve this member's presence document on its supervised publisher | `publishPresence(publisher, document, { track, heartbeatMs })` → `PresencePublisher` (`document`, `update(document)`; `PublishPresenceOptions`) | not yet (TypeScript only) |
+| Follow who is present under a prefix and what each member says | `createPresenceView(subscriber, { prefix, track, heartbeatMs, parse }, { onChanged, onError })` → `PresenceView` (`loaded`, `present`, `close()`; `PresenceViewOptions`, `PresenceViewHandlers`) | not yet (TypeScript only) |
+| One member on the roster | `PresenceMember` (`id`, `namespace`, `document`, `since`, `stale`) | not yet (TypeScript only) |
+| The roster loaded or changed | `onChanged(change)` with `PresenceChange` (`joined`, `left`, `updated`, `stale`, `resumed`, `present`, `initial`) | not yet (TypeScript only) |
+
+Not adopted: `createPresenceService` (a service in this package is something whose `serve()` the
+caller runs); `memberPresence()` and `presence()` (they name the data, not the view the call
+returns); `roster` (the application's list, which may hold more than the relay knows); a
+`PresenceFormat` codec (presence is JSON, and `parse` is the typed boundary); an envelope with a
+sequence number, a sender time or the heartbeat interval (the transport orders a member's
+documents already, and the fields would be wire rules every port must keep); `generation` on
+`PresenceMember` (it changes on every rotation, which reports nothing).

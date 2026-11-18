@@ -245,9 +245,9 @@ export interface SupervisedSubscriber {
   /**
    * Replace the connection make-before-break, as happens on its own `rotateBeforeMs` before the credential expires: a
    * new connection opens, with a fresh token, and every want moves its subscription to it as a move would, keeping the
-   * old one delivering until the cutover. A want whose target is unchanged cuts over on the first object the old one did
-   * not deliver, with no callback: nothing is lost or repeated. The old connection closes once every want has moved,
-   * after 10 seconds at most. A no-op while no connection is up.
+   * old one delivering until the cutover. A want whose target is unchanged cuts over on the replacement's first object,
+   * with no callback, and an object the old one delivered is not delivered again: nothing is lost or repeated. The old
+   * connection closes once every want has moved, after 10 seconds at most. A no-op while no connection is up.
    */
   rotate(): void;
   /**
@@ -258,7 +258,8 @@ export interface SupervisedSubscriber {
    * contract: a namespace one field below a root, two below the prefix, is read as that root's generation, so a
    * supervised publisher's generations count as one root, and anything deeper is ignored.
    * Shares the connection's discovery with every want and view under the same prefix tree. Arguments are checked at
-   * once; handlers run from the next turn on.
+   * once; handlers run from the next turn on. Throws a `RelayError` with code `CLOSED` when the subscriber is already
+   * closed.
    */
   publishingRoots(options: PublishingRootsOptions, handlers?: PublishingRootsHandlers): PublishingRoots;
   /** Stop reconnecting, cancel every want, close every publishing-roots view and close the connection. Idempotent. */
@@ -1087,12 +1088,18 @@ interface Slot {
   firstGroup?: number;
   largestGroup?: number;
   /** The latest object it delivered, by location: a rotation's replacement skips what is at or before it. */
-  latest?: { groupId: number; objectId: number };
+  latest?: Location;
   /**
-   * After a rotation's silent cutover, the latest object its predecessor delivered: an earlier object arriving late on
-   * another stream was delivered already, and is skipped.
+   * After a rotation's silent cutover, the latest object its predecessors delivered: the replacement repeats the
+   * latest group from its start, and an earlier object arriving late on another stream was delivered already. Both
+   * are skipped.
    */
-  skipThrough?: { groupId: number; objectId: number } | undefined;
+  skipThrough?: Location | undefined;
+  /**
+   * The subgroup ends it reported, as `group:subgroup`, newest last. A rotation's replacement takes the set over and
+   * does not report them again.
+   */
+  ends: Set<string>;
   /** Whether it delivered an object from a later group than its first. */
   progressed: boolean;
   /** While draining after a cutover: the largest group it had delivered, through which its events still reach the handlers. */
@@ -1117,12 +1124,14 @@ function isProgress(object: MoqtObject, firstGroup: number | undefined): boolean
 }
 
 /** Whether `object` is at or before `latest`, by group and then object ID. */
-function atOrBefore(object: MoqtObject, latest: { groupId: number; objectId: number } | undefined): boolean {
+function atOrBefore(object: MoqtObject, latest: Location | undefined): boolean {
   if (latest === undefined) return false;
   return object.groupId < latest.groupId || (object.groupId === latest.groupId && object.objectId <= latest.objectId);
 }
 
 type Location = { groupId: number; objectId: number };
+/** How many subgroup ends a slot remembers reporting: far more than a replacement repeats from the latest group. */
+const REMEMBERED_ENDS = 256;
 
 /** The later of two locations, either of which may be unknown. */
 function later(a: Location | undefined, b: Location | undefined): Location | undefined {
@@ -1147,8 +1156,8 @@ function targetKey(namespace: readonly string[], track: string, parameters: Mess
  * The want's subscriptions from the first SUBSCRIBE on `connection` to whatever ends the attempt. A move (a newer
  * generation, or a re-want with another track or parameters) is made before the break: the replacement opens pending
  * while the active subscription keeps delivering, and takes over once one of its objects passes `until`. A rotation is
- * a move to the next connection: with the target unchanged, the replacement takes over at the first object the active
- * one had not delivered, and no callback marks it.
+ * a move to the next connection: with the target unchanged, the replacement takes over at its first object, delivers
+ * only what the active one had not, and no callback marks it.
  */
 async function follow(
   want: Want,
@@ -1325,7 +1334,8 @@ async function follow(
     if (on.signal.aborted) closed();
   };
 
-  const cutover = (slot: Slot, object: MoqtObject) => {
+  /** `slot` takes over at `object`, which is delivered unless the old subscription delivered it (`repeated`). */
+  const cutover = (slot: Slot, object: MoqtObject, repeated = false) => {
     const from = active;
     const catchingUp = slot.catchUp === true;
     // A rotation that keeps the target continues the same stream: nothing to mark, and no drain to repeat objects. A
@@ -1334,6 +1344,7 @@ async function follow(
     // Same stream, same numbering: what the old subscription delivered stays delivered, even arriving late here.
     if ((silent || catchingUp) && !endedTargets.has(slot.key) && from.ended !== 'publisher-done') {
       slot.skipThrough = later(from.latest, from.skipThrough);
+      slot.ends = from.ends;
     }
     endedTargets.clear();
     pending = undefined;
@@ -1366,7 +1377,8 @@ async function follow(
     } else from.subscription.cancel();
     releaseUnused();
     slot.firstGroup = object.groupId;
-    slot.largestGroup = object.groupId;
+    // A replacement that starts behind the old subscription still drains through what that one delivered.
+    slot.largestGroup = Math.max(object.groupId, slot.skipThrough?.groupId ?? object.groupId);
     lastObjectAt = performance.now();
     if (catchingUp) {
       // As a restart: the gap the catch-up skipped is never filled on its own. Each handler runs whatever the other did,
@@ -1411,8 +1423,10 @@ async function follow(
       }
     };
     // A handler may have moved the want again or cancelled it; the object still belongs to this cutover.
-    delivered(slot, object);
-    if (!over() && active === slot) deliver(() => handlers().onObject?.(object));
+    if (!repeated) {
+      delivered(slot, object);
+      if (!over() && active === slot) deliver(() => handlers().onObject?.(object));
+    }
     for (const event of replay) {
       if (over() || active !== slot) break;
       if (event.type === 'object') {
@@ -1420,9 +1434,18 @@ async function follow(
         if (isProgress(event.value, slot.firstGroup)) slot.progressed = true;
         if (event.value.groupId > (slot.largestGroup as number)) slot.largestGroup = event.value.groupId;
         deliver(() => handlers().onObject?.(event.value));
-      } else if (event.type === 'subgroupEnd') deliver(() => handlers().onSubgroupEnd?.(event.value));
+      } else if (event.type === 'subgroupEnd') deliver(() => onSubgroupEnd(slot, event.value));
       else deliver(() => handlers().onSubgroupReset?.(event.value));
     }
+  };
+
+  /** A subgroup end of the active subscription, or of one draining: once, across a rotation's cutover. */
+  const onSubgroupEnd = (slot: Slot, info: { groupId: number; subgroupId: number; endOfGroup: boolean }) => {
+    const key = `${info.groupId}:${info.subgroupId}`;
+    if (slot.ends.has(key)) return;
+    slot.ends.add(key);
+    if (slot.ends.size > REMEMBERED_ENDS) slot.ends.delete(slot.ends.values().next().value as string);
+    handlers().onSubgroupEnd?.(info);
   };
 
   const onObject = (slot: Slot | undefined, object: MoqtObject) => {
@@ -1439,7 +1462,9 @@ async function follow(
       return;
     }
     if (draining.has(slot)) {
-      if (object.groupId <= (slot.drainThrough as number)) handlers().onObject?.(object);
+      if (object.groupId <= (slot.drainThrough as number) && !atOrBefore(object, slot.skipThrough)) {
+        handlers().onObject?.(object);
+      }
       return;
     }
     if (slot !== pending) return;
@@ -1450,14 +1475,24 @@ async function follow(
       onEnded(active, activeEnd);
       if (over() || pending !== slot) return;
     }
-    // A rotation's replacement starts at the latest group, which the active subscription may have delivered: skip it.
-    // Not once the publisher ended or the subscription was ended by it: a restarted publisher numbers from 0 again.
+    // A rotation's replacement starts at the latest group, which the active subscription may have delivered. Its first
+    // object shows the same stream flowing on the new connection, so it cuts over there, and a repeated object is not
+    // delivered again. Waiting for a new object instead would hold the old connection for as long as it delivers each
+    // one first. Not once the publisher ended or the subscription was ended by it: a restarted publisher numbers from
+    // 0 again.
     const rotation = rotating(slot);
     // Only PUBLISH_DONE says the publisher may number from 0 again; a stale, terminated or disconnected subscription
     // does not.
     const continues = !endedTargets.has(slot.key) && active.ended !== 'publisher-done';
-    // A catch-up's replacement is the same track too: an object the late subscription delivered is a duplicate (§3.1).
-    if ((rotation || slot.catchUp) && continues && atOrBefore(object, active.latest)) return;
+    const repeated = continues && atOrBefore(object, later(active.latest, active.skipThrough));
+    // A catch-up's replacement on the same connection is the same track too, so a repeat is a duplicate (§3.1). It cuts
+    // over only at an object the late subscription had not delivered: until then the late one may still be catching up
+    // by itself. A rotation that took a catch-up over cuts over as a rotation does.
+    if (repeated && slot.catchUp && !rotation) return;
+    if (repeated && rotation) {
+      cutover(slot, object, true);
+      return;
+    }
     // With the active subscription gone there is nothing left to compare with: the next object cuts over. A rotation's
     // or a catch-up's replacement continues the same stream, so its first new object does too.
     let passed = true;
@@ -1523,7 +1558,7 @@ async function follow(
         },
         onSubgroupEnd: (info) => {
           if (slot && slot === pending && !over()) holdEvent(slot.held, { type: 'subgroupEnd', value: info });
-          else if (reaches(slot, info.groupId)) handlers().onSubgroupEnd?.(info);
+          else if (slot && reaches(slot, info.groupId)) onSubgroupEnd(slot, info);
         },
         onSubgroupReset: (info) => {
           if (slot && slot === pending && !over()) holdEvent(slot.held, { type: 'subgroupReset', value: info });
@@ -1551,6 +1586,7 @@ async function follow(
       connection: on,
       subscription,
       progressed: false,
+      ends: new Set(),
       held: [],
     };
     slot = opened;

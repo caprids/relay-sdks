@@ -685,18 +685,19 @@ The iterator owns the request, never the connection.
   refuses such a prefix itself, with `PREFIX_OVERLAP` in phase `subscription`, before anything is
   sent, and behaves the same against every relay. The prefix is free again once its iterator has
   ended. To watch both `['room']` and `['room', 'a']`, discover `['room']` and filter. A
-  TypeScript supervised subscriber does this itself ([shared discovery](#shared-discovery)).
+  supervised subscriber does this itself ([shared discovery](#shared-discovery)).
 - The subscriber connection's SETUP carries the SOLICIT option (`0x40B5A` = 1,
   draft-lcurley-moq-solicit-00), so the relay advertises namespaces only on these requests. Without
   it, moq-relay 0.17.0 pushes an unsolicited PUBLISH_NAMESPACE for everything in scope right after
   SETUP, and a SUBSCRIBE_NAMESPACE stream then carries nothing. The publisher connection does not
   send SOLICIT: it never asks for namespaces.
-- **The snapshot boundary.** In TypeScript the iterator yields `{ type: 'loaded' }` once, after the
-  `announced` events for the namespaces already announced when the relay accepted the request, and
-  before any later change. An application that tracks the `announced` set holds the relay's view at
-  that point, and an empty set then means nothing is announced, not that nothing has arrived yet.
-  `loaded` takes no capacity, so a snapshot that exactly fills the iterator's queue still loads,
-  and one more namespace still overflows it. Python follows in a later release.
+- **The snapshot boundary.** The iterator yields one `loaded` event, after the `announced` events
+  for the namespaces already announced when the relay accepted the request, and before any later
+  change. It is `{ type: 'loaded' }` in TS, and in Python a `NamespaceEvent` whose `type` is
+  `"loaded"` and whose `namespace` is `None`. An application that tracks the `announced` set holds
+  the relay's view at that point, and an empty set then means nothing is announced, not that nothing
+  has arrived yet. `loaded` takes no capacity, so a snapshot that exactly fills the iterator's queue
+  still loads, and one more namespace still overflows it.
   - With MoQ Active Count negotiated (draft-lcurley-moq-active-count), the boundary is exact. The
     subscriber connection's SETUP declares the option (`0x40B64` = 1). When the relay's SETUP declares
     it too, the REQUEST_OK answering SUBSCRIBE_NAMESPACE carries the count of NAMESPACE messages that
@@ -816,12 +817,18 @@ taken over.
   the new connection while the old subscription keeps delivering. A want following generations
   discovers the root on the new connection first. Then:
   - **Same target** (namespace, track and parameters): the same publisher's stream continues. The
-    replacement starts at the latest group, so its objects at or before the last location the old
-    subscription delivered are dropped, and the first one after it cuts over without `until`. No
-    callback marks it, no `onSwitched`, `onRestarted` or `onSubscribed`, and nothing is lost or
-    repeated, so decoders keep their state. The old subscription is cancelled, not drained. Once
-    any of the want's subscriptions has heard `PUBLISH_DONE`, nothing is dropped: a restarted
-    publisher numbers its groups from 0 again.
+    replacement's first object cuts over without `until`. The replacement starts at the latest
+    group, so that object is usually one the old subscription delivered. It is dropped, as is every
+    object at or before the last location the old subscription delivered, and delivery carries on
+    from the first one after it. A subgroup end the old subscription reported is not reported
+    again. The cutover does not wait for a new object: both connections receive each object within
+    a fraction of a millisecond, and while the old one delivers each first the replacement would
+    never take over, holding the old connection for the whole overlap. No callback marks the cutover, no `onSwitched`, `onRestarted` or `onSubscribed`,
+    and nothing is lost or repeated, so decoders keep their state. The old subscription is
+    cancelled, not drained. Once any of the want's subscriptions has heard `PUBLISH_DONE`, nothing
+    is dropped: a restarted publisher numbers its groups from 0 again. A want whose track sends
+    nothing and has no group cached at the relay has no first object, and keeps the old connection
+    open until the overlap ends.
   - **Another target**, a newer generation announced on the new connection or a re-want: an
     ordinary move, with `until`, the drain and `onSwitched`.
   - The old connection closing under the old subscription leaves the replacement to carry on, and
@@ -886,30 +893,25 @@ taken over.
     `PUBLISH_DONE` 0x2 `TRACK_ENDED` the namespace may still be announced for the publisher that
     ended the track, so only an announcement the watch saw follow a withdrawal wakes the wait. In
     every case the backoff still runs as the fallback. A watch that cannot open or that ends
-    leaves the backoff alone. In TypeScript the watch is one more user of the connection's
+    leaves the backoff alone. The watch is one more user of the connection's
     [shared discovery](#shared-discovery): a followed root or publishing-roots view over the
-    namespace serves it, and a wider one opened later takes it over without losing what it saw. In Python a
-    followed root's discovery closes an overlapping watch rather than be refused `PREFIX_OVERLAP`,
-    and the watch's wants fall back to the backoff. Measured through
+    namespace serves it, and a wider one opened later takes it over without losing what it saw.
+    Measured through
     relay.mux.global, this picks up a replacement 60-145 ms after it announces, against 1.6-7.2 s
     once the backoff has grown ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)).
   - **Surfaced, after which the want stops and is forgotten:** a rejection that no wait fixes.
     These are REQUEST_ERROR 0x1 `UNAUTHORIZED`, 0x3 `NOT_SUPPORTED`, 0x4 `MALFORMED_AUTH_TOKEN`,
     0x5 `EXPIRED_AUTH_TOKEN`, 0x11 `INVALID_RANGE` and 0x12 `MALFORMED_TRACK`, reported as
-    `SubscriptionRequestError`. Discovery refusing the root is surfaced the same way. In Python,
-    so is `PREFIX_OVERLAP` between two followed roots on one connection. TypeScript shares
-    discovery instead ([shared discovery](#shared-discovery)), and Python follows in a later release.
+    `SubscriptionRequestError`. Discovery refusing the root is surfaced the same way.
 - `staleAfterMs` / `stale_after` resubscribes when no object arrived for that long, measured from
   acceptance or the last object. It is for tracks that are never silent while live: after a
   publisher crash, moq-relay 0.17.0 can hold an accepted subscription on the dead publisher's
   cached object for about 11 s. Without it, silence is not a failure.
 - **Following generations.** With `generations: true`, the want's namespace is a supervised
   publisher's root. The supervisor discovers the root ([discovery](#discovery)) and subscribes on
-  the newest generation announced one field below it. Deeper namespaces are ignored. In
-  TypeScript, discovery is shared per connection ([shared discovery](#shared-discovery)). In Python,
-  one discovery per root per connection is shared by every want on that root, and Python follows in
-  a later release. The want subscribes as soon as it sees a generation, without waiting for the
-  snapshot to load. The want moves as soon as a newer
+  the newest generation announced one field below it. Deeper namespaces are ignored. Discovery is
+  shared per connection ([shared discovery](#shared-discovery)), and the want subscribes as soon as
+  it sees a generation, without waiting for the snapshot to load. The want moves as soon as a newer
   generation is announced, even while the old one is still announced, as a crashed publisher's is
   until the relay's idle timeout. It also moves when the current generation is withdrawn and an
   older one is still announced. With none announced, it waits. No application channel is needed.
@@ -1019,9 +1021,10 @@ taken over.
 A supervised subscriber can report the roots that are publishing now under a prefix, so an
 application can build a room roster with no server state beyond minting tokens
 ([issue #422](https://github.com/muxinc/relay-sdks/issues/422)). Publishing means announced, not
-necessarily sending objects. TypeScript has it now:
-`subscriber.publishingRoots({ prefix }, { onChanged, onError })` returns `PublishingRoots`
-(`loaded`, `present`, `close()`). Python follows in a later release.
+necessarily sending objects. `subscriber.publishingRoots({ prefix }, { onChanged, onError })` in TS
+and `subscriber.publishing_roots(prefix, PublishingRootsHandlers(on_changed=..., on_error=...))` in
+Python return `PublishingRoots` (`loaded`, `present`, `close()`). TS gives `present` as a map by id,
+Python as a tuple of `PublishingRoot` in the same order.
 
 - **What a root is.** Each namespace one field below the prefix is a root, named by that field
   (`PublishingRoot`: `id`, and `namespace`, the prefix followed by `id`). The layout is a contract:
@@ -1054,19 +1057,20 @@ necessarily sending objects. TypeScript has it now:
 - **Across connections.** A publishing-roots view never reports the connection changing.
   - A [rotation](#rotation): the view follows the old connection's discovery until the new
     connection's discovery has loaded, then reports the difference, normally none. New roots are
-    added at once. A root the old discovery still shows but the new snapshot does not is removed
-    only once the new discovery has shown it no namespace for 100 ms, since a root announced just
-    after the new snapshot was taken reaches the old session first. The view keeps the old
-    connection open meanwhile, as a want's subscription does, for at most the 10 s overlap.
+    added at once. A root the new snapshot misses is removed only once the new discovery has shown
+    it no namespace for 100 ms, since a root announced just after the new snapshot was taken
+    reaches the old session first. The view keeps the old connection open meanwhile, as a want's
+    subscription does, for at most the 10 s overlap.
   - A reconnect: the view keeps what it last reported (`present` and `loaded` unchanged) while no
-    connection is up and while the next connection's discovery loads. Then it reports the
-    difference in one `onChanged`: new roots in `added`, and roots that stopped meanwhile in
-    `removed`, with no 100 ms wait, since the new discovery's snapshot is the relay's state at one
-    instant. A root whose 100 ms was running, or ran out while no discovery was followed, stays when
-    the snapshot shows it. When the snapshot does not, its 100 ms starts again on the new discovery,
-    and its removal comes in a later `onChanged`, since a snapshot taken between a publisher
-    rotation's withdrawal and its next announce misses it. Roots still there report nothing,
-    whatever their generations did.
+    connection is up and while the next connection's discovery loads. At the load it reports the
+    new roots in one `onChanged`. It removes a root the new snapshot misses in a later `onChanged`,
+    once the new discovery has shown that root no namespace for 100 ms. So the view removes a root
+    that stopped during the outage about 100 ms after the load. The view waits because a snapshot
+    taken between a publisher rotation's withdrawal and its next announce misses a root that is
+    still publishing ([issue #427](https://github.com/muxinc/relay-sdks/issues/427)). The same
+    rule covers a root whose 100 ms was running, or ran out, when the old discovery ended. It
+    stays when the snapshot shows it, and its 100 ms starts again when the snapshot does not.
+    Roots still there report nothing, whatever their generations did.
   - A discovery that ends while its connection stays up (the relay finished it, or a REQUEST_ERROR a
     wait may fix) is asked again after the want retry backoff, with the view held the same way. A
     failure no wait fixes (a permanent REQUEST_ERROR, such as `NOT_SUPPORTED` from a relay without
@@ -1074,24 +1078,24 @@ necessarily sending objects. TypeScript has it now:
 - **Handlers** must be synchronous, as a want's are. A throw from `onChanged` is logged and the view
   carries on. Handlers never run inside `publishingRoots()` itself. `close()` is idempotent, and
   nothing is delivered after it.
-- **Arguments** are checked at once: an options object, and a prefix that follows the namespace
-  rules with room for the two fields under it (1 to 30 fields). The token must allow discovering the
-  prefix. A prefix outside the token's grant loads with no roots, since the relay accepts the
-  request and sends nothing ([namespace discovery](relay-interop.md#namespace-discovery)), and
-  `onError` is never called. An empty view with no error can therefore mean the token does not
-  grant the prefix.
+- **Arguments** are checked at once: an options object in TS, `PublishingRootsHandlers` with an
+  `on_changed` in Python, and a prefix that follows the namespace rules with room for the two fields
+  under it (1 to 30 fields). The token must allow discovering the prefix. A prefix outside the
+  token's grant loads with no roots, since the relay accepts the request and sends nothing
+  ([namespace discovery](relay-interop.md#namespace-discovery)), and `onError` is never called. An
+  empty view with no error can therefore mean the token does not grant the prefix.
 - **Limits.** Without MoQ Active Count the load is an estimate. A snapshot that loss splits by more
-  than `SNAPSHOT_QUIET_MS` shows its late roots as later additions on the first load, and as a
-  removal then an addition after a reconnect. A root announced just before a subscriber rotation to
-  another relay can do the same when the new relay learns of it more than 100 ms after its snapshot.
+  than `SNAPSHOT_QUIET_MS` shows its late roots as later additions on the first load. After a
+  reconnect or a rotation, the view reports a root the new snapshot misses as removed and then
+  added again only when the root's announce comes more than 100 ms after the load. Three things
+  can delay an announce that long: loss that splits the snapshot, a publisher rotation with a gap
+  that long, and a subscriber rotation to another relay that learns of a new root late.
 
 ### Shared discovery
 
 A supervised subscriber connection opens at most one SUBSCRIBE_NAMESPACE per prefix tree, shared by
 every want that follows generations, every want waiting for its namespace to be announced again,
-and every publishing-roots view. TypeScript has it now. Python follows in a
-later release: until then, a Python supervised subscriber opens one request per followed root and
-surfaces `PREFIX_OVERLAP` for a root that overlaps another one followed on the same connection.
+and every publishing-roots view.
 
 - A root under the prefix of an open request is served from that request by filtering, and nothing
   is sent. A want under a publishing-roots view's prefix therefore subscribes on the generation
@@ -1669,14 +1673,13 @@ to both languages.
 - Encoding, pacing, and time-based frame dropping remain application responsibilities. Catalog
   serving, GOP grouping and recovery are the [Media publishing](#media-publishing) policy below, and
   reading frames in decode order within a latency budget is [Media subscribing](#media-subscribing),
-  both implemented in both SDKs. A `register_media` publishing handle is not implemented.
+  both implemented in both SDKs.
 
 ## Media publishing
 
 The media publishing policy lives in the product package (`@caprid/relay/media`, `caprid_relay.media`)
-over registered tracks: one tier above the write slot, one below the proposed `register_media`
-handle. It knows no format. A frame carries its own object properties and a catalog is bytes.
-Implemented in both SDKs.
+over registered tracks, one tier above the write slot. It knows no format. A frame carries its own
+object properties and a catalog is bytes. Implemented in both SDKs.
 
 - A catalog is a state-shaped track. The catalog service sends its document on the current relay
   demand and again on every later relay subscription, including a replacement subscription (the
