@@ -478,6 +478,32 @@
         { "at": "100000", "poll": { "frames": [["2", "0", "resync"]], "waitUs": "50000" } },
         { "at": "100000", "stats": { "delivered": "2", "late": "0", "behind": "0", "skippedGroups": "1", "resyncs": "1", "untimed": "0" }, "targetLatency": "2000000" }
       ]
+    },
+    {
+      "name": "a mid-group hole resyncs forward past an intervening group that started without its keyframe",
+      "steps": [
+        { "at": "0", "anchor": "0" },
+        { "at": "0", "object": ["0", "0", "0"] },
+        { "at": "0", "poll": { "frames": [["0", "0"]], "waitUs": null } },
+        { "at": "100000", "object": ["1", "1", "2100000"] },
+        { "at": "100000", "object": ["2", "0", "2300000"] },
+        { "at": "100000", "poll": { "frames": [["2", "0", "resync"]], "waitUs": "50000" } },
+        { "at": "100000", "stats": { "delivered": "2", "late": "0", "behind": "0", "skippedGroups": "2", "resyncs": "1", "untimed": "0" }, "targetLatency": "2000000" }
+      ]
+    },
+    {
+      "name": "an open next group without its keyframe resyncs forward past a second intervening started group",
+      "steps": [
+        { "at": "0", "anchor": "0" },
+        { "at": "0", "object": ["0", "0", "0"] },
+        { "at": "0", "groupEnd": "0" },
+        { "at": "0", "poll": { "frames": [["0", "0"]], "waitUs": null } },
+        { "at": "100000", "object": ["1", "1", "2100000"] },
+        { "at": "100000", "object": ["2", "1", "2200000"] },
+        { "at": "100000", "object": ["3", "0", "2400000"] },
+        { "at": "100000", "poll": { "frames": [["3", "0", "resync"]], "waitUs": "50000" } },
+        { "at": "100000", "stats": { "delivered": "2", "late": "0", "behind": "0", "skippedGroups": "2", "resyncs": "1", "untimed": "0" }, "targetLatency": "2000000" }
+      ]
     }
   ]
 }

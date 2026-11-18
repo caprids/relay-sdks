@@ -384,6 +384,10 @@ class FrameSequencer:
                             if out:
                                 return 0
                             self._pass_over(cursor[0])
+                            # Any group in between started without its keyframe: pass it over too, or the recursive
+                            # poll re-enters a gap-wait on it with the clock idle and never reaches this keyframe.
+                            for gid in [g for g in list(self._groups) if g < keyed]:
+                                self._pass_over(gid)
                             self._resync_forward()
                             return self._poll_keyframes(out)
                         return wait
@@ -408,6 +412,10 @@ class FrameSequencer:
                             if out:
                                 return 0
                             self._pass_over(nxt)
+                            # Any group in between started without its keyframe: pass it over too, or the recursive
+                            # poll re-enters a gap-wait on it with the clock idle and never reaches this keyframe.
+                            for gid in [g for g in list(self._groups) if g < keyed]:
+                                self._pass_over(gid)
                             self._resync_forward()
                             return self._poll_keyframes(out)
                         return wait

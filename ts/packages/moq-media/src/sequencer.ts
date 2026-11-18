@@ -476,6 +476,9 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
             if (positionUs !== undefined && keyframe.timestampUs - positionUs > target) {
               if (out.length > 0) return 0;
               passOver(cursor.groupId);
+              // Any group in between started without its keyframe: pass it over too, or the recursive poll re-enters a
+              // gap-wait on it with the clock idle and never reaches this keyframe.
+              for (const id of [...groups.keys()]) if (id < keyed) passOver(id);
               resyncForward();
               return pollKeyframes(out);
             }
@@ -503,6 +506,9 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
             if (positionUs !== undefined && keyframe.timestampUs - positionUs > target) {
               if (out.length > 0) return 0;
               passOver(next);
+              // Any group in between started without its keyframe: pass it over too, or the recursive poll re-enters a
+              // gap-wait on it with the clock idle and never reaches this keyframe.
+              for (const id of [...groups.keys()]) if (id < keyed) passOver(id);
               resyncForward();
               return pollKeyframes(out);
             }
