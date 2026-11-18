@@ -7,6 +7,75 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: `SupervisedSubscriber.publishingRoots({ prefix }, { onChanged, onError })` reports the roots that
+  are publishing now under a prefix, across reconnects and the subscriber's own rotations (#422). Publishing means
+  announced, not necessarily sending objects. Each namespace one field below the prefix is a root, and one a field
+  below a root is read as that root's generation, so a supervised publisher's rotations and reconnects report nothing. The
+  first `onChanged` is the load (`initial: true`, every root publishing in `added`, possibly none), and
+  `PublishingRoots.loaded` tells "no root here" from "not loaded yet". After a reconnect or rotation the view reports
+  only the roots added or removed meanwhile, in one call. A root whose removal was already pending, or that the old
+  connection still showed, is removed in a later call once the new discovery has shown it nothing for 100 ms. An
+  application can build a room roster with no roster server.
+- `@caprid/relay`: a supervised subscriber connection now opens one namespace request per prefix tree and shares it
+  between every want that follows generations, every want waiting for its namespace to be announced again (0.4.0),
+  and every publishing-roots view. A want under another want's root or a view's prefix no longer fails with
+  `PREFIX_OVERLAP`, and a view refused on its prefix leaves the wants under it alone. A want waiting on a fixed
+  namespace is still woken by its announcement when a followed root or a publishing-roots view covers the namespace;
+  before, a followed root closed its watch and the want waited out the whole backoff. Nothing to change in an
+  application.
+- `@caprid/relay`: `namespaceEvents` yields `{ type: 'loaded' }` once, after the namespaces already announced when the
+  relay accepted the request. Without MoQ Active Count it is an estimate: REQUEST_OK, then `SNAPSHOT_QUIET_MS`
+  (50 ms) with no entry, and never later than `SNAPSHOT_LIMIT_MS` (1 s) after REQUEST_OK; both are exported. `loaded`
+  takes no `capacity`, so a snapshot that fills the queue still loads. **Breaking:** `NamespaceEvent` is now a union, and `loaded` has no `namespace`. TypeScript that reads
+  `event.namespace` without checking `event.type` no longer compiles, and JavaScript gets `undefined` on `loaded`; check
+  `event.type` first.
+- `@caprid/relay`: a namespace request whose stream fails no longer yields `unannounced` for every namespace before its
+  error. It did when the stream failed before the connection's end was seen, which made a lost connection read as
+  everyone leaving. Every error ending still means every namespace is withdrawn, and a clean end still yields
+  `unannounced` for each one first. `@caprid/moq-core`'s `onNamespaceDone` gains a second argument,
+  `{ requestEnded }`, true for the withdrawals the session reports itself when a request ends.
+- `@caprid/moq-core`: MoQ Active Count (draft-lcurley-moq-active-count): `SETUP_OPTION.ACTIVE_COUNT`,
+  `PARAMETER_TYPE.ACTIVE_COUNT` and `MessageParameters.activeCount` (decoded only on REQUEST_OK). A session that
+  declared the option and whose peer declared it too passes the count to `NamespaceSubscriptionHandlers.onOk({
+  activeCount })` and calls the new `onSynced()` after the counted NAMESPACE messages; the session closes with
+  PROTOCOL_VIOLATION when the peer breaks the extension's rules. `@caprid/relay`'s subscriber connection declares it.
+  No deployed moq-relay does, so nothing changes against them.
+- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
+  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
+  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
+  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
+  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
+  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
+  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.11 serves one
+  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
+  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
+  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
+  `fillObject` case.
+- `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
+  late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
+  objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
+  the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
+  upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
+  relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
+  carries on. Nothing to change in an application.
+
+## 0.4.1
+
+- `@caprid/moq-media`: a headless video player (#478). `createVideoPlayer({ clock, decoderConfig, render })` decodes a
+  frame reader's frames with WebCodecs and calls `render(frame)` when the playout clock says each is due. Video then
+  follows the audio that drives the clock, or the wall clock without audio. `render` borrows the frame. The player
+  closes it when `render` returns, and a sink that keeps one keeps `frame.clone()`. `canvasRenderer(canvas)` draws onto
+  an `HTMLCanvasElement` or an `OffscreenCanvas`, and `videoDecoderConfigFromTrack(track)` reads the decoder config from
+  the catalog. A decoder that fails before its first frame, or with `NotSupportedError`, fails for good. The player
+  reports it once and decodes nothing until `configure()`. `reset()` drops the frames waiting and what the decoder holds
+  at once, as at a restart the app learns of before the next frame. A gap flushes the decoder, so the frames before it
+  still come out, and a frame marked key that the decoder finds is not one is reported and skipped to the next keyframe.
+  The player runs in a dedicated worker as it is. The WebCodecs example's `watchVideo` is built on it. Through the
+  in-memory hub in headless Chromium, players paced by the wall clock, by audio, and in a worker each showed all 241
+  frames published over 8 s (`mise run ts:test:video-player`).
+
+## 0.4.0
+
 - Voice bot and WebCodecs examples: `listenAudio`, `watchVideo` and `talkToBot` take a supervised subscriber
   (`connectSupervisedSubscriber`) instead of a plain one, and keep playing when the talker restarts (#404). Before, a
   listener built on `connectRelaySubscriber` went silent for good when its talker restarted. Each track is now a want:
@@ -51,8 +120,7 @@ each section says what changed and what to do about it. How to cut a release is 
   reported `late` as one number adds `behind` to keep the old total.
 - `@caprid/relay`: under frame grouping the frame writer no longer drops the oldest frame once 25 wait; the backlog has
   no default bound. Those drops were all of a no-limit voice talker's loss in uplink outages of 2 s or more (A-14).
-  Pass `maxBacklog: 25` for the old behavior. Keyframe grouping keeps its default of 8. The memory bound is tracked in
-  [#412](https://github.com/muxinc/relay-sdks/issues/412).
+  Pass `maxBacklog: 25` for the old behavior. Keyframe grouping keeps its default of 8.
 - `@caprid/relay`: a supervised subscriber's want follows a restarted publisher sooner, and no longer loops on a finished
   track (`connectSupervisedSubscriber().want()`; no API change). Measured through relay.mux.global (moq-relay 0.17.9), relay-sdks #402:
   - A want on a fixed namespace that waits out its backoff watches the namespace (SUBSCRIBE_NAMESPACE) and
@@ -78,24 +146,6 @@ each section says what changed and what to do about it. How to cut a release is 
   - Corrected: frame grouping no longer drops the oldest frame by default (`spec/media-layer.md`, the WebCodecs
     example); `SequencedFrame.key` is set on a group's first frame; `@caprid/relay/node` loads `@caprid/relay-quic`
     when no `createTransport` is given.
-- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
-  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
-  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
-  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
-  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
-  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
-  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.11 serves one
-  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
-  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
-  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
-  `fillObject` case.
-- `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
-  late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
-  objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
-  the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
-  upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
-  relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
-  carries on. Nothing to change in an application.
 
 ## 0.3.0
 
