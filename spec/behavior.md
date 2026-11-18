@@ -41,7 +41,10 @@ against that file.
 
 - The connection's transport is the application's choice, through the transport factory. The
   default stays the browser's WebTransport (TypeScript) or native QUIC (Python, and `@caprid/relay/node`):
-  the SDK never falls back to another transport by itself.
+  the SDK never falls back to another transport by itself. The defaults are public so an
+  application can wrap one: TypeScript's `webTransport()` returns the factory the connect calls use
+  when `createTransport` is left out, and fails `TRANSPORT_UNAVAILABLE` where the runtime has no
+  WebTransport that can negotiate protocols. Python's default is `caprid_relay.quic.connect_quic`.
 - The TypeScript SDK's opt-in `@caprid/relay-websocket` package carries MOQT on QMux over a WebSocket,
   TCP to the same host and port as the endpoint (`https:` becomes `wss:`), for networks that block
   UDP and browsers without a usable WebTransport. `createWebSocketTransport()` always dials it.
@@ -117,8 +120,8 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `RECONNECTING` | A [supervised publisher](#supervised-publisher) had no live generation for the operation, or the connection under it ended (phase `connection`). Nothing is replayed: write the next object once the publisher is live again. |
 | `GOAWAY` | The relay requested migration; open a replacement connection. |
 | `TRANSPORT_ERROR` | Inspect the original cause and connection state before deciding whether to reconnect or publish again. In TypeScript, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake, so a retry policy should treat it like `CONNECTION_TIMEOUT` (see [browser transport limits](../ts/GUIDE.md#browser-transport-limits)). |
-| `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without browser WebTransport; in Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed (TypeScript). |
-| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. In phase `connection`, the relay ended a live session because its credential expired or its grant was revoked ([credential lifetime](#credential-lifetime)); connect again with a fresh token. TypeScript reports it in browsers and over native QUIC (`@caprid/relay/node`); against relays before moq-relay 0.17.0 a browser does not see the close, so there it arrives as `TRANSPORT_ERROR` (#14). |
+| `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without a WebTransport that can negotiate protocols; in Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed (TypeScript). |
+| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. In phase `connection`, the relay ended a live session because its credential expired or its grant was revoked ([credential lifetime](#credential-lifetime)); connect again with a fresh token. TypeScript reports it in browsers and over native QUIC (`@caprid/relay/node`); against relays before moq-relay 0.17.0 a browser does not see the close, so there it arrives as `TRANSPORT_ERROR`. |
 
 `connecting` covers token resolution and connection setup. `connection` marks a connection-wide
 failure. It makes no claim about individual writes that were in flight. `subscription` marks an
@@ -143,11 +146,11 @@ says the relay refused the credentials: the relay closed the session with MOQT s
 code `UNAUTHORIZED` (0x2; `MALFORMED_AUTH_TOKEN` 0x16 and `EXPIRED_AUTH_TOKEN` 0x18 map to it too).
 Draft-22 §12.2 defines it as refusing to establish a session, but moq-relay also closes a live
 session with it when the session's grant expires or is revoked, so both SDKs map it in any phase:
-`connecting` before the relay's SETUP, `connection` after it (#227, #261). A close in the turn SETUP
+`connecting` before the relay's SETUP, `connection` after it. A close in the turn SETUP
 arrives stays `TRANSPORT_ERROR`. From moq-relay 0.17.0 a
 browser sees the relay's close (CLOSE_WEBTRANSPORT_SESSION with code 2 and reason `unauthorized`), so
 TypeScript reports it in browsers as well as over native QUIC. Against older relays the browser lost
-the close, and a refusal arrived as `TRANSPORT_ERROR` (#14). Neither another connection failure nor
+the close, and a refusal arrived as `TRANSPORT_ERROR`. Neither another connection failure nor
 an uncovered namespace proves authentication was denied. A subscription outside the token's grant
 is refused per request, through `onError` / `on_error` (MOQT `UNAUTHORIZED`, 0x1), and leaves the connection open.
 
@@ -464,7 +467,7 @@ and own a new subscription immediately. They yield typed data and lifecycle even
 payload objects as callbacks. The generic `MoqTrackSource` and existing `subscribe` callbacks remain
 available and retain their synchronous delivery model. The handle's `subscribed` and `ended`
 awaitables (see the subscription lifecycle table above) are the readiness and termination signals.
-The iterator's raise or EOF is its own. It follows the product vocabulary from #63. Its explicit
+The iterator's raise or EOF is its own. It follows the product vocabulary in `vocabulary.md`. Its explicit
 `publisherDone` / `publisher_done` event distinguishes publisher completion from final delivery.
 
 - `capacity` defaults to **64 events** and must be a positive integer (a safe integer in TS).
@@ -651,14 +654,36 @@ The iterator owns the request, never the connection.
   longer, field by field) with PREFIX_OVERLAP. moq-relay 0.17.0 does not enforce this, so the SDK
   refuses such a prefix itself, with `PREFIX_OVERLAP` in phase `subscription`, before anything is
   sent, and behaves the same against every relay. The prefix is free again once its iterator has
-  ended. To watch both `['room']` and `['room', 'a']`, discover `['room']` and filter.
+  ended. To watch both `['room']` and `['room', 'a']`, discover `['room']` and filter. A
+  TypeScript supervised subscriber does this itself ([shared discovery](#shared-discovery)).
 - The subscriber connection's SETUP carries the SOLICIT option (`0x40B5A` = 1,
   draft-lcurley-moq-solicit-00), so the relay advertises namespaces only on these requests. Without
   it, moq-relay 0.17.0 pushes an unsolicited PUBLISH_NAMESPACE for everything in scope right after
   SETUP, and a SUBSCRIBE_NAMESPACE stream then carries nothing. The publisher connection does not
   send SOLICIT: it never asks for namespaces.
-- The relay sends no marker between the initial snapshot and later changes. Measured on moq-relay
-  0.17.0 at `*.relay.mux.global` (2026-10-06):
+- **The snapshot boundary.** In TypeScript the iterator yields `{ type: 'loaded' }` once, after the
+  `announced` events for the namespaces already announced when the relay accepted the request, and
+  before any later change. An application that tracks the `announced` set holds the relay's view at
+  that point, and an empty set then means nothing is announced, not that nothing has arrived yet.
+  `loaded` takes no capacity, so a snapshot that exactly fills the iterator's queue still loads,
+  and one more namespace still overflows it. Python follows in a later release.
+  - With MoQ Active Count negotiated (draft-lcurley-moq-active-count), the boundary is exact. The
+    subscriber connection's SETUP declares the option (`0x40B64` = 1). When the relay's SETUP declares
+    it too, the REQUEST_OK answering SUBSCRIBE_NAMESPACE carries the count of NAMESPACE messages that
+    make up the snapshot (parameter `0x40B66`), and `loaded` follows the last of them, at once on a
+    count of 0. Every NAMESPACE counts, repeats included. The core closes the session with
+    `PROTOCOL_VIOLATION` when the count is missing while negotiated or present while not, when any
+    other REQUEST_OK carries it, and when a NAMESPACE_DONE, a GOAWAY or the stream's end comes inside
+    the counted set. No deployed moq-relay declares the option. moq-dev main does.
+  - Otherwise the relay sends no marker, and `loaded` is the SDK's estimate: REQUEST_OK, then
+    `SNAPSHOT_QUIET_MS` (50 ms) without an entry, each entry restarting the window, and never later
+    than `SNAPSHOT_LIMIT_MS` (1 s) after REQUEST_OK, so a root whose announces never pause still
+    loads. moq-relay 0.17.x writes REQUEST_OK and then the whole snapshot back to back: on 2026-11-03
+    every entry arrived within 0.13 ms of REQUEST_OK for 12 namespaces on ord (20 of 20 trials), and
+    within 0.94 ms for 60 namespaces with the subscriber on fra (10 of 10)
+    ([measurement and probe](https://github.com/muxinc/relay-sdks/issues/422#issuecomment-6599550554)). A snapshot that loss
+    splits by more than the window reports its late part as later `announced` events.
+- Discovery timing, measured on moq-relay 0.17.0 at `*.relay.mux.global` (2026-10-06):
 
   | What | Same relay (sjc) | Subscriber on another relay (fra) |
   | --- | --- | --- |
@@ -830,24 +855,31 @@ taken over.
     not missed; one watch per namespace per connection is shared by every want on it. After
     `PUBLISH_DONE` 0x2 `TRACK_ENDED` the namespace may still be announced for the publisher that
     ended the track, so only an announcement the watch saw follow a withdrawal wakes the wait. In
-    every case the backoff still runs as the fallback. A watch that cannot open (another followed
-    root overlaps it) or that ends leaves the backoff alone, and a followed root's discovery
-    closes an overlapping watch rather than be refused `PREFIX_OVERLAP`. Measured through
+    every case the backoff still runs as the fallback. A watch that cannot open or that ends
+    leaves the backoff alone. In TypeScript the watch is one more user of the connection's
+    [shared discovery](#shared-discovery): a followed root or publishing-roots view over the
+    namespace serves it, and a wider one opened later takes it over without losing what it saw. In Python a
+    followed root's discovery closes an overlapping watch rather than be refused `PREFIX_OVERLAP`,
+    and the watch's wants fall back to the backoff. Measured through
     relay.mux.global, this picks up a replacement 60-145 ms after it announces, against 1.6-7.2 s
     once the backoff has grown ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)).
   - **Surfaced, after which the want stops and is forgotten:** a rejection that no wait fixes.
     These are REQUEST_ERROR 0x1 `UNAUTHORIZED`, 0x3 `NOT_SUPPORTED`, 0x4 `MALFORMED_AUTH_TOKEN`,
     0x5 `EXPIRED_AUTH_TOKEN`, 0x11 `INVALID_RANGE` and 0x12 `MALFORMED_TRACK`, reported as
-    `SubscriptionRequestError`. Discovery refusing the root is surfaced the same way, and so is
-    `PREFIX_OVERLAP` between two followed roots on one connection.
+    `SubscriptionRequestError`. Discovery refusing the root is surfaced the same way. In Python,
+    so is `PREFIX_OVERLAP` between two followed roots on one connection. TypeScript shares
+    discovery instead ([shared discovery](#shared-discovery)), and Python follows in a later release.
 - `staleAfterMs` / `stale_after` resubscribes when no object arrived for that long, measured from
   acceptance or the last object. It is for tracks that are never silent while live: after a
   publisher crash, moq-relay 0.17.0 can hold an accepted subscription on the dead publisher's
   cached object for about 11 s. Without it, silence is not a failure.
 - **Following generations.** With `generations: true`, the want's namespace is a supervised
   publisher's root. The supervisor discovers the root ([discovery](#discovery)) and subscribes on
-  the newest generation announced one field below it. Deeper namespaces are ignored. One discovery
-  per root per connection is shared by every want on it. The want moves as soon as a newer
+  the newest generation announced one field below it. Deeper namespaces are ignored. In
+  TypeScript, discovery is shared per connection ([shared discovery](#shared-discovery)). In Python,
+  one discovery per root per connection is shared by every want on that root, and Python follows in
+  a later release. The want subscribes as soon as it sees a generation, without waiting for the
+  snapshot to load. The want moves as soon as a newer
   generation is announced, even while the old one is still announced, as a crashed publisher's is
   until the relay's idle timeout. It also moves when the current generation is withdrawn and an
   older one is still announced. With none announced, it waits. No application channel is needed.
@@ -920,7 +952,110 @@ taken over.
   the want's parameters, so objects published between two subscriptions are not delivered. A move
   leaves no gap only as far as its `until` and drain allow. Trailing objects
   after a `PUBLISH_DONE` are discarded when the subscription is cancelled for its replacement.
-- `close()` cancels every want and closes the connection.
+- `close()` cancels every want, closes every publishing-roots view without calling its handlers,
+  and closes the connection.
+
+### Publishing roots
+
+A supervised subscriber can report the roots that are publishing now under a prefix, so an
+application can build a room roster with no server state beyond minting tokens
+([issue #422](https://github.com/muxinc/relay-sdks/issues/422)). Publishing means announced, not
+necessarily sending objects. TypeScript has it now:
+`subscriber.publishingRoots({ prefix }, { onChanged, onError })` returns `PublishingRoots`
+(`loaded`, `present`, `close()`). Python follows in a later release.
+
+- **What a root is.** Each namespace one field below the prefix is a root, named by that field
+  (`PublishingRoot`: `id`, and `namespace`, the prefix followed by `id`). The layout is a contract:
+  a namespace two fields below the prefix is read as one of the root's generations, as a supervised
+  publisher announces them. A root with only its own namespace announced is an unsupervised
+  publisher (depth 1). Deeper namespaces, and the prefix itself, are ignored.
+- **Added and removed.** A root is added when its first namespace is announced. When its last
+  namespace is withdrawn, it is removed once it has had none for 100 ms, so a namespace announced
+  within that time keeps it present with nothing reported. A supervised publisher's rotation
+  announces the next generation as the old one goes, so it reports nothing, and neither do the
+  relay's repeats. The 100 ms exists because the relay does not order two sessions' messages:
+  when the rotating publisher had no demand, the subscriber saw the old generation withdrawn before
+  the new one was announced in 24 of 75 rotations on 2026-11-03, by at most 0.2 ms, on ord and from
+  fra
+  ([issue #424](https://github.com/muxinc/relay-sdks/issues/424)). A root is removed about 100 ms
+  after its publisher's clean `close()` reaches the relay (about 105 ms on the same relay, 210 ms
+  from another), and at the relay's idle timeout, about 10 to 12 s, after a crash. The 100 ms counts
+  only while the view's discovery is delivering. While its request is replaced by a covering one
+  ([shared discovery](#shared-discovery)), or after its stream has failed, a pending removal waits
+  for the next load, which settles it or starts the 100 ms again.
+- **`onChanged(change)`.** The first call is the load: `initial` is true and `added` lists every
+  root publishing, possibly none. It runs once, even for an empty prefix. Every later call names at
+  least one root in `added` or `removed`. `present` is every root after the change, by id, in the
+  order the view first saw them. It is the same object until the set of roots changes, so a UI can
+  compare it by identity.
+- **`loaded` and `present`.** `loaded` is false and `present` is empty until the first load. After
+  it, `present` is empty only when no root is publishing. The first load waits for
+  [the snapshot boundary](#discovery), so it comes about one round trip plus `SNAPSHOT_QUIET_MS`
+  after the connection is up, or right after the counted snapshot with MoQ Active Count.
+- **Across connections.** A publishing-roots view never reports the connection changing.
+  - A [rotation](#rotation): the view follows the old connection's discovery until the new
+    connection's discovery has loaded, then reports the difference, normally none. New roots are
+    added at once. A root the old discovery still shows but the new snapshot does not is removed
+    only once the new discovery has shown it no namespace for 100 ms, since a root announced just
+    after the new snapshot was taken reaches the old session first. The view keeps the old
+    connection open meanwhile, as a want's subscription does, for at most the 10 s overlap.
+  - A reconnect: the view keeps what it last reported (`present` and `loaded` unchanged) while no
+    connection is up and while the next connection's discovery loads. Then it reports the
+    difference in one `onChanged`: new roots in `added`, and roots that stopped meanwhile in
+    `removed`, with no 100 ms wait, since the new discovery's snapshot is the relay's state at one
+    instant. A root whose 100 ms was running, or ran out while no discovery was followed, stays when
+    the snapshot shows it. When the snapshot does not, its 100 ms starts again on the new discovery,
+    and its removal comes in a later `onChanged`, since a snapshot taken between a publisher
+    rotation's withdrawal and its next announce misses it. Roots still there report nothing,
+    whatever their generations did.
+  - A discovery that ends while its connection stays up (the relay finished it, or a REQUEST_ERROR a
+    wait may fix) is asked again after the want retry backoff, with the view held the same way. A
+    failure no wait fixes (a permanent REQUEST_ERROR, such as `NOT_SUPPORTED` from a relay without
+    namespace discovery) calls `onError`, and the view is closed.
+- **Handlers** must be synchronous, as a want's are. A throw from `onChanged` is logged and the view
+  carries on. Handlers never run inside `publishingRoots()` itself. `close()` is idempotent, and
+  nothing is delivered after it.
+- **Arguments** are checked at once: an options object, and a prefix that follows the namespace
+  rules with room for the two fields under it (1 to 30 fields). The token must allow discovering the
+  prefix. A prefix outside the token's grant loads with no roots, since the relay accepts the
+  request and sends nothing ([namespace discovery](relay-interop.md#namespace-discovery)), and
+  `onError` is never called. An empty view with no error can therefore mean the token does not
+  grant the prefix.
+- **Limits.** Without MoQ Active Count the load is an estimate. A snapshot that loss splits by more
+  than `SNAPSHOT_QUIET_MS` shows its late roots as later additions on the first load, and as a
+  removal then an addition after a reconnect. A root announced just before a subscriber rotation to
+  another relay can do the same when the new relay learns of it more than 100 ms after its snapshot.
+
+### Shared discovery
+
+A supervised subscriber connection opens at most one SUBSCRIBE_NAMESPACE per prefix tree, shared by
+every want that follows generations, every want waiting for its namespace to be announced again,
+and every publishing-roots view. TypeScript has it now. Python follows in a
+later release: until then, a Python supervised subscriber opens one request per followed root and
+surfaces `PREFIX_OVERLAP` for a root that overlaps another one followed on the same connection.
+
+- A root under the prefix of an open request is served from that request by filtering, and nothing
+  is sent. A want under a publishing-roots view's prefix therefore subscribes on the generation
+  the view's request already saw.
+- A root that covers open requests replaces them with one request on the root. Draft-22 §9.15
+  forbids overlapping requests on one session, so the replacement is break-before-make. Each want and
+  view on a replaced request keeps what it saw while the new request loads, and only the differences
+  are reported: a want keeps its subscription, and a view reports nothing unless a root was added or
+  removed in between. A view reports them one by one, not as one change: a new root as soon as the
+  new request announces it, and a root the load does not confirm once it has had no namespace for
+  100 ms after the load.
+- A request stays open 5 s after its last want or view goes, so one that resubscribes at once reuses
+  it, and it never narrows while it is in use. `PREFIX_OVERLAP` therefore never arises between wants
+  and views. `namespaceEvents` still refuses an overlapping prefix for an application's own
+  discovery.
+- A request's ending (a REQUEST_ERROR, or the relay finishing it) belongs to the wants and views on
+  its own root. Each want or view under that root moves to a request on its own root the same way,
+  keeping what it saw, so a publishing-roots view refused on its prefix never fails or restarts a
+  want under it. The `unannounced` events `namespaceEvents` yields for a clean end are part of that
+  ending, so no want or view sees them as withdrawals.
+- A covering request follows the token's grant, and moq-relay answers a prefix outside the grant
+  with REQUEST_OK and nothing. A want under such a root then loses its generation when the covering
+  request loads. Give the subscriber a token that allows discovering the widest root it follows.
 
 ## Publishing
 
@@ -937,9 +1072,11 @@ taken over.
 - `publisher.announced` settles once the namespace has been handed to the transport on a
   solicitation that covers it, no earlier than the first registered track. It is the strongest fact
   the publisher has: the relay acknowledges an announce with nothing and routes subscribes about a
-  round trip later. It stays pending while no solicitation covers the namespace (the first write
-  reports `NAMESPACE_NOT_SOLICITED`), and the connection's closure terminates it if that comes
-  first, with the closure's error or `CLOSED` after a clean shutdown.
+  round trip later. It stays pending while no solicitation covers the namespace, and the
+  connection's closure terminates it if that comes first, with the closure's error or `CLOSED`
+  after a clean shutdown. What a write waiting for demand reports at its deadline meanwhile depends
+  on whether any solicitation arrived: `NAMESPACE_NOT_SOLICITED` when some did and none covers the
+  namespace, `WRITE_TIMEOUT` when none arrived at all, as with a token that grants no publishing.
 - Two publishers may announce the same namespace, and nothing warns either one or any subscriber.
   On moq-relay 0.17.0 the relay picks one of the two announcing connections for new subscribers,
   effectively at random (a hash of the namespace and each connection's random hop id ranks the
@@ -1227,7 +1364,7 @@ higher value goes first and every other stream has 0.
 - Measured on 2026-10-20 with `ts/scripts/probe-send-order.mjs`: a Firefox 155 page published
   50 fps audio (160-byte frames, one group per frame) and about 1 Mbit/s of 30 fps video (a 40 kB
   keyframe each second) to sjc through an uplink capped at 800 kbit/s, and a subscriber on a clean
-  path timed the audio from capture to arrival. "Off" is the publisher before #336, with the send
+  path timed the audio from capture to arrival. "Off" is the same publisher with the send
   order stripped from every stream:
 
   | uplink queue | send order | runs | audio p50 | p95 | p99 | max |
@@ -1372,7 +1509,7 @@ to both languages.
   Callers supply configs only on keyframes. Timestamps arrive in microseconds. Other timescales
   round to the nearest integer tick, ties upward. Inputs and the resulting tick count must be
   nonnegative safe integers (at most 2^53−1). The timescale must be positive.
-- The LOC timestamp reader (`locTimestampUs` / `loc_timestamp_us`, issue #290) returns an object's
+- The LOC timestamp reader (`locTimestampUs` / `loc_timestamp_us`) returns an object's
   Timestamp (0x10) in microseconds, or nothing when the object has no Timestamp that is a
   nonnegative safe integer. It scales by the first Timescale that is a positive safe integer,
   looking at the object's Timescale (0x08), then the track properties' (as `SUBSCRIBE_OK` carries
@@ -1400,8 +1537,7 @@ to both languages.
 - Opus always declares 48,000 Hz and defaults to channel configuration `"2"`. Video and audio
   entries carry `renderGroup` (msf-01 §5.2.11), 1 unless the caller names another, and `altGroup`
   (§5.2.12) when the caller names one. Both must be non-negative safe integers, and the members of
-  an alternate group must share a role and a render group ([media-layer.md](media-layer.md#several-media-tracks),
-  issue #351). No target latency or buffer is set. Data entries have only name and optional role beyond the
+  an alternate group must share a role and a render group ([media-layer.md](media-layer.md#several-media-tracks)). No target latency or buffer is set. Data entries have only name and optional role beyond the
   common fields, and reject the media roles `video`,
   `signlanguage`, `audio`, `audiodescription`, `caption`, and `subtitle`. Track names must be
   non-empty and unique, including tracks temporarily withheld pending init data.
@@ -1452,7 +1588,7 @@ to both languages.
   into the sets a viewer picks one track from: tracks sharing a render group and an alternate group
   form one set, every other track is a set of its own, and sets are ordered by their first track.
 - One timeline, and the playout clock
-  ([media-layer.md](media-layer.md#shared-timeline-and-playout-clock), issues #285 and #290): every
+  ([media-layer.md](media-layer.md#shared-timeline-and-playout-clock)): every
   LOC media track one catalog lists is stamped in microseconds since the Unix epoch, its capture
   time on the publisher's system clock, with Timescale 1,000,000 declared on the track. The
   broadcast clock (`createBroadcastClock` / `BroadcastClock`) pins an integer-microsecond origin
@@ -1477,8 +1613,8 @@ to both languages.
   and 2 s before any is. `reset()` keeps the reported intervals and counts itself in `resets`. Both clocks read an injected
   monotonic microsecond source and need no DOM or transport. The decisions are pinned by
   `vectors/clock.json`. Implemented in both SDKs.
-- The Media Timeline track (msf-01 §7; [media-layer.md](media-layer.md#media-timeline-track),
-  issue #291). The broadcast clock's `originEpochUs` / `origin_epoch_us` is the origin as integer
+- The Media Timeline track (msf-01 §7; [media-layer.md](media-layer.md#media-timeline-track)).
+  The broadcast clock's `originEpochUs` / `origin_epoch_us` is the origin as integer
   Unix-epoch microseconds: as given, or else read once at creation as the system clock
   (`Date.now()`, `time.time_ns()`) less the source time elapsed since the origin. An entry for a
   timeline timestamp `t`, location `(g, o)` (object defaults to 0) and wall-clock time `w`
@@ -1507,8 +1643,8 @@ to both languages.
   20 ms, CELT 2.5, 5, 10 or 20 ms), times one frame for code 0, two for codes 1 and 2, and for code 3
   the low six bits of the next byte. An empty packet, or a code 3 packet without that byte, reads as
   nothing. Pinned by `vectors/media.json` `opusPacketDurations`.
-- The interrupt track (`INTERRUPT_TRACK`, `interrupt`; [media-layer.md](media-layer.md#interrupt-track),
-  issue #320) carries one interrupt per group as compact UTF-8 JSON: `track` (default `audio`), the
+- The interrupt track (`INTERRUPT_TRACK`, `interrupt`; [media-layer.md](media-layer.md#interrupt-track))
+  carries one interrupt per group as compact UTF-8 JSON: `track` (default `audio`), the
   optional `fromUs`, then `untilUs`, with no `fromUs` key when it is absent. The builder
   (`buildInterrupt` / `build_interrupt`) and the reader (`parseInterrupt` / `parse_interrupt`)
   refuse an empty or non-string track, a track that is not valid Unicode, a timestamp that is not a
@@ -1517,8 +1653,8 @@ to both languages.
   and ignores unknown fields. A listener applies an interrupt for an audio track it plays as a cut
   of that range. Pinned by `vectors/media.json` `interrupts`, `interruptErrors`, `interruptReads`
   and `interruptReadErrors`. The track name by `protocol.json`.
-- The transcript track (`TRANSCRIPT_TRACK`, `transcript`; [media-layer.md](media-layer.md#transcript-track),
-  issue #320) carries one version of one segment per group as compact UTF-8 JSON: `seq`, `track`
+- The transcript track (`TRANSCRIPT_TRACK`, `transcript`; [media-layer.md](media-layer.md#transcript-track))
+  carries one version of one segment per group as compact UTF-8 JSON: `seq`, `track`
   (default `audio`), `fromUs`, the optional `untilUs`, `text` and `final`, in that order, with no
   `untilUs` key when it is absent. The builder and the reader (`buildTranscriptSegment` /
   `build_transcript_segment`, `parseTranscriptSegment` / `parse_transcript_segment`) refuse a `seq`
@@ -1538,7 +1674,7 @@ to both languages.
   `transcriptSegments`, `transcriptSegmentErrors`, `transcriptSegmentReads`,
   `transcriptSegmentReadErrors`, `transcripts` and `transcriptCutErrors`. The track name by
   `protocol.json`.
-- Python's Opus encoder and decoder (`moq_media.opus`, the `opus` extra; issue #320, ADR 0006) are
+- Python's Opus encoder and decoder (`moq_media.opus`, the `opus` extra; ADR 0006) are
   PyAV's libopus. The encoder takes signed 16-bit PCM, or a PyAV frame, in runs: the first call of a
   run gives the timeline timestamp of its first sample and later calls refuse one, packet *k* of a
   run is stamped at that timestamp plus *k* × 20 ms, and ending the run pads its partial frame with
@@ -1605,8 +1741,11 @@ Implemented in both SDKs.
 - Under keyframe grouping a writer says when it needs a keyframe (`keyframeNeeded` /
   `keyframe_needed`): from its start until a keyframe arrives, and again from each demand change,
   interruption, stale or discontinuous frame, or drop until the next keyframe arrives. A keyframe
-  arrives when `write` is called with it, whether or not it is later sent. A supervised track's
-  [move](#rotation) to a new generation counts as a demand change, though it ends no group. The
+  arrives when `write` is called with it, whether or not it is later sent. A demand change that a
+  keyframe already covers enters no such state: one waiting in the backlog or opening its group, or
+  a group still open after the change, which only a keyframe can have opened. A supervised track's
+  [move](#rotation) to a new generation counts as a demand change, though it ends no group, so the
+  group still open on the old generation does not cover it. The
   optional `onKeyframeNeeded` / `on_keyframe_needed` callback runs synchronously on every entry into that
   state after the start, so an encoder can force a keyframe instead of waiting out its interval. An
   exception from it is reported (to `console.error`, or to the asyncio loop's exception handler) and does not
@@ -1731,7 +1870,7 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     about 1 Mbit/s of 30 fps video (a 40 kB keyframe each second), both registered with
     `mediaTrackProperties`, and a Node subscriber behind a downlink capped at 800 kbit/s (100 ms
     queue) timed the audio from capture to arrival, after a 5 s warm-up of a 25 s run. "Off"
-    subscribes with no parameters, as before #337. "Inverted" sends audio 96 and video 16. The
+    subscribes with no parameters, as the SDK did before the helper. "Inverted" sends audio 96 and video 16. The
     probe read each SUBSCRIBE off the subscriber's request streams: SUBSCRIBER_PRIORITY 16 and 96
     with the helper, none without. On a clean path every mode delivered audio in 1 to 2 ms.
 
@@ -1879,6 +2018,13 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   `find_replacement_track` returns nothing while a newer catalog still lists the track playing (its
   namespace and name), and otherwise the first track listed with that track's namespace, role and
   render group, or nothing when there is none (a removal, not a replacement).
+- Playback is TypeScript only, in `@caprid/moq-media`: the headless audio player
+  (`createAudioPlayer`, with `warmAudioPlayer` and `createFrameHold` for joining sooner) and video
+  player (`createVideoPlayer`, with `canvasRenderer`) take frames from a frame reader, decode them
+  (Opus with bundled WebAssembly libopus by default, otherwise WebCodecs) and present them on the broadcast's playout clock. Their contract is in
+  media-layer.md, [Audio player](media-layer.md#audio-player) and
+  [Video player](media-layer.md#video-player).
+  Python has no player.
 
 ### Latest-value reading
 
@@ -2003,7 +2149,8 @@ See [relay interoperability](relay-interop.md#reproduce-against-a-local-relay) f
 ## Not yet specified
 
 Datagram reception, discovery of tracks within a namespace (namespace discovery is [specified](#discovery)),
-and player adapters are not implemented in any SDK and have no contract yet. Add them here when the first SDK gains them.
+and player adapters (such as a Video.js playback adapter over the headless players in
+[Media subscribing](#media-subscribing)) are not implemented in any SDK and have no contract yet. Add them here when the first SDK gains them.
 
 ## Draft-22 protocol boundaries
 
