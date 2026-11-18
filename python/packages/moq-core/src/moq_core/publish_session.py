@@ -501,12 +501,27 @@ class MoqtPublishSession:
         try:
             control = await self._transport.create_unidirectional_stream()
             self._control_writer = control
+            # A control stream MUST stay open for the session's lifetime (§6.3) — a peer stopping
+            # it has ended the session, so fail now rather than on the next control write (which
+            # never comes — the publisher writes only SETUP) or the transport's own closure. The
+            # gap is long enough for a busy publisher to keep churning streams against a dead
+            # session. On a transport that reports acknowledgement, ``wait_acknowledged`` settles
+            # with the peer's STOP_SENDING/RESET the moment the stream is stopped, even when it is
+            # idle (which the control stream always is after SETUP); on one that cannot, this is a
+            # benign no-op (``_fatal`` no-ops once closing or destroyed).
+            spawn(self._watch_control_stream(control))
             options = [
                 KeyValuePair(SETUP_OPTION.MOQT_IMPLEMENTATION, utf8_encode(self._config.implementation_name)),
                 *self._config.setup_options,
             ]
             await control.write(encode_setup(options))
         except Exception as error:  # any failure to open the control stream ends the session
+            self._fatal(error)
+
+    async def _watch_control_stream(self, control: SendStream) -> None:
+        try:
+            await wait_acknowledged(control)
+        except Exception as error:  # a stop/reset of the control stream has ended the session (§6.3)
             self._fatal(error)
 
     async def _watch_transport(self) -> None:

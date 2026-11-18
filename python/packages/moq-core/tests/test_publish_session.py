@@ -72,6 +72,7 @@ from moq_core.session import (
     TrackStatusOk,
     create_moqt_session,
 )
+from moq_core.transport import AcknowledgedSendStream, MoqtTransport, SendStream
 from moq_core.varint import MAX_VARINT_VALUE
 
 NAMESPACE = ["live", "abc123"]
@@ -1888,3 +1889,206 @@ class TestTrackStatus:
             SESSION_ERROR.INVALID_REQUEST_ID, "peer reused request id 71"
         )
         harness.subscriber.destroy()
+
+
+# =============================================================================
+# §6.3 control-stream watcher: a peer stopping the publisher's control stream ends the session
+# =============================================================================
+
+
+class StreamStopped(Exception):
+    """A peer STOP_SENDING / RESET_STREAM against the publisher's send stream (TA-20)."""
+
+    source = "stream"
+
+    def __init__(self, code: int = 2) -> None:
+        super().__init__("peer stopped the stream")
+        self.stream_error_code = code
+
+
+class StopableControlStream:
+    """The publisher's outbound control stream, with a peer stop the test triggers.
+
+    Models a production send half (e.g. ``caprid_relay``'s ``_SendHalf``): ``wait_acknowledged``
+    hangs while the stream is healthy -- which the control stream always is after SETUP, never
+    closed for the session's lifetime -- and settles with the peer's STOP_SENDING / RESET error the
+    moment the peer stops it. The session's §6.3 control-stream watcher awaits this; ``peer_stop``
+    ends the session immediately, even though the control stream itself is idle and the transport
+    stays open.
+    """
+
+    def __init__(self, inner: SendStream) -> None:
+        self._inner = inner
+        self._delivery: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def write(self, data: bytes) -> None:
+        await self._inner.write(data)
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+    def abort(self, reason: object = None) -> None:
+        self._inner.abort(reason)
+
+    async def wait_acknowledged(self) -> None:
+        await self._delivery
+
+    def peer_stop(self, error: BaseException) -> None:
+        """The peer sent STOP_SENDING / RESET_STREAM against the control stream (TA-20)."""
+        if not self._delivery.done():
+            self._delivery.set_exception(error)
+            self._delivery.exception()  # consume, to avoid "never retrieved"
+
+
+class ControlStreamTransport:
+    """A transport whose first unidirectional stream (the publisher's control stream) is stoppable.
+
+    Wraps a real transport so the publisher's control stream (the first uni stream it opens) is a
+    :class:`StopableControlStream`; every later uni stream is the underlying stream untouched, so
+    data streams behave as before.
+    """
+
+    def __init__(self, inner: MoqtTransport) -> None:
+        self._inner = inner
+        self.control: StopableControlStream | None = None
+
+    def incoming_unidirectional_streams(self) -> Any:
+        return self._inner.incoming_unidirectional_streams()
+
+    def incoming_bidirectional_streams(self) -> Any:
+        return self._inner.incoming_bidirectional_streams()
+
+    async def create_unidirectional_stream(self) -> SendStream:
+        stream = await self._inner.create_unidirectional_stream()
+        if self.control is None:
+            self.control = StopableControlStream(stream)
+            return self.control
+        return stream
+
+    async def create_bidirectional_stream(self) -> Any:
+        return await self._inner.create_bidirectional_stream()
+
+    def close(self, close_code: int = 0, reason: str = "") -> None:
+        self._inner.close(close_code, reason)
+
+    async def wait_closed(self) -> None:
+        await self._inner.wait_closed()
+
+
+class TestControlStreamWatcher:
+    """§6.3: a peer stopping the publisher's control stream ends the session immediately."""
+
+    def _harness(
+        self, callbacks: MoqtPublishSessionCallbacks | None = None
+    ) -> tuple[TransportPair, ControlStreamTransport, MoqtSession, MoqtPublishSession]:
+        pair = create_transport_pair()
+        client = ControlStreamTransport(pair.client)
+        subscriber = create_moqt_session(
+            with_server_request_ids(pair.server), MoqtSessionConfig(unknown_alias_timeout=0.5)
+        )
+        session = create_moqt_publish_session(
+            client, MoqtPublishSessionConfig(callbacks=callbacks or MoqtPublishSessionCallbacks())
+        )
+        return pair, client, subscriber, session
+
+    async def test_the_stoppable_control_stream_satisfies_acknowledged_send_stream(self) -> None:
+        # The watcher observing the control stream rides the seam the production adapter offers: a
+        # send stream whose wait_acknowledged settles on a peer stop. The raw PairTransport pipe
+        # has no such seam, so the wrapper stands in for one that does.
+        _pair, client, _subscriber, session = self._harness()
+        await session.ready
+        assert isinstance(client.control, AcknowledgedSendStream)
+        assert client.control is not None
+
+    async def test_fails_the_session_when_the_peer_stops_the_publisher_control_stream(self) -> None:
+        closes: list[Any] = []
+        pair, client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+        register(session, "video")
+        subscribe = await raw_subscribe(pair.server, "video", 51)
+        await wait_for(lambda: len(subscribe.received) == 1)
+
+        # Fully live: a data stream can be opened against a healthy control stream.
+        data = await session.open_uni_stream(51)
+        assert data is not None
+        assert closes == []
+        assert not session._destroyed
+        assert not pair.client._shared.closed
+
+        # The peer STOPs the publisher's control stream (STOP_SENDING), leaving the transport open;
+        # the control stream itself is idle after SETUP, so without the watcher nothing would surface.
+        assert client.control is not None
+        stop = StreamStopped()
+        client.control.peer_stop(stop)
+
+        # §6.3: the session fails immediately with the stop error — not a clean close, and before
+        # the transport happens to close. Before the fix, on_closed would not fire at all while the
+        # transport stayed open, and even on transport close it was reported as Closed.error = None.
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is stop
+        assert session._destroyed
+
+        # A busy publisher can no longer churn streams against the dead session.
+        with pytest.raises(RuntimeError, match="closed"):
+            await session.open_uni_stream(51)
+
+        subscriber.destroy()
+
+    async def test_the_watcher_is_silent_while_the_control_stream_is_healthy(self) -> None:
+        closes: list[Any] = []
+        pair, _client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+        register(session, "video")
+        subscribe = await raw_subscribe(pair.server, "video", 61)
+        await wait_for(lambda: len(subscribe.received) == 1)
+
+        # The watcher is armed (wait_acknowledged is pending). The session keeps serving: a data
+        # stream opens against a healthy control stream, and the peer's subscription stays live.
+        data = await session.open_uni_stream(61)
+        assert data is not None
+
+        await settle(0.05)
+
+        # No false positive: the watcher has not ended the session, and the transport is still up.
+        assert closes == []
+        assert not session._destroyed
+        assert not pair.client._shared.closed
+
+        subscriber.destroy()
+
+    async def test_a_clean_local_close_is_not_reported_as_a_control_stream_failure(self) -> None:
+        closes: list[Any] = []
+        _pair, _client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+
+        # The watcher is armed (its wait_acknowledged is pending). A clean local close must still
+        # be reported clean: the watcher settling on the transport's end must not turn it into a
+        # failure. _fatal no-ops once closing or destroyed, so the orderly drain's reason stands.
+        session.close()
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is None
+
+        subscriber.destroy()
+
+    async def test_does_not_double_close_when_the_watcher_and_transport_close_race(self) -> None:
+        # When the peer stops the control stream and the transport also closes (the common case),
+        # both the watcher and _watch_transport wake. _fatal / _handle_closed must settle on the
+        # stop error exactly once, not double-fire on_closed.
+        closes: list[Any] = []
+        pair, client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+
+        assert client.control is not None
+        stop = StreamStopped()
+        client.control.peer_stop(stop)
+        # Let the watcher fire _fatal before the transport's own closure lands.
+        await settle()
+        pair.server.close()
+
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is stop
+        subscriber.destroy()
