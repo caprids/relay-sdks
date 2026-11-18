@@ -522,6 +522,14 @@ class MoqtPublishSession:
         try:
             await wait_acknowledged(control)
         except Exception as error:  # a stop/reset of the control stream has ended the session (§6.3)
+            # A session-end error (TA-23) or a stream failure from an already-ended transport is
+            # the closure's doing, not a peer reset of the control stream — `_watch_transport`
+            # reports it, and `_fatal` no-ops once closing/destroyed. Mirrors `_report_announce_loss`
+            # (is_session_error / transport_ended): without this, the native transport fails the
+            # stream ahead of `wait_closed` (UDP release), so `_fatal` wins the race and reports a
+            # clean peer close as INTERNAL_ERROR.
+            if is_session_error(error) or transport_ended(self._transport):
+                return
             self._fatal(error)
 
     async def _watch_transport(self) -> None:
