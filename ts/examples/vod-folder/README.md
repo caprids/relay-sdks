@@ -43,7 +43,8 @@ milliseconds and its size in bytes.
 A request whose file is missing or has another version is refused (the relay passes on 16 `not found`), so a moved or
 changed file fails instead of serving other bytes under its old name. A file that changes after it was opened fails its
 next group read, and so does a group read during which it changes: the mapper checks the version before and after each
-group read. Names are checked before anything is read: a field may not be empty, `.`, `..` or hold a `/`, and a path
+group read. A new request for a file the mapper keeps open is checked too, so a changed file is refused as not found
+rather than accepted and failed later. Names are checked before anything is read: a field may not be empty, `.`, `..` or hold a `/`, and a path
 may not leave the folder, through a symbolic link either.
 
 ## Tracks
