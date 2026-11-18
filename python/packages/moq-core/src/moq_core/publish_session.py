@@ -63,6 +63,7 @@ from .control_messages import (
     Setup,
     Subscribe,
     SubscribeNamespace,
+    SubscribeTracks,
     TrackNamespace,
     TrackStatus,
     compare_locations,
@@ -1001,7 +1002,9 @@ class MoqtPublishSession:
         # Reserve the request ID for EVERY request-initiating kind: the uniqueness invariant is
         # session-wide, so an ID burned on a rejected PUBLISH or FETCH must not be reusable by a later
         # SUBSCRIBE (whose alias it would become).
-        if isinstance(message, Subscribe | SubscribeNamespace | Publish | PublishNamespace | TrackStatus | Fetch):
+        if isinstance(
+            message, Subscribe | SubscribeNamespace | SubscribeTracks | Publish | PublishNamespace | TrackStatus | Fetch
+        ):
             self._claim_peer_request_id(message.request_id)
 
         if isinstance(message, Subscribe):

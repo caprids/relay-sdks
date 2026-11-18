@@ -55,6 +55,7 @@ from .control_messages import (
     Subscribe,
     SubscribeNamespace,
     SubscribeOk,
+    SubscribeTracks,
     TrackStatus,
     decode_control_message,
     encode_fetch,
@@ -1468,7 +1469,9 @@ class MoqtSession:
         message = await self._read_control_frame(reader, message_type)
 
         # Before answering: a request this client rejects still consumes its id.
-        if isinstance(message, Subscribe | SubscribeNamespace | Publish | PublishNamespace | TrackStatus | Fetch):
+        if isinstance(
+            message, Subscribe | SubscribeNamespace | SubscribeTracks | Publish | PublishNamespace | TrackStatus | Fetch
+        ):
             self._claim_peer_request_id(message.request_id)
 
         async def respond(data: bytes) -> None:
