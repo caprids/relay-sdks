@@ -47,7 +47,7 @@ it, and the relay verifies the token. Name namespaces relative to the root: `["p
 not a JWT, or has no `root` claim, raises `TypeError` before anything connects and tells you to pass
 `url` ([token-rooted endpoint](../spec/behavior.md#token-rooted-endpoint)).
 
-The Mux relays carry announcements between regions, so a publisher and a subscriber can each use
+The Caprid relays carry announcements between regions, so a publisher and a subscriber can each use
 their nearest relay ([a viewer on another relay](../spec/relay-interop.md#a-viewer-on-another-relay)).
 Pass `url` to choose the endpoint yourself: a nearby region, a room below the token's root, or
 another deployment. A path the token does not grant fails at connect with `UNAUTHORIZED`. A client
@@ -629,7 +629,7 @@ after `rotate()`, and no viewer went more than one frame without a picture. An e
 the request switches at its next scheduled keyframe, up to one keyframe interval later. The move
 also reports `True` from `demand_changes()` while demand carries over. Force a keyframe on it, but
 don't restart the encoder. moq-relay can't give a live connection a new token today, so every
-rotation opens a new connection and generation ([#261](https://github.com/muxinc/relay-sdks/issues/261)).
+rotation opens a new connection and generation.
 
 ### Test recovery by dropping the transport
 
@@ -855,7 +855,7 @@ example runs on:
 - `CatalogService(track, document)` re-sends a document on every relay subscription, and retries a
   failed send while demand remains.
 - `DocumentService(track)` does the same for a document you replace with `update(document)`, such as
-  a media timeline. It also sends each update while the relay is subscribed.
+  a media timeline. It also sends the latest document on each update while the relay is subscribed.
 - `FrameWriter(track)` maps encoded frames onto groups. By default a keyframe opens a group and deltas
   append to it. `grouping="frame"` sends one group per frame. The writer skips frames the relay has
   no subscription for instead of waiting on the deadline, and resumes at the next keyframe after any
@@ -867,8 +867,7 @@ in call order. When more than `max_backlog` frames wait behind the one being wri
 drops frames instead of queueing them. Under keyframe grouping it drops the waiting frames and the
 group in progress. Under `grouping="frame"` it drops the oldest waiting frame. `max_backlog` defaults
 to 8 under keyframe grouping; under frame grouping there is no default bound, so no frame is dropped
-for the backlog, and memory is unbounded while delivery is blocked
-([#412](https://github.com/muxinc/relay-sdks/issues/412)).
+for the backlog, and memory is unbounded while delivery is blocked.
 `writer.keyframe_needed` and `on_keyframe_needed=` say when the next frame must be a keyframe: after a
 demand change, a failure, a stale frame, or a drop. An encoder can then force one. A frame is any
 object with `payload`, `key`, `properties`, and `discontinuity` attributes, so your own encoded-sample
@@ -997,14 +996,16 @@ So the viewer does the dropping:
 - `caprid_relay.media.LatestValueReader` drops any value older than the newest one it has seen, as
   in the example above. Group IDs rise within one subscription and start over when a want restarts
   or moves to a new generation, so the reader starts over there too. Pass its `want_handlers(...)`,
-  with your own callbacks as keyword arguments, and keep the want's `drain` at 0.
+  with your own callbacks as keyword arguments, and keep the want's `drain` at 0. For a plain
+  subscription, pass `subscription_handlers(...)` instead.
 - To know when a value is too old to act on, put the time it was taken in the payload and pass a
   `late` predicate. Comparing that time with the viewer's clock assumes the two machines' clocks
   agree. The reader drops a late value. On the first late value after a value it delivered, it calls
-  `on_catch_up`. Set the limit above the lateness the viewer's link can reach. Below it, the values after a
-  catch-up are late too, and the reader delivers nothing until the link speeds up. There, call the supervised subscriber's `catch_up(key)`. It replaces the
+  `on_catch_up`. There, call the supervised subscriber's `catch_up(key)`. It replaces the
   subscription at the live edge, which drops the relay's backlog, and runs `on_restarted` with reason
-  `"catch-up"`. `reader.stats` counts the values delivered, superseded and late, and the catch-ups.
+  `"catch-up"`. A restart does not re-arm `on_catch_up`: it runs again only after a value is
+  delivered. Set the limit above the lateness the viewer's link can reach. Below it, the values after
+  a catch-up are late too, and the reader delivers nothing until the link speeds up. `reader.stats` counts the values delivered, superseded and late, and the catch-ups.
   `stale_after` does not help here, because a backlog is not silence.
 - Give control and telemetry a subscriber priority ahead of the video on the same connection. The
   relay orders what it sends you by your subscriber priority alone, where a lower number is more
@@ -1015,8 +1016,8 @@ A message that must arrive, such as a command, is not latest-wins. Await a `trac
 `write_json()` for each one. A concurrent write raises `WRITE_PENDING`, so queue commands in your own
 code. A write waits for relay demand and sends once the relay subscribes. `write_timeout` (10 s by
 default) covers both the wait and the transport write, so a `WRITE_TIMEOUT` does not prove the
-command was never delivered. Check its `phase`: only `"waiting-for-demand"` means no bytes went out. Commands can also arrive out of order, so number
-them in the payload if order matters. Nothing confirms that a viewer acted on a command. If you need
+command was never delivered. Check its `phase`: only `"waiting-for-demand"` means no bytes went
+out. Commands can also arrive out of order, so number them in the payload if order matters. Nothing confirms that a viewer acted on a command. If you need
 that, have the viewer reply on its own track.
 
 ### Latency and staleness: where each is set
@@ -1058,7 +1059,7 @@ Branch on `code` and `phase`, not on message wording. SDK errors use these stabl
 | `RECONNECTING` | A supervised publisher had no generation up, or the connection ended under the operation. Nothing was replayed. Write the next object, or the next keyframe, once the publisher is live. |
 | `TRANSPORT_ERROR` | Inspect the original cause and the connection state before deciding whether to reconnect or publish again. |
 | `TRANSPORT_UNAVAILABLE` | No transport is available in this runtime. In TypeScript, supply a transport where browser WebTransport is missing. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed. |
-| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. TypeScript reports it too, in browsers only against moq-relay 0.17.0 or later. Older relays' refusals reach a browser as `TRANSPORT_ERROR` (#14). |
+| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. TypeScript reports it too, in browsers only against moq-relay 0.17.0 or later. Older relays' refusals reach a browser as `TRANSPORT_ERROR`. |
 
 Each error also has a `phase`:
 
@@ -1091,7 +1092,7 @@ session with MOQT session termination code `UNAUTHORIZED` (0x2). `MALFORMED_AUTH
 `EXPIRED_AUTH_TOKEN` (0x18) map to it too. It can come in any phase. In phase `connection` it means
 the credential of a live session expired or its grant was revoked ([token expiry](#token-expiry)).
 TypeScript reports it too, though in a browser only against moq-relay 0.17.0 or later. Older relays'
-close never reached the page, so a refusal arrived as `TRANSPORT_ERROR` (#14). No other connection
+close never reached the page, so a refusal arrived as `TRANSPORT_ERROR`. No other connection
 failure, and no uncovered namespace, proves that authentication was denied. A subscription outside
 the token's grant is refused per request through `onError` or `on_error` (MOQT `UNAUTHORIZED`, 0x1),
 and the connection stays open.
@@ -1167,7 +1168,7 @@ rate, not the network. On an idle host, a connection receiving 1 MiB objects fro
 `sjc.relay.mux.global` spends about 25 ms of CPU per MB, a ceiling of roughly **40 MB/s** (measured
 2026-09-30, aioquic 1.3). A host whose CPU is contended, or an application that does its own work on
 the same loop, gets much less. The adapter reads every datagram already waiting on the socket before
-it transmits (#162). Most of the remaining cost is aioquic's per-packet receive work.
+it transmits. Most of the remaining cost is aioquic's per-packet receive work.
 
 Media bitrates are far below this ceiling, but bulk data transfers may not be. A subscriber that
 falls behind gets no signal. The relay keeps queueing toward it, and the only symptoms are growing
@@ -1193,7 +1194,8 @@ Follow that example's setup after you finish the data quickstart.
 user's microphone with `moq_media.opus.OpusDecoder`, waits for a pause, answers with `OpusEncoder`,
 and sends an interrupt when the user talks over it. Speech-to-text, a language model, and
 text-to-speech plug in through one async function, and the text of each reply goes on the transcript
-track. Its browser side is `ts/examples/voice-bot`.
+track. The bot publishes through a supervised publisher, so a dropped connection comes back as a new
+generation and the page follows it. Its browser side is `ts/examples/voice-bot`.
 
 ## Package boundaries
 
@@ -1221,7 +1223,7 @@ The observable behavior is the same. The spelling follows Python conventions:
 | --- | --- |
 | `connectRelaySubscriber({ url, getToken, signal, connectTimeoutMs })` | `connect_relay_subscriber(url, get_token=..., cancellation=CancellationToken(), connect_timeout=seconds)` |
 | `subscriber.subscribeEvents(options, { capacity, signal })` | `subscriber.subscribe_events(namespace, track, capacity=..., cancellation=...)` |
-| `subscriber.namespaceEvents({ prefix, capacity, signal })` | `subscriber.namespace_events(prefix, capacity=..., cancellation=...)`. `NamespaceEvent.namespace` is a tuple, and a prefix that overlaps one the connection already discovers raises `RelayError` with code `PREFIX_OVERLAP`. |
+| `subscriber.namespaceEvents({ prefix, capacity, signal })` | `subscriber.namespace_events(prefix, capacity=..., cancellation=...)`. `NamespaceEvent.namespace` is `tuple[str, ...] \| None`. It is `None` only on a `loaded` event, which marks the end of the relay's initial snapshot, so check `type` before you read it. A prefix that overlaps one the connection already discovers raises `RelayError` with code `PREFIX_OVERLAP`. |
 | `subscriber.subscribe({ namespace, track, parameters }, handlers)` | `subscriber.subscribe(namespace, track, RelaySubscriptionHandlers(...), parameters=...)` |
 | `onSubscribed`, `onPublisherDone` | `on_subscribed`, `on_publisher_done` |
 | `publisher.registerTrack({ track, trackProperties, writeTimeoutMs })` | `publisher.register_track(track, track_properties=..., write_timeout=seconds)` |
