@@ -19,9 +19,53 @@ each section says what changed and what to do about it. How to cut a release is 
   unidirectional stream a second on an idle session and none on one that carries media. Pass
   `keepAlive: { intervalMs }` to change the interval, or `keepAlive: false` for the old behavior, for example in a test
   that counts the streams a connection opens.
+- `@caprid/relay`: `SupervisedSubscriber.publishingRoots({ prefix }, { onChanged, onError })` reports the roots that
+  are publishing now under a prefix, across reconnects and the subscriber's own rotations (#422). Publishing means
+  announced, not necessarily sending objects. Each namespace one field below the prefix is a root, and one a field
+  below a root is read as that root's generation, so a supervised publisher's rotations and reconnects report nothing. The
+  first `onChanged` is the load (`initial: true`, every root publishing in `added`, possibly none), and
+  `PublishingRoots.loaded` tells "no root here" from "not loaded yet". After a reconnect or rotation the view reports
+  only the roots added or removed meanwhile, in one call. A root whose removal was already pending, or that the old
+  connection still showed, is removed in a later call once the new discovery has shown it nothing for 100 ms. An
+  application can build a room roster with no roster server.
+- `@caprid/relay/media`: presence, a live room roster with no roster server (#422). Each participant calls
+  `publishPresence(publisher, document)` on its supervised publisher: the document (JSON) goes out on every relay
+  subscription and every change, and again every `PRESENCE_HEARTBEAT_MS` (2 s). Everyone calls
+  `createPresenceView(subscriber, { prefix }, { onChanged })`, which reports each member once its document arrives,
+  with `joined`, `left`, `updated`, `stale` (no new document for three heartbeats, before the relay's ~10 s
+  withdrawal of a frozen publisher) and `resumed`. A publisher's rotations and the subscriber's own reconnects and
+  rotations report nothing. A publisher's reconnect is not make-before-break, so it can show as `left` then `joined`,
+  or as `stale` then `resumed`. The track convention is in spec/media-layer.md, "Presence track".
+- `@caprid/relay`: a supervised subscriber connection now opens one namespace request per prefix tree and shares it
+  between every want that follows generations, every want waiting for its namespace to be announced again (0.4.0),
+  and every publishing-roots view. A want under another want's root or a view's prefix no longer fails with
+  `PREFIX_OVERLAP`, and a view refused on its prefix leaves the wants under it alone. A want waiting on a fixed
+  namespace is still woken by its announcement when a followed root or a publishing-roots view covers the namespace;
+  before, a followed root closed its watch and the want waited out the whole backoff. Nothing to change in an
+  application.
+- `@caprid/relay`: `namespaceEvents` yields `{ type: 'loaded' }` once, after the namespaces already announced when the
+  relay accepted the request. Without MoQ Active Count it is an estimate: REQUEST_OK, then `SNAPSHOT_QUIET_MS`
+  (50 ms) with no entry, and never later than `SNAPSHOT_LIMIT_MS` (1 s) after REQUEST_OK; both are exported. `loaded`
+  takes no `capacity`, so a snapshot that fills the queue still loads. **Breaking:** `NamespaceEvent` is now a union, and `loaded` has no `namespace`. TypeScript that reads
+  `event.namespace` without checking `event.type` no longer compiles, and JavaScript gets `undefined` on `loaded`; check
+  `event.type` first.
+- `@caprid/relay`: a namespace request whose stream fails no longer yields `unannounced` for every namespace before its
+  error. It did when the stream failed before the connection's end was seen, which made a lost connection read as
+  everyone leaving. Every error ending still means every namespace is withdrawn, and a clean end still yields
+  `unannounced` for each one first. `@caprid/moq-core`'s `onNamespaceDone` gains a second argument,
+  `{ requestEnded }`, true for the withdrawals the session reports itself when a request ends.
+- `@caprid/moq-core`: MoQ Active Count (draft-lcurley-moq-active-count): `SETUP_OPTION.ACTIVE_COUNT`,
+  `PARAMETER_TYPE.ACTIVE_COUNT` and `MessageParameters.activeCount` (decoded only on REQUEST_OK). A session that
+  declared the option and whose peer declared it too passes the count to `NamespaceSubscriptionHandlers.onOk({
+  activeCount })` and calls the new `onSynced()` after the counted NAMESPACE messages; the session closes with
+  PROTOCOL_VIOLATION when the peer breaks the extension's rules. `@caprid/relay`'s subscriber connection declares it.
+  No deployed moq-relay does, so nothing changes against them.
+
+## 0.4.1
+
 - `@caprid/moq-media`: a headless video player (#478). `createVideoPlayer({ clock, decoderConfig, render })` decodes a
   frame reader's frames with WebCodecs and calls `render(frame)` when the playout clock says each is due. Video then
-  follows the audio that drives the clock, or the wall clock without audio. `render` borrows the frame: the player
+  follows the audio that drives the clock, or the wall clock without audio. `render` borrows the frame. The player
   closes it when `render` returns, and a sink that keeps one keeps `frame.clone()`. `canvasRenderer(canvas)` draws onto
   an `HTMLCanvasElement` or an `OffscreenCanvas`, and `videoDecoderConfigFromTrack(track)` reads the decoder config from
   the catalog. A decoder that fails before its first frame, or with `NotSupportedError`, fails for good. The player
@@ -78,8 +122,7 @@ each section says what changed and what to do about it. How to cut a release is 
   reported `late` as one number adds `behind` to keep the old total.
 - `@caprid/relay`: under frame grouping the frame writer no longer drops the oldest frame once 25 wait; the backlog has
   no default bound. Those drops were all of a no-limit voice talker's loss in uplink outages of 2 s or more (A-14).
-  Pass `maxBacklog: 25` for the old behavior. Keyframe grouping keeps its default of 8. The memory bound is tracked in
-  [#412](https://github.com/muxinc/relay-sdks/issues/412).
+  Pass `maxBacklog: 25` for the old behavior. Keyframe grouping keeps its default of 8.
 - `@caprid/relay`: a supervised subscriber's want follows a restarted publisher sooner, and no longer loops on a finished
   track (`connectSupervisedSubscriber().want()`; no API change). Measured through relay.mux.global (moq-relay 0.17.9), relay-sdks #402:
   - A want on a fixed namespace that waits out its backoff watches the namespace (SUBSCRIBE_NAMESPACE) and

@@ -41,7 +41,7 @@ it, and the relay verifies the token. Name namespaces relative to the root: `['p
 not a JWT, or has no `root` claim, throws before anything connects and tells you to pass `url`
 ([token-rooted endpoint](../spec/behavior.md#token-rooted-endpoint)).
 
-The Mux relays carry announcements between regions, so a publisher and a subscriber can each use
+The Caprid relays carry announcements between regions, so a publisher and a subscriber can each use
 their nearest relay ([a viewer on another relay](../spec/relay-interop.md#a-viewer-on-another-relay)).
 Pass `url` to choose the endpoint yourself: a nearby region, a room below the token's root, or
 another deployment. A path the token does not grant fails at connect with `UNAUTHORIZED`. A client
@@ -365,7 +365,7 @@ The protocol allows updates only after acceptance. The SDK queues an update issu
 `onSubscribed`, in order, and sends it as soon as the relay accepts. At most eight can wait, and a
 further one throws a `RelayError` with code `UPDATE_QUEUE_FULL`. Updating an ended subscription
 throws `CLOSED`. A relay that refuses an update with REQUEST_ERROR reaches `onError`, which ends the
-subscription ([#94](https://github.com/muxinc/relay-sdks/issues/94)).
+subscription.
 
 Re-subscribing after `onPublisherDone` creates a new request, and it cannot bring back a finished
 track. Once the publisher has gone, the relay answers request error 16 `unroutable`. While its
@@ -457,7 +457,7 @@ await switchable.switchTo('video-hi', {
   does not inherit parameters.
 - `until` defaults to `'first-object'`. That works where delivery is in order, but it can skip media.
   The relay starts a subscription at its cached latest group, which can be stale, and a subscriber on
-  another relay can lose the first object ([#243](https://github.com/muxinc/relay-sdks/issues/243)).
+  another relay can lose the first object.
   Compare your own timeline, not group IDs, because each track numbers its own groups.
 - If the new subscription fails, a newer `switchTo` supersedes it, or the signal aborts, `switchTo`
   rejects and the old track keeps playing. `ended` settles when the active subscription ends.
@@ -489,7 +489,7 @@ On a network that blocks UDP, none of this applies because nothing connects. See
 A browser publisher that must survive outages longer than about 5 s, or heavy burst loss, has to
 open a new connection and register its tracks again
 ([publisher recovery](../spec/publisher-recovery.md)). The new connection does not take over
-subscriptions from the old one ([#34](https://github.com/muxinc/relay-sdks/issues/34)). A plain
+subscriptions from the old one. A plain
 connection does not reconnect for you, but the
 [supervised connections](#stay-connected-supervised-connections) do.
 
@@ -539,7 +539,7 @@ and the keep-alive runs with them.
 
 WebTransport and native QUIC both need UDP. The relay is still reachable over TCP 443 on a network
 that blocks UDP, and from a browser without a WebTransport that can negotiate protocols (Safari, or
-Firefox before 155). Mux's relays serve MOQT on QMux over a WebSocket there. The optional
+Firefox before 155). Caprid's relays serve MOQT on QMux over a WebSocket there. The optional
 [`@caprid/relay-websocket`](packages/relay-websocket/README.md) package is that transport. Nothing
 changes unless you pass it as `createTransport`:
 
@@ -640,16 +640,25 @@ classes. It owns one request, never the connection.
 
 ```ts
 const roster = new Map<string, readonly string[]>();
+let loaded = false;
 for await (const event of subscriber.namespaceEvents({ prefix: ['rooms', 'lobby'], signal })) {
+  if (event.type === 'loaded') {
+    loaded = true; // an empty roster now means nobody is there
+    continue;
+  }
   const key = JSON.stringify(event.namespace); // e.g. ['rooms', 'lobby', 'alice']
   if (event.type === 'announced') roster.set(key, event.namespace);
   else roster.delete(key);
 }
 ```
 
-Namespaces already announced arrive first, about one round trip after the call, with no marker
-between them and later changes. A publisher's clean `close()` shows up as `unannounced` within a few
-hundred milliseconds. A crashed publisher shows up only at the relay's QUIC idle timeout, about 12 s
+Namespaces already announced arrive first, about one round trip after the call. Then
+`{ type: 'loaded' }` arrives once, before any later change, and has no `namespace`, so check
+`event.type` before reading it. Until `loaded`, an empty roster only means nothing has arrived yet.
+The relays deployed today do not mark the end of what was already announced, so `loaded` is an
+estimate there: it comes once no namespace has arrived for 50 ms (`SNAPSHOT_QUIET_MS`), and at most
+1 s (`SNAPSHOT_LIMIT_MS`) after the relay accepts the request. A publisher's clean `close()` shows
+up as `unannounced` within a few hundred milliseconds. A crashed publisher shows up only at the relay's QUIC idle timeout, about 12 s
 later. An announce on another relay of the cluster looks the same as a local one.
 
 A prefix matches whole fields. A prefix the token does not cover stays silent rather than being
@@ -755,8 +764,7 @@ went more than one frame interval without a picture, and video switched 46 to 20
 keyframe interval later. An encoder that makes keyframes only on request and ignores it switches
 only when the 10 s overlap runs out. The move also reports `true` from `demandChanges()` while
 demand carries over. Force a keyframe on it, but don't restart the encoder. moq-relay can't give a
-live connection a new token today, so every rotation opens a new connection and generation
-([#261](https://github.com/muxinc/relay-sdks/issues/261)).
+live connection a new token today, so every rotation opens a new connection and generation.
 
 ### Test recovery by dropping the transport
 
@@ -859,8 +867,7 @@ with the core's own encoder, so an oversized property never opens a stream. The 
 timescale, timestamp, or LOC media packaging. An object's payload is limited to 16 MiB.
 
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
-earlier strip object properties (fixed upstream in moq #5494, not yet released,
-[#262](https://github.com/muxinc/relay-sdks/issues/262)). Only the object Timestamp (`0x10`, or the
+earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object Timestamp (`0x10`, or the
 older `0x06`) survives, rescaled to microseconds by the declared Timescale (`0x08`). The relay drops
 every other object property, Video Config included. Tracks without a declared Timescale, and objects
 without a Timestamp, get relay-clock timestamps. Declaring
@@ -869,7 +876,7 @@ without a Timestamp, get relay-clock timestamps. Declaring
 Every `SUBSCRIBE_OK` carries the relay's track properties, not the publisher's: `0x08` = 1,000,000,
 `0x0E` = 128 unless the publisher set it, and `0x22` = 2. The relay would refuse every subscriber to a
 track whose `0x0E` or `0x22` is out of range, or that has more than 64 track properties. That is why
-`registerTrack()` refuses those ([#252](https://github.com/muxinc/relay-sdks/issues/252)). A
+`registerTrack()` refuses those. A
 subscription with `parameters: { includeProperties: 0 }` gets no track properties, and objects with
 no properties at all, not even a Timestamp. Keep application metadata that must arrive intact in
 payloads, and read the received track timescale when you interpret timestamps. See
@@ -993,6 +1000,11 @@ so do not rely on the first objects after demand begins. See
   deltas append to it. `grouping: 'frame'` gives one group per frame. The writer skips frames the
   relay has no subscription for instead of waiting on the deadline, and resumes at the next keyframe
   after any failure.
+- `createReplaceableTrack(publisher, { track, catalog: { service, build } })` publishes frames on a
+  track that `replace()` swaps for a new one (`audio-2`, `audio-3`, ...), listed in the catalog in the
+  old one's place, as a voice agent does when it is talked over. What the old track has not sent is
+  dropped. A listener finds the new track with `@caprid/moq-media`'s `findReplacementTrack`
+  ([track replacement](../spec/media-layer.md#track-replacement)).
 
 A frame writer's `write(frame)` resolves to what became of the frame (`'sent'`, `'skipped'`,
 `'stale'`, `'dropped'`, `'interrupted'`, or `'ended'`) rather than rejecting. It rejects only for a
@@ -1001,8 +1013,7 @@ and with `CLOSED` after your own `close()`. You may call it from a
 WebCodecs output callback without awaiting it. The writer serves frames in call order. When more
 than `maxBacklog` frames wait behind the one being written, it drops frames rather than queueing
 them. `maxBacklog` defaults to 8 under keyframe grouping; under frame grouping there is no default
-bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked
-([#412](https://github.com/muxinc/relay-sdks/issues/412)). `writer.keyframeNeeded` and
+bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked. `writer.keyframeNeeded` and
 `onKeyframeNeeded` say when the next frame must be a keyframe, so an encoder can force one. That happens after a demand change, a failure, a stale frame, or a drop.
 `@caprid/moq-media`'s `LocFrame` is a frame in the shape the writer takes.
 
@@ -1145,8 +1156,8 @@ subscriber.subscribe({ namespace, track: 'audio' }, { ...reader, onError });
 The buffer starts at 60 ms. It grows by 40 ms after each underrun, and shrinks by 10 ms after each
 2 s of smooth playback, never below 20 ms. It trims audio it held but never needed. Decoded audio
 reaches the worklet from the main thread, so a page whose main thread stalls for tens of
-milliseconds can underrun at that floor. Such a page can pass `minJitterTargetUs: 40_000`, the floor
-in earlier releases. The buffer stays under 400 ms, and under the clock's target latency less the
+milliseconds can underrun at that floor. Such a page can pass `minJitterTargetUs: 40_000` to
+`addInput`, the floor in earlier releases. The buffer stays under 400 ms, and under the clock's target latency less the
 output delay and 40 ms. `input.stats` holds the underruns, the buffer depth and target, the frames
 dropped as late, and the audio that was trimmed, concealed with silence, or cut.
 
@@ -1290,12 +1301,14 @@ subscriber.subscribe({ namespace, track: 'video', parameters: mediaSubscribePara
 
 `render` borrows the frame. The player closes it when `render` returns, because a hardware decoder stops when all of
 its frames are held. To keep a frame, keep `frame.clone()` and close the clone yourself. An exception from `render`
-goes to `onError`, or to `console.error`. A decoder that fails before its first frame, or with `NotSupportedError`,
-is reported once, and the player decodes nothing more until `player.configure(decoderConfig)`. For a rendition switch,
+goes to `onError`, or to `console.error` when there is no `onError`. The player reports a decoder that fails before
+its first frame, or with `NotSupportedError`, once, and then decodes nothing more until `player.configure(decoderConfig)`. For a rendition switch,
 call `player.configure(decoderConfig)` before the new track's first keyframe arrives. Frames before that keyframe still
-decode with the old config. The player uses only `VideoDecoder`, `EncodedVideoChunk` and timers, so it also runs in a
-dedicated worker, drawing onto an `OffscreenCanvas` the page transferred to it. Video there follows a clock of the worker's own, since the audio clock
-lives on the main thread. See [spec/media-layer.md](../spec/media-layer.md#video-player) for the rules.
+decode with the old config. A frame marked `restart` or `resync` resets the decoder and drops the decoded frames still
+waiting. When you learn of a restart before the next frame, as in a want's `onRestarted`, call `player.reset()` to do
+that at once. `player.stats` counts the frames decoded, shown, dropped as late, and skipped. The player uses only `VideoDecoder`, `EncodedVideoChunk` and timers, so it also runs in a
+dedicated worker, drawing onto an `OffscreenCanvas` the page transferred to it. Video there follows a clock of the
+worker's own, since the audio clock lives on the main thread. See [spec/media-layer.md](../spec/media-layer.md#video-player) for the rules.
 
 The [WebCodecs example](examples/webcodecs/README.md#watch-the-video)'s `watchVideo` is a complete player built on it.
 It subscribes to the video track with the catalog, holds the frames until the catalog gives the decoder config, and
@@ -1324,7 +1337,8 @@ own delivery timeout goes on the SUBSCRIBE as well, for a relay that honours it.
 extension's subscriber max age, in milliseconds). The SDK sends `maxAge` only to a relay whose SETUP
 declared it (`maxAgeSupported` on a `connectRelaySubscriber` connection), so it is safe to set against any relay. It bounds what the
 relay still holds for this subscriber (a group it has not sent or not yet had acknowledged once a newer
-group is that old), not a queue further down the path: see spec/relay-interop.md, "Subscriber max age".
+group is that old), not a queue further down the path
+([subscriber max age](../spec/relay-interop.md#subscriber-max-age-max_age)).
 
 ```ts
 // subscriber is a supervised subscriber (connectSupervisedSubscriber).
@@ -1453,7 +1467,8 @@ latest-wins publisher. `update(value)` replaces the value it holds. While a writ
 later updates replace one another, so only the newest is sent next. The service also sends the
 current value again on every relay subscription. That matters because an update made while the relay
 has no subscription is only held, not sent. After a failed write, it waits `retryDelayMs` (1 s by default)
-before it sends again, so pass a smaller value for a value that changes quickly.
+before it sends again. For a value that changes quickly, pass a smaller one:
+`createDocumentService(track, undefined, { retryDelayMs: 100 })`.
 
 Make each value complete, not a change to the previous one. A viewer that joins late starts at the
 relay's latest group ([late subscribers](../spec/relay-interop.md#late-subscribers-and-location-filters)),
@@ -1534,7 +1549,7 @@ Branch on `code` and `phase`, not on message wording. SDK lifecycle errors use t
 | `GOAWAY` | The relay requested migration. Open a replacement connection. |
 | `TRANSPORT_ERROR` | Inspect the original cause and the connection state before you decide whether to reconnect or publish again. |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without browser WebTransport. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed. |
-| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before you connect again. In phase `connection`, the credential of a live session expired or its grant was revoked ([token expiry](#token-expiry)). Browsers and native QUIC (`@caprid/relay/node`) report it. Against relays before moq-relay 0.17.0, a browser does not see the refusal, so it arrives as `TRANSPORT_ERROR` (#14). |
+| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before you connect again. In phase `connection`, the credential of a live session expired or its grant was revoked ([token expiry](#token-expiry)). Browsers and native QUIC (`@caprid/relay/node`) report it. Against relays before moq-relay 0.17.0, a browser does not see the refusal, so it arrives as `TRANSPORT_ERROR`. |
 
 `connecting` covers token resolution and connection setup. `connection` marks a connection-wide
 failure, and makes no claim about individual writes that were in flight. `subscription` marks an
@@ -1563,7 +1578,7 @@ session with MOQT session termination code `UNAUTHORIZED` (0x2). `MALFORMED_AUTH
 phase `connection` it ended a live session whose credential expired or whose grant was revoked
 ([token expiry](#token-expiry)). The SDK reports it in browsers and over native QUIC. Against relays
 older than moq-relay 0.17.0, a browser does not see the relay's close, so a refusal there arrives as
-`TRANSPORT_ERROR` (#14). No other connection failure, and no uncovered namespace, proves that the
+`TRANSPORT_ERROR`. No other connection failure, and no uncovered namespace, proves that the
 relay denied authentication. The relay refuses a subscription outside the token's grant per request,
 through `onError` (MOQT `UNAUTHORIZED`, 0x1), and leaves the connection open.
 
@@ -1598,6 +1613,10 @@ try {
 - `@caprid/moq-core` (`packages/moq-core`) is a generic protocol package under Apache-2.0 that builds
   on its own. It uses standard streams, has no runtime dependencies, and imports no player, UI, or
   media engine.
+- `@caprid/moq-media` holds the format side of media: LOC, MSF catalogs, WebCodecs mapping, the
+  frame sequencer and playout clock, and the audio and video players. It depends only on
+  `@caprid/moq-core`, never on `@caprid/relay`. `@caprid/moq-mediabunny` adds Mediabunny packets,
+  with `mediabunny` as a peer dependency.
 - `@caprid/relay-quic` and `@caprid/relay-websocket` are transport adapters that the application
   passes as `createTransport`. `@caprid/relay` has neither as a dependency. `@caprid/relay-quic` is
   an optional peer, which `@caprid/relay/node` loads when no `createTransport` is given. The
