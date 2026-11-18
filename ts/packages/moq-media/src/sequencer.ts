@@ -464,9 +464,23 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
         }
         if (!group.ended && !group.reset) {
           // The group is open and its next frame missing, which costs nothing until a newer group is waiting.
-          if (lowestKeyed(cursor.groupId) === undefined) return undefined;
+          const keyed = lowestKeyed(cursor.groupId);
+          if (keyed === undefined) return undefined;
           const wait = gapWait();
-          if (wait === undefined || wait > 0) return wait;
+          if (wait === undefined || wait > 0) {
+            // A newer group's keyframe more than the target latency ahead means the clock was anchored on a backlog,
+            // as on the no-cursor path below. Pass the stalled group over so the resync takes a poll of its own and
+            // the keyframe is delivered on the no-cursor path in that poll; frames before it are returned first
+            // with a wait of 0.
+            const keyframe = (groups.get(keyed) as Group).frames.get(0) as SequencedFrame;
+            if (positionUs !== undefined && keyframe.timestampUs - positionUs > target) {
+              if (out.length > 0) return 0;
+              passOver(cursor.groupId);
+              resyncForward();
+              return pollKeyframes(out);
+            }
+            return wait;
+          }
         }
         // Reset, ended with a hole, or waited out.
         passOver(cursor.groupId);
@@ -477,9 +491,23 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       if (next !== undefined && started && !started.frames.has(0)) {
         // The next group started without its keyframe, which may still come while its stream is open.
         if (!started.ended && !started.reset) {
-          if (lowestKeyed(next) === undefined) return undefined;
+          const keyed = lowestKeyed(next);
+          if (keyed === undefined) return undefined;
           const wait = gapWait();
-          if (wait === undefined || wait > 0) return wait;
+          if (wait === undefined || wait > 0) {
+            // A newer group's keyframe more than the target latency ahead means the clock was anchored on a backlog,
+            // as on the no-cursor path below. Pass the started group over so the resync takes a poll of its own and
+            // the keyframe is delivered on the no-cursor path in that poll; frames before it are returned first
+            // with a wait of 0.
+            const keyframe = (groups.get(keyed) as Group).frames.get(0) as SequencedFrame;
+            if (positionUs !== undefined && keyframe.timestampUs - positionUs > target) {
+              if (out.length > 0) return 0;
+              passOver(next);
+              resyncForward();
+              return pollKeyframes(out);
+            }
+            return wait;
+          }
         }
         passOver(next);
         continue;

@@ -371,10 +371,21 @@ class FrameSequencer:
                     continue
                 if not group.ended and not group.reset:
                     # The group is open and its next frame missing, which costs nothing until a newer group is waiting.
-                    if self._lowest_keyed(cursor[0]) is None:
+                    keyed = self._lowest_keyed(cursor[0])
+                    if keyed is None:
                         return None
                     wait = gap_wait()
                     if wait is None or wait > 0:
+                        # A newer group's keyframe more than the target latency ahead means the clock was anchored on a
+                        # backlog, as on the no-cursor path below. Pass the stalled group over so the resync takes a
+                        # poll of its own and the keyframe is delivered on the no-cursor path in that poll; frames
+                        # before it are returned first with a wait of 0.
+                        if position is not None and self._groups[keyed].frames[0].timestamp_us - position > target:
+                            if out:
+                                return 0
+                            self._pass_over(cursor[0])
+                            self._resync_forward()
+                            return self._poll_keyframes(out)
                         return wait
                 # Reset, ended with a hole, or waited out.
                 self._pass_over(cursor[0])
@@ -384,10 +395,21 @@ class FrameSequencer:
             if nxt is not None and started is not None and 0 not in started.frames:
                 # The next group started without its keyframe, which may still come while its stream is open.
                 if not started.ended and not started.reset:
-                    if self._lowest_keyed(nxt) is None:
+                    keyed = self._lowest_keyed(nxt)
+                    if keyed is None:
                         return None
                     wait = gap_wait()
                     if wait is None or wait > 0:
+                        # A newer group's keyframe more than the target latency ahead means the clock was anchored on
+                        # a backlog, as on the no-cursor path below. Pass the started group over so the resync takes a
+                        # poll of its own and the keyframe is delivered on the no-cursor path in that poll; frames
+                        # before it are returned first with a wait of 0.
+                        if position is not None and self._groups[keyed].frames[0].timestamp_us - position > target:
+                            if out:
+                                return 0
+                            self._pass_over(nxt)
+                            self._resync_forward()
+                            return self._poll_keyframes(out)
                         return wait
                 self._pass_over(nxt)
                 continue
