@@ -434,6 +434,10 @@ function isStoredObjectFailure(error: unknown): boolean {
 /** DEFAULT_PUBLISHER_PRIORITY (§10.4), the Publisher Priority every fetched object of a stored track carries. */
 const DEFAULT_PUBLISHER_PRIORITY_PROPERTY = 0x0e;
 
+/** How many times a stored track's End of Track object is tried on a subscription, and the backoff step between. */
+const END_OF_TRACK_ATTEMPTS = 3;
+const END_OF_TRACK_RETRY_MS = 100;
+
 function publisherPriority(trackProperties: readonly KeyValuePair[]): number {
   const value = trackProperties.find((property) => property.type === DEFAULT_PUBLISHER_PRIORITY_PROPERTY)?.value;
 
@@ -1809,30 +1813,53 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     subscriber.endOfTrackSent = true;
 
+    // Without the object, moq-relay never finishes the group its fill delivered, so a failed send is tried again a few
+    // times while the subscription still forwards. After the last attempt the flag clears, and a later REQUEST_UPDATE
+    // tries once more.
     void (async () => {
-      let stream: WritableStream<Uint8Array>;
+      for (let attempt = 1; ; attempt += 1) {
+        if (await this.#writeEndOfTrack(subscriber, location)) return;
+        if (attempt >= END_OF_TRACK_ATTEMPTS || !this.#endOfTrackWanted(subscriber)) break;
 
-      try {
-        stream = await this.openUniStream(subscriber.trackAlias);
-      } catch {
-        // The subscription ended, or the session is going away.
-        return;
+        await new Promise((resolve) => setTimeout(resolve, END_OF_TRACK_RETRY_MS * attempt));
+        if (!this.#endOfTrackWanted(subscriber)) break;
       }
 
-      const subgroup = createSubgroupWriter(stream, {
-        trackAlias: subscriber.trackAlias,
-        groupId: location.group,
-        hasProperties: false,
-        firstObject: false,
-      });
-
-      try {
-        await subgroup.writeObject({ objectId: location.object, payload: new Uint8Array(0), status: 'end-of-track' });
-        await subgroup.fin();
-      } catch {
-        subgroup.abort(dataStreamReset());
-      }
+      subscriber.endOfTrackSent = false;
     })();
+  }
+
+  /** Whether a subscription still wants its End of Track object: it forwards, and the session is not going away. */
+  #endOfTrackWanted(subscriber: SubscriberStream): boolean {
+    return !subscriber.finished && subscriber.accepted && subscriber.forwarding && !this.#closing && !this.#destroyed;
+  }
+
+  /** One attempt at the End of Track subgroup stream: true once its object and FIN are written. */
+  async #writeEndOfTrack(subscriber: SubscriberStream, location: Location): Promise<boolean> {
+    let stream: WritableStream<Uint8Array>;
+
+    try {
+      stream = await this.openUniStream(subscriber.trackAlias);
+    } catch {
+      // The subscription ended, the session is going away, or the transport refused the stream for now.
+      return false;
+    }
+
+    const subgroup = createSubgroupWriter(stream, {
+      trackAlias: subscriber.trackAlias,
+      groupId: location.group,
+      hasProperties: false,
+      firstObject: false,
+    });
+
+    try {
+      await subgroup.writeObject({ objectId: location.object, payload: new Uint8Array(0), status: 'end-of-track' });
+      await subgroup.fin();
+      return true;
+    } catch {
+      subgroup.abort(dataStreamReset());
+      return false;
+    }
   }
 
   /**
