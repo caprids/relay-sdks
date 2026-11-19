@@ -752,12 +752,14 @@ The iterator owns the request, never the connection.
 
 The primitives above never reconnect or retry. Applications can opt into a supervision layer
 built only on them: `connectSupervisedPublisher` / `connect_supervised_publisher` and
-`connectSupervisedSubscriber` / `connect_supervised_subscriber`. It owns the recovery policy in
+`connectSupervisedSubscriber` / `connect_supervised_subscriber`, and in TypeScript
+`connectSupervisedRelay`, which does both on one connection ([supervised relay](#supervised-relay)).
+It owns the recovery policy in
 [publisher recovery](publisher-recovery.md), so live applications don't each write it again. Neither supervisor changes what
 the primitives do. Python gives the backoff bounds and `stale_after` in seconds, and its want
 handlers take the namespace as a second argument.
 
-Both supervisors:
+Every supervisor:
 
 - Resolve once their first connection is up. A first attempt that fails on its arguments, or
   because the relay refused the credentials (`UNAUTHORIZED`), rejects with that failure. Any other
@@ -826,9 +828,13 @@ taken over.
     never take over, holding the old connection for the whole overlap. No callback marks the cutover, no `onSwitched`, `onRestarted` or `onSubscribed`,
     and nothing is lost or repeated, so decoders keep their state. The old subscription is
     cancelled, not drained. Once any of the want's subscriptions has heard `PUBLISH_DONE`, nothing
-    is dropped: a restarted publisher numbers its groups from 0 again. A want whose track sends
-    nothing and has no group cached at the relay has no first object, and keeps the old connection
-    open until the overlap ends.
+    is dropped: a restarted publisher numbers its groups from 0 again.
+  - **Same target, nothing delivered yet**: a want whose track has delivered no object has no
+    first object to wait for, and waiting would hold the old connection for the whole overlap. Its
+    replacement cuts over when its SUBSCRIBE is accepted, with no callback, and the old subscription
+    is cancelled. This relies on the relay sending the track's first object on both subscriptions
+    when it is published around that moment. The draft does not promise that. Relay did it in every
+    trial measured on ord (#524).
   - **Another target**, a newer generation announced on the new connection or a re-want: an
     ordinary move, with `until`, the drain and `onSwitched`.
   - The old connection closing under the old subscription leaves the replacement to carry on, and
@@ -1016,6 +1022,48 @@ taken over.
 - `close()` cancels every want, closes every publishing-roots view without calling its handlers,
   and closes the connection.
 
+### Supervised relay
+
+`connectSupervisedRelay` supervises one [connection that publishes and subscribes](#one-connection-that-publishes-and-subscribes).
+It has the supervised subscriber's wants and publishing-roots views, and `publish(root)` for any
+number of roots. TypeScript only so far.
+
+- **A generation is a connection.** Each connection gets one generation field, chosen as for a
+  supervised publisher, and serves every published root followed by that field. All of a client's
+  namespaces therefore change generation together, and a viewer following one root's generations
+  sees the same field on the others. `generation` exposes the live field, each publication's
+  `namespace` its live namespace, and a callback runs once each connection is up and every
+  publication's tracks are registered on it.
+- **Publications.** `publish(root)` checks the root at once (the root plus one field must satisfy the
+  namespace rules) and returns a publication whose `registerTrack` behaves as the supervised
+  publisher's: writers outlive the connections, track names are unique per publication, and writes
+  are never replayed. A root published once stays taken, also after its publication closes.
+  `close()` on a publication ends its tracks, waits for their groups, and withdraws it from every
+  connection; the connection and the other publications carry on.
+- **Everything moves together.** A reconnect brings every root, track and want back on the next
+  connection. A [rotation](#rotation) registers every track on the replacement and moves each one as
+  the supervised publisher does, moves every want as the supervised subscriber does, and closes the
+  old connection once both have moved, or after the overlap.
+- **A lost root replaces the connection.** When the relay stops soliciting one of the roots while
+  the connection lives, the supervisor reconnects with that `NAMESPACE_ENDED` error: every root
+  moves to the next generation together. The old connection drains in the background. A
+  `connectRelay` connection would end only that publication.
+- **No loopback.** As on `connectRelay`, the relay does not route the connection's own announcements
+  back to it, and a want for one of its own tracks is refused. During a rotation the old and new
+  connections are two sessions, so each would see the roots the other announces; `publishingRoots`
+  leaves out every namespace under a root the supervisor publishes, so its own roots are never
+  reported.
+- `close()` cancels every want and view, ends every publication's tracks, and closes the connection
+  as `RelaySession.close()` does, draining their groups.
+
+Measured on 2026-11-19 against ord.relay.mux.global, TypeScript SDK on Node over native QUIC
+(`ts/scripts/probe-supervised-relay.mjs`), 3 of 3 runs: two peers each published two roots with one
+track each (one object every 200 ms), followed each other's roots, and wanted both of the other's
+tracks with `generations: true`. Halfway through an 8 s run, A rotated. Both of A's roots moved to
+the new generation together; A held 2 connections in all and B 1; B moved to A's new generation by
+a switch, with no restart, and received 39 to 40 objects on each track; and neither roster listed
+its own root. Before the SDK left its own roots out, A's roster listed A during the overlap.
+
 ### Publishing roots
 
 A supervised subscriber can report the roots that are publishing now under a prefix, so an
@@ -1122,8 +1170,10 @@ and every publishing-roots view.
 
 ## Publishing
 
-- Publishing uses a dedicated connection with a token authorized to publish the namespace. One
-  publisher connection serves one namespace and any number of tracks.
+- Publishing uses a connection whose token is authorized to publish the namespace: a dedicated
+  publisher connection, which serves one namespace and any number of tracks, or a connection that
+  also subscribes ([one connection that publishes and subscribes](#one-connection-that-publishes-and-subscribes)),
+  which serves any number of namespaces. Everything below holds for both.
 - Publishing follows the relay's announce-and-serve flow. Connecting a publisher announces its
   namespace. Registering a track makes it servable and sends nothing. The relay learns of the track
   when a subscriber asks for it. A write waits for the relay to subscribe upstream before sending
@@ -1247,6 +1297,46 @@ and every publishing-roots view.
   That is moq-relay 0.17. `main` asks with TRACK_STATUS instead, which the publisher answers (see
   above), and subscribes once ([TRACK_STATUS on moq-relay main](relay-interop.md#track_status-on-moq-relay-main)).
   Implemented in both SDKs.
+
+### One connection that publishes and subscribes
+
+`connectRelay` opens one connection that does everything a subscriber connection does and also
+publishes. MOQT gives a session no fixed role, and moq-relay serves both directions on one session
+when the token grants both: it solicits the session's announces from the token's publish grant
+whatever the session sends in SETUP, and routes its subscriptions as for any subscriber.
+
+- **One session.** The connection sends one SETUP. It declares SOLICIT, as a subscriber
+  connection does, but not MoQ Active Count: that would oblige the publishing side to count the
+  NAMESPACE entries it answers the relay's solicitations with, which it does not do. Its discovery
+  therefore loads by the timing rules, as against every deployed moq-relay. The relay's requests to it, the solicitations that carry its announces and the
+  SUBSCRIBEs for its tracks, are served by the publishing side; its own requests and the data they
+  receive are the subscribing side's. One token covers both, so it must grant every namespace the
+  connection publishes and every one it subscribes to.
+- **Publications.** `publish(namespace)` announces a namespace and returns its publication, whose
+  tracks behave as a dedicated publisher's do (registration, demand, writes, `announced`). The
+  connection announces any number of namespaces, each once its first track is registered. A
+  namespace published once stays taken on the connection, also after its publication closes.
+  Closing a publication ends its tracks, waits for their unacknowledged groups as a publisher's
+  `close()` does, and withdraws the namespace (NAMESPACE_DONE). The connection stays open.
+- **A lost namespace ends only its publication.** When no solicitation covers a namespace any more,
+  its publication ends with `NAMESPACE_ENDED` and the namespace is withdrawn; later writes and
+  registrations fail with that error. The connection and its other publications carry on. A
+  dedicated publisher ends its whole connection instead.
+- **No loopback.** The relay never routes a connection's own announcements back to it. Its namespace
+  discovery does not report the namespaces it publishes, and a subscribe to one of its own tracks is
+  refused: request error 16 on moq-relay.
+- **Shutdown.** `close()` ends every publication's tracks, waits for their groups, retracts every
+  announce, then closes the connection and every request on it.
+- **Supervision.** `connectSupervisedRelay` reconnects and rotates such a connection
+  ([supervised relay](#supervised-relay)).
+
+Measured on 2026-11-18 against ord.relay.mux.global, TypeScript SDK on Node over native QUIC
+(`ts/scripts/probe-relay-session.mjs`), 3 of 3 runs: two peers each opened one connection, announced
+two namespaces with one track each and subscribed to both of the other's tracks, and received all 30
+objects on all four. Each peer's discovery reported only the other's two namespaces, and a loopback
+subscribe was refused with request error 16. moq-relay 0.17.2's source agrees: the session's
+publish and subscribe halves are both derived from the token, and routes announced by a session are
+hidden from it.
 
 ### Delivery timeouts
 
