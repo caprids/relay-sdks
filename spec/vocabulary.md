@@ -14,6 +14,8 @@ without a row here is a bug.
 | --- | --- | --- |
 | Open a connection that can only subscribe | `connectRelaySubscriber(options)` returns `RelaySubscriber` | `connect_relay_subscriber(url, ...)` returns `RelaySubscriber` |
 | Open a connection that can only publish one namespace | `connectRelayPublisher(options)` returns `RelayPublisher` | `connect_relay_publisher(url, namespace=...)` returns `RelayPublisher` |
+| Open one connection that publishes and subscribes | `connectRelay(options)` (`ConnectRelaySessionOptions`) returns `RelaySession`, a `RelaySubscriber` with `publish()` | Not built yet (TypeScript first) |
+| Announce a namespace on that connection and serve its tracks | `session.publish(namespace)` returns `RelayPublication` (`namespace`, `registerTrack()`, `announced`, `closed`, `close()`) | Not built yet |
 | Ask the relay for a track's objects | `subscriber.subscribe(options, handlers)` returns `RelaySubscription` | `subscriber.subscribe(namespace, track, handlers, parameters=...)` returns `RelaySubscription` |
 | Await the relay's answer to a subscription | `subscription.subscribed` resolves `SubscribeOk` | `await subscription.subscribed` returns `SubscribeOk` |
 | Learn that a subscription ended, and how | `subscription.ended` resolves `SubscriptionEnd` | `await subscription.ended` returns `SubscriptionEnd` |
@@ -29,7 +31,7 @@ without a row here is a bug.
 | Move it, and learn of the cutover | `switchable.switchTo(track, SwitchOptions)` (`parameters`, `until`, `drainMs`, `signal`) resolves `SwitchedInfo` (`from`, `to`, `subscribed`); `onSwitched(info)`; `switchable.track`, `switchable.pending` | `switchable.switch_to(track, parameters=..., until=..., drain=..., cancellation=...)` returns `RelayAwaitable[SwitchedInfo]` (`from_track`, `to_track`, `subscribed`); `on_switched(info)`; `switchable.track`, `switchable.pending` |
 | Learn which namespaces under a prefix are announced | `subscriber.namespaceEvents({ prefix })` (`NamespaceEventOptions`) returns `NamespaceEvents`, yielding `NamespaceEvent` | `subscriber.namespace_events(prefix)` returns `NamespaceEvents`, yielding `NamespaceEvent` |
 | A namespace was announced, or its announce withdrawn | `{ type: 'announced' \| 'unannounced', namespace }` | `NamespaceEvent(type='announced' \| 'unannounced', namespace=...)` |
-| The relay's initial snapshot of a namespace request is complete | `{ type: 'loaded' }`; `SNAPSHOT_QUIET_MS`, `SNAPSHOT_LIMIT_MS` | not yet (TypeScript only) |
+| The relay's initial snapshot of a namespace request is complete | `{ type: 'loaded' }`; `SNAPSHOT_QUIET_MS`, `SNAPSHOT_LIMIT_MS` | `NamespaceEvent(type='loaded')` (`namespace=None`); `SNAPSHOT_QUIET`, `SNAPSHOT_LIMIT` (seconds) |
 | Register a track this publisher will serve | `publisher.registerTrack(options)` (`RegisterTrackOptions`, each track property a `PublishProperty`) returns `RelayTrackWriter` | `publisher.register_track(track, ...)` returns `RelayTrackWriter` |
 | Register a track whose objects the application holds and reads back on request (video on demand) | `publisher.registerStoredTrack(options)` (`RegisterStoredTrackOptions`: `track`, `trackProperties`, `largestObject`, `endOfTrack`, `readObjects`) returns `RelayStoredTrack` (`track`, `closed`, `close()`) | not yet (TypeScript only, #395) |
 | Read one group's stored objects for a request | `readObjects(StoredObjectRequest)` (`group`, `startObject`, `endObject`, `signal`) resolves `StoredObject[]` (`objectId`, `payload`, `properties`), or `undefined` for a group of unknown status | not yet (TypeScript only, #395) |
@@ -71,9 +73,9 @@ without a row here is a bug.
 | Where a supervisor stands | `SupervisedStatus`: `'connecting' \| 'live' \| 'reconnecting' \| 'closed'`, reported to `onStatus(status, error)` | `SupervisedStatus`, the same strings, to `on_status(status, error)` |
 | Keep a track subscribed until told otherwise | `subscriber.want(key, WantOptions, WantHandlers)`, `subscriber.unwant(key)` | `subscriber.want(key, namespace, track, WantHandlers, ...)`, `subscriber.unwant(key)` |
 | Follow a supervised publisher's newest generation | `generations: true` on `WantOptions` | `generations=True` |
-| Follow the roots publishing under a prefix, across reconnects and rotations | `subscriber.publishingRoots(PublishingRootsOptions, PublishingRootsHandlers)` (`prefix`) returns `PublishingRoots` (`loaded`, `present`, `close()`) | not yet (TypeScript only) |
-| One root publishing under a prefix | `PublishingRoot` (`id`, `namespace`) | not yet (TypeScript only) |
-| A publishing-roots view loaded, or roots were added or removed | `onChanged(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `onError(error)` | not yet (TypeScript only) |
+| Follow the roots publishing under a prefix, across reconnects and rotations | `subscriber.publishingRoots(PublishingRootsOptions, PublishingRootsHandlers)` (`prefix`) returns `PublishingRoots` (`loaded`, `present`, `close()`) | `subscriber.publishing_roots(prefix, PublishingRootsHandlers)` returns `PublishingRoots` (`loaded`, `present` as a tuple, `close()`) |
+| One root publishing under a prefix | `PublishingRoot` (`id`, `namespace`) | `PublishingRoot` (`id`, `namespace`) |
+| A publishing-roots view loaded, or roots were added or removed | `onChanged(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `onError(error)` | `on_changed(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `on_error(error)` |
 | Resubscribe a track that went silent | `staleAfterMs` | `stale_after` (seconds) |
 | Replace a want's subscription at the live edge because it delivers too late | `subscriber.catchUp(key)`; `onRestarted` reason `'catch-up'` | `subscriber.catch_up(key)`; `on_restarted` reason `"catch-up"` |
 | A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace })` | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)` |
@@ -89,22 +91,36 @@ returns an async iterator (`demandChanges()`); everything that sends a request o
 standing request reports through synchronous handlers instead, as `subscribe`, `want` and
 `publishingRoots` do.
 
-## Connection roles: `connectRelaySubscriber`, `connectRelayPublisher`
+## Connections: `connectRelay`, `connectRelaySubscriber`, `connectRelayPublisher`
 
-A Relay connection has one role. A subscriber connection can subscribe, fetch, and query track
-status; it cannot publish. A publisher connection announces one namespace and serves tracks in it;
-it cannot subscribe. Each uses its own transport and its own token, and the application owns both
-connections' shutdown.
+A Relay connection does one of three things, and its entry point says which. A subscriber
+connection can subscribe, fetch, query track status and discover namespaces; it cannot publish. A
+publisher connection announces one namespace and serves tracks in it; it cannot subscribe. A
+connection from `connectRelay` does both: it is a `RelaySubscriber` with `publish()`, which
+announces any number of namespaces. The application owns every connection's shutdown.
 
-`connectRelay` was the subscriber entry point. Next to `connectRelayPublisher` it read as the
-general or bidirectional way in, and its result type `RelayConnection` said nothing about what the
-connection could do. The names now carry the role: `connectRelaySubscriber` returns a
-`RelaySubscriber`, `connectRelayPublisher` returns a `RelayPublisher`, and a reader who sees either
-knows which token it needs and which operations it has.
+`connectRelay` names the connection that does both because it is the general way in: one
+connection, one token, everything MOQT lets a session do. The name had a different meaning before
+2026-11. It was the subscriber entry point, and next to `connectRelayPublisher` it read as the
+general or bidirectional way in, which that connection was not, while its result type
+`RelayConnection` said nothing about what the connection could do. It was renamed
+`connectRelaySubscriber`. In 2026-11 the SDK gained a connection that publishes and subscribes
+(MOQT gives a session no role, and moq-relay serves both directions on one session; see
+behavior.md, "One connection that publishes and subscribes"), and the bare name now means what it
+always seemed to. The role-named entry points stay: `connectRelaySubscriber` and
+`connectRelayPublisher` say which token a connection needs and which operations it has.
 
-Not adopted: keeping `connectRelay` as the short, default entry point (subscribing is not more
-fundamental than publishing, and the asymmetry is what caused the confusion); `RelayConnection` as a
-shared base type (the two roles share a lifetime implementation, not an API).
+`RelaySession` is the result type: one MOQT session, both directions. It extends `RelaySubscriber`,
+so anything that takes a subscriber (a supervised subscriber's connection, a player's track source)
+takes it unchanged. `RelayPublication` is one namespace the connection announces, with the tracks it
+serves. It is not a "publisher", which in this vocabulary is a connection, nor an "announcement",
+because it also serves the tracks and owns their writers. Its options type is
+`ConnectRelaySessionOptions`, because `ConnectRelayOptions` already names what every connection
+takes.
+
+Not adopted: `connectRelaySession` (longer, for no gain once the bare name was free of its old
+meaning); `RelayConnection` again as the result type (the objection to it stands);
+`connectRelayPeer` / `RelayPeer` ("peer" says nothing about publishing or subscribing).
 
 The connection options follow the same split. `ConnectRelayOptions` is what both
 roles take: endpoint, token provider, lifetime signal, connection deadline, and transport. Each
@@ -288,7 +304,8 @@ alias would have kept the misleading name in autocomplete next to the one that r
 Consumers inside the repository (examples, live smoke tests, the Video.js streaming example) moved
 in the same change. The packages have been published since 0.1.0. Before 1.0, a minor version can
 break the API, and the changelogs ([TypeScript](../ts/CHANGELOG.md), [Python](../python/CHANGELOG.md))
-say what each rename changed and what to do about it.
+say what each rename changed and what to do about it. `connectRelay` is the one name that came back, with a new
+meaning; [Connections](#connections-connectrelay-connectrelaysubscriber-connectrelaypublisher) says why.
 
 ## One error identity: `RelayError`, `code`, `phase`
 
@@ -1021,8 +1038,7 @@ already rejected as the name of a step that does not send); `MediaTrackWriter.wr
 (redundant on a type named for frames); an events iterator for the catalog service (two counters
 answer what the example's `finished` line asks); exceptions for interrupted and ended frames (see
 above); `update()` on `CatalogService` (its document is fixed, and the media timeline, which
-changes, gets `DocumentService` instead of a mode). The `register_media` handle in
-[media-layer.md](media-layer.md) remains a proposal.
+changes, gets `DocumentService` instead of a mode).
 
 "Latest-value reader" pairs with the frame reader and with the document service it reads. The
 publisher sends the latest value, and the reader delivers it. "Superseded", not "stale" or "old",
@@ -1032,3 +1048,30 @@ extension's subscription parameter, which a relay acts on); `stale` (a want's `s
 silence, not lateness); the reader calling `catchUp` itself (it would need the subscriber and the
 key, and a plain subscription has no catch-up, so `onCatchUp` stays the application's, as on a frame
 reader).
+
+## Presence: `publishPresence`, `createPresenceView`, `PRESENCE_TRACK`
+
+The [presence track](media-layer.md#presence-track) convention and its TypeScript helpers in
+`@caprid/relay/media` ([issue #422](https://github.com/muxinc/relay-sdks/issues/422)). Presence is
+the per-participant document that the publishing-roots section above leaves to a later helper. Here a
+member is a publishing root with a presence document, so the helper keeps `PresenceMember` and the
+roster words `joined` and `left`. The publisher side is a verb, because the call starts serving at
+once and has no `serve()` to run. The listener side is a factory that returns a view, as the other
+media helpers do, and it reports through one synchronous `onChanged`, as `publishingRoots` does.
+
+| Concept | TypeScript | Python |
+| --- | --- | --- |
+| The presence track's default name | `PRESENCE_TRACK` (`'presence'`) | not yet (TypeScript only) |
+| The default heartbeat | `PRESENCE_HEARTBEAT_MS` (2000) | not yet (TypeScript only) |
+| Serve this member's presence document on its supervised publisher | `publishPresence(publisher, document, { track, heartbeatMs })` → `PresencePublisher` (`document`, `update(document)`; `PublishPresenceOptions`) | not yet (TypeScript only) |
+| Follow who is present under a prefix and what each member says | `createPresenceView(subscriber, { prefix, track, heartbeatMs, parse }, { onChanged, onError })` → `PresenceView` (`loaded`, `present`, `close()`; `PresenceViewOptions`, `PresenceViewHandlers`) | not yet (TypeScript only) |
+| One member on the roster | `PresenceMember` (`id`, `namespace`, `document`, `since`, `stale`) | not yet (TypeScript only) |
+| The roster loaded or changed | `onChanged(change)` with `PresenceChange` (`joined`, `left`, `updated`, `stale`, `resumed`, `present`, `initial`) | not yet (TypeScript only) |
+
+Not adopted: `createPresenceService` (a service in this package is something whose `serve()` the
+caller runs); `memberPresence()` and `presence()` (they name the data, not the view the call
+returns); `roster` (the application's list, which may hold more than the relay knows); a
+`PresenceFormat` codec (presence is JSON, and `parse` is the typed boundary); an envelope with a
+sequence number, a sender time or the heartbeat interval (the transport orders a member's
+documents already, and the fields would be wire rules every port must keep); `generation` on
+`PresenceMember` (it changes on every rotation, which reports nothing).
