@@ -70,7 +70,7 @@ import {
 } from './control-messages.js';
 import { isMoqtProtocolError, MoqtProtocolError, SESSION_ERROR } from './errors.js';
 import { encodeFetchHeader, isSubgroupHeaderType, STREAM_TYPE } from './object-stream.js';
-import type { BidirectionalStreamLike } from './request-stream.js';
+import { type BidirectionalStreamLike, readRequest } from './request-stream.js';
 import type { Goaway, MoqtSendStreamOptions, MoqtTransport } from './session.js';
 import {
   type PlannedRange,
@@ -151,7 +151,12 @@ export interface MoqtPublishSessionCallbacks {
    * answered with REQUEST_ERROR and ends the subscription.
    */
   onRequestUpdate?(info: { requestId: number; updateRequestId: number; parameters: MessageParameters }): void;
-  /** The session ended — transport closed, or a fatal protocol error. */
+  /**
+   * The session ended — transport closed, or a fatal protocol error. It is the last callback. From `close()` or
+   * `destroy()` until it runs, the session takes no new work and reports only ends (`onSubscribeEnd`, an `onTrackBinding`
+   * with no alias): requests are refused with GOING_AWAY, and a GOAWAY or an update is not reported. A track whose
+   * `end({ after })` is still waiting is served as before until that end.
+   */
   onClosed?(info: { error?: unknown }): void;
 }
 
@@ -748,6 +753,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   /** Namespaces with at least one registered track, by {@link namespaceKey}: an announce waits for its first. */
   #trackNamespaces = new Set<string>();
   #receivedNamespaceSolicitation = false;
+  /** The reader of every incoming request stream still being served: the end of the session stops them all. */
+  #requestReaders = new Set<StreamReader>();
 
   #resolveReady!: () => void;
   #rejectReady!: (error: unknown) => void;
@@ -856,6 +863,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       for (const cancel of [...track.fetches]) cancel();
     }
 
+    for (const reader of this.#requestReaders) void reader.cancel().catch(() => {});
+
+    this.#requestReaders.clear();
     this.#tracks.clear();
 
     for (const served of this.#served) {
@@ -981,6 +991,29 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     this.#close(SESSION_ERROR.NO_ERROR, '', error);
   }
 
+  /**
+   * Whether the session still takes new work for `track`. Once closing it takes none and only reports ends, except for
+   * a track whose `end({ after })` is still waiting, which is served until that end.
+   */
+  #serving(track: TrackRecord): boolean {
+    return !this.#destroyed && (!this.#closing || track.endNow !== undefined);
+  }
+
+  /** The peer is migrating. A session already closing has nothing to move, so its application is not told. */
+  #reportGoaway(goaway: Goaway): void {
+    this.#receivedGoaway = true;
+    if (!this.#closing) this.#callbacks.onGoaway?.(goaway);
+  }
+
+  /** Report `track`'s binding. An unbinding is an end, reported until `onClosed`; a binding is new work. */
+  #reportBinding(track: TrackRecord, trackAlias: number | undefined): void {
+    // A served track's bindings are the session's own business: no registered track's writer follows them.
+    if (track.served) return;
+    if (this.#destroyed || (trackAlias !== undefined && !this.#serving(track))) return;
+
+    this.#callbacks.onTrackBinding?.({ trackNamespace: track.namespace, trackName: track.trackName, trackAlias });
+  }
+
   // ---------------------------------------------------------------------------
   // Announcing and the track registry
   // ---------------------------------------------------------------------------
@@ -1052,7 +1085,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     stream.writer
       .write(encodeNamespace(suffix))
       .then(() => {
-        if (this.#destroyed || record.fired || this.#announces.get(namespaceKey(namespace)) !== record) return;
+        if (this.#destroyed || this.#closing || record.fired) return;
+        if (this.#announces.get(namespaceKey(namespace)) !== record) return;
 
         record.fired = true;
         this.#callbacks.onAnnounced?.({ namespace });
@@ -1211,12 +1245,6 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       this.#trackNamespaces.has(namespaceKey(namespace)) ||
       [...this.#served].some((served) => !served.closed && isNamespacePrefix(namespace, served.prefix))
     );
-  }
-
-  #reportBinding(track: TrackRecord, trackAlias: number | undefined): void {
-    if (track.served) return;
-
-    this.#callbacks.onTrackBinding?.({ trackNamespace: track.namespace, trackName: track.trackName, trackAlias });
   }
 
   /**
@@ -1466,9 +1494,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       }
     }
 
-    if (hadReported && !this.#destroyed) {
-      this.#reportBinding(track, undefined);
-    }
+    if (hadReported) this.#reportBinding(track, undefined);
 
     return Promise.all([...track.pendingEnds]).then(() => {});
   }
@@ -2058,6 +2084,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   async #runControlStream(reader: StreamReader): Promise<void> {
     // The stream-type varint (0x2F00) doubles as the first message's type.
     const setup = await this.#readControlFrame(reader, MESSAGE_TYPE.SETUP);
+    if (this.#destroyed) return;
     if (setup.kind !== 'setup') throw new MoqtProtocolError('control stream did not begin with SETUP');
 
     if (this.#receivedServerSetup) {
@@ -2066,11 +2093,12 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     this.#receivedServerSetup = true;
     this.#resolveReady();
-    this.#callbacks.onReady?.(setup.options);
+    if (!this.#closing) this.#callbacks.onReady?.(setup.options);
 
     while (!(await reader.atEnd())) {
       const type = await reader.readVarint();
       const message = await this.#readControlFrame(reader, type);
+      if (this.#destroyed) return;
       if (message.kind !== 'goaway') throw new MoqtProtocolError(`unexpected ${message.kind} on the control stream`);
 
       if (this.#receivedControlGoaway) {
@@ -2078,8 +2106,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       }
 
       this.#receivedControlGoaway = true;
-      this.#receivedGoaway = true;
-      this.#callbacks.onGoaway?.(message);
+      this.#reportGoaway(message);
     }
 
     // A closed control stream ends the session (§6.3).
@@ -2113,8 +2140,25 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
   async #handleIncomingRequest(stream: BidirectionalStreamLike): Promise<void> {
     const reader = new StreamReader(stream.readable);
-    const type = await reader.readVarint();
-    const message = await this.#readControlFrame(reader, type);
+
+    this.#requestReaders.add(reader);
+
+    try {
+      await this.#serveRequest(stream, reader);
+    } finally {
+      this.#requestReaders.delete(reader);
+    }
+  }
+
+  async #serveRequest(stream: BidirectionalStreamLike, reader: StreamReader): Promise<void> {
+    const message = await readRequest(stream, reader, (type) => this.#readControlFrame(reader, type));
+
+    // A request still arriving when the session ended is dropped.
+    if (this.#destroyed) {
+      void reader.cancel().catch(() => {});
+      void stream.writable.abort().catch(() => {});
+      return;
+    }
 
     // Reserve the request ID for EVERY request-initiating kind — the
     // uniqueness invariant is session-wide, so an ID burned on a
@@ -2218,6 +2262,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     this.#peerRequestIds.add(requestId);
   }
 
+  /** The next message on a request stream being served: none once the peer has ended it. */
+  async #nextMessage(reader: StreamReader): Promise<ControlMessage | undefined> {
+    if (await reader.atEnd()) return undefined;
+
+    return this.#readControlFrame(reader, await reader.readVarint());
+  }
+
   /**
    * A peer's namespace solicitation — the announce carrier. Accepted with REQUEST_OK, then held open for the session's
    * lifetime: NAMESPACE / NAMESPACE_DONE entries for every announced namespace under the prefix ride this stream. A
@@ -2231,6 +2282,12 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   ): Promise<void> {
     const writer = stream.writable.getWriter();
     const prefix = subscribeNamespace.trackNamespacePrefix;
+
+    // A carrier accepted now would miss the drain's NAMESPACE_DONE retractions.
+    if (this.#closing) {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.GOING_AWAY, 'the session is closing');
+      return;
+    }
 
     // §9.17: a solicitation overlapping an established one (either
     // prefix containing the other) is refused with PREFIX_OVERLAP —
@@ -2276,6 +2333,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       return;
     }
 
+    // The close began during the write: the accepted solicitation ends empty, with nothing announced on it.
+    if (this.#closing || this.#destroyed) {
+      void writer.close().catch(() => {});
+      await reader.cancel().catch(() => {});
+      return;
+    }
+
     const record: NamespaceStream = {
       prefix,
       writer,
@@ -2291,13 +2355,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     let cause: unknown;
 
     try {
-      while (!(await reader.atEnd())) {
-        const type = await reader.readVarint();
-        const message = await this.#readControlFrame(reader, type);
+      for (;;) {
+        const message = await this.#nextMessage(reader);
+        // Checked here, in the turn that dispatches: the session can end between the read and this resumption.
+        if (message === undefined || this.#destroyed) break;
 
         if (message.kind === 'goaway') {
-          this.#receivedGoaway = true;
-          this.#callbacks.onGoaway?.(message);
+          this.#reportGoaway(message);
         } else if (message.kind === 'request-update') {
           this.#claimPeerRequestId(message.requestId);
           // Namespace subscriptions may legally be updated (§9.5). v1
@@ -2305,11 +2369,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
           // entry), so per §9.5.1 the update is answered with an error
           // and the request stream closes below — never session-fatal
           // (only the reused Request ID above is).
-          this.#callbacks.onRequestUpdate?.({
-            requestId: subscribeNamespace.requestId,
-            updateRequestId: message.requestId,
-            parameters: message.parameters,
-          });
+          if (!this.#closing) {
+            this.#callbacks.onRequestUpdate?.({
+              requestId: subscribeNamespace.requestId,
+              updateRequestId: message.requestId,
+              parameters: message.parameters,
+            });
+          }
           void writer
             .write(encodeRequestError(REQUEST_ERROR_CODE.NOT_SUPPORTED, 'namespace update not supported'))
             .catch(() => {});
@@ -2364,6 +2430,11 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   ): Promise<void> {
     const writer = stream.writable.getWriter();
 
+    if (this.#closing) {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.GOING_AWAY, 'the session is closing');
+      return;
+    }
+
     if (!track || track.done) {
       await refuse(writer, reader, REQUEST_ERROR_CODE.DOES_NOT_EXIST, 'unknown track');
       return;
@@ -2407,6 +2478,11 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   ): Promise<void> {
     const writer = stream.writable.getWriter();
 
+    if (this.#closing) {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.GOING_AWAY, 'the session is closing');
+      return;
+    }
+
     if (!track || track.done) {
       await refuse(writer, reader, REQUEST_ERROR_CODE.DOES_NOT_EXIST, 'unknown track');
       return;
@@ -2436,7 +2512,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       // The encoder refused the response; the peer did nothing wrong.
       await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, 'could not encode SUBSCRIBE_OK');
 
-      if (!this.#destroyed) {
+      if (!this.#destroyed && !this.#closing) {
         this.#callbacks.onSubscribeFailed?.({
           requestId: subscribe.requestId,
           trackNamespace: track.namespace,
@@ -2500,7 +2576,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     // an alias whose stream is already ending, and a subscription that
     // was never live is never reported (`onSubscribeEnd` pairs on the
     // same flag, keeping subscriber counts balanced).
-    if (!subscriber.finished) {
+    if (!subscriber.finished && this.#serving(track)) {
       subscriber.reported = true;
       this.#callbacks.onSubscribe?.(subscribe);
 
@@ -2525,7 +2601,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       this.#reportBinding(track, subscriber.forwarding ? trackAlias : undefined);
     }
 
-    if (this.#fillRequested(subscriber, subscribe.parameters.fillParameters, largestObject)) {
+    if (this.#serving(track) && this.#fillRequested(subscriber, subscribe.parameters.fillParameters, largestObject)) {
       this.#fill(track, subscriber, subscribe.requestId, subscribe.parameters.fillParameters!, largestObject!);
     }
 
@@ -2533,9 +2609,10 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     // Keep serving the request stream: REQUEST_UPDATEs arrive here.
     try {
-      while (!(await reader.atEnd())) {
-        const type = await reader.readVarint();
-        const message = await this.#readControlFrame(reader, type);
+      for (;;) {
+        const message = await this.#nextMessage(reader);
+        // Checked here, in the turn that dispatches: the session can end between the read and this resumption.
+        if (message === undefined || this.#destroyed) break;
 
         if (message.kind === 'request-update') {
           this.#claimPeerRequestId(message.requestId);
@@ -2562,11 +2639,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
             }
           }
 
-          this.#callbacks.onRequestUpdate?.({
-            requestId: subscribe.requestId,
-            updateRequestId: message.requestId,
-            parameters: message.parameters,
-          });
+          if (this.#serving(track)) {
+            this.#callbacks.onRequestUpdate?.({
+              requestId: subscribe.requestId,
+              updateRequestId: message.requestId,
+              parameters: message.parameters,
+            });
+          }
 
           if (!subscriber.finished) {
             if (Object.keys(unsupported).length > 0) {
@@ -2600,13 +2679,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
               // never sends REQUEST_UPDATE (moq-relay 0.15.8 writes nothing
               // after SUBSCRIBE until it cancels) never sees a trailing byte.
               // LARGEST_OBJECT rides it as in SUBSCRIBE_OK (§9.20.17).
-              const largestObject = readLargestObjectForUpdate(track);
+              const largestObject = this.#serving(track) ? readLargestObjectForUpdate(track) : undefined;
 
               void writer
                 .write(encodeRequestOk(largestObject ? { largestObject } : {}, this.#protocol))
                 .catch(() => {});
 
-              if (this.#fillRequested(subscriber, fillParameters, largestObject)) {
+              if (this.#serving(track) && this.#fillRequested(subscriber, fillParameters, largestObject)) {
                 this.#fill(track, subscriber, message.requestId, fillParameters!, largestObject!);
               }
 
@@ -2614,8 +2693,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
             }
           }
         } else if (message.kind === 'goaway') {
-          this.#receivedGoaway = true;
-          this.#callbacks.onGoaway?.(message);
+          this.#reportGoaway(message);
         } else {
           throw new MoqtProtocolError(`unexpected ${message.kind} on an incoming subscribe stream`);
         }
