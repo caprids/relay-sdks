@@ -20,7 +20,7 @@ import type { DocumentService, FrameOutcomeKind, FrameWriter, FrameWriterOptions
  * and nothing else, so a rename in the source fails to compile here until the record is updated.
  */
 describe('public vocabulary', () => {
-  it('exports one entry point per connection role and nothing under the old names', () => {
+  it('exports one entry point per connection kind', () => {
     expect(Object.keys(relay).sort()).toEqual([
       'DEFAULT_ENDPOINT',
       'RelayError',
@@ -29,6 +29,7 @@ describe('public vocabulary', () => {
       'SubscriptionConnectionClosedError',
       'SubscriptionOverflowError',
       'SubscriptionRequestError',
+      'connectRelay',
       'connectRelayPublisher',
       'connectRelaySubscriber',
       'connectSupervisedPublisher',
@@ -38,7 +39,6 @@ describe('public vocabulary', () => {
       'roomEndpoint',
       'webTransport',
     ]);
-    expect(relay).not.toHaveProperty('connectRelay');
   });
 
   it('spells subscription events after what happened, not after the protocol message', () => {
@@ -137,14 +137,18 @@ describe('media vocabulary', () => {
   it('exports factories for the frame writer, the frame reader, the latest-value reader, the replaceable track and the two document-shaped services, the track properties and subscribe parameters helpers, and nothing else', async () => {
     const media = await import('../src/media.js');
     expect(Object.keys(media).sort()).toEqual([
+      'PRESENCE_HEARTBEAT_MS',
+      'PRESENCE_TRACK',
       'createCatalogService',
       'createDocumentService',
       'createFrameReader',
       'createFrameWriter',
       'createLatestValueReader',
+      'createPresenceView',
       'createReplaceableTrack',
       'mediaSubscribeParameters',
       'mediaTrackProperties',
+      'publishPresence',
     ]);
     expect(relay).not.toHaveProperty('createFrameWriter');
   });

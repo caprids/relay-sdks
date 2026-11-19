@@ -101,7 +101,8 @@ const recording = publisher.registerStoredTrack({
 Nothing is sent at registration. When the relay subscribes, the publisher answers with `largestObject`, serves the fill
 the relay asks for from `readObjects`, and sends one End of Track object after the last object. When the relay sends a
 FETCH, which it does for each group a viewer asks for that its cache does not hold, the publisher answers it from
-`readObjects` too. A track registered with `registerTrack` still answers FETCH with `NOT_SUPPORTED`.
+`readObjects` too. A track registered with `registerTrack` still answers FETCH with `NOT_SUPPORTED`. On a connection
+that also subscribes (`connectRelay`), each publication has the same `registerStoredTrack`, for its own namespace.
 
 `examples/vod` records a live broadcast to disk and serves it this way; its
 [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod/README.md) has the commands and what the relay
