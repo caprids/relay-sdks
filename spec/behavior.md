@@ -129,8 +129,8 @@ against that file.
   ([draft-22 Section 11.5.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.5.1)),
   and moq-relay 0.17.9 and 0.17.10 read it to its end and drop it, on `moqt-20` and `moqt-22`. A
   session that sends or receives media sends none.
-- The interval is 1000 ms by default, for every WebTransport session: publisher and subscriber,
-  supervised or not, and through `withWebSocketFallback()` when WebTransport wins.
+- The interval is 1000 ms by default, for every WebTransport session: publisher, subscriber, or
+  one connection that does both (`connectRelay`), supervised or not, and through `withWebSocketFallback()` when WebTransport wins.
   `keepAlive: { intervalMs }` sets it, from 0 (exclusive) to 2147483647, and `keepAlive: false`
   turns it off. Any other value is an argument error, raised before anything connects. The
   keep-alive starts once SETUP has completed, counts silence from the last data, and stops at the first sign

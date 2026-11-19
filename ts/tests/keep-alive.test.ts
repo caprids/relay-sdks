@@ -7,6 +7,7 @@ import { solicitNamespace } from '../packages/moq-core/src/tests/helpers/raw-pee
 import { createTransportPair } from '../packages/moq-core/src/tests/helpers/transport-pair.js';
 import {
   type ConnectRelaySubscriberOptions,
+  connectRelay,
   connectRelayPublisher,
   connectRelaySubscriber,
   connectSupervisedSubscriber,
@@ -386,6 +387,28 @@ describe('keep-alive', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(fakes).toHaveLength(1);
     expect(paddingStreams(fakes[0]!)).toHaveLength(1);
+  });
+
+  it('pads a connection that both publishes and subscribes (connectRelay) while it carries nothing', async () => {
+    vi.useFakeTimers();
+    const fake = createFakeTransport();
+    const connecting = connectRelay({
+      url: endpoint,
+      createTransport: () => ({ transport: fake.transport, ready: Promise.resolve() }),
+    });
+    fake.sendServerSetup();
+    const session = await connecting;
+    // An orderly close waits out bounded drains on timers, which only advance here.
+    cleanup.push(async () => {
+      const closing = session.close();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await closing;
+    });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(paddingStreams(fake)).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(paddingStreams(fake)).toHaveLength(1);
+    expect(await readAll(paddingStreams(fake)[0]!)).toEqual(PADDING);
   });
 
   describe('a transport that is ending', () => {
