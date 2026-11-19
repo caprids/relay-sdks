@@ -101,7 +101,8 @@ const recording = publisher.registerStoredTrack({
 Nothing is sent at registration. When the relay subscribes, the publisher answers with `largestObject`, serves the fill
 the relay asks for from `readObjects`, and sends one End of Track object after the last object. When the relay sends a
 FETCH, which it does for each group a viewer asks for that its cache does not hold, the publisher answers it from
-`readObjects` too. A track registered with `registerTrack` still answers FETCH with `NOT_SUPPORTED`.
+`readObjects` too. A track registered with `registerTrack` still answers FETCH with `NOT_SUPPORTED`. On a connection
+that also subscribes (`connectRelay`), each publication has the same `registerStoredTrack`, for its own namespace.
 
 `examples/vod` records a live broadcast to disk and serves it this way; its
 [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod/README.md) has the commands and what the relay
@@ -134,7 +135,8 @@ const served = publisher.serveNamespace({
 `resolve` answers what `registerStoredTrack` takes, less the track name, and the track is then served exactly as a
 registered stored track. Requests for one track that arrive together share one `resolve` call, and a track it found is
 kept for later requests (`maxTracks`, default 1024; `idleTimeoutMs`, default 60000). A registered track still answers
-its own name first. `examples/vod-folder` serves every MP4 in a folder this way, with an index track that maps time to
+its own name first. On a connection that also subscribes (`connectRelay`), each publication has the same
+`serveNamespace`, beneath its own namespace. `examples/vod-folder` serves every MP4 in a folder this way, with an index track that maps time to
 groups; its [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod-folder/README.md) says what the
 relay does with it. The behavior contract is in
 [served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
