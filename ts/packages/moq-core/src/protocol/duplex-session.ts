@@ -194,6 +194,14 @@ export function createMoqtDuplexSession(
     },
     createBidirectionalStream: () =>
       Promise.reject(new Error('the publish side of a duplex session starts no requests')),
+    // The relay's requests to the publish side arrive on the shared transport, so a served namespace raises its credit
+    // there (TA-29), where the transport can.
+    ...(transport.raiseIncomingBidirectionalStreamLimit
+      ? {
+          raiseIncomingBidirectionalStreamLimit: (count: number) =>
+            transport.raiseIncomingBidirectionalStreamLimit?.(count),
+        }
+      : {}),
     close: (closeInfo) => transport.close(closeInfo),
     get closed() {
       return transport.closed;

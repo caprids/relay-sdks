@@ -1372,7 +1372,8 @@ only, like stored tracks. The decision is
   So `serveNamespace` raises the connection's credit itself, with no option: at the call, to at least
   `maxTracks` plus 256, and from then on it doubles the credit whenever the relay has more than half of
   it open, up to 65535. It never lowers a credit the transport already grants. The credit stays QUIC's
-  100 on a connection that serves no namespace. This needs a transport that can raise the credit during
+  100 on a connection that serves no namespace. A connection that also subscribes (`connectRelay`)
+  raises it the same way, on its one transport. This needs a transport that can raise the credit during
   the session (`raiseIncomingBidirectionalStreamLimit`, [TA-29](transport-adapter.md#streams)):
   `@caprid/relay-quic` can. QMux over WebSocket (`@caprid/relay-websocket`) cannot: `@moq/qmux` 0.3.3
   grants 100, fixed when the session is created, so a publisher serving a namespace over WebSocket still
