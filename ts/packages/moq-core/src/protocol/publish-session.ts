@@ -2349,14 +2349,15 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
           return;
         }
 
-        // Only a stored track is served; any other FETCH is refused below, as before stored tracks existed. A track a
-        // served namespace did not find is refused as a SUBSCRIBE for it would be.
+        // Only a stored track is served; any other FETCH is refused below, as before stored tracks existed. Beneath a
+        // served namespace, a track it did not find is refused as a SUBSCRIBE for it would be, and so would be one it
+        // found without a reader (it cannot: a definition without one fails the resolve).
         if (track?.storedObjects) {
           await this.#handleFetch(stream, reader, message.request, track, track.storedObjects);
           return;
         }
 
-        if (track === undefined && lookup.served) {
+        if (lookup.served) {
           await refuse(stream.writable.getWriter(), reader, REQUEST_ERROR_CODE.DOES_NOT_EXIST, 'unknown track');
           return;
         }
