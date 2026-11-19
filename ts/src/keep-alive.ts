@@ -42,13 +42,15 @@ const watched = new WeakSet<object>();
  * stream, and a missed chunk only costs a PADDING stream that was not needed.
  */
 export function watchTransport(transport: MoqtTransport): KeepAlive {
+  /** When the session last sent or received anything: only real traffic, never the keep-alive's own. */
   let lastTraffic = performance.now();
-  /** Whether the session carried anything since the pending PADDING stream was asked for. */
-  let heard = false;
+  /** When the keep-alive last asked for a PADDING stream, or wrote one: silence counts from the later of the two. */
+  let lastPadding = Number.NEGATIVE_INFINITY;
   const traffic = (): void => {
     lastTraffic = performance.now();
-    heard = true;
   };
+  /** The interval `start` was given. */
+  let interval = Number.POSITIVE_INFINITY;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let opening = false;
@@ -103,13 +105,13 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
 
   /**
    * Open one PADDING stream on the transport itself, so it is no traffic of the session's. One open at a time. An open
-   * the transport holds back (no stream credit) is written only if the session is still silent when it completes, and
-   * the silence then counts from that write.
+   * the transport holds back (no stream credit) is written only if the session has still carried nothing for an
+   * interval when it completes, and the silence then counts from that write; otherwise it is reset.
    */
   const sendPadding = (): void => {
     if (stopped || opening) return;
     opening = true;
-    heard = false;
+    lastPadding = performance.now();
     let opened: Promise<WritableStream<Uint8Array>>;
     try {
       opened = transport.createUnidirectionalStream();
@@ -120,11 +122,12 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
     opened.then(
       (stream) => {
         opening = false;
-        if (stopped || heard) {
+        const now = performance.now();
+        if (stopped || now - lastTraffic < interval) {
           stream.abort().catch(ignore);
           return;
         }
-        lastTraffic = performance.now();
+        lastPadding = now;
         // A stream the transport errored meanwhile can refuse even a writer; the keep-alive never fails the session.
         try {
           const writer = stream.getWriter();
@@ -149,15 +152,15 @@ export function watchTransport(transport: MoqtTransport): KeepAlive {
     transport: session,
     start(intervalMs) {
       if (stopped || timer !== undefined) return;
+      interval = intervalMs;
       const tick = (): void => {
         timer = undefined;
         if (stopped) return;
-        const now = performance.now();
-        const silent = now - lastTraffic;
+        // Silence counts from the last real traffic, or from the last PADDING attempt or write, whichever is later: a
+        // held-back open is not retried before another interval, and a tick while it waits changes nothing.
+        const silent = performance.now() - Math.max(lastTraffic, lastPadding);
         if (silent >= intervalMs) {
           sendPadding();
-          // Counted from the attempt, so a held-back open is not retried before another interval.
-          lastTraffic = now;
           timer = setTimeout(tick, intervalMs);
         } else {
           timer = setTimeout(tick, intervalMs - silent);

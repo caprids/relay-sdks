@@ -137,8 +137,10 @@ against that file.
   the connection is ending: the transport's closure settling, the peer's incoming streams ending or
   failing, or the connection closing. It never asks an ending transport for a stream (Chromium has
   crashed when asked for one on a torn-down WebTransport). A PADDING stream that cannot be opened
-  or written is skipped and never ends the connection. At most one open is pending at a time, and one the transport holds back (no stream
-  credit) is written only if the session is still silent when it opens.
+  or written is skipped and never ends the connection. At most one open is pending at a time. One the transport holds
+  back (no stream credit) is written only if the session has carried nothing for an interval when
+  it opens, and reset otherwise; the next one is due an interval after the later of that write and
+  the last traffic.
 - A PADDING stream is data outstanding until the relay acknowledges it. So in Chromium a listener
   whose path hears nothing at all is closed by blackhole detection, about 5 s after the first
   unanswered PADDING stream ([browser QUIC limits](relay-interop.md#browser-quic-limits)), rather

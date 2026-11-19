@@ -196,6 +196,51 @@ describe('keep-alive', () => {
       expect(outcome).toBe('reset');
     });
 
+    it('is written if the session has been silent for an interval again by the time it opens', async () => {
+      const fake = await connectHeld();
+      fake.hold();
+      await vi.advanceTimersByTimeAsync(1000);
+      // Traffic at 1500 ms, then silence: by 2700 ms the session has carried nothing for 1200 ms.
+      await vi.advanceTimersByTimeAsync(500);
+      fake.connection.subscribe({ namespace: ['live'], track: 'audio' });
+      await (await fake.nextRequestStream()).firstMessage;
+      await vi.advanceTimersByTimeAsync(1200);
+      fake.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(paddingStreams(fake)).toHaveLength(1);
+      expect(await readAll(paddingStreams(fake)[0]!)).toEqual(PADDING);
+      // The next is due an interval after that write (3700 ms), not after a tick that ran while the open waited.
+      await vi.advanceTimersByTimeAsync(999);
+      expect(paddingStreams(fake)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(paddingStreams(fake)).toHaveLength(2);
+    });
+
+    it('pads an interval after the real last traffic once a reset open is behind it', async () => {
+      const fake = await connectHeld();
+      fake.hold();
+      await vi.advanceTimersByTimeAsync(1000);
+      // Traffic at 2000 ms; the open completes at 2500 ms and is reset, since the session was not silent for an interval.
+      await vi.advanceTimersByTimeAsync(1000);
+      fake.connection.subscribe({ namespace: ['live'], track: 'audio' });
+      await (await fake.nextRequestStream()).firstMessage;
+      await vi.advanceTimersByTimeAsync(500);
+      fake.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(paddingStreams(fake)).toHaveLength(1);
+      const outcome = await readAll(paddingStreams(fake)[0]!).then(
+        () => 'written',
+        () => 'reset',
+      );
+      expect(outcome).toBe('reset');
+      // The next is due at 3000 ms, an interval after the traffic.
+      await vi.advanceTimersByTimeAsync(499);
+      expect(paddingStreams(fake)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(paddingStreams(fake)).toHaveLength(2);
+      expect(await readAll(paddingStreams(fake)[1]!)).toEqual(PADDING);
+    });
+
     it('counts the silence from its write, not from the attempt', async () => {
       const fake = await connectHeld();
       fake.hold();
