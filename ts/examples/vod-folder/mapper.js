@@ -488,7 +488,8 @@ export function createFolderMapper({
   };
 
   /**
-   * Run `use` with the opened file an address names (undefined when there is none), holding it meanwhile. Concurrent
+   * Run `use` with the opened file an address names (undefined when there is none), holding it meanwhile, and with the
+   * entry it holds, so a check on that file drops this open and never a later one at the same address. Concurrent
    * callers share one open, which is the one header read.
    */
   async function withMedia(path, use) {
@@ -527,7 +528,7 @@ export function createFolderMapper({
     entry.pins += 1;
     trim();
     try {
-      return await use(await entry.opening);
+      return await use(await entry.opening, entry);
     } finally {
       release(key, entry);
     }
@@ -545,11 +546,10 @@ export function createFolderMapper({
    * reports none.
    */
   function counted(path, track, group, read) {
-    return withMedia(path, async (opened) => {
+    return withMedia(path, async (opened, held) => {
       const key = path.join('/');
       const changed = () => {
-        const entry = files.get(key);
-        if (entry) drop(key, entry, 'moved or changed');
+        if (held && !held.dropped) drop(key, held, 'moved or changed');
         return new Error(`${key} moved or changed`);
       };
       if (!opened || !(await opened.file.check())) throw changed();
@@ -575,11 +575,9 @@ export function createFolderMapper({
   async function resolve({ path, track, kind }) {
     // A file kept open may have changed since: check it against the store, so a request for its old address is
     // refused (not found) rather than accepted and then failed on its first group read.
-    const opened = await withMedia(path, async (media) => {
+    const opened = await withMedia(path, async (media, held) => {
       if (!media || (await media.file.check())) return media;
-      const key = path.join('/');
-      const entry = files.get(key);
-      if (entry) drop(key, entry, 'moved or changed');
+      if (held && !held.dropped) drop(path.join('/'), held, 'moved or changed');
       return undefined;
     });
     if (!opened) {

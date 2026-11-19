@@ -7,7 +7,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ALL_FORMATS, BufferSource, EncodedPacketSink, Input } from 'mediabunny';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   addressOf,
   createFolderMapper,
@@ -323,6 +323,54 @@ describe('what a mapper refuses', () => {
     expect(events.at(-1)).toMatchObject({ event: 'not found', track: 'index' });
     expect(events.some((event) => event.event === 'file evicted' && event.reason === 'moved or changed')).toBe(true);
     expect(folder.openFiles).toBe(0);
+  });
+
+  it('drops only the open a failed check was made on, never a later open of the same address', async () => {
+    // A store whose next checks answer as scripted (a transient failure, say), and whose reads wait while `held`.
+    const scripted = [];
+    let release;
+    let held = false;
+    const scriptedSource = {
+      ...source,
+      async open(relPath) {
+        const file = await source.open(relPath);
+        return (
+          file && {
+            ...file,
+            check: async () => (scripted.length > 0 ? scripted.shift() : file.check()),
+            read: async (start, end) => {
+              if (held) await new Promise((resolve) => (release = resolve));
+              return file.read(start, end);
+            },
+          }
+        );
+      },
+    };
+    const events = [];
+    const folder = createFolderMapper({ source: scriptedSource, onEvent: (event) => events.push(event) });
+    toClose.push(() => folder.close());
+    const video = await folder.resolve(await request(OPUS, 'video'));
+    // A group read holds the first open: its check before the read passes, then the read waits.
+    scripted.push(true);
+    held = true;
+    const reading = read(video, 2);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    held = false;
+    // A check on another request fails once: the first open is dropped.
+    scripted.push(false);
+    expect(await folder.resolve(await request(OPUS, 'index'))).toBeNull();
+    // The next request opens the file again, and its check passes.
+    scripted.push(true);
+    const catalog = await folder.resolve(await request(OPUS, 'catalog'));
+    expect(catalog).not.toBeNull();
+    expect(folder.openFiles).toBe(1);
+    // The held read's check after the read fails: it fails that read, and drops nothing else.
+    scripted.push(false);
+    release();
+    await expect(reading).rejects.toThrow(/moved or changed/);
+    expect(folder.openFiles).toBe(1);
+    expect(events.filter((event) => event.event === 'file evicted')).toHaveLength(1);
+    expect(await read(catalog, 0)).toHaveLength(1);
   });
 
   it('fails the reads of a file that was removed after it was opened', async () => {
