@@ -5,7 +5,7 @@ date: 2026-10-30
 
 # Served namespaces resolve stored tracks on demand
 
-[ADR 0007](0007-stored-tracks-serve-fetch-from-an-application-reader.md) lets a publisher serve a
+[ADR 0008](0008-stored-tracks-serve-fetch-from-an-application-reader.md) lets a publisher serve a
 recording it holds, but only a track it has registered: the publish session looked up the exact
 namespace and track name of every SUBSCRIBE, FETCH and TRACK_STATUS and refused everything else with
 `DOES_NOT_EXIST`. That rules out a mapper: a process next to a large store of recordings (a folder now,
@@ -44,7 +44,7 @@ tracks per file, reading every byte by range through a Mediabunny custom source.
 ## Considered options
 
 - **A served namespace with a per-track resolver (chosen).** The application decides only what a name
-  means; the SDK keeps range resolution, fills, End of Track and cancellation, as ADR 0007 put them.
+  means; the SDK keeps range resolution, fills, End of Track and cancellation, as ADR 0008 put them.
 - **One registered broadcast per mapper, with the file named inside the track name.** Needs no prefix
   routing, and works with `registerStoredTrack` alone if the reader parses the track name, but every
   name must still be registered up front or the session would refuse it, and a relay token can no longer
@@ -55,7 +55,7 @@ tracks per file, reading every byte by range through a Mediabunny custom source.
   mapper wants one header read per file, but the request names one track, a file's track set depends on
   its codecs, and a mapper can share its file parse across tracks itself (the example does).
 - **A raw request callback.** The most general, but every application would reimplement the stored-track
-  serving that ADR 0007 put in the SDK.
+  serving that ADR 0008 put in the SDK.
 
 ## Consequences
 

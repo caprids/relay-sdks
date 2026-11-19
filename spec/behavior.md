@@ -1382,7 +1382,7 @@ name, and the relays learn a name only when someone asks for it. It is set up wi
 `publisher.serveNamespace(options)` (`ServeNamespaceOptions`: `prefix`, `resolve`, `maxTracks`,
 `idleTimeoutMs`), which returns a `RelayServedNamespace` (`prefix`, `closed`, `close()`). TypeScript
 only, like stored tracks. The decision is
-[ADR 0008](../docs/adr/0008-served-namespaces-resolve-stored-tracks-on-demand.md).
+[ADR 0009](../docs/adr/0009-served-namespaces-resolve-stored-tracks-on-demand.md).
 
 - Nothing is sent at the call, and nothing per track is ever announced. The connection's one announce
   covers it: moq-relay 0.17.9 routes a SUBSCRIBE for any namespace beneath an announced one to its

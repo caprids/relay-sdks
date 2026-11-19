@@ -193,7 +193,7 @@ subscriber's verb, and the reader is asked for part of a group, not always all o
 
 A served namespace is one the publisher answers on demand: a request beneath it that no registered
 track answers is passed to `resolve`, and the stored track it finds is served as a registered one
-would be ([behavior.md](behavior.md#served-namespaces), [ADR 0008](../docs/adr/0008-served-namespaces-resolve-stored-tracks-on-demand.md)).
+would be ([behavior.md](behavior.md#served-namespaces), [ADR 0009](../docs/adr/0009-served-namespaces-resolve-stored-tracks-on-demand.md)).
 `serveNamespace` says what the publisher does with the namespace, the same verb a server uses for a
 directory, and leaves `register` to calls that name each track. Its result is a
 `RelayServedNamespace`, which can be closed like a `RelayStoredTrack`.
