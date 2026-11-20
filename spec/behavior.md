@@ -1276,8 +1276,8 @@ whatever the session sends in SETUP, and routes its subscriptions as for any sub
   announce, then closes the connection and every request on it. In Python it is a coroutine, while
   `RelaySubscriber.close()` returns at once. So a Python `RelaySession` has every `RelaySubscriber`
   method and property but is not a `RelaySubscriber` instance.
-- **Supervision.** `connectSupervisedRelay` reconnects and rotates such a connection
-  ([supervised relay](#supervised-relay)). Python has no supervised counterpart yet.
+- **Supervision.** `connectSupervisedRelay` / `connect_supervised_relay` reconnects and rotates
+  such a connection ([supervised relay](#supervised-relay)).
 
 Measured on 2026-11-18 against ord.relay.mux.global, TypeScript SDK on Node over native QUIC
 (`ts/scripts/probe-relay-session.mjs`), 3 of 3 runs: two peers each opened one connection, announced
