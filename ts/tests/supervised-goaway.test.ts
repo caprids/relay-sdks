@@ -283,6 +283,32 @@ describe('pacing repeated GOAWAYs', () => {
     expect(performance.now() - third).toBeGreaterThanOrEqual(70);
     expect(connections[3]!.closeCalls).toBe(0);
   });
+
+  it('leaves the streak alone for a GOAWAY on a connection a rotation already replaced', async () => {
+    const { publisher, connections, attempts } = await publishers({
+      reconnect: { initialDelayMs: 150, maxDelayMs: 300 },
+    });
+    const writer = publisher.registerTrack({ track: 'video' });
+    connections[0]!.tracks.get('video')!.setDemand(true);
+    await until(() => writer.hasDemand, 'demand on the first generation');
+    publisher.rotate();
+    await until(() => connections[1]?.tracks.has('video') === true, 'next generation');
+    // The replaced connection, still draining its viewers, hears GOAWAY: it counts toward nothing.
+    attempts[0]!.goaway();
+    connections[1]!.tracks.get('video')!.setDemand(true);
+    await writer.write(Uint8Array.of(1));
+    await until(() => connections[0]!.closeCalls === 1, 'old generation closed');
+    attempts[1]!.goaway();
+    await until(() => connections[2]?.tracks.has('video') === true, 'first in the streak, at once');
+    connections[2]!.tracks.get('video')!.setDemand(true);
+    await writer.write(Uint8Array.of(2));
+    await until(() => connections[1]!.closeCalls === 1, 'second generation closed');
+    // The second in the streak still rotates at once: had the replaced connection's GOAWAY counted, it would wait.
+    const second = performance.now();
+    attempts[2]!.goaway();
+    await until(() => attempts.length === 4, 'second in the streak');
+    expect(performance.now() - second).toBeLessThan(60);
+  });
 });
 
 describe('the token on a GOAWAY rotation', () => {

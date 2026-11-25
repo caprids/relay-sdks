@@ -601,7 +601,9 @@ class Supervisor:
         A GOAWAY on a replacement that is not current yet rotates it once it is. Told once per connection,
         however often the session repeats it.
         """
-        if live.goaway is not None or self.stopped or live.ended.cancelled:
+        # A connection a rotation already replaced is on its way out: its GOAWAY asks for nothing, and must not move
+        # the pacing streak of the connection that replaced it.
+        if live.goaway is not None or self.stopped or live.ended.cancelled or live.retiring.cancelled:
             return
         live.goaway = goaway
 

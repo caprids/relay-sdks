@@ -405,7 +405,9 @@ export function createSupervisor<O extends ConnectRelayOptions>(
    * paced by {@link goawayPacer}. A GOAWAY on a replacement that is not current yet rotates it once it is.
    */
   const onGoaway = (live: Live, goaway: Goaway) => {
-    if (live.goaway || stopped || live.signal.aborted) return;
+    // A connection a rotation already replaced is on its way out: its GOAWAY asks for nothing, and must not move the
+    // pacing streak of the connection that replaced it.
+    if (live.goaway || stopped || live.signal.aborted || live.retire.signal.aborted) return;
     live.goaway = goaway;
     paceGoaway(
       live.upAt,

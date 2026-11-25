@@ -369,6 +369,33 @@ async def test_does_not_redial_a_draining_relay_in_a_loop_while_the_connection_s
     assert p.connections[3].close_calls == 0
 
 
+async def test_leaves_the_streak_alone_for_a_goaway_on_a_connection_a_rotation_already_replaced(
+    cleanup: Cleanup,
+) -> None:
+    loop = asyncio.get_running_loop()
+    publisher, p = await publishers(cleanup, reconnect=SupervisionBackoff(initial_delay=0.15, max_delay=0.3))
+    writer = publisher.register_track("video")
+    p.connections[0].tracks["video"].set_demand(True)
+    await until(lambda: writer.has_demand, "demand on the first generation")
+    publisher.rotate()
+    await until(lambda: len(p.connections) == 2 and "video" in p.connections[1].tracks, "next generation")
+    # The replaced connection, still draining its viewers, hears GOAWAY: it counts toward nothing.
+    p.attempts[0].goaway()
+    p.connections[1].tracks["video"].set_demand(True)
+    await writer.write(b"\x01")
+    await until(lambda: p.connections[0].close_calls == 1, "old generation closed")
+    p.attempts[1].goaway()
+    await until(lambda: len(p.connections) == 3 and "video" in p.connections[2].tracks, "first in the streak, at once")
+    p.connections[2].tracks["video"].set_demand(True)
+    await writer.write(b"\x02")
+    await until(lambda: p.connections[1].close_calls == 1, "second generation closed")
+    # The second in the streak still rotates at once: had the replaced connection's GOAWAY counted, it would wait.
+    second = loop.time()
+    p.attempts[2].goaway()
+    await until(lambda: len(p.attempts) == 4, "second in the streak")
+    assert loop.time() - second < 0.06
+
+
 # ------------------------------------------------------------------ the token
 
 
