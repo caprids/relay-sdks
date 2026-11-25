@@ -1912,8 +1912,7 @@ still sees what led up to it. Another follower that joins while one already read
 only; give its subscription a location filter to ask the relay for the groups it still holds.
 
 Counters run from the start, so a collector takes rates from the change between two snapshots: bits
-per second from `bytes`, for instance. spec/behavior.md, "Client diagnostics", lists every field and
-the CMCD key a collector could derive from it.
+per second from `bytes`, for instance. spec/behavior.md, "Client diagnostics", lists every field.
 
 Both tracks go behind media on a congested uplink: their publisher priorities are 224 for events and
 240 for stats, where audio has 16 and video 96 (`eventsPriority` and `statsPriority` change them). A
@@ -1938,6 +1937,44 @@ const unfollow = followDiagnostics(collector, { namespace: ['diag', 'huddle', ro
 Diagnostics published on a client's media broadcast instead can be read only with read access to
 that broadcast, media included. A central collector whose credential reads every client's broadcast
 is for debugging, and should be off before anyone else's clients are on the relay.
+
+### CMCD
+
+`publishCmcd` adds a third track, `diag.cmcd`, for tools that speak CMCD v2 (CTA-5004-B): Event mode
+records, one per remote media track, derived from the same recorder. A remote media track is a frame
+reader on a want, so give each one a scope, and watch each audio input under the same scope as its
+reader. Each record's `cid` is the track's broadcast path and name. The records are in the shape
+draft-wilaw-moq-cmcd-event-timeline-00 gives them, each object an MSF Event Timeline array, but no MSF
+catalog asks for the track yet: you call `publishCmcd` with the configuration yourself.
+
+```ts
+import { publishCmcd } from '@caprid/relay/diagnostics';
+
+const diag = relay.publish(['diag', 'huddle', room, pid]);
+publishDiagnostics(diagnostics, diag);
+const cmcd = publishCmcd(diagnostics, diag, {
+  // A record every 10 s, and at each play state change, error and trip to the background.
+  events: ['t', 'ps', 'e', 'b'],
+  intervalMs: 10_000,
+  enabledKeys: ['sid', 'cid', 'sta', 'br', 'mtp', 'bl', 'bs', 'bsa', 'bsd', 'dfa', 'ec', 'msd', 'com.mux-freezes'],
+  // Keys only the app knows: here, the video freezes Huddle counts, as a custom key, and its own dropped frames.
+  keys: ({ cid, type }) =>
+    type === 'v' ? { 'com.mux-freezes': String(freezes(cid)), dfa: videoPlayer(cid).stats.dropped } : undefined,
+});
+```
+
+A collector reads the records with `onCmcd`:
+
+```ts
+followDiagnostics(collector, { namespace: ['diag', 'huddle', room, pid], generations: true }, {
+  onCmcd: (records) => records.forEach(({ T, data }) => send(T, data)),
+});
+```
+
+`intervalMs` below 5000 counts as 5000. `batchCount` and `batchIntervalMs` gather records into fewer
+groups. Values follow CTA-5004-B's types: numbers, `true`, strings, and lists as their Structured
+Field text, such as `"br": "(1200;v)"`. The SDK leaves out what it cannot know honestly, such as
+`ltc` and `pt`. spec/behavior.md, "CMCD", has every key and how it is estimated.
 
 ### When the first connection fails
 

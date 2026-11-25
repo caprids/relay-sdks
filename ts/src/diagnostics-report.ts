@@ -24,6 +24,18 @@ export function describeFailure(error: unknown): string {
     .slice(0, 300);
 }
 
+/**
+ * A failure's code for an event's `code` field and CMCD's `ec`: a RelayError's code, else the error's name, else
+ * `error`. Letters, digits, `_`, `.` and `-` only, at most 64 characters, never a message.
+ */
+export function failureCode(error: unknown): string {
+  const raw = error instanceof RelayError ? error.code : error instanceof Error ? error.name : 'error';
+  const code = String(raw)
+    .replace(/[^\w.-]/g, '')
+    .slice(0, 64);
+  return code === '' ? 'error' : code;
+}
+
 /** The host of a relay endpoint, port included: never its path or query, which can carry a token. */
 export function endpointHost(endpoint: string): string | undefined {
   try {
@@ -104,7 +116,7 @@ export function linkDiagnostics(diagnostics: Diagnostics) {
         status,
         ...(status === 'live' && state.carrier ? { carrier: state.carrier } : {}),
         ...(status === 'live' && state.relay ? { relay: state.relay } : {}),
-        ...(error === undefined ? {} : { error: describeFailure(error) }),
+        ...(error === undefined ? {} : { error: describeFailure(error), code: failureCode(error) }),
       });
     },
     /** The connection that is about to go live: what carries it, and the endpoint it reached. */
@@ -321,7 +333,12 @@ export function wantDiagnostics(diagnostics: Diagnostics) {
         },
         onError(error) {
           state.subscribed = false;
-          diagnostics.event('want', { want: key, what: 'error', error: describeFailure(error) });
+          diagnostics.event('want', {
+            want: key,
+            what: 'error',
+            error: describeFailure(error),
+            code: failureCode(error),
+          });
           handlers.onError?.(error);
         },
       };

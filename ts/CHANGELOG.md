@@ -23,10 +23,21 @@ each section says what changed and what to do about it. How to cut a release is 
   a second before the first was stopped with `--drain-timeout 10s`, a supervised publisher and subscriber lost no
   object and the longest gap between objects was 32-44 ms in 9 runs, against 401-482 ms and 19-23 objects lost with
   0.5.0 (`scripts/probe-goaway-drain.mjs`, one object every 20 ms). Nothing to change in an application.
-
 - `@caprid/moq-core`: `createMoqtPublishSession` takes `servesAfterGoaway`. With it, a namespace whose announce carrier
   ends after a GOAWAY is reported through `onAnnounceEnded`, for an application that keeps the session serving after
   the GOAWAY. Without it, nothing changes: after a GOAWAY that ending is the orderly drain and is not reported.
+- `@caprid/relay/diagnostics`: `publishCmcd(diagnostics, publication, options)` publishes CMCD v2 (CTA-5004-B) records
+  on a third track, `diag.cmcd`, in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them (#435): one record
+  per remote media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each
+  group an MSF Event Timeline array. It derives `br`, `mtp`, `bl`, `tbl`, `dfa`, `bs`, `bsa`, `bsd`, `bsda`, `sta`,
+  `bg`, `ec` and `msd` from what the recorder holds, and the application adds its own keys per track with `keys`.
+  Nothing is sent without demand. `followDiagnostics` takes `onCmcd`. Nothing to change in an application.
+- `@caprid/relay`: a want's `onSubscribed` context carries the `track` beside the `namespace` (a `WantTarget`), and a
+  frame reader on a want names what it reads in its `receive` section (`namespace`, `track`), and how long since its
+  latest object (`sinceObjectMs`). A `link` or `want` event with an error carries its `code`. A test that calls
+  `onSubscribed` by hand with `{ namespace }` alone needs the track too.
+
+## 0.6.0
 
 - `@caprid/relay-websocket`: `@moq/qmux` 0.3.3 to 0.3.5, which fixes a connection flow-control leak. In 0.3.3, a
   receive stream cancelled with data still in flight was forgotten at once, so the data that arrived after the
@@ -37,10 +48,9 @@ each section says what changed and what to do about it. How to cut a release is 
   the relay's side (qmux 0.5.4). Nothing to change in an application.
 - `@caprid/relay/diagnostics`, a new subpath: client diagnostics (#435). `createDiagnostics()` records events, each
   with a sequence number, holding the last 10 minutes, and stats sections read at each snapshot.
-  `publishDiagnostics(diagnostics, publisher)` publishes them on `diag.events` and `diag.stats` of the client's own
-  broadcast, sending nothing while nobody subscribes and replaying what it holds each time the relay subscribes;
-  `followDiagnostics(subscriber, { namespace }, handlers)` reads them, each event once. TypeScript only, for clients
-  that publish. Both tracks have a publisher priority behind media (224 and 240, options `eventsPriority` and
+  `publishDiagnostics(diagnostics, publisher)` publishes them on `diag.events` and `diag.stats` of a publication of
+  its own, sending nothing while nobody subscribes and replaying what it holds each time the relay subscribes;
+  `followDiagnostics(subscriber, { namespace }, handlers)` reads them, each event once. TypeScript only. Both tracks have a publisher priority behind media (224 and 240, options `eventsPriority` and
   `statsPriority`), and a snapshot that cannot go out within two stats intervals is dropped. Nothing to change in an
   application.
 - `@caprid/relay`: a `diagnostics` option on `connectSupervisedPublisher`, `connectSupervisedSubscriber`,
