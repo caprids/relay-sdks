@@ -472,6 +472,29 @@ async def test_replaces_an_event_or_a_section_json_cannot_encode_and_keeps_publi
     await publication.close()
 
 
+async def test_drops_a_source_json_cannot_encode_from_the_stand_in_and_keeps_replaying() -> None:
+    publisher = FakePublisher()
+    diagnostics = create_diagnostics()
+    # The root recorder keeps a `source` the application gives, whatever its type.
+    diagnostics.event("app.bad", {"source": object()})
+    publication = publish_diagnostics(diagnostics, publisher)
+    events = publisher.tracks[DIAGNOSTICS_TRACKS.events]
+    await wait_for(lambda: len(events.groups) == 1)
+    diagnostics.event("app.bad", {"source": {1, 2}, "n": 1})
+    diagnostics.event("app.good")
+    await wait_for(lambda: len(events.groups) == 3)
+    events.bind(True)
+    await wait_for(lambda: len(events.groups) == 4)
+    sent = [body["events"] for body in publisher.sent(DIAGNOSTICS_TRACKS.events)]
+    stand_in = {"kind": "app.bad", "error": "not encodable as JSON"}
+    assert [{key: event[key] for key in ("kind", "error") if key in event} for event in sent[0]][1] == stand_in
+    assert "source" not in sent[1][0] and sent[1][0]["error"] == "not encodable as JSON"
+    assert sent[2][0]["kind"] == "app.good"
+    # The replay for the replacement subscription carries all four.
+    assert [event["seq"] for event in sent[3]] == [0, 1, 2, 3]
+    await publication.close()
+
+
 # ---------------------------------------------------------------------------------------------- following
 
 
@@ -539,6 +562,20 @@ def test_delivers_stats_objects_and_unwants_both_tracks_when_unfollowed() -> Non
     assert errors == [failure]
     unfollow()
     assert subscriber.wants == {}
+
+
+def test_skips_json_nested_too_deeply_to_parse() -> None:
+    subscriber = FakeSubscriber()
+    got: list[object] = []
+    follow_diagnostics(
+        subscriber,
+        ["p1"],
+        FollowDiagnosticsHandlers(on_events=lambda events, *_: got.append(events), on_stats=got.append),
+    )
+    deep = "[" * 100_000 + "]" * 100_000
+    subscriber.deliver("p1/diag.events", deep)
+    subscriber.deliver("p1/diag.stats", deep)
+    assert got == []
 
 
 def test_forgets_the_oldest_half_of_what_it_delivered_past_20000_sequence_numbers() -> None:
