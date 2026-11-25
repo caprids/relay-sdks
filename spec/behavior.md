@@ -2100,10 +2100,19 @@ is a subscription's or a want's handlers that deliver only values newer than the
 
 ## Client diagnostics
 
-TypeScript only (`@caprid/relay/diagnostics`), for every client, whether it publishes media or only
-plays it ([issue #435](https://github.com/muxinc/relay-sdks/issues/435)). A client records what it
-saw and publishes it on two tracks of a publication of its own, separate from its media, sent only
-while something subscribes, so a client nobody watches sends nothing.
+Both SDKs: TypeScript in `@caprid/relay/diagnostics`, Python in `caprid_relay.diagnostics`, neither
+exported from the package root. It is for every client, whether it publishes media or only plays it
+([issue #435](https://github.com/muxinc/relay-sdks/issues/435)). A client records what it saw and
+publishes it on two tracks of a publication of its own, separate from its media, sent only while
+something subscribes, so a client nobody watches sends nothing. The wire is one contract: both SDKs
+write and read the same track names, object shapes and field names (camelCase, units in the names,
+milliseconds on the wire whatever the language's own durations are), and
+[`vectors/diagnostics.json`](vectors/diagnostics.json) holds the cases both test suites check. The
+recorder, `publishDiagnostics` / `publish_diagnostics` and `followDiagnostics` / `follow_diagnostics`
+are in both. What the SDK reports into a `diagnostics` option (below) is TypeScript only for now:
+Python's supervised connections, frame writer and frame reader take no such option yet. Python has no
+`watchPage`, since it runs in no browser, and no `watchAudioInput`, since `moq_media` has no audio
+player input.
 
 - Where: by convention `<account>/diag/<app>/<group>/<client>`. The application's server mints the
   client's token, so the server fixes the path: `group` is the id the application already groups
@@ -2117,19 +2126,24 @@ while something subscribes, so a client nobody watches sends nothing.
   a `put` or `get` prefix on segment boundaries as its whole subtree, and takes several prefixes per
   role; read in the source, not yet tested on the fleet.)
 
-- A recorder (`createDiagnostics`) holds events and stats sections. It has a random `instance` id,
+- A recorder (`createDiagnostics`, Python `create_diagnostics`) holds events and stats sections. It has a random `instance` id,
   twelve base-36 characters. An event is a JSON object with `t` (wall clock, milliseconds since the
   epoch), `seq` (the recorder's sequence number, from 0) and `kind`, plus its own fields; the
   recorder sets the first three and ignores them in the fields given. Events are held for 10 minutes
-  and at most 5,000 by default, oldest dropped first. Kinds the SDK records are plain words; an
+  and at most 5,000 by default, oldest dropped first (`keepMs` and `keepEvents`; Python `keep`, in
+  seconds, and `keep_events`). Kinds the SDK records are plain words; an
   application's start with `app.`. Fields carry ids and counters, never names, labels or media.
 - The recorder records a `start` event when it is created, with sequence number 0, and holds it for
   its life, outside the 10 minutes and the count, so a follower that arrives late still learns what
   the client runs: `sdk` (the SDK's version), `app` and `build` when `createDiagnostics` is given
-  `app: { name, build? }`, the runtime (`brands`, `platform` and `mobile` from
-  `navigator.userAgentData` where it has them, each brand as its name and version, GREASE brands left
-  out; else `userAgent`, `navigator.userAgent`; and `node`, Node's version, in Node), and
-  `webTransport`, whether the runtime has a `WebTransport`. `events()` returns it first.
+  `app: { name, build? }` (Python: `create_diagnostics(app=DiagnosticsApp(name, build))`), and the
+  runtime. In TypeScript: `brands`, `platform` and `mobile` from `navigator.userAgentData` where it
+  has them, each brand as its name and version, GREASE brands left out; else `userAgent`,
+  `navigator.userAgent`; `node`, Node's version, in Node; and `webTransport`, whether the runtime has
+  a `WebTransport`. In Python: `python` (the interpreter's version), `implementation` (such as
+  `CPython`) and `platform` (`platform.platform(terse=True)`, such as `Linux-6.8.0`), and no
+  `webTransport`, since the Python SDK has no WebTransport client
+  ([ADR 0004](../docs/adr/0004-python-dialing-end-speaks-native-quic.md)). `events()` returns it first.
 - What the recorder holds is the application's to read (`events()`, `snapshot()`) before any
   connection: a client whose first connection fails publishes nothing, so the application can send
   what it holds to its own server instead. The SDK sends it nowhere else.
@@ -2152,7 +2166,7 @@ while something subscribes, so a client nobody watches sends nothing.
     rides in the replay. Right after a replacement subscription a few live events can still arrive
     ahead of its replay, so a follower that needs order sorts by `seq`.
   - `diag.stats`: `{ "instance", "t", "stats": snapshot }`, once a second while the track has
-    demand.
+    demand (`statsIntervalMs`; Python `stats_interval`, in seconds).
   - Both tracks declare a Default Publisher Priority (`0x0E`) behind every media default, so they
     never hold media up on the publisher's congested uplink ([send order](#send-order)): 224 for
     `diag.events` and 240 for `diag.stats` by default, inside the 128 to 240 that
@@ -2162,9 +2176,10 @@ while something subscribes, so a client nobody watches sends nothing.
     the newest snapshot waits behind the one being written, so a snapshot that cannot go out in two
     intervals is dropped instead of queued: the next one supersedes it. `diag.events` declares
     none, because an event is not superseded and a lost one is gone until the next replay.
-  - An event or a section value JSON cannot encode (a BigInt, a cycle) is sent as
-    `{ "error": "not encodable as JSON" }` in its place, an event keeping `t`, `seq`, `kind` and
-    `source`; the rest of the object is sent as it is.
+  - An event or a section value JSON cannot encode (a BigInt, a cycle; in Python also any value of no
+    JSON type, such as a set or bytes) is sent as `{ "error": "not encodable as JSON" }` in its place,
+    an event keeping `t`, `seq`, `kind` and `source`; the rest of the object is sent as it is. A
+    float that is not finite is sent as `null`, as `JSON.stringify` writes it, in both SDKs.
 - Demand is the relay's own subscription, shared by every follower, so a follower that subscribes
   while another already does gets live events but no replay from the client; a location filter on
   its subscription asks the relay for the groups it still holds.
@@ -2175,7 +2190,7 @@ while something subscribes, so a client nobody watches sends nothing.
   that is the `diag` subtree alone; a client that publishes them on its media broadcast instead
   exposes its media to anyone who reads them, and a central collector with a credential that reads
   every client's broadcast is for debugging only.
-- What the SDK reports into a `diagnostics` option. An error in an event is a RelayError's code and
+- What the SDK reports into a `diagnostics` option, TypeScript only for now. An error in an event is a RelayError's code and
   phase, or an error's name, then its message, with `jwt=` values and JWT-shaped strings redacted,
   at most 300 characters.
   - A supervised publisher, under its scope `publisher`, a supervised subscriber, under

@@ -1,0 +1,77 @@
+{
+  "source": "spec/behavior.md, \"Client diagnostics\": the two tracks and their properties, the JSON each object carries, how a replay is cut, the start event, the stand-in for a value JSON cannot encode, and how a follower reads the objects",
+  "note": "`objects` and `malformed` are exact UTF-8 payloads as they arrive on the wire. `follow.delivered` is what a follower delivers for `follow.objects` in that order: per object, the recorder's instance, whether it came from a replay, and the sequence numbers not delivered before; an object with nothing new delivers nothing. In `unencodable`, the string \"$unencodable\" stands for a value the language's JSON encoder refuses (a BigInt in TypeScript, an object of no JSON type in Python). `start` lists the fields each language's start event carries, beyond `t`, `seq` and `kind`; `app` and `build` are present only when the recorder was given an app. `replay.cases` give the events held (the start event included) and the number of events in each backlog object of one replay. Track properties are for the default stats interval of one second.",
+  "tracks": { "events": "diag.events", "stats": "diag.stats" },
+  "trackProperties": {
+    "diag.events": [{ "type": 14, "value": 224 }],
+    "diag.stats": [{ "type": 14, "value": 240 }, { "type": 2, "value": 2000 }]
+  },
+  "replay": {
+    "chunk": 200,
+    "maxObjects": 32,
+    "cases": [
+      { "held": 1, "objects": [1] },
+      { "held": 251, "objects": [200, 51] },
+      { "held": 6400, "objects": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200] },
+      { "held": 6401, "objects": [201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 201, 170] }
+    ]
+  },
+  "objects": {
+    "eventsWithBacklog": "{\"instance\":\"k3v9x0q2m7ab\",\"backlog\":true,\"events\":[{\"t\":1795600000000,\"seq\":0,\"kind\":\"start\",\"sdk\":\"0.6.0\",\"app\":\"huddle\",\"build\":\"abc123\",\"node\":\"24.14.0\",\"webTransport\":false},{\"t\":1795600000004,\"seq\":1,\"kind\":\"dial\",\"source\":\"relay\",\"attempt\":1,\"carrier\":\"native-quic\",\"relay\":\"oci1.iad.relay.mux.global:443\",\"ms\":212,\"outcome\":\"ok\"},{\"t\":1795600000005,\"seq\":2,\"kind\":\"link\",\"source\":\"relay\",\"status\":\"live\",\"carrier\":\"native-quic\",\"relay\":\"oci1.iad.relay.mux.global:443\"}]}",
+    "eventsLive": "{\"instance\":\"k3v9x0q2m7ab\",\"events\":[{\"t\":1795600001000,\"seq\":3,\"kind\":\"want\",\"source\":\"relay\",\"want\":\"p2/audio\",\"what\":\"subscribed\",\"namespace\":\"huddle/rooms/r1/p/p2/0mfx7\",\"track\":\"audio\"}]}",
+    "stats": "{\"instance\":\"k3v9x0q2m7ab\",\"t\":1795600002000,\"stats\":{\"relay.link\":{\"status\":\"live\",\"carrier\":\"native-quic\",\"relay\":\"oci1.iad.relay.mux.global:443\",\"connects\":1,\"generation\":\"0mfx7\"},\"relay.transport\":{\"rttMs\":31.4,\"rttVarMs\":2.1,\"minRttMs\":28.9,\"sentBytes\":48211},\"p2/audio.receive\":{\"objects\":50,\"bytes\":4100,\"arrivalGaps\":0,\"longestGapMs\":0,\"reordered\":0,\"longestReorderWaitMs\":0,\"delaySpreadMs\":{\"p50\":3,\"p95\":11,\"max\":14}}}}"
+  },
+  "start": {
+    "typescript": { "node": ["sdk", "userAgent", "node", "webTransport"], "browser": ["sdk", "brands", "platform", "mobile", "webTransport"] },
+    "python": ["sdk", "python", "implementation", "platform"],
+    "app": { "name": "huddle", "build": "abc123" },
+    "pythonEvent": "{\"t\":1795600000000,\"seq\":0,\"kind\":\"start\",\"sdk\":\"0.6.0\",\"app\":\"huddle\",\"build\":\"abc123\",\"python\":\"3.13.15\",\"implementation\":\"CPython\",\"platform\":\"Linux-6.8.0\"}"
+  },
+  "unencodable": {
+    "event": { "scope": "p1", "kind": "app.bad", "fields": { "n": "$unencodable", "name": "kept out" } },
+    "sent": { "kind": "app.bad", "source": "p1", "error": "not encodable as JSON" },
+    "sections": { "good": { "n": 1 }, "bad": { "n": "$unencodable" } },
+    "stats": { "good": { "n": 1 }, "bad": { "error": "not encodable as JSON" } }
+  },
+  "follow": {
+    "objects": [
+      "{\"instance\":\"a\",\"events\":[{\"t\":1002,\"seq\":2,\"kind\":\"tick\"}]}",
+      "{\"instance\":\"a\",\"backlog\":true,\"events\":[{\"t\":1000,\"seq\":0,\"kind\":\"start\",\"sdk\":\"0.6.0\"},{\"t\":1001,\"seq\":1,\"kind\":\"tick\"},{\"t\":1002,\"seq\":2,\"kind\":\"tick\"}]}",
+      "{\"instance\":\"a\",\"events\":[{\"t\":1002,\"seq\":2,\"kind\":\"tick\"}]}",
+      "{\"instance\":\"b\",\"events\":[{\"t\":1000,\"seq\":0,\"kind\":\"start\",\"sdk\":\"0.5.0\",\"python\":\"3.13.15\"}]}",
+      "{\"instance\":\"a\",\"events\":[{\"t\":1003.5,\"seq\":3.0,\"kind\":\"tick\",\"source\":\"p1/audio\",\"ms\":412}]}"
+    ],
+    "delivered": [
+      { "instance": "a", "backlog": false, "seqs": [2] },
+      { "instance": "a", "backlog": true, "seqs": [0, 1] },
+      { "instance": "b", "backlog": false, "seqs": [0] },
+      { "instance": "a", "backlog": false, "seqs": [3] }
+    ]
+  },
+  "malformed": {
+    "diag.events": [
+      "not json",
+      "[]",
+      "{\"events\":[]}",
+      "{\"instance\":7,\"events\":[]}",
+      "{\"instance\":\"a\"}",
+      "{\"instance\":\"a\",\"events\":{}}",
+      "{\"instance\":\"a\",\"events\":[{\"seq\":\"x\",\"kind\":\"tick\",\"t\":1}]}",
+      "{\"instance\":\"a\",\"events\":[{\"seq\":1.5,\"kind\":\"tick\",\"t\":1}]}",
+      "{\"instance\":\"a\",\"events\":[{\"seq\":9007199254740992,\"kind\":\"tick\",\"t\":1}]}",
+      "{\"instance\":\"a\",\"events\":[{\"seq\":1,\"t\":1}]}",
+      "{\"instance\":\"a\",\"events\":[{\"seq\":1,\"kind\":\"tick\"}]}",
+      "{\"instance\":\"a\",\"events\":[{\"seq\":1,\"kind\":\"tick\",\"t\":\"1\"}]}",
+      "{\"instance\":\"a\",\"events\":[null]}",
+      "{\"instance\":\"a\",\"events\":[{\"seq\":true,\"kind\":\"tick\",\"t\":1}]}"
+    ],
+    "diag.stats": [
+      "not json",
+      "{\"instance\":\"a\"}",
+      "{\"instance\":\"a\",\"t\":\"1\",\"stats\":{}}",
+      "{\"instance\":\"a\",\"t\":1,\"stats\":null}",
+      "{\"t\":1,\"stats\":{}}",
+      "{\"instance\":\"a\",\"t\":true,\"stats\":{}}"
+    ]
+  }
+}

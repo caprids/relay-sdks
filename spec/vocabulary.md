@@ -1039,21 +1039,22 @@ documents already, and the fields would be wire rules every port must keep); `ge
 
 What a client saw, recorded and published on a diag path of its own for a collector or an operator
 ([issue #435](https://github.com/muxinc/relay-sdks/issues/435)); the contract is spec/behavior.md,
-"Client diagnostics". TypeScript only, in the `@caprid/relay/diagnostics` subpath, which the root
-does not export.
+"Client diagnostics". In the `@caprid/relay/diagnostics` subpath and the `caprid_relay.diagnostics`
+module, which neither root exports. Python takes seconds where TypeScript takes milliseconds, as
+everywhere; the wire is milliseconds in both.
 
 | Concept | TypeScript | Python |
 | --- | --- | --- |
-| The recorder | `createDiagnostics({ keepMs?, keepEvents?, app? })` → `Diagnostics { instance, event, events, listen, section, snapshot, scope }`; `app: DiagnosticsApp { name, build? }` goes in its `start` event | — |
-| The same recorder under a name, for one link, reader or writer | `diagnostics.scope('roster')`: events carry `source`, sections are named `roster.<name>` | — |
-| One recorded event | `DiagnosticEvent { t, seq, kind, source?, ...fields }` | — |
-| The two track names | `DIAGNOSTICS_TRACKS` (`{ events: 'diag.events', stats: 'diag.stats' }`) | — |
-| Publish a recorder | `publishDiagnostics(diagnostics, publisher, { statsIntervalMs?, eventsPriority?, statsPriority? })` → `DiagnosticsPublication { close }` | — |
-| What the tracks carry | `DiagnosticsEventsObject { instance, backlog?, events }`, `DiagnosticsStatsObject { instance, t, stats }` | — |
-| Read a client's diagnostics | `followDiagnostics(subscriber, { namespace, generations?, key?, eventsParameters? }, { onEvents, onStats, onError })` | — |
+| The recorder | `createDiagnostics({ keepMs?, keepEvents?, app? })` → `Diagnostics { instance, event, events, listen, section, snapshot, scope }`; `app: DiagnosticsApp { name, build? }` goes in its `start` event | `create_diagnostics(keep=seconds, keep_events=..., app=DiagnosticsApp(name, build))` → `Diagnostics` (`instance`, `event(kind, fields)`, `events(seq)`, `listen`, `section`, `snapshot`, `scope`) |
+| The same recorder under a name, for one link, reader or writer | `diagnostics.scope('roster')`: events carry `source`, sections are named `roster.<name>` | `diagnostics.scope("roster")`, the same |
+| One recorded event | `DiagnosticEvent { t, seq, kind, source?, ...fields }` | `DiagnosticEvent`, a `dict` with the same keys |
+| The two track names | `DIAGNOSTICS_TRACKS` (`{ events: 'diag.events', stats: 'diag.stats' }`) | `DIAGNOSTICS_TRACKS` (`.events`, `.stats`) |
+| Publish a recorder | `publishDiagnostics(diagnostics, publisher, { statsIntervalMs?, eventsPriority?, statsPriority? })` → `DiagnosticsPublication { close }` | `publish_diagnostics(diagnostics, publisher, stats_interval=seconds, events_priority=..., stats_priority=...)` → `DiagnosticsPublication` (`await close()`); `publisher` is a `DiagnosticsPublisher` |
+| What the tracks carry | `DiagnosticsEventsObject { instance, backlog?, events }`, `DiagnosticsStatsObject { instance, t, stats }` | `DiagnosticsEventsObject`, `DiagnosticsStatsObject` (`TypedDict`s of the same keys) |
+| Read a client's diagnostics | `followDiagnostics(subscriber, { namespace, generations?, key?, eventsParameters? }, { onEvents, onStats, onError })` | `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(on_events=..., on_stats=..., on_error=...), generations=..., key=..., events_parameters=...)`; `on_events(events, instance, backlog)` |
 | Have the SDK report into it | `diagnostics` on `connectSupervisedPublisher` (scope `publisher`), `connectSupervisedSubscriber` (`subscriber`), `connectSupervisedRelay` (`relay`), `createFrameWriter` and `createFrameReader` | — |
-| Watch an audio player input | `watchAudioInput(diagnostics, input)` (`WatchedAudioInput`), returning the function that stops | — |
-| Watch the page, in a browser | `watchPage(diagnostics)`, returning the function that stops | — |
+| Watch an audio player input | `watchAudioInput(diagnostics, input)` (`WatchedAudioInput`), returning the function that stops | — (`moq_media` has no audio player input) |
+| Watch the page, in a browser | `watchPage(diagnostics)`, returning the function that stops | — (no browser) |
 
 "Diagnostics" over "telemetry" (which suggests a vendor pipeline and sampling) and "debug" (which
 suggests logging). `instance`, not `session`, since a session is a connection here and one recorder

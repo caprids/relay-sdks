@@ -4,6 +4,22 @@ The Python packages release together at one version: `caprid-relay`, `caprid-moq
 1.0, a minor version can break the API; each section says what changed and what to do about it. How to cut a release
 is in [docs/releasing.md](../docs/releasing.md).
 
+## Unreleased
+
+- `caprid_relay.diagnostics`, a new module: client diagnostics, as in the TypeScript SDK's `@caprid/relay/diagnostics`
+  (#435). `create_diagnostics()` records events, each with a sequence number, holding the last 10 minutes, and stats
+  sections read at each snapshot. It records a `start` event first (the SDK's version, `app` and `build` from
+  `create_diagnostics(app=DiagnosticsApp(name, build))`, and the interpreter: `python`, `implementation`, `platform`)
+  and holds it for its life. `publish_diagnostics(diagnostics, publisher)` publishes them on `diag.events` and
+  `diag.stats` of a publication of the client's own, by convention `<account>/diag/<app>/<group>/<client>`, sending
+  nothing while nobody subscribes and replaying what it holds each time the relay subscribes.
+  `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(...))` reads them, each event once. Both tracks
+  have a publisher priority behind media (224 and 240, `events_priority` and `stats_priority`), and a snapshot that
+  cannot go out within two stats intervals is dropped. The wire is the TypeScript SDK's, field for field, so one
+  collector reads both; `spec/vectors/diagnostics.json` holds the cases both suites check. Durations are in seconds
+  (`keep`, `stats_interval`). The SDK's own pieces take no `diagnostics` option yet, and there is no `watch_page` (no
+  browser) or `watch_audio_input` (no audio player input). Nothing to change in an application.
+
 ## 0.5.0
 
 - `caprid-relay`: `connect_supervised_relay(url, ...)` supervises one connection that publishes and subscribes, as in

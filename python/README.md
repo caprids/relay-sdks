@@ -1412,6 +1412,70 @@ The TypeScript sequencer can also ask to catch up when frames keep arriving late
 (`catchUpAfterUs` with `catchUp(key)`). The Python sequencer cannot yet, but `catch_up(key)` on a
 supervised subscriber is there to call.
 
+## Client diagnostics
+
+Every client can record what it saw and publish it, for a collector or an operator to read while it
+happens: `caprid_relay.diagnostics`, the counterpart of the TypeScript SDK's
+`@caprid/relay/diagnostics`, on the same wire. Nothing is sent while nobody subscribes
+([contract](../spec/behavior.md#client-diagnostics)).
+
+A client publishes its diagnostics on a publication of its own, separate from its media, at
+`<account>/diag/<app>/<group>/<client>`. Your server mints the client's token, so your server fixes
+the path: `group` is the id you already group clients by (a room, an event), and `client` is the id
+you give this client, random per session and never a person's name. One token and one connection
+carry both, the token granting the media and that one diag path, such as
+`{"root": "huddle", "get": ["rooms/<room>"], "put": ["rooms/<room>/p/<pid>", "diag/huddle/<room>/<pid>"]}`.
+A collector's key then reads diagnostics and never media: `{"root": "<account>", "get": ["diag"]}`.
+
+```python
+from caprid_relay import connect_supervised_relay
+from caprid_relay.diagnostics import DiagnosticsApp, create_diagnostics, publish_diagnostics
+
+# Name the app and its build: they go in the recorder's start event, with the SDK's and Python's versions.
+diagnostics = create_diagnostics(app=DiagnosticsApp("huddle", BUILD_SHA))
+relay = await connect_supervised_relay(get_token=get_token)
+media = relay.publish(["rooms", room, "p", pid])
+publication = publish_diagnostics(diagnostics, relay.publish(["diag", "huddle", room, pid]))
+
+# Your own events and counters. Ids and counters only: they leave the client.
+diagnostics.event("app.joined", {"participant": pid})
+diagnostics.section("app.video", lambda: {"layer": layer, "freezes": freezes})
+...
+await publication.close()
+```
+
+The recorder holds the last 10 minutes of events (`keep`, in seconds) and at most 5,000
+(`keep_events`). `diag.events` carries them, and `diag.stats` carries a snapshot of every section once
+a second (`stats_interval`). When the relay subscribes to `diag.events`, the client first sends
+everything it holds, so a collector that starts following after a complaint still sees what led up to
+it. Both tracks go behind media on a congested uplink (publisher priorities 224 and 240), and a
+snapshot that cannot go out within two intervals is dropped, since the next one replaces it.
+
+A client that never connects publishes nothing. What the recorder holds is yours to read
+(`diagnostics.events()`, `diagnostics.snapshot()`), so send it to your own server when the first
+connection fails.
+
+A collector follows a client's diag path, each generation as it appears, and gets each event once:
+
+```python
+from caprid_relay.diagnostics import FollowDiagnosticsHandlers, follow_diagnostics
+
+unfollow = follow_diagnostics(
+    collector,  # a SupervisedSubscriber or a SupervisedRelay
+    ["diag", "huddle", room, pid],
+    FollowDiagnosticsHandlers(
+        on_events=lambda events, instance, backlog: [log(instance, event) for event in events],
+        on_stats=store,
+    ),
+    generations=True,
+)
+```
+
+The SDK's own pieces do not report into a recorder yet: the TypeScript SDK's `diagnostics` option on
+the supervised connections, frame writers and frame readers has no Python counterpart so far. There is
+no `watch_page`, since Python runs in no browser, and no `watch_audio_input`, since `moq_media` has no
+audio player input.
+
 ## Errors and recovery
 
 Branch on `code` and `phase`, not on message wording. SDK errors use these stable codes:
@@ -1620,6 +1684,9 @@ The observable behavior is the same. The spelling follows Python conventions:
 | `connectSupervisedRelay({ ..., onGeneration })` with `onGeneration({ generation })`; `relay.close()` returns a promise | `connect_supervised_relay(url, ..., on_generation=...)` with `on_generation(generation)`, the field itself; `await relay.close()` |
 | `SupervisionBackoff` in milliseconds (`initialDelayMs`, `maxDelayMs`) | `SupervisionBackoff` in seconds (`initial_delay`, `max_delay`) |
 | `subscriber.publishingRoots({ prefix }, { onChanged, onError })`; `present` is a `Map` by id | `subscriber.publishing_roots(prefix, PublishingRootsHandlers(on_changed=..., on_error=...))`; `present` is a tuple of `PublishingRoot`, and `on_changed` is required |
+| `createDiagnostics({ keepMs, keepEvents, app: { name, build } })`, `publishDiagnostics(diagnostics, publisher, { statsIntervalMs })` in `@caprid/relay/diagnostics` | `create_diagnostics(keep=seconds, keep_events=..., app=DiagnosticsApp(name, build))`, `publish_diagnostics(diagnostics, publisher, stats_interval=seconds)` in `caprid_relay.diagnostics`; `await publication.close()` |
+| `followDiagnostics(subscriber, { namespace, generations }, { onEvents(events, { instance, backlog }) })` | `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(on_events=...), generations=...)` with `on_events(events, instance, backlog)` |
+| `watchPage`, `watchAudioInput` | None: no browser, and no audio player input in `moq_media` |
 | `publishPresence`, `createPresenceView` in `@caprid/relay/media` | No helper. Read the `presence` track with a want ([recipe](#presence-read-the-documents-with-a-want)). |
 
 ## Scope and limits

@@ -1798,7 +1798,7 @@ async def test_rotation_asks_a_frame_writer_for_a_keyframe_and_finishes_the_open
     # The old generation's viewers keep their GOP until the keyframe comes.
     assert (await writer.write(_Frame(b"\x02"))).kind == "sent"
     assert (await writer.write(_Frame(b"\x03", key=True))).kind == "sent"
-    assert [group.objects for group in old.groups] == [[b"\x02"]]
+    assert [group.objects for group in old.groups] == [[b"\x01", b"\x02"]]
     assert len(following.groups) == 1
     assert not writer.keyframe_needed
     await until(lambda: p.connections[0].close_calls == 1, "old generation closed once its group finished")

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import type { KeyValuePair, MoqtObject } from '@caprid/moq-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { publisherTimeouts } from '../src/delivery-timeouts.js';
@@ -692,3 +693,135 @@ describe('followDiagnostics', () => {
     }
   });
 });
+
+/** spec/vectors/diagnostics.json: the wire both SDKs write and read, checked in each so the two cannot drift. */
+describe('spec/vectors/diagnostics.json', async () => {
+  const vectors = JSON.parse(
+    await readFile(new URL('../../spec/vectors/diagnostics.json', import.meta.url), 'utf8'),
+  ) as DiagnosticsVectors;
+  /** A vector's "$unencodable" placeholder, as a value TypeScript's JSON refuses. */
+  const native = (value: unknown): unknown =>
+    value === '$unencodable'
+      ? 1n
+      : typeof value === 'object' && value !== null
+        ? Object.fromEntries(Object.entries(value).map(([name, item]) => [name, native(item)]))
+        : value;
+
+  it('names the tracks and gives them their properties', async () => {
+    expect(DIAGNOSTICS_TRACKS).toEqual(vectors.tracks);
+    const publisher = fakePublisher();
+    const publication = publishDiagnostics(createDiagnostics(), publisher);
+    for (const [track, properties] of Object.entries(vectors.trackProperties)) {
+      expect(publisher.registered.get(track)?.trackProperties).toEqual(properties);
+    }
+    await publication.close();
+  });
+
+  it.each(vectors.replay.cases)(
+    'replays $held held events in objects of $objects.0 or more',
+    async ({ held, objects }) => {
+      const publisher = fakePublisher();
+      const diagnostics = createDiagnostics({ keepEvents: held });
+      for (let i = 1; i < held; i++) diagnostics.event('tick');
+      const publication = publishDiagnostics(diagnostics, publisher);
+      const track = publisher.tracks.get(DIAGNOSTICS_TRACKS.events);
+      await until(() => (track?.groups.length ?? 0) >= objects.length, 'the replay');
+      await settle();
+      const sent = bodies(publisher.tracks.get(DIAGNOSTICS_TRACKS.events)?.groups ?? []) as DiagnosticsEventsObject[];
+      expect(sent.map((body) => body.events.length)).toEqual(objects);
+      expect(sent.every((body) => body.backlog === true)).toBe(true);
+      await publication.close();
+    },
+  );
+
+  it('starts with the fields its runtime gives, and the app', () => {
+    const [start] = createDiagnostics({ app: vectors.start.app }).events();
+    const own = Object.keys(start ?? {}).filter((name) => !['t', 'seq', 'kind', 'app', 'build'].includes(name));
+    expect(own.sort()).toEqual([...vectors.start.typescript.node].sort());
+    expect(start).toMatchObject({ seq: 0, kind: 'start', app: vectors.start.app.name, build: vectors.start.app.build });
+  });
+
+  it('stands an error in for an event or a section JSON cannot encode', async () => {
+    const publisher = fakePublisher();
+    const diagnostics = createDiagnostics();
+    for (const [name, value] of Object.entries(vectors.unencodable.sections)) {
+      diagnostics.section(name, () => native(value));
+    }
+    const publication = publishDiagnostics(diagnostics, publisher, { statsIntervalMs: 10 });
+    await settle();
+    const { scope, kind, fields } = vectors.unencodable.event;
+    diagnostics.scope(scope).event(kind, native(fields) as Record<string, unknown>);
+    await settle();
+    const sent = (bodies(publisher.tracks.get(DIAGNOSTICS_TRACKS.events)?.groups ?? []) as DiagnosticsEventsObject[])
+      .flatMap((body) => body.events)
+      .find((event) => event.kind === kind);
+    expect(sent).toEqual({ t: expect.any(Number), seq: 1, ...vectors.unencodable.sent });
+    await until(() => (publisher.tracks.get(DIAGNOSTICS_TRACKS.stats)?.groups.length ?? 0) > 0);
+    const [snapshot] = bodies(publisher.tracks.get(DIAGNOSTICS_TRACKS.stats)?.groups ?? []) as DiagnosticsStatsObject[];
+    expect(snapshot?.stats).toEqual(vectors.unencodable.stats);
+    await publication.close();
+  });
+
+  it('reads the example objects, and each event of a recorder once', () => {
+    const subscriber = fakeSubscriber();
+    const delivered: { instance: string; backlog: boolean; seqs: number[] }[] = [];
+    const stats: DiagnosticsStatsObject[] = [];
+    followDiagnostics(
+      subscriber,
+      { namespace: ['p1'] },
+      {
+        onEvents: (events, info) => delivered.push({ ...info, seqs: events.map((event) => event.seq) }),
+        onStats: (body) => stats.push(body),
+      },
+    );
+    for (const payload of vectors.follow.objects) subscriber.deliver('p1/diag.events', payload);
+    expect(delivered).toEqual(vectors.follow.delivered);
+
+    delivered.length = 0;
+    for (const payload of [vectors.objects.eventsWithBacklog, vectors.objects.eventsLive]) {
+      subscriber.deliver('p1/diag.events', payload);
+    }
+    const python = JSON.parse(vectors.start.pythonEvent) as DiagnosticEvent;
+    subscriber.deliver('p1/diag.events', { instance: 'py', backlog: true, events: [python] });
+    expect(delivered).toEqual([
+      { instance: 'k3v9x0q2m7ab', backlog: true, seqs: [0, 1, 2] },
+      { instance: 'k3v9x0q2m7ab', backlog: false, seqs: [3] },
+      { instance: 'py', backlog: true, seqs: [0] },
+    ]);
+    subscriber.deliver('p1/diag.stats', vectors.objects.stats);
+    expect(stats).toEqual([JSON.parse(vectors.objects.stats)]);
+  });
+
+  it.each(Object.entries(vectors.malformed))('skips what is not a %s object', (track, payloads) => {
+    const subscriber = fakeSubscriber();
+    const got: unknown[] = [];
+    followDiagnostics(
+      subscriber,
+      { namespace: ['p1'] },
+      { onEvents: (events) => got.push(events), onStats: (body) => got.push(body) },
+    );
+    for (const payload of payloads) subscriber.deliver(`p1/${track}`, payload);
+    expect(got).toEqual([]);
+  });
+});
+
+interface DiagnosticsVectors {
+  tracks: typeof DIAGNOSTICS_TRACKS;
+  trackProperties: Record<string, { type: number; value: number }[]>;
+  replay: { chunk: number; maxObjects: number; cases: { held: number; objects: number[] }[] };
+  objects: { eventsWithBacklog: string; eventsLive: string; stats: string };
+  start: {
+    typescript: { node: string[]; browser: string[] };
+    python: string[];
+    app: { name: string; build: string };
+    pythonEvent: string;
+  };
+  unencodable: {
+    event: { scope: string; kind: string; fields: Record<string, unknown> };
+    sent: Record<string, unknown>;
+    sections: Record<string, unknown>;
+    stats: Record<string, unknown>;
+  };
+  follow: { objects: string[]; delivered: { instance: string; backlog: boolean; seqs: number[] }[] };
+  malformed: Record<string, string[]>;
+}
