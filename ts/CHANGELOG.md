@@ -7,6 +7,62 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay-websocket`: `@moq/qmux` 0.3.3 to 0.3.5, which fixes a connection flow-control leak. In 0.3.3, a
+  receive stream cancelled with data still in flight was forgotten at once, so the data that arrived after the
+  cancel, and the gap up to a RESET_STREAM's final size, were never credited back to the connection's window
+  (MAX_DATA). Each mid-group unsubscribe leaked its in-flight bytes, and once about one window had leaked, the
+  relay could send nothing more on that WebSocket connection, with the session still open and no error. 0.3.5 keeps
+  a cancelled stream registered until FIN or RESET and credits both. It is the same bug moq-relay 0.17.17 fixed on
+  the relay's side (qmux 0.5.4). Nothing to change in an application.
+- `@caprid/relay/diagnostics`, a new subpath: client diagnostics (#435). `createDiagnostics()` records events, each
+  with a sequence number, holding the last 10 minutes, and stats sections read at each snapshot.
+  `publishDiagnostics(diagnostics, publisher)` publishes them on `diag.events` and `diag.stats` of the client's own
+  broadcast, sending nothing while nobody subscribes and replaying what it holds each time the relay subscribes;
+  `followDiagnostics(subscriber, { namespace }, handlers)` reads them, each event once. TypeScript only, for clients
+  that publish. Both tracks have a publisher priority behind media (224 and 240, options `eventsPriority` and
+  `statsPriority`), and a snapshot that cannot go out within two stats intervals is dropped. Nothing to change in an
+  application.
+- `@caprid/relay`: a `diagnostics` option on `connectSupervisedPublisher`, `connectSupervisedSubscriber`,
+  `connectSupervisedRelay`, `createFrameWriter` and `createFrameReader` reports into a recorder (#435): connection
+  status with the transport's framing and generations, every want's subscribe, publisher done, restart, move and
+  error, each frame writer's outcomes, and each frame reader's arrival gaps and its sequencer's counters.
+  `watchAudioInput` in `@caprid/relay/diagnostics` reports an audio player input's counters and each episode of
+  concealed audio. Without the option nothing changes.
+- `@caprid/relay`: more in a `diagnostics` option (#435). A frame writer counts payload `bytes`, `keyframeRequests`,
+  and gaps in the media timestamps it is handed (`inputGaps`, `longestInputGapMs`, an `input-gap` event). A frame
+  reader counts payload `bytes`, objects that arrived after a later one (`reordered`, `longestReorderWaitMs`), and
+  reports the spread of arrival delays over the last five seconds (`delaySpreadMs`). A want reports how long it took
+  to its first object, how long a move took to the object that cut over, how far behind it was at a catch-up
+  (`behindMs`), and its reset groups and delivery timeouts. A `link` event that goes live names the relay's host.
+  `Frame` takes an optional `timestampUs`, which `LocFrame` already has. Without the option nothing changes.
+- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
+  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
+  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
+  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
+  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
+  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
+  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.11 serves one
+  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
+  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
+  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
+  `fillObject` case.
+- `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
+  late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
+  objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
+  the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
+  upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
+  relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
+  carries on. Nothing to change in an application.
+
+## 0.5.0
+
+- `@caprid/moq-core`: after a session's `onClosed`, none of its callbacks run (#527). A subscribe session that has ended
+  starts no request, and at its end it stops every request stream and data stream it was reading, so a fetch reports
+  no entry and a namespace subscription no end after `onClosed`. A publish session that is closing refuses SUBSCRIBE,
+  TRACK_STATUS and SUBSCRIBE_NAMESPACE with `GOING_AWAY`, and from `close()` to `onClosed` reports only ends
+  (`onSubscribeEnd`, an `onTrackBinding` with no alias); a track ended with `end({ after })` is served until that end.
+  On a duplex session, `subscriber.close()` and `subscriber.destroy()` now end the session in order, as `destroy()`
+  does: the publisher drains before the transport closes, with the code and reason `close()` was given.
 - `@caprid/relay`: `connectSupervisedRelay(options)` supervises one connection that publishes and
   subscribes. It returns a `SupervisedRelay`: the supervised subscriber's `want`, `unwant`, `catchUp`
   and `publishingRoots`, plus `publish(root)`, which returns a `SupervisedPublication` whose track
@@ -86,24 +142,6 @@ each section says what changed and what to do about it. How to cut a release is 
   activeCount })` and calls the new `onSynced()` after the counted NAMESPACE messages; the session closes with
   PROTOCOL_VIOLATION when the peer breaks the extension's rules. `@caprid/relay`'s subscriber connection declares it.
   No deployed moq-relay does, so nothing changes against them.
-- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
-  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
-  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
-  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
-  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
-  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
-  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.11 serves one
-  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
-  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
-  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
-  `fillObject` case.
-- `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
-  late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
-  objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
-  the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
-  upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
-  relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
-  carries on. Nothing to change in an application.
 
 ## 0.4.1
 
@@ -156,7 +194,7 @@ each section says what changed and what to do about it. How to cut a release is 
   when the 10 s overlap ran out. The open group still finishes on the old generation, so its viewers lose nothing.
 - `@caprid/relay`: `webTransport()` returns the transport factory the connect functions use when `createTransport` is
   left out (#445). Wrap it to watch or close the transports a connection opens, for example to test recovery
-  ([Test recovery by dropping the transport](GUIDE.md#test-recovery-by-dropping-the-transport)), instead of
+  ([Test recovery by dropping the transport](../docs/guides/errors-and-recovery.md#test-recovery-by-dropping-the-transport)), instead of
   re-implementing it. The wrapper keeps the default's `TRANSPORT_UNAVAILABLE` checks and needs no casts.
 - `@caprid/moq-media`: the frame sequencer counts a frame dropped for arriving behind what was already delivered or
   passed over in the new `stats.behind`, no longer in `stats.late` (#431). `late` keeps the frames too late against the
@@ -178,7 +216,7 @@ each section says what changed and what to do about it. How to cut a release is 
     re-subscribed about three times a second, receiving the track's last object again each time.
   - A plain subscription is unchanged: it reports the done (`onPublisherDone`) and never subscribes again.
 - Docs only, no code change:
-  - [GUIDE.md](GUIDE.md#content-security-policy) lists the Content Security Policy a page needs (#385): `connect-src`
+  - [Connecting & authentication](../docs/guides/connecting.md#content-security-policy) lists the Content Security Policy a page needs (#385): `connect-src`
     for each relay's `https:` and `wss:` origins, and `blob:` and `'wasm-unsafe-eval'` in `script-src`. Without
     `'wasm-unsafe-eval'` the audio player loses Opus loss concealment with no error; only
     `player.joinPhases.opusLoadedUs === null` shows it.
