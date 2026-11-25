@@ -1,4 +1,5 @@
 import type { MessageParameters, MoqtObject } from '@caprid/moq-core';
+import type { CmcdRecord } from './cmcd.js';
 import { MAX_TIMEOUT_MS } from './connect-session.js';
 import { OBJECT_DELIVERY_TIMEOUT } from './delivery-timeouts.js';
 import { createFrameWriter, type Frame, type FrameWriter } from './frame-writer.js';
@@ -13,13 +14,15 @@ import { SDK_VERSION } from './version.js';
  * saw, published on two tracks of a publication of the client's own (by convention `<account>/diag/<app>/<group>/<client>`)
  * while something subscribes, and followed from elsewhere. Every client can report, whether it publishes media or not.
  * `diag.events` carries events, each with a sequence number; `diag.stats` carries a snapshot of every stats section
- * once a second.
+ * once a second; `diag.cmcd` carries CMCD v2 records derived from them, when `publishCmcd` publishes it.
  */
 export const DIAGNOSTICS_TRACKS = {
   /** Events, as {@link DiagnosticsEventsObject}s. */
   events: 'diag.events',
   /** Stats snapshots, as {@link DiagnosticsStatsObject}s. */
   stats: 'diag.stats',
+  /** CMCD v2 records, each object an MSF Event Timeline array of `CmcdRecord`s. */
+  cmcd: 'diag.cmcd',
 } as const;
 
 /** One thing a client saw. SDK kinds are plain words (`link`, `want`); an application's start with `app.`. */
@@ -342,8 +345,8 @@ export function publishDiagnostics(
   if (!Number.isSafeInteger(statsIntervalMs) || statsIntervalMs < 1 || statsIntervalMs > 2_147_483_647) {
     throw new RangeError('statsIntervalMs must be an integer from 1 to 2147483647');
   }
-  const eventsPriority = priority(options.eventsPriority, EVENTS_PRIORITY, 'eventsPriority');
-  const statsPriority = priority(options.statsPriority, STATS_PRIORITY, 'statsPriority');
+  const eventsPriority = diagnosticsPriority(options.eventsPriority, EVENTS_PRIORITY, 'eventsPriority');
+  const statsPriority = diagnosticsPriority(options.statsPriority, STATS_PRIORITY, 'statsPriority');
   // Events carry no delivery timeout: one is not superseded, and a lost one is gone until the next replay. A snapshot
   // the transport has not taken within two intervals is dropped, because the next one replaces it.
   const statsTimeoutMs = Math.min(2 * statsIntervalMs, MAX_TIMEOUT_MS);
@@ -421,7 +424,10 @@ export interface FollowDiagnosticsOptions {
   namespace: readonly string[];
   /** Follow the newest generation under `namespace`, as a want does. */
   generations?: boolean;
-  /** The prefix of the two want keys, `<key>/diag.events` and `<key>/diag.stats`. Default the namespace joined by `/`. */
+  /**
+   * The prefix of the want keys, `<key>/diag.events`, `<key>/diag.stats` and with `onCmcd` `<key>/diag.cmcd`. Default
+   * the namespace joined by `/`.
+   */
   key?: string;
   /**
    * Parameters for the `diag.events` subscription, such as a location filter that asks the relay for the groups it
@@ -436,6 +442,11 @@ export interface FollowDiagnosticsHandlers {
   onEvents?(events: DiagnosticEvent[], info: { instance: string; backlog: boolean }): void;
   /** One stats snapshot. */
   onStats?(stats: DiagnosticsStatsObject): void;
+  /**
+   * One `diag.cmcd` object's CMCD records, oldest first: one, or a batch. Given this handler, `diag.cmcd` is wanted
+   * too; without it, it is not, since a client publishes it only with `publishCmcd`.
+   */
+  onCmcd?(records: CmcdRecord[]): void;
   /** A want's failure that it does not retry, as `WantHandlers.onError`. Objects that do not parse are skipped. */
   onError?(error: unknown): void;
 }
@@ -444,8 +455,9 @@ export interface FollowDiagnosticsHandlers {
 const SEEN_LIMIT = 4 * DEFAULT_KEEP_EVENTS;
 
 /**
- * Follow a client's diagnostics with a supervised subscriber or a `SupervisedRelay`: want its `diag.events` and `diag.stats`, drop events
- * already delivered (a replay repeats them), and skip objects that do not parse. Returns the function that unwants both.
+ * Follow a client's diagnostics with a supervised subscriber or a `SupervisedRelay`: want its `diag.events` and
+ * `diag.stats`, and `diag.cmcd` when `onCmcd` is given, drop events already delivered (a replay repeats them), and skip
+ * objects that do not parse. Returns the function that unwants them.
  *
  * ```ts
  * const unfollow = followDiagnostics(subscriber, { namespace: root, generations: true }, {
@@ -513,9 +525,24 @@ export function followDiagnostics(
       ...(onError ? { onError } : {}),
     },
   );
+  const cmcdKey = handlers.onCmcd ? `${key}/${DIAGNOSTICS_TRACKS.cmcd}` : undefined;
+  if (cmcdKey) {
+    subscriber.want(
+      cmcdKey,
+      { namespace, track: DIAGNOSTICS_TRACKS.cmcd, generations },
+      {
+        onObject(object) {
+          const records = parse(object, isCmcdRecords);
+          if (records && records.length > 0) handlers.onCmcd?.(records);
+        },
+        ...(onError ? { onError } : {}),
+      },
+    );
+  }
   return () => {
     subscriber.unwant(eventsKey);
     subscriber.unwant(statsKey);
+    if (cmcdKey) subscriber.unwant(cmcdKey);
   };
 }
 
@@ -677,8 +704,8 @@ export function watchPage(diagnostics: Diagnostics): () => void {
   };
 }
 
-/** A Default Publisher Priority option: an integer from 0 to 255, or the default when absent. */
-function priority(value: unknown, fallback: number, name: string): number {
+/** Internal: a Default Publisher Priority option, an integer from 0 to 255, or the default when absent. */
+export function diagnosticsPriority(value: unknown, fallback: number, name: string): number {
   if (value === undefined) return fallback;
   if (typeof value !== 'number') throw new TypeError(`${name} must be a number`);
   if (!Number.isInteger(value) || value < 0 || value > MAX_DEFAULT_PUBLISHER_PRIORITY) {
@@ -755,6 +782,18 @@ function isStatsObject(value: unknown): value is DiagnosticsStatsObject {
     typeof body.t === 'number' &&
     typeof body.stats === 'object' &&
     body.stats !== null
+  );
+}
+
+/** An MSF Event Timeline array of CMCD records: each with a numeric `T` and a `data` object whose `v` is 2. */
+function isCmcdRecords(value: unknown): value is CmcdRecord[] {
+  return (
+    Array.isArray(value) &&
+    value.every((record) => {
+      if (typeof record !== 'object' || record === null) return false;
+      const { T, data } = record as Partial<CmcdRecord>;
+      return typeof T === 'number' && typeof data === 'object' && data !== null && data['v'] === 2;
+    })
   );
 }
 
