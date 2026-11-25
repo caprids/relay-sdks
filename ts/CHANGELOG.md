@@ -7,6 +7,37 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay/diagnostics`: `publishCmcd(diagnostics, publication, options)` publishes CMCD v2 (CTA-5004-B) records
+  on a third track, `diag.cmcd`, in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them (#435): one record
+  per remote media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each
+  group an MSF Event Timeline array. It derives `br`, `mtp`, `bl`, `tbl`, `dfa`, `bs`, `bsa`, `bsd`, `bsda`, `sta`,
+  `bg`, `ec` and `msd` from what the recorder holds, and the application adds its own keys per track with `keys`.
+  Nothing is sent without demand. `followDiagnostics` takes `onCmcd`. Nothing to change in an application.
+- `@caprid/relay`: a want's `onSubscribed` context carries the `track` beside the `namespace` (a `WantTarget`), and a
+  frame reader on a want names what it reads in its `receive` section (`namespace`, `track`), and how long since its
+  latest object (`sinceObjectMs`). A `link` or `want` event with an error carries its `code`. A test that calls
+  `onSubscribed` by hand with `{ namespace }` alone needs the track too.
+- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
+  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
+  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
+  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
+  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
+  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
+  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.11 serves one
+  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
+  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
+  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
+  `fillObject` case.
+- `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
+  late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
+  objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
+  the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
+  upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
+  relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
+  carries on. Nothing to change in an application.
+
+## 0.6.0
+
 - `@caprid/relay-websocket`: `@moq/qmux` 0.3.3 to 0.3.5, which fixes a connection flow-control leak. In 0.3.3, a
   receive stream cancelled with data still in flight was forgotten at once, so the data that arrived after the
   cancel, and the gap up to a RESET_STREAM's final size, were never credited back to the connection's window
@@ -16,10 +47,9 @@ each section says what changed and what to do about it. How to cut a release is 
   the relay's side (qmux 0.5.4). Nothing to change in an application.
 - `@caprid/relay/diagnostics`, a new subpath: client diagnostics (#435). `createDiagnostics()` records events, each
   with a sequence number, holding the last 10 minutes, and stats sections read at each snapshot.
-  `publishDiagnostics(diagnostics, publisher)` publishes them on `diag.events` and `diag.stats` of the client's own
-  broadcast, sending nothing while nobody subscribes and replaying what it holds each time the relay subscribes;
-  `followDiagnostics(subscriber, { namespace }, handlers)` reads them, each event once. TypeScript only, for clients
-  that publish. Both tracks have a publisher priority behind media (224 and 240, options `eventsPriority` and
+  `publishDiagnostics(diagnostics, publisher)` publishes them on `diag.events` and `diag.stats` of a publication of
+  its own, sending nothing while nobody subscribes and replaying what it holds each time the relay subscribes;
+  `followDiagnostics(subscriber, { namespace }, handlers)` reads them, each event once. TypeScript only. Both tracks have a publisher priority behind media (224 and 240, options `eventsPriority` and
   `statsPriority`), and a snapshot that cannot go out within two stats intervals is dropped. Nothing to change in an
   application.
 - `@caprid/relay`: a `diagnostics` option on `connectSupervisedPublisher`, `connectSupervisedSubscriber`,
@@ -53,24 +83,6 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/relay-websocket`: `FallbackConnection.fallback` and `FallbackTransport.fallback` say why the WebSocket dial
   started (`unavailable`, `slow` or `failed`, with the error), and `FallbackTransport.getStats` is the WebTransport
   winner's, present only once WebTransport won. The SDK's supervisors read the first for diagnostics.
-- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
-  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
-  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
-  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
-  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
-  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
-  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.11 serves one
-  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
-  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
-  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
-  `fillObject` case.
-- `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
-  late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
-  objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
-  the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
-  upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
-  relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
-  carries on. Nothing to change in an application.
 
 ## 0.5.0
 

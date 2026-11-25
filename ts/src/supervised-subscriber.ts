@@ -158,10 +158,10 @@ export interface WantSwitchedInfo {
 /** The callbacks a want delivers to. Like `RelaySubscriptionHandlers`, they must be synchronous. */
 export interface WantHandlers {
   /**
-   * A subscription was accepted; `namespace` is the one it was made on, the generation's when following one. A move's
-   * replacement reports its acceptance in `onSwitched` instead.
+   * A subscription was accepted; `namespace` is the one it was made on, the generation's when following one, and
+   * `track` its track. A move's replacement reports its acceptance in `onSwitched` instead.
    */
-  onSubscribed?(info: SubscribeOk, context: { namespace: string[] }): void;
+  onSubscribed?(info: SubscribeOk, context: WantTarget): void;
   /** One object, from whichever subscription is current. */
   onObject?(object: MoqtObject): void;
   /**
@@ -1133,7 +1133,7 @@ async function follow(
         console.error(new Error('onRestarted threw at a catch-up; the want delivers regardless', { cause: error }));
       }
       try {
-        handlers().onSubscribed?.(slot.accepted as SubscribeOk, { namespace: [...slot.namespace] });
+        handlers().onSubscribed?.(slot.accepted as SubscribeOk, { namespace: [...slot.namespace], track: slot.track });
       } catch (error) {
         // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
         console.error(new Error('onSubscribed threw at a catch-up; the want delivers regardless', { cause: error }));
@@ -1298,7 +1298,7 @@ async function follow(
           // Accepted: the watch that waited for the namespace to be announced again is done with.
           releaseWake(want);
           lastObjectAt = performance.now();
-          handlers().onSubscribed?.(info, { namespace: [...slot.namespace] });
+          handlers().onSubscribed?.(info, { namespace: [...slot.namespace], track });
         },
         onObject: (object) => onObject(slot, object),
         onFillObject: (object) => {

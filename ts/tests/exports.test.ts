@@ -111,18 +111,20 @@ describe('public vocabulary', () => {
 
 /** `@caprid/relay/diagnostics`: client diagnostics, which the root does not export (spec/vocabulary.md). */
 describe('diagnostics vocabulary', () => {
-  it('exports the recorder, its two track names, publishing, following, and the audio and page watches, and nothing else', async () => {
+  it('exports the recorder, its three track names, publishing, CMCD, following, and the audio and page watches, and nothing else', async () => {
     const diagnostics = await import('../src/diagnostics.js');
     expect(Object.keys(diagnostics).sort()).toEqual([
       'DIAGNOSTICS_TRACKS',
       'createDiagnostics',
       'followDiagnostics',
+      'publishCmcd',
       'publishDiagnostics',
       'watchAudioInput',
       'watchPage',
     ]);
-    expect(diagnostics.DIAGNOSTICS_TRACKS).toEqual({ events: 'diag.events', stats: 'diag.stats' });
+    expect(diagnostics.DIAGNOSTICS_TRACKS).toEqual({ events: 'diag.events', stats: 'diag.stats', cmcd: 'diag.cmcd' });
     expect(relay).not.toHaveProperty('createDiagnostics');
+    expect(relay).not.toHaveProperty('publishCmcd');
   });
 });
 
