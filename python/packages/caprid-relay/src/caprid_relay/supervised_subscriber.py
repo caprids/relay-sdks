@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
@@ -124,10 +125,13 @@ class WantSwitchedInfo:
 class WantHandlers:
     """The callbacks a want delivers to. Like :class:`RelaySubscriptionHandlers`, they must be synchronous."""
 
-    on_subscribed: Callable[[SubscribeOk, tuple[str, ...]], None] | None = None
+    on_subscribed: (
+        Callable[[SubscribeOk, tuple[str, ...]], None] | Callable[[SubscribeOk, tuple[str, ...], str], None] | None
+    ) = None
     """A subscription was accepted. The second argument is the namespace it was made on: the
-    generation's, when following one. A move's replacement reports its acceptance in
-    ``on_switched`` instead."""
+    generation's, when following one. A callback that takes a third positional argument also gets
+    the track it was made on. A move's replacement reports its acceptance in ``on_switched``
+    instead."""
     on_object: Callable[[MoqtObject], None] | None = None
     """One object, from whichever subscription is current."""
     on_subgroup_end: Callable[[SubgroupEnd], None] | None = None
@@ -212,7 +216,8 @@ class _Want:
 
 
 def _guarded(handlers: WantHandlers | PublishingRootsHandlers) -> dict[str, Callable[..., None]]:
-    """The primitive's guard on every handler: a declared-async callback is refused, a returned awaitable observed."""
+    """The primitive's guard on every handler: a declared-async callback is refused, a returned awaitable observed.
+    ``on_subscribed`` is called with the track too, which goes on only to a callback that takes it."""
     guarded: dict[str, Callable[..., None]] = {}
     for handler_field in fields(handlers):
         callback = getattr(handlers, handler_field.name)
@@ -220,8 +225,35 @@ def _guarded(handlers: WantHandlers | PublishingRootsHandlers) -> dict[str, Call
             continue
         if not callable(callback):
             raise TypeError(f"{handler_field.name} must be callable")
-        guarded[handler_field.name] = synchronous_callback(handler_field.name, callback)
+        safe = synchronous_callback(handler_field.name, callback)
+        guarded[handler_field.name] = _with_track(callback, safe) if handler_field.name == "on_subscribed" else safe
     return guarded
+
+
+def _takes_track(callback: Callable[..., object]) -> bool:
+    """Whether an ``on_subscribed`` callback takes a third positional argument, the track."""
+    try:
+        inspect.signature(callback).bind(None, None, None)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _with_track(
+    callback: Callable[..., object], call: Callable[..., None] | None = None
+) -> Callable[[SubscribeOk, tuple[str, ...], str], None]:
+    """``on_subscribed`` as a want calls it, with the track: ``call`` (by default ``callback`` itself) gets the track
+    when ``callback`` takes a third positional argument, and only the info and namespace otherwise."""
+    target: Callable[..., object] = callback if call is None else call
+    takes_track = _takes_track(callback)
+
+    def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str) -> None:
+        if takes_track:
+            target(info, namespace, track)
+        else:
+            target(info, namespace)
+
+    return subscribed
 
 
 class _WantSurface:
@@ -1314,7 +1346,7 @@ async def _follow(
         # Accepted: the watch that waited for the namespace to be announced again is done with.
         _release_wake(want)
         last_object_at = loop.time()
-        want.call("on_subscribed", info, slot.namespace)
+        want.call("on_subscribed", info, slot.namespace, slot.track)
 
     def on_subgroup_event(slot: _Slot, event: SubgroupEndEvent | SubgroupResetEvent) -> None:
         if slot is pending and not over():

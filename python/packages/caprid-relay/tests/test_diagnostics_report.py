@@ -41,6 +41,7 @@ from caprid_relay._diagnostics_report import (
     describe_failure,
     dial_outcome,
     endpoint_host,
+    failure_code,
     media_time_ms,
     transport_stats,
 )
@@ -49,8 +50,8 @@ from caprid_relay.diagnostics import DiagnosticEvent, Diagnostics, create_diagno
 from caprid_relay.media import FrameReader, FrameWriter
 from caprid_relay.supervised_publisher import _supervise_relay_publisher
 from caprid_relay.supervised_relay import _supervise_relay
-from caprid_relay.supervised_subscriber import _supervise_relay_subscriber
-from moq_core import SubgroupReset
+from caprid_relay.supervised_subscriber import WantSwitchedInfo, _supervise_relay_subscriber
+from moq_core import SubgroupReset, SubscribeOk
 
 FAST = SupervisionBackoff(initial_delay=0, max_delay=0)
 TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJyb290IjoiaHVkZGxlIn0.c2lnbmF0dXJl"
@@ -101,6 +102,16 @@ def test_describe_failure_names_a_relay_error_by_code_and_phase_any_other_by_cla
         "TypeError: dial wss://r/x?jwt=[redacted]&a=1 with [jwt]"
     )
     assert len(describe_failure("x" * 400)) == 300
+
+
+def test_failure_code_gives_a_relay_errors_code_else_the_class_name_never_the_message() -> None:
+    assert failure_code(RelayError("denied eyJa.eyJb.sig", code="UNAUTHORIZED", phase="connecting")) == "UNAUTHORIZED"
+    assert failure_code(TypeError("fetch https://r/?jwt=secret")) == "TypeError"
+    assert failure_code("lost") == "error"
+    odd = type('Bad "name" with spaces', (Exception,), {})
+    assert failure_code(odd("x")) == "Badnamewithspaces"
+    assert failure_code(type("é" * 70, (Exception,), {})("x")) == "error"
+    assert len(failure_code(type("A" * 70, (Exception,), {})("x"))) == 64
 
 
 def test_endpoint_host_keeps_the_host_and_port_never_the_path_or_a_token() -> None:
@@ -241,6 +252,8 @@ async def test_a_supervised_relay_reports_its_link_dials_generations_publication
     assert events[3]["namespace"] == "diag/huddle/r1/c7"
     assert events[6]["reason"] == "connection"
     assert events[7]["error"] == "TRANSPORT_ERROR (connection): gone"
+    # The code beside the error, for CMCD's `ec`.
+    assert events[7]["code"] == "TRANSPORT_ERROR"
     # A scripted connection reaches no endpoint and no transport: those fields are absent, not empty.
     assert set(events[8]) == {"t", "seq", "kind", "source", "attempt", "ms", "outcome", "error"}
     assert events[8]["attempt"] == 2
@@ -322,7 +335,7 @@ async def test_reports_a_wants_life_and_still_calls_the_applications_handlers(
         ["room", "alice"],
         "video",
         WantHandlers(
-            on_subscribed=lambda _info, _ns: seen.append("subscribed"),
+            on_subscribed=lambda _info, ns, track: seen.append(f"subscribed {'/'.join(ns)} {track}"),
             on_object=lambda obj: seen.append(f"object {obj.group_id}"),
             on_publisher_done=lambda _done: seen.append("done"),
             on_restarted=lambda reason, _ns: seen.append(f"restarted {reason}"),
@@ -358,12 +371,12 @@ async def test_reports_a_wants_life_and_still_calls_the_applications_handlers(
     await until(lambda: recorded(diagnostics, "want")[-1]["what"] == "error", "the want's error")
 
     assert seen == [
-        "subscribed",
+        "subscribed room/alice video",
         "object 1",
         "object 2",
         "done",
         "restarted publisher-done",
-        "subscribed",
+        "subscribed room/alice video",
         "object 3",
         "moved",
     ]
@@ -386,6 +399,7 @@ async def test_reports_a_wants_life_and_still_calls_the_applications_handlers(
         45,
     )
     assert wants[6]["error"] == "SUBSCRIPTION_REQUEST_FAILED (subscription): unauthorized"
+    assert wants[6]["code"] == "SUBSCRIPTION_REQUEST_FAILED"
     section = diagnostics.snapshot()["subscriber.wants"]
     # A want that failed for good leaves the section.
     assert list(section) == ["video"]
@@ -690,10 +704,42 @@ def test_the_frame_reader_counts_objects_reports_a_gap_and_shows_the_sequencers_
         "longestGapMs": 420,
         "reordered": 0,
         "longestReorderWaitMs": 0,
+        "sinceObjectMs": 0,
         "sequencer": {"delivered": 0, "late": 3},
     }
+    clock.advance(1_500)
+    assert diagnostics.snapshot()["p2/audio.receive"]["sinceObjectMs"] == 1_500
     reader.close()
     assert diagnostics.snapshot() == {}
+
+
+def test_the_frame_reader_names_what_it_reads_from_a_wants_acceptance_and_again_after_a_move() -> None:
+    diagnostics = create_diagnostics()
+    seen: list[object] = []
+    reader = FrameReader(Sequencer(), diagnostics=diagnostics)
+    handlers = reader.want_handlers(on_subscribed=lambda _info, ns, track: seen.append((ns, track)))
+    assert handlers.on_subscribed is not None and handlers.on_switched is not None
+    assert "track" not in diagnostics.snapshot()["receive"]
+    accepted = SubscribeOk(track_alias=0)
+    # As a want calls it: with the track, which a two-argument callback would not be given.
+    target = ("rooms", "r1", "p", "p2", "g1")
+    handlers.on_subscribed(accepted, target, "video")  # ty: ignore[too-many-positional-arguments]
+    receive = diagnostics.snapshot()["receive"]
+    assert (receive["namespace"], receive["track"]) == ("rooms/r1/p/p2/g1", "video")
+    # The application's own callback gets the track too, since it takes one.
+    assert seen == [(("rooms", "r1", "p", "p2", "g1"), "video")]
+    handlers.on_switched(
+        WantSwitchedInfo(
+            from_namespace=("rooms", "r1", "p", "p2", "g1"),
+            from_track="video",
+            to_namespace=("rooms", "r1", "p", "p2", "g2"),
+            to_track="video-low",
+            subscribed=accepted,
+        )
+    )
+    receive = diagnostics.snapshot()["receive"]
+    assert (receive["namespace"], receive["track"]) == ("rooms/r1/p/p2/g2", "video-low")
+    reader.close()
 
 
 def test_the_frame_reader_allows_a_slow_track_its_own_interval(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -58,6 +58,22 @@ def describe_failure(error: object) -> str:
     return _JWT.sub("[jwt]", _JWT_QUERY.sub(r"\1[redacted]", text))[:300]
 
 
+_CODE_UNSAFE = re.compile(r"[^\w.-]", re.ASCII)
+
+
+def failure_code(error: object) -> str:
+    """A failure's code for an event's ``code`` field and CMCD's ``ec``: a RelayError's code, else the error's class
+    name, else ``error``. Letters, digits, ``_``, ``.`` and ``-`` only, at most 64 characters, never a message."""
+    if isinstance(error, RelayError):
+        raw = str(error.code)
+    elif isinstance(error, BaseException):
+        raw = type(error).__name__
+    else:
+        raw = "error"
+    code = _CODE_UNSAFE.sub("", raw)[:64]
+    return code or "error"
+
+
 _DEFAULT_PORTS = {"https": 443, "http": 80, "wss": 443, "ws": 80}
 
 
@@ -174,6 +190,7 @@ class LinkReport:
             fields["relay"] = state["relay"]
         if error is not None:
             fields["error"] = describe_failure(error)
+            fields["code"] = failure_code(error)
         self._diagnostics.event("link", fields)
 
     def carrier(self, framing: str | None, endpoint: str | None) -> None:
@@ -326,13 +343,13 @@ class WantReport:
             if callback is not None:
                 callback(*args)
 
-        def subscribed(info: SubscribeOk, namespace: tuple[str, ...]) -> None:
+        def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str) -> None:
             state["subscribed"] = True
             fresh(info.track_properties)
             diagnostics.event(
-                "want", {"want": key, "what": "subscribed", "namespace": "/".join(namespace), "track": state["track"]}
+                "want", {"want": key, "what": "subscribed", "namespace": "/".join(namespace), "track": track}
             )
-            call("on_subscribed", info, namespace)
+            call("on_subscribed", info, namespace, track)
 
         def on_object(obj: MoqtObject) -> None:
             state["objects"] += 1
@@ -388,7 +405,10 @@ class WantReport:
 
         def error(failure: BaseException) -> None:
             state["subscribed"] = False
-            diagnostics.event("want", {"want": key, "what": "error", "error": describe_failure(failure)})
+            diagnostics.event(
+                "want",
+                {"want": key, "what": "error", "error": describe_failure(failure), "code": failure_code(failure)},
+            )
             call("on_error", failure)
 
         return {
@@ -593,9 +613,10 @@ def counters(stats: object) -> dict[str, object] | None:
 
 
 class ArrivalReport:
-    """A frame reader's arrival counting for diagnostics, a ``receive`` section: objects and their bytes, gaps against
-    the track's usual interval (each an ``arrival-gap`` event), objects that arrived after a later one, the spread of
-    arrival delays, and the sequencer's counters when it keeps them."""
+    """A frame reader's arrival counting for diagnostics, a ``receive`` section: what it reads once a want says (the
+    ``namespace``, joined with ``/``, and the ``track``), objects and their bytes, how long since the latest object,
+    gaps against the track's usual interval (each an ``arrival-gap`` event), objects that arrived after a later one,
+    the spread of arrival delays, and the sequencer's counters when it keeps them."""
 
     __slots__ = (
         "_bytes",
@@ -603,8 +624,10 @@ class ArrivalReport:
         "_gap",
         "_gaps",
         "_last_at",
+        "_last_object_at",
         "_longest_gap_ms",
         "_objects",
+        "_reading",
         "_remove",
         "_reorder",
         "_sequencer",
@@ -619,13 +642,19 @@ class ArrivalReport:
         self._gaps = 0
         self._longest_gap_ms = 0.0
         self._last_at: float | None = None
+        # When the latest object arrived, across restarts: for `sinceObjectMs`.
+        self._last_object_at: float | None = None
+        # Where a want's current subscription was made, once it says.
+        self._reading: dict[str, str] = {}
         self._gap = GapJudge()
         self._reorder = ReorderCount()
         self._spread = DelaySpread()
         self._remove = diagnostics.section("receive", self._section)
 
     def _section(self) -> dict[str, object]:
+        now = monotonic_ms()
         out: dict[str, object] = {
+            **self._reading,
             "objects": self._objects,
             "bytes": self._bytes,
             "arrivalGaps": self._gaps,
@@ -633,7 +662,9 @@ class ArrivalReport:
             "reordered": self._reorder.reordered,
             "longestReorderWaitMs": self._reorder.longest_wait_ms,
         }
-        spread = self._spread.read(monotonic_ms())
+        if self._last_object_at is not None:
+            out["sinceObjectMs"] = js_round(now - self._last_object_at)
+        spread = self._spread.read(now)
         if spread is not None:
             out["delaySpreadMs"] = spread
         stats = counters(getattr(self._sequencer, "stats", None))
@@ -652,10 +683,16 @@ class ArrivalReport:
                 self._longest_gap_ms = max(self._longest_gap_ms, interval)
                 self._diagnostics.event("arrival-gap", {"ms": js_round(interval)})
         self._last_at = now
+        self._last_object_at = now
         self._reorder.arrived(obj.group_id, obj.object_id, now)
         media_ms = media_time_ms(obj.properties, getattr(self._sequencer, "track_properties", None))
         if media_ms is not None:
             self._spread.add(now, now - media_ms)
+
+    def target(self, namespace: Sequence[str], track: str) -> None:
+        """Where the want's subscription was made: its namespace, joined with ``/``, and its track."""
+        if isinstance(track, str) and not isinstance(namespace, str):
+            self._reading = {"namespace": "/".join(namespace), "track": track}
 
     def restarted(self) -> None:
         """A replaced subscription: the silence around it is the restart, which the want reports, and its timeline is

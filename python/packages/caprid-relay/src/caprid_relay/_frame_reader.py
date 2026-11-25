@@ -15,7 +15,7 @@ from moq_core import KeyValuePair, MoqtObject, PublishDone, RequestError, Subgro
 
 from ._diagnostics_report import ArrivalReport, diagnostics_option
 from .connect import RelaySubscriptionHandlers
-from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo
+from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo, _with_track
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
@@ -65,11 +65,12 @@ class FrameReader(Generic[F]):
     lateness is judged then, so a slow reader gets fresh frames rather than a backlog.
 
     ``diagnostics`` is a scope from :mod:`caprid_relay.diagnostics` (spec/behavior.md, "Client diagnostics"), such as
-    ``diagnostics.scope("p2/audio")``. The reader reports a ``receive`` section with the objects it read and their
-    payload bytes, its arrival gaps and the longest, the objects that arrived after a later one and the longest such
-    wait, the spread of arrival delays over the last five seconds, and the sequencer's counters (``sequencer``, under
-    the TypeScript SDK's names), and an ``arrival-gap`` event when objects stop for longer than 250 ms, or eight times
-    their usual interval if that is longer. Give each reader its own scope.
+    ``diagnostics.scope("p2/audio")``. The reader reports a ``receive`` section with what it reads (the ``namespace``
+    and ``track`` of a want's current subscription), the objects it read and their payload bytes, how long since the
+    latest (``sinceObjectMs``), its arrival gaps and the longest, the objects that arrived after a later one and the
+    longest such wait, the spread of arrival delays over the last five seconds, and the sequencer's counters
+    (``sequencer``, under the TypeScript SDK's names), and an ``arrival-gap`` event when objects stop for longer than
+    250 ms, or eight times their usual interval if that is longer. Give each reader its own scope.
     """
 
     def __init__(self, sequencer: FrameReaderSequencer[F], *, diagnostics: Diagnostics | None = None) -> None:
@@ -130,18 +131,24 @@ class FrameReader(Generic[F]):
     def want_handlers(
         self,
         *,
-        on_subscribed: Callable[[SubscribeOk, tuple[str, ...]], None] | None = None,
+        on_subscribed: (
+            Callable[[SubscribeOk, tuple[str, ...]], None] | Callable[[SubscribeOk, tuple[str, ...], str], None] | None
+        ) = None,
         on_publisher_done: Callable[[PublishDone], None] | None = None,
         on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None,
         on_switched: Callable[[WantSwitchedInfo], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> WantHandlers:
-        """Handlers for a want. A Restart and a Move start the sequencer over; the application's callbacks run after."""
+        """Handlers for a want. A Restart and a Move start the sequencer over; the application's callbacks run after.
+        ``on_subscribed`` gets the track as its third argument when it takes one, as a want's own does."""
+        application_subscribed = None if on_subscribed is None else _with_track(on_subscribed)
 
-        def subscribed(info: SubscribeOk, namespace: tuple[str, ...]) -> None:
+        def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str | None = None) -> None:
             self._subscribed(info)
-            if on_subscribed is not None:
-                on_subscribed(info, namespace)
+            if track is not None and self._arrivals is not None and not self._closed:
+                self._arrivals.target(namespace, track)
+            if application_subscribed is not None:
+                application_subscribed(info, namespace, "" if track is None else track)
 
         def restarted(reason: RestartReason, namespace: tuple[str, ...]) -> None:
             if self._arrivals is not None:
@@ -157,6 +164,7 @@ class FrameReader(Generic[F]):
 
             if self._arrivals is not None:
                 self._arrivals.restarted()
+                self._arrivals.target(info.to_namespace, info.to_track)
             self._event(move)
             if on_switched is not None:
                 on_switched(info)
