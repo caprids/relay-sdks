@@ -708,7 +708,8 @@ describe('spec/vectors/diagnostics.json', async () => {
         : value;
 
   it('names the tracks and gives them their properties', async () => {
-    expect(DIAGNOSTICS_TRACKS).toEqual(vectors.tracks);
+    // The tracks both SDKs publish. `diag.cmcd` is TypeScript's alone until Python has it.
+    expect(DIAGNOSTICS_TRACKS).toMatchObject(vectors.tracks);
     const publisher = fakePublisher();
     const publication = publishDiagnostics(createDiagnostics(), publisher);
     for (const [track, properties] of Object.entries(vectors.trackProperties)) {

@@ -905,8 +905,11 @@ it('wants every track under the root with generations, and keeps one listener ac
   const listening = listenAudio(fake.subscriber, NAMESPACE, { generations: true, onRestarted });
   const audio = fake.subscriptions[1] as (typeof fake.subscriptions)[number];
   // The reader takes each subscription's track properties, the Timescale among them.
-  audio.handlers.onSubscribed?.(accepted([{ type: 0x40, value: 1 }]), { namespace: generation('g1') });
-  fake.catalog.handlers.onSubscribed?.(accepted(), { namespace: generation('g1') });
+  audio.handlers.onSubscribed?.(accepted([{ type: 0x40, value: 1 }]), {
+    namespace: generation('g1'),
+    track: audio.request.track,
+  });
+  fake.catalog.handlers.onSubscribed?.(accepted(), { namespace: generation('g1'), track: fake.catalog.request.track });
   fake.deliverCatalog(generationCatalog('audio', [INTERRUPT_TRACK, TRANSCRIPT_TRACK]));
   const listener = await listening;
   expect(fake.subscriptions.map(({ request }) => [request.track, request.namespace, request.generations])).toEqual([
@@ -925,7 +928,10 @@ it('wants every track under the root with generations, and keeps one listener ac
   expect(restart).toHaveBeenCalledTimes(1);
   expect(cut).toHaveBeenCalledWith();
   expect(onRestarted).toHaveBeenLastCalledWith({ reason: 'publisher-done', namespace: generation('g1') });
-  audio.handlers.onSubscribed?.(accepted([{ type: 0x40, value: 2 }]), { namespace: generation('g1') });
+  audio.handlers.onSubscribed?.(accepted([{ type: 0x40, value: 2 }]), {
+    namespace: generation('g1'),
+    track: audio.request.track,
+  });
   expect(listener.sequencer.trackProperties).toEqual([{ type: 0x40, value: 2 }]);
 
   // It restarted as a newer generation: the want moved there, with that subscription's properties.
@@ -975,7 +981,7 @@ it("plays the audio track a restarted talker's new generation lists, and keeps t
   const fake = fakeSubscriber();
   const onTrackReplaced = vi.fn();
   const listening = listenAudio(fake.subscriber, NAMESPACE, { generations: true, onTrackReplaced });
-  fake.catalog.handlers.onSubscribed?.(accepted(), { namespace: generation('g1') });
+  fake.catalog.handlers.onSubscribed?.(accepted(), { namespace: generation('g1'), track: fake.catalog.request.track });
   fake.deliverCatalog(generationCatalog('audio'));
   const listener = await listening;
   // A replacement within the generation.
@@ -993,7 +999,7 @@ it("plays the audio track a restarted talker's new generation lists, and keeps t
   expect(fake.subscriptions.map(({ request }) => request.track)).toEqual(['catalog', 'audio', 'audio-2']);
   // Restarted again, it starts over with its conventional track: that one plays.
   fake.catalog.handlers.onRestarted?.({ reason: 'generation', namespace: generation('g2') });
-  fake.catalog.handlers.onSubscribed?.(accepted(), { namespace: generation('g3') });
+  fake.catalog.handlers.onSubscribed?.(accepted(), { namespace: generation('g3'), track: fake.catalog.request.track });
   fake.deliverCatalog(generationCatalog('audio'));
   expect(listener.track).toBe('audio');
   expect(fake.subscriptions.map(({ request }) => request.track)).toEqual(['catalog', 'audio', 'audio-2', 'audio']);
@@ -1010,11 +1016,11 @@ it('starts a new transcript when the talker restarts', async () => {
   const transcripts = fake.subscriptions.find(({ request }) => request.track === TRANSCRIPT_TRACK);
   const segment = (seq: number, text: string, fromUs: number) =>
     deliver(fake, TRANSCRIPT_TRACK, buildTranscriptSegment({ seq, final: true, fromUs, untilUs: fromUs + 500, text }));
-  transcripts?.handlers.onSubscribed?.(accepted(), { namespace: generation('g1') });
+  transcripts?.handlers.onSubscribed?.(accepted(), { namespace: generation('g1'), track: TRANSCRIPT_TRACK });
   segment(0, 'first run', 1_000);
   // A reconnect to the same generation keeps it.
   transcripts?.handlers.onRestarted?.({ reason: 'connection', namespace: generation('g1') });
-  transcripts?.handlers.onSubscribed?.(accepted(), { namespace: generation('g1') });
+  transcripts?.handlers.onSubscribed?.(accepted(), { namespace: generation('g1'), track: TRANSCRIPT_TRACK });
   expect(listener.transcript.lines.map((line) => line.text)).toEqual(['first run']);
   // A newer generation numbers its segments from 0 again.
   transcripts?.handlers.onSwitched?.({
@@ -1118,7 +1124,7 @@ it("cuts a restarted talker's new transcript where an interrupt already cut, whi
   fake.deliverCatalog(generationCatalog('audio', [INTERRUPT_TRACK, TRANSCRIPT_TRACK]));
   const listener = await listening;
   const transcripts = fake.subscriptions.find(({ request }) => request.track === TRANSCRIPT_TRACK);
-  transcripts?.handlers.onSubscribed?.(accepted(), { namespace: generation('g1') });
+  transcripts?.handlers.onSubscribed?.(accepted(), { namespace: generation('g1'), track: TRANSCRIPT_TRACK });
   // The interrupt want reached the new generation first, and its interrupt cut the old transcript.
   deliver(fake, INTERRUPT_TRACK, buildInterrupt({ track: 'audio', fromUs: 2_000, untilUs: 9_000_000_000_000_000 }));
   transcripts?.handlers.onSwitched?.({
