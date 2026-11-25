@@ -210,6 +210,38 @@ class Sessions:
         return session
 
 
+async def test_an_attempt_that_comes_up_after_stop_reports_no_dial_and_leaves_the_link_alone(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    diagnostics = create_diagnostics()
+    gate = asyncio.Event()
+    attempts: list[int] = []
+
+    async def connect(_attempt: CancellationToken) -> Any:
+        attempts.append(len(attempts))
+        report_of = DIAL_REPORT.get()
+        assert report_of is not None
+        report_of.framing = "native-quic"
+        report_of.endpoint = f"https://relay{len(attempts)}.example:4443/"
+        if len(attempts) > 1:
+            # The second attempt comes back only after stop() cut it.
+            await gate.wait()
+        return FakeSession()
+
+    relay = await _supervise_relay(connect, reconnect=FAST, diagnostics=diagnostics)
+    cleanup.append(relay.close)
+    relay.rotate()
+    await until(lambda: len(attempts) == 2, "the second attempt")
+    closing = asyncio.ensure_future(relay.close())
+    await asyncio.sleep(0)
+    gate.set()
+    await closing
+    # One dial, the first: the attempt stop() cut is no dial, whatever it brought back.
+    assert [event["outcome"] for event in recorded(diagnostics, "dial")] == ["ok"]
+    assert all(event.get("relay") != "relay2.example:4443" for event in recorded(diagnostics))
+    assert diagnostics.snapshot()["relay.link"]["relay"] == "relay1.example:4443"
+
+
 async def test_a_supervised_relay_reports_its_link_dials_generations_publications_and_wants(
     cleanup: list[Callable[[], object]],
 ) -> None:
