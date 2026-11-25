@@ -1,9 +1,9 @@
-import type { MoqtObject } from '@caprid/moq-core';
+import type { MoqtObject, SubscribeOk } from '@caprid/moq-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connectRelaySubscriber } from '../src/connect.js';
 import { type DialReport, reportDial, reportEndpoint, type TransportFallback } from '../src/connect-session.js';
 import { createDiagnostics, type DiagnosticEvent, type Diagnostics, watchAudioInput } from '../src/diagnostics.js';
-import { describeFailure, endpointHost, transportStats } from '../src/diagnostics-report.js';
+import { describeFailure, endpointHost, failureCode, transportStats } from '../src/diagnostics-report.js';
 import { RelayError } from '../src/errors.js';
 import { createFrameReader, createFrameWriter } from '../src/media.js';
 import type { ConnectRelayPublisherOptions } from '../src/publish.js';
@@ -76,6 +76,7 @@ describe('a supervised subscriber with diagnostics', () => {
       ],
       ['roster/subscriber', 'link', 'live', 'websocket', undefined],
     ]);
+    expect(links[1]?.['code']).toBe('TRANSPORT_ERROR');
     expect(diagnostics.snapshot()['roster/subscriber.link']).toEqual({
       status: 'live',
       carrier: 'websocket',
@@ -94,7 +95,7 @@ describe('a supervised subscriber with diagnostics', () => {
     const { diagnostics, subscriber, connections } = await start();
     const seen: string[] = [];
     const handlers: WantHandlers = {
-      onSubscribed: () => seen.push('subscribed'),
+      onSubscribed: (_info, { namespace, track }) => seen.push(`subscribed ${namespace.join('/')} ${track}`),
       onRestarted: ({ reason }) => seen.push(`restarted ${reason}`),
     };
     subscriber.want('p2/audio', { namespace: ['room', 'p2'], track: 'audio', retry: fast }, handlers);
@@ -107,7 +108,11 @@ describe('a supervised subscriber with diagnostics', () => {
     await until(() => connections[0]?.subscriptions.length === 2, 'resubscribe');
     connections[0]?.subscriptions[1]?.reject({ errorCode: 0x1, retryInterval: 0, reason: 'unauthorized' });
     await until(() => brief(recorded(diagnostics), 'what').some(([, , what]) => what === 'error'), 'error');
-    expect(seen).toEqual(['subscribed', 'restarted publisher-done']);
+    expect(seen).toEqual(['subscribed room/p2 audio', 'restarted publisher-done']);
+    // The code beside the error, for CMCD's `ec`.
+    expect(recorded(diagnostics).find((event) => event['what'] === 'error')).toMatchObject({
+      code: 'SUBSCRIPTION_REQUEST_FAILED',
+    });
     expect(
       brief(
         recorded(diagnostics).filter((event) => event.kind === 'want'),
@@ -740,6 +745,22 @@ describe('a frame reader with diagnostics', () => {
     expect(diagnostics.snapshot()).toEqual({});
   });
 
+  it('names what it reads from a want’s acceptance, and again after a move', () => {
+    const diagnostics = createDiagnostics();
+    const reader = createFrameReader(sequencer(), { onFrame() {}, diagnostics });
+    expect(diagnostics.snapshot()['receive']).not.toHaveProperty('track');
+    const accepted = { trackProperties: [] } as unknown as SubscribeOk;
+    reader.onSubscribed(accepted, { namespace: ['rooms', 'r1', 'p', 'p2', 'g1'], track: 'video' });
+    expect(diagnostics.snapshot()['receive']).toMatchObject({ namespace: 'rooms/r1/p/p2/g1', track: 'video' });
+    reader.onSwitched({
+      from: { namespace: ['rooms', 'r1', 'p', 'p2', 'g1'], track: 'video' },
+      to: { namespace: ['rooms', 'r1', 'p', 'p2', 'g2'], track: 'video-low' },
+      subscribed: accepted,
+    });
+    expect(diagnostics.snapshot()['receive']).toMatchObject({ namespace: 'rooms/r1/p/p2/g2', track: 'video-low' });
+    reader.close();
+  });
+
   it('learns a cadence slower than the 250 ms floor before judging, then still catches a stall', () => {
     vi.useFakeTimers({ toFake: ['performance'] });
     const diagnostics = createDiagnostics();
@@ -873,5 +894,14 @@ describe('describeFailure', () => {
       'TypeError: dial wss://r/x?jwt=[redacted]&a=1 with [jwt]',
     );
     expect(describeFailure('x'.repeat(400))).toHaveLength(300);
+  });
+
+  it('gives a code for CMCD: a RelayError’s, else the error’s name, never its message', () => {
+    expect(failureCode(new RelayError('UNAUTHORIZED', 'denied eyJa.eyJb.sig', 'connecting'))).toBe('UNAUTHORIZED');
+    expect(failureCode(new TypeError('fetch https://r/?jwt=secret'))).toBe('TypeError');
+    expect(failureCode('lost')).toBe('error');
+    const odd = new Error('x');
+    odd.name = 'Bad "name" with spaces';
+    expect(failureCode(odd)).toBe('Badnamewithspaces');
   });
 });

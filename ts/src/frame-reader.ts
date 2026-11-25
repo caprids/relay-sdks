@@ -1,7 +1,7 @@
 import type { KeyValuePair, MoqtObject, SubscribeOk } from '@caprid/moq-core';
 import type { Diagnostics } from './client-diagnostics.js';
 import { delaySpread, diagnosticsOption, gapJudge, mediaTimeMs, reorderCount } from './diagnostics-report.js';
-import type { WantSwitchedInfo } from './supervised-subscriber.js';
+import type { WantSwitchedInfo, WantTarget } from './supervised-subscriber.js';
 
 /**
  * What a {@link FrameReader} drives: `@caprid/moq-media`'s `FrameSequencer` qualifies. The reader feeds it a
@@ -47,8 +47,8 @@ export interface FrameReaderOptions<F> {
   onCatchUp?(): void;
   /**
    * A scope from `@caprid/relay/diagnostics` (spec/behavior.md, "Client diagnostics"), such as
-   * `diagnostics.scope('p2/audio')`: the reader reports a `receive` section with the objects it read and their
-   * payload bytes, its arrival gaps and the longest, the objects that arrived after a later one and the longest such
+   * `diagnostics.scope('p2/audio')`: the reader reports a `receive` section with what it reads (the `namespace` and
+   * `track` of a want's current subscription), the objects it read and their payload bytes, its arrival gaps and the longest, the objects that arrived after a later one and the longest such
    * wait, the spread of arrival delays over the last five seconds, and the sequencer's `stats`, and an `arrival-gap`
    * event when objects stop for longer than 250 ms, or eight times their usual interval if that is longer. The usual
    * interval is learned from the first four before any gap is judged. Give each reader its own scope.
@@ -63,8 +63,11 @@ export interface FrameReaderOptions<F> {
  * subscription's groups would arrive after the Move, indistinguishable from the new one's.
  */
 export interface FrameReader {
-  /** Takes the track properties, which may declare the Timescale. */
-  onSubscribed(info: SubscribeOk): void;
+  /**
+   * Takes the track properties, which may declare the Timescale, and from a want where the subscription was made, for
+   * diagnostics.
+   */
+  onSubscribed(info: SubscribeOk, context?: WantTarget): void;
   /** Feeds the object to the sequencer and delivers what is ready. */
   onObject(object: MoqtObject): void;
   /** Ends the object's group. */
@@ -155,8 +158,10 @@ export function createFrameReader<F>(sequencer: FrameReaderSequencer<F>, options
     });
 
   return {
-    onSubscribed(info) {
-      if (!closed) sequencer.trackProperties = info.trackProperties;
+    onSubscribed(info, context) {
+      if (closed) return;
+      sequencer.trackProperties = info.trackProperties;
+      if (context) arrivals?.target(context);
     },
     onObject(object) {
       if (!closed) arrivals?.arrived(object);
@@ -174,6 +179,7 @@ export function createFrameReader<F>(sequencer: FrameReaderSequencer<F>, options
     },
     onSwitched(info) {
       arrivals?.restarted();
+      arrivals?.target(info.to);
       restart(() => {
         sequencer.restart();
         sequencer.trackProperties = info.subscribed.trackProperties;
@@ -199,12 +205,15 @@ function arrivalDiagnostics(sequencer: FrameReaderSequencer<unknown>, diagnostic
   let gaps = 0;
   let longestGapMs = 0;
   let lastAt: number | undefined;
+  /** Where a want's current subscription was made, once it says. */
+  let reading: { namespace: string; track: string } | undefined;
   const isGap = gapJudge();
   const reorder = reorderCount();
   const spread = delaySpread();
   const removeSection = diagnostics.section('receive', () => {
     const delaySpreadMs = spread.read(performance.now());
     return {
+      ...reading,
       objects,
       bytes,
       arrivalGaps: gaps,
@@ -232,6 +241,12 @@ function arrivalDiagnostics(sequencer: FrameReaderSequencer<unknown>, diagnostic
       reorder.arrived(object, now);
       const mediaMs = mediaTimeMs(object.properties, sequencer.trackProperties);
       if (mediaMs !== undefined) spread.add(now, now - mediaMs);
+    },
+    /** Where the want's subscription was made: its namespace, joined with `/`, and its track. */
+    target(target: WantTarget) {
+      if (Array.isArray(target.namespace) && typeof target.track === 'string') {
+        reading = { namespace: target.namespace.join('/'), track: target.track };
+      }
     },
     /** A replaced subscription: the silence around it is the restart, which the want reports, and its timeline is new. */
     restarted() {

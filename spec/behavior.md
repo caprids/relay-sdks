@@ -2177,11 +2177,13 @@ while something subscribes, so a client nobody watches sends nothing.
   every client's broadcast is for debugging only.
 - What the SDK reports into a `diagnostics` option. An error in an event is a RelayError's code and
   phase, or an error's name, then its message, with `jwt=` values and JWT-shaped strings redacted,
-  at most 300 characters.
+  at most 300 characters. Where an event has `code` beside it, that is the RelayError's code, or
+  the error's name, with nothing but letters, digits, `_`, `.` and `-`, at most 64 characters: what
+  CMCD's `ec` carries.
   - A supervised publisher, under its scope `publisher`, a supervised subscriber, under
     `subscriber`, and a supervised relay, under `relay`: a `link` event on each status change
     (`status`; `carrier`, the transport's framing, and `relay`, the endpoint's host and port, when it
-    goes live; `error`, what ended the last connection), and a `link` section (`status`, `carrier`,
+    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `carrier`,
     `relay`, `connects`, and the `generation` of a publisher or relay). `relay` is never the path or
     the query, which can carry the token; it joins a client's lines with that relay's logs. The publisher and the relay add a `generation` event for each generation
     they serve, a reconnect's or a rotation's; a subscriber's connections serve no namespace, so it
@@ -2227,7 +2229,9 @@ while something subscribes, so a client nobody watches sends nothing.
     a want's life: `what` is `subscribed` (with the `namespace`), `first-object` (`firstObjectMs`,
     once per want: from the `want` call to its first object), `publisher-done` (`statusCode`),
     `restarted` (`reason`), `switched` (`from`, `to`, and `firstObjectMs`: from the replacement's
-    SUBSCRIBE to the object that cut over, the wait a layer move spends on a keyframe) or `error`.
+    SUBSCRIBE to the object that cut over, the wait a layer move spends on a keyframe) or `error`
+    (with `code`). A want's `onSubscribed` is told where the subscription was made, `namespace`
+    and `track` (TypeScript; Python's `on_subscribed` gets the namespace).
     A `restarted` for `catch-up` adds `behindMs` when the want's objects carry a LOC Timestamp: the
     latest object's arrival delay (arrival time less media time) over the least since the
     subscription was accepted, which is how much later than its best the want was receiving, so no
@@ -2256,7 +2260,9 @@ while something subscribes, so a client nobody watches sends nothing.
     is measured from the latest media time so far, so frames in decode order (B-frames) are no gap; a
     timestamp at or behind it is not one either, and one over a second behind it starts a new timeline,
     measured from there. Removed when the writer closes.
-  - A frame reader, under the scope it is given: a `receive` section with the `objects` read and
+  - A frame reader, under the scope it is given: a `receive` section with what it reads, once a
+    want says (`namespace`, joined with `/`, and `track`, from its `onSubscribed` and each move's
+    `onSwitched`; a reader on a plain subscription has neither), the `objects` read and
     their payload `bytes`, the `arrivalGaps` and `longestGapMs`, `reordered` (objects that arrived
     after a later group or object of the same subscription) and `longestReorderWaitMs` (the longest
     one arrived after the first object that overtook it), `delaySpreadMs` (below), and the
@@ -2270,16 +2276,7 @@ while something subscribes, so a client nobody watches sends nothing.
     arrival time less its media time (in the Timescale the object or the track declares,
     microseconds without one), less the least of them in the window, so the two clocks need no
     sync. It is absent with no such object in the window. Removed when the reader closes.
-  - Counters are cumulative from the piece's start. For a later CMCD projection (CMCD v2,
-    CTA-5004-B), a collector can derive: `br` (encoded bitrate) from the change in `send.bytes` over a
-    snapshot interval; `mtp` (measured throughput) from the change in `receive.bytes`, which is what
-    arrived rather than what the link could carry; `msd` (media start delay) from a want's
-    `firstObjectMs`, up to its first object rather than its first rendered frame; `dfa` (dropped
-    frames) from the sequencer's `late` and `behind`; `bsa` and `bsd` (buffer starvation count and
-    duration) from the `audio-dropout` events and their `ms`, and the audio section's `underruns`;
-    `bg` (backgrounded) from the `page` section's `visibility` and the `hidden` events; `sid`
-    (session ID) from the recorder's `instance`. CMCD has no key for RTT, loss, dial attempts or
-    fallbacks; those stay in `diag.events` and `diag.stats`. The SDK sends no CMCD itself.
+  - Counters are cumulative from the piece's start. [CMCD](#cmcd) is derived from them.
   - `watchPage(diagnostics)`, in a browser: a `page` event on each change, with `what`: `visible` or
     `hidden` (`visibilitychange`), `freeze` or `resume`, `pagehide` or `pageshow` (with `persisted`,
     whether the page goes into or comes back from the back/forward cache), `online` or `offline`,
@@ -2294,6 +2291,122 @@ while something subscribes, so a client nobody watches sends nothing.
     or synthesized instead of received) once 300 ms pass with none: `audio-dropout` for 250 ms or
     more of filled audio, `audio-conceal` for 60 ms or more, with the episode's `ms`,
     `concealedMs`, `synthesizedMs`, `underruns` and `late`.
+
+### CMCD
+
+TypeScript only. `publishCmcd(diagnostics, publication, options?)` publishes a third track,
+`diag.cmcd`, on the same publication as `diag.events` and `diag.stats`: CMCD v2 (CTA-5004-B) Event
+mode records, one per remote media track at each trigger, derived from what the recorder already
+holds. The records are in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them, so they are
+**record-compatible, not conformant**: the draft has a broadcaster's MSF catalog ask for the track
+in `publishTracks` (its namespace and name, packaging `eventtimeline`, eventType
+`urn:cta:cmcd:2026`, a `cmcdConfig`), and the SDK reads no catalog yet. The application calls
+`publishCmcd` with the configuration itself, and the track goes on the client's diag path.
+Catalog-driven `publishTracks` (CMCD, and later `moqlog` and `moqmetrics` tracks) is the route to
+conformance. CMCD has no keys for send-side, link, transport or call signals (RTT, loss, dial
+attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
+
+- Framing. Each group is one object, sent as a keyframe, whose payload is UTF-8 JSON: an MSF Event
+  Timeline array (draft-ietf-moq-msf-02 §8) of records `{ "T", "data" }`, each with the `T` index
+  alone, the wall clock in milliseconds since the epoch when the record was triggered. `T` is CMCD's
+  `ts`, which `data` never carries. A group holds one record unless batching is on. Group IDs start at
+  0 and go up by one per group written; a group that fails is not reused, as on any track.
+- Values. The draft says every `data` value is a string holding the CMCD value, but its own example
+  carries numbers (`"bl": 4068`, `"bsd": 321`). The SDK follows CTA-5004-B's types instead: an
+  Integer or Decimal is a JSON number, a Boolean is `true`, a String or Token is a JSON string of the
+  bare value (no Structured Field quotes), and an Inner List is a JSON string holding the list's
+  Structured Field text, as the draft's `"br": "(5000;v 320;a)"`. So `bl` reads `"(200;a)"`, where
+  the draft's example has a number. Keys go in alphabetical order (CTA-5004-B §4.1, item 10). `v` is
+  2 and `e` the trigger, in every record: the draft requires `v`, and CTA-5004-B §2.2 requires the
+  event key on every Event mode report.
+- Demand, as for the other two tracks: nothing is sent while the relay has no subscription to
+  `diag.cmcd`, a trigger without demand makes no record, and nothing is replayed. A batch still
+  gathering when demand goes is dropped.
+- Priority. `diag.cmcd` declares a Default Publisher Priority of 232 by default (option `priority`),
+  between `diag.events` (224) and `diag.stats` (240). A record is small and comes at most every few
+  seconds, and it carries starvation durations and error codes that are reported once, so losing one
+  loses them, unlike a snapshot the next supersedes; it still goes behind the events it summarizes. It
+  declares no delivery timeout, for the same reason.
+- Configuration, after the draft's `cmcdConfig`:
+  - `events`: the triggers, a non-empty array of `t`, `ps`, `e` and `b`, all four by default. The
+    draft's other events (ads, mute, player size, content and bitrate changes, custom) are a
+    RangeError: the SDK cannot see them.
+  - `intervalMs`: how often a `t` record goes, 30000 by default. Below 5000 counts as 5000, as the
+    draft's §6 asks a client to coerce a low interval.
+  - `enabledKeys`: the keys a record may carry. Default every key the SDK derives (the table below).
+    `v` and `e` go in every record whatever it says, and so does a key CTA-5004-B requires beside an
+    event: `sta` with `ps`, `ec` with `e`. A key the draft bans (`ab`, `cmsdd`, `cmsds`, `d`, `dl`,
+    `h`, `lab`, `nor`, `nr`, `ot`, `rc`, `rtp`, `sf`, `smrt`, `su`, `tab`, `ttfb`, `ttfbb`, `ttlb`,
+    `url`, and `ts`) is a RangeError, and none is ever sent.
+  - `sid`: the session ID, 1 to 64 characters; by default the recorder's `instance`.
+  - `batchCount` and `batchIntervalMs`: records gather in a group until there are `batchCount` of
+    them, or `batchIntervalMs` has passed since the group's first record, whichever comes first.
+- Remote tracks. A remote media track is a frame reader whose `receive` section names what it reads,
+  which a want's reader does. Its `cid` is that namespace and track joined with `/`: the namespace the
+  current subscription was made on, the generation's when following one, so it is the broadcast path
+  the relay serves and joins with the relay's own logs, and it changes when the publisher's
+  generation does. Longer than CTA-5004-B's 128 characters, its last 128 are kept. Its type token is
+  `a` when an `audio` section (`watchAudioInput`) sits under the same scope, and `v` otherwise.
+- Triggers. A `t` every interval and a `b` (the page went to the background or came back, from the
+  `page` events `hidden` and `visible`) make one record per remote track. A `ps` makes one for the
+  track whose `sta` changed; the tracks are looked at once a second while `diag.cmcd` has demand,
+  and the first look learns each state without a record (a track that appears later makes one with
+  its first state). An `e` is made at once when a want fails
+  for good, for its track, or when a `link` event carries an error, for every track. With no remote
+  track, a trigger makes one record without `cid`. An error whose `e` is not among the events, or
+  that comes without demand, is held for the next record.
+- The keys, each sent only when known:
+
+  | Key | Type and unit | From |
+  | --- | --- | --- |
+  | `v` | Integer | 2 |
+  | `e` | Token | the trigger: `t`, `ps`, `e` or `b` |
+  | `sid` | String | the `sid` option, else the recorder's `instance` |
+  | `sn` | Integer | from 0, one per record of this publication |
+  | `st` | Token | `ll`, low-latency live |
+  | `cid` | String | the track's namespace and name |
+  | `sta` | Token | audio: `p` while the input's `playing`, else `r` once it has played (`playStarts`), else `s`. Video: `s` before its first object, `r` after a second with none, else `p`. `f` once its want failed for good, until a want subscribes to it again |
+  | `br` | Inner list, integer kbps | the track's payload bytes over the last 10 seconds (at least one), times 8 over 1000; absent when none arrived |
+  | `mtp` | Inner list, kbps to the nearest 100 | every remote track's `br` rate summed by type, `(1700;v 0;a)` |
+  | `bl` | Inner list, ms to the nearest 100 | audio: the input's `bufferedUs` |
+  | `tbl` | Inner list, ms to the nearest 100 | audio: the input's `jitterTargetUs` |
+  | `dfa` | Integer | video: the sequencer's `late` plus `behind` |
+  | `bs` | Boolean | a starvation since the track's last record, or `sta` is `r`; only when true |
+  | `bsa` | Inner list, integer | the track's starvations since the session's start |
+  | `bsd` | Inner list, integer ms | each starvation since the track's last record, its duration, reported once |
+  | `bsda` | Inner list, integer ms | the starvations' durations summed since the session's start |
+  | `bg` | Boolean | a `page` section reads `hidden`; only when true |
+  | `ec` | Inner list of strings | the `code` of each error since the track's last record: its want's, and the connection's, reported once |
+  | `msd` | Integer ms | the session's first `first-object` event's `firstObjectMs`, once per `sid` |
+
+  How each estimate is made. `br` is CTA-5004-B's encoded bitrate of the current representation,
+  which a player would read from a manifest; with no catalog, the SDK takes the rate at which the
+  track's payload arrives, which is its encoded bitrate while delivery keeps up, reads low while the
+  track starves or restarts, and counts no framing. `mtp` sums the same rates over every track, so it
+  is what arrived, a lower bound on what the link could carry. A starvation is CTA's change to
+  rebuffering: for audio an `audio-dropout` event (250 ms or more of concealed or synthesized audio:
+  the player conceals shorter gaps, so a reader's own arrival gaps are not starvation), for video an
+  `arrival-gap` event (over 250 ms and eight usual intervals with no object, which stops the
+  picture). A publisher that stops sending on purpose, a muted microphone or a camera turned off,
+  reads as starvation and `r` too; an application that knows better overrides the keys. `sta` for
+  audio follows the jitter buffer: one that ran dry refills to its target before it plays again,
+  which is CTA's rebuffering. `msd` runs to the first object, not to the first rendered frame, and
+  `dfa` counts the frames the sequencer dropped before the decoder, not the video player's own drops.
+  Starvations and errors count from the events the recorder still holds when `publishCmcd` starts.
+- Left out, because the SDK cannot know them honestly: `ltc` (needs the publisher's and the client's
+  clocks in sync), `pt` (the SDK renders nothing, so it has no playhead), `pb`, `tb`, `lb` and `tpb`
+  (no catalog, so no ladder), `pr` (the player's rate is the application's), `cs` and `cen`; and the
+  `sta` tokens `k`, `a`, `e`, `q` and `d` (seeking, paused, ended, quit, preloading), which only the
+  application sees.
+- Application keys. `keys(track)` is called for each track's record with its `cid`, `namespace`,
+  `track`, `type`, `scope` and the trigger, and returns keys to add or override, `undefined` to leave
+  one out, such as Huddle's video freeze count. `v`, `e`, `sn` and `sid` stay the SDK's. A returned
+  key goes in only when `enabledKeys` lists it and it is one the draft allows, or a custom key (with a
+  `-`, a string of at most 64 characters, as CTA-5004-B §4.1 asks); a value that is not a number,
+  string or boolean is left out.
+- `followDiagnostics` given `onCmcd` also wants `diag.cmcd` and delivers each object's records, and
+  skips an object that is not an array of records with a numeric `T` and `v` 2. Without `onCmcd` it
+  does not want the track, which a client publishes only with `publishCmcd`.
 
 ## Package boundaries
 
