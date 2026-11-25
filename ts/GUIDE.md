@@ -720,7 +720,7 @@ its own groups. If you want the key again and change only `until`, `drainMs`, `s
 `retry`, or the handlers, the want swaps them without resubscribing. Another namespace, or turning
 `generations` on or off, replaces the want.
 
-Both supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
+The supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
 session never hits the relay's deadline. At `rotateBeforeMs` (default 60 s) before `expiresAt`, they
 call `getToken` again and open the replacement while the old connection still serves. The
 publisher announces its next generation, moves each track to it once viewers subscribe there, and
