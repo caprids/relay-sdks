@@ -6,16 +6,20 @@
  * `connectSupervisedPublisher` and `connectSupervisedSubscriber` are views over this loop that differ only in the
  * connection they open. See spec/behavior.md, "Supervised connections".
  */
+import type { Goaway } from '@caprid/moq-core';
 import type { RelaySubscriber } from './connect.js';
-import type { ConnectRelayOptions, RelaySessionHooks } from './connect-session.js';
-import { assertTimeoutMs, reportEndpoint } from './connect-session.js';
+import type { ConnectRelayOptions, RelayCredential, RelaySessionHooks } from './connect-session.js';
+import { assertTimeoutMs, onSessionGoaway, reportEndpoint } from './connect-session.js';
 import { createDiscoveryIndex, DISCOVERY_CAPACITY } from './discovery.js';
 import { RelayError } from './errors.js';
 import type { RegisterTrackOptions, RelayPublication, RelayTrackWriter } from './publish.js';
+import { endpointUrl } from './room-endpoint.js';
 import type { Connection } from './supervised-subscriber.js';
 import { idle, SupervisedTrack, type TrackGeneration } from './supervised-track.js';
 import {
   backoffDelay,
+  goawayPacer,
+  goawaySpreadDelay,
   isSetupFailure,
   newGeneration,
   ROTATION_OVERLAP_MS,
@@ -56,6 +60,19 @@ export interface SupervisorConfig<O extends ConnectRelayOptions> {
   onStatus?: ((status: SupervisedStatus, error?: unknown) => void) | undefined;
   /** Called once a generation is up and every publication's tracks are registered on it. */
   onGeneration?: ((generation: string) => void) | undefined;
+  /** Dial a GOAWAY's New Session URI that names another host than the live connection's; same host only otherwise. */
+  allowGoawayHostChange?: boolean | undefined;
+}
+
+/** What the token provider returned for one connection. */
+type Issued = string | RelayCredential | undefined;
+
+/** How one attempt dials, when it differs from the configured options: a GOAWAY's rotation. */
+interface Dial {
+  /** The New Session URI the relay named, in place of the endpoint. */
+  url?: string;
+  /** The live connection's token, reused instead of calling the provider. */
+  credential?: { value: Issued };
 }
 
 /** One publication across generations: its root, its tracks, and its namespace on each connection. */
@@ -122,6 +139,14 @@ interface Live extends Connection {
   sessionEnded: boolean;
   /** Set once a lost publication ended it while the session was still open. */
   faulted: boolean;
+  /** The endpoint it dialed, before the provider's token was added. */
+  endpoint: string | undefined;
+  /** What the token provider returned for it; absent when the provider was not called. */
+  credential: { value: Issued } | undefined;
+  /** The relay's GOAWAY, once one arrived: the connection serves on until it is replaced or the relay ends it. */
+  goaway: Goaway | undefined;
+  /** Its GOAWAY's rotation is due and has not started: the serve loop starts it once this connection is current. */
+  goawayDue: boolean;
 }
 
 interface PublicationGeneration extends TrackGeneration {
@@ -145,7 +170,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   connect: ConnectSupervised<O>,
   config: SupervisorConfig<O>,
 ): Supervisor {
-  const { what, connection, signal, backoff, rotateBeforeMs, onStatus, onGeneration } = config;
+  const { what, connection, signal, backoff, rotateBeforeMs, onStatus, onGeneration, allowGoawayHostChange } = config;
+  const paceGoaway = goawayPacer(backoff);
   const publications = new Set<Publication>();
   /** Every root ever published, by key and as given: a closed publication's root stays taken. */
   const roots = new Set<string>();
@@ -354,10 +380,52 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     return undefined;
   };
 
+  /**
+   * The relay sent GOAWAY on `live` (draft-22 §6.6.1): it keeps serving, and a rotation replaces it make-before-break,
+   * paced by {@link goawayPacer}. A GOAWAY on a replacement that is not current yet rotates it once it is.
+   */
+  const onGoaway = (live: Live, goaway: Goaway) => {
+    if (live.goaway || stopped || live.signal.aborted) return;
+    live.goaway = goaway;
+    paceGoaway(
+      live.upAt,
+      () => {
+        if (stopped || live.signal.aborted || live.retire.signal.aborted) return;
+        live.goawayDue = true;
+        if (current === live) wakeRotation();
+      },
+      lifetime.signal,
+    );
+  };
+
   /** Open one connection, or `undefined` if the loop stopped first. Throws the attempt's failure. */
-  const connectOnce = async (): Promise<Live | undefined> => {
+  const connectOnce = async (dial: Dial = {}): Promise<Live | undefined> => {
     const generation = newGeneration();
     let session: SupervisedConnection;
+    let endpoint: string | undefined;
+    let credential: { value: Issued } | undefined;
+    // The connection is up before it is held here: a GOAWAY in between is kept for it.
+    let held: Live | undefined;
+    let early: Goaway | undefined;
+    const { getToken } = connection;
+    const reused = dial.credential;
+    const issue =
+      typeof getToken !== 'function'
+        ? {}
+        : reused
+          ? {
+              getToken: () => {
+                credential = reused;
+                return reused.value;
+              },
+            }
+          : {
+              getToken: async () => {
+                const value = await getToken();
+                credential = { value };
+                return value;
+              },
+            };
     // Registered before the connector runs: a `close()` it makes before returning is a `stop()` that must see it.
     let arrived!: { resolve(session: SupervisedConnection): void; reject(error: unknown): void };
     connecting = new Promise<SupervisedConnection>((resolve, reject) => {
@@ -369,9 +437,16 @@ export function createSupervisor<O extends ConnectRelayOptions>(
       session = await connect(
         {
           ...connection,
+          ...(dial.url === undefined ? {} : { url: dial.url }),
+          ...issue,
           signal: signal ? AbortSignal.any([signal, attemptInProgress.signal]) : attemptInProgress.signal,
-          [reportEndpoint]: (endpoint: string) => {
-            connection.url ??= endpoint;
+          [reportEndpoint]: (reported: string) => {
+            endpoint = reported;
+            connection.url ??= reported;
+          },
+          [onSessionGoaway]: (goaway: Goaway) => {
+            if (held) onGoaway(held, goaway);
+            else early ??= goaway;
           },
         },
         generation,
@@ -415,6 +490,10 @@ export function createSupervisor<O extends ConnectRelayOptions>(
       closing: false,
       sessionEnded: false,
       faulted: false,
+      endpoint,
+      credential,
+      goaway: undefined,
+      goawayDue: false,
     };
     void session.closed.then(() => {
       live.sessionEnded = true;
@@ -437,6 +516,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         for (const release of [...publication.groupHolds.keys()]) release();
       }
     });
+    held = live;
+    if (early) onGoaway(live, early);
     return live;
   };
 
@@ -488,13 +569,31 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   };
 
   /**
+   * How a GOAWAY's rotation dials `live`'s replacement. A non-empty New Session URI is dialed in place of the endpoint
+   * when it names the same host, or any host with `allowGoawayHostChange`, carrying the endpoint's own `jwt` if it has
+   * none. The live connection's token is reused while more than the rotation's overlap is left of it, so a draining
+   * relay does not send every client to its token provider at once; a `rotate()` asks for a fresh one.
+   */
+  const goawayDial = (live: Live, goaway: Goaway, manual: boolean): Dial => {
+    const dial: Dial = {};
+    const url = sessionUri(goaway.newSessionUri, live.endpoint, allowGoawayHostChange === true);
+    if (url !== undefined) dial.url = url;
+    if (!manual && live.credential) {
+      const expiresAt = live.session.expiresAt?.getTime();
+      if (expiresAt === undefined || expiresAt - Date.now() > ROTATION_OVERLAP_MS) dial.credential = live.credential;
+    }
+    return dial;
+  };
+
+  /**
    * Bring up the connection that replaces `live` and move what it carries, make-before-break. Returns it, or
    * `undefined` when `live` ended or the loop stopped before a replacement was up, or when an automatic rotation found
-   * no fresher credential.
+   * no fresher credential. `goaway` is the relay's GOAWAY when it started this rotation.
    */
-  const rotateFrom = async (live: Live, manual: () => boolean): Promise<Live | undefined> => {
+  const rotateFrom = async (live: Live, manual: () => boolean, goaway?: Goaway): Promise<Live | undefined> => {
     let failures = 0;
     let next: Live | undefined;
+    let dial: Dial = {};
     // The live connection ending while its replacement is still connecting is a reconnect: report it at once.
     void live.over.then(({ error }) => {
       if (stopped || current !== live) return;
@@ -506,12 +605,20 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         stopQuietly({ error: thrown });
       }
     });
+    if (goaway) {
+      // Spread over a moment, inside the GOAWAY's timeout: the old connection serves meanwhile.
+      const spread = goawaySpreadDelay(goaway.timeout);
+      if (spread > 0) await Promise.race([sleep(spread, lifetime.signal).catch(() => {}), live.over]);
+      dial = goawayDial(live, goaway, manual());
+    }
     while (!stopped && !live.signal.aborted) {
       try {
-        next = await connectOnce();
+        next = await connectOnce(dial);
         break;
       } catch {
         if (stopped) return undefined;
+        // A reused token that did not connect is not tried again: the provider runs from now on.
+        delete dial.credential;
         // The live connection keeps serving; try again after the backoff unless it ends first.
         await Promise.race([sleep(backoffDelay(failures++, backoff), lifetime.signal).catch(() => {}), live.over]);
       }
@@ -520,7 +627,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     if (!next || stopped) return undefined;
     // Consulted whatever happened to the old connection: a queued `rotate()` is answered by this replacement.
     const asked = manual();
-    if (!live.signal.aborted && !asked) {
+    // A connection the relay is draining is replaced whatever the replacement's credential.
+    if (!live.signal.aborted && !asked && !live.goaway) {
       // A credential that expires no later than the live one replaces nothing: the relay would end both together.
       const was = live.session.expiresAt?.getTime();
       const now = next.session.expiresAt?.getTime();
@@ -601,7 +709,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         const asked = new Promise<void>((resolve) => {
           wakeRotation = resolve;
         });
-        if (rotateRequested) wakeRotation();
+        // A GOAWAY that came while this connection was still a rotation's replacement rotates it now.
+        if (rotateRequested || live.goawayDue) wakeRotation();
         const due = rotationDue(
           automatic ? live.rotateAt : undefined,
           asked,
@@ -619,7 +728,10 @@ export function createSupervisor<O extends ConnectRelayOptions>(
           return manual;
         };
         isManual();
-        const next = await rotateFrom(live, isManual);
+        // A rotation the relay's GOAWAY asked for always takes the replacement: the live connection is draining.
+        const goaway = live.goawayDue ? live.goaway : undefined;
+        live.goawayDue = false;
+        const next = await rotateFrom(live, isManual, goaway);
         if (next) return { next };
         if (live.signal.aborted || stopped) return await live.over;
         if (!manual) automatic = false;
@@ -814,4 +926,29 @@ export function createSupervisor<O extends ConnectRelayOptions>(
       stopListeners.push(listener);
     },
   };
+}
+
+/**
+ * The New Session URI a GOAWAY's rotation dials, or `undefined` to dial the endpoint again. An empty URI, which
+ * moq-relay sends, means the same address. A URI that is not a valid relay endpoint is ignored, and so is one naming
+ * another host than `endpoint` unless `anyHost`. The endpoint's `jwt` is carried over to a URI that has none.
+ */
+export function sessionUri(uri: string, endpoint: string | undefined, anyHost: boolean): string | undefined {
+  if (uri.length === 0) return undefined;
+  let next: URL;
+  try {
+    next = endpointUrl(uri);
+  } catch {
+    return undefined;
+  }
+  let from: URL | undefined;
+  try {
+    from = endpoint === undefined ? undefined : new URL(endpoint);
+  } catch {
+    from = undefined;
+  }
+  if (!anyHost && from?.host !== next.host) return undefined;
+  const jwt = from?.searchParams.get('jwt');
+  if (jwt && !next.searchParams.has('jwt')) next.searchParams.set('jwt', jwt);
+  return next.href;
 }

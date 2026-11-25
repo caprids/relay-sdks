@@ -1,4 +1,5 @@
 import {
+  type Goaway,
   type KeyValuePair,
   MOQT_PROTOCOL_IDS,
   type MoqtProtocolId,
@@ -225,10 +226,23 @@ export const resolveTransport = Symbol('resolveTransport');
  */
 export const reportEndpoint = Symbol('reportEndpoint');
 
-/** The options only the SDK's own entry points and supervisors pass: see {@link resolveTransport}, {@link reportEndpoint}. */
+/**
+ * Internal to the supervisors, never part of the public options: a GOAWAY on a connection that is up goes here, with
+ * its New Session URI and timeout, and the connection keeps serving until the relay closes it or the supervisor does
+ * (draft-22 §6.6.1). It can be told more than once for one connection: a duplex connection hears the GOAWAY on both
+ * its halves. Without it, a GOAWAY ends the connection with `GOAWAY`, as the primitives document. A GOAWAY while the
+ * connection is still being set up fails the attempt either way.
+ */
+export const onSessionGoaway = Symbol('onSessionGoaway');
+
+/**
+ * The options only the SDK's own entry points and supervisors pass: see {@link resolveTransport}, {@link reportEndpoint},
+ * {@link onSessionGoaway}.
+ */
 export interface RelaySessionHooks {
   [resolveTransport]?: () => Promise<RelayTransportFactory>;
   [reportEndpoint]?: (endpoint: string) => void;
+  [onSessionGoaway]?: (goaway: Goaway) => void;
 }
 
 /** The options {@link openRelaySession} reads: the public ones, plus the internal hooks. */
@@ -382,14 +396,20 @@ export async function openRelaySession<T extends Session>(
             finish(info);
           }
         },
-        onGoaway: () =>
+        onGoaway: (goaway) => {
+          const migrate = options[onSessionGoaway];
+          if (established && migrate) {
+            if (!stopped) migrate(goaway);
+            return;
+          }
           finish({
             error: new RelayError(
               'GOAWAY',
               'Relay requested session migration; open a new connection',
               established ? 'connection' : 'connecting',
             ),
-          }),
+          });
+        },
       },
       setupOptions,
     );
