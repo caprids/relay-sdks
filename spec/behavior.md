@@ -2359,8 +2359,9 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   for good, for its track, or when a `link` event carries an error, for every track. With no remote
   track, a trigger makes one record without `cid`. An error whose `e` is not among the events, or
   that comes without demand, is held: a want's for its track's next record, the connection's for
-  each track's next record (and, while there is no track, for the next records and each track that
-  appears).
+  each track's next record, kept across a move (and, while there is no track, for the tracks the
+  next look finds, or else the next record without a track). A want that fails after its reader
+  has closed still gets its record, with its `cid`, `ec` and `sta` `f`.
 - The keys, each sent only when known:
 
   | Key | Type and unit | From |
@@ -2371,7 +2372,7 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   | `sn` | Integer | from 0, one per record of this publication |
   | `st` | Token | `ll`, low-latency live |
   | `cid` | String | the track's namespace and name |
-  | `sta` | Token | audio: `p` while the input's `playing`, else `r` once it has played (`playStarts`), else `s`. Video: `s` before its first object, `r` once the reader's `sinceObjectMs` is over a second, else `p`. `f` once its want failed for good, until a want subscribes to it again |
+  | `sta` | Token | audio: `p` while the input's `playing`, else `r` once it has played (`playStarts`), else `s`. Video: `s` before its first object, `r` once the reader's `sinceObjectMs` is over a second, else `p`. `f` once its want failed for good, until a want subscribes or moves to it again |
   | `br` | Inner list, integer kbps | the track's payload bytes over the looks of the last 10 seconds (spanning at least one), times 8 over 1000; absent when none arrived. Looks stop without demand, so after a stretch without it the rate starts again |
   | `mtp` | Inner list, kbps to the nearest 100 | every remote track's `br` rate summed by type, `(1700;v 0;a)` |
   | `bl` | Inner list, ms to the nearest 100 | audio: the input's `bufferedUs` |

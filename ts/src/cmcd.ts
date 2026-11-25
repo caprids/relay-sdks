@@ -272,7 +272,7 @@ export function publishCmcd(
   const wantCids = new Map<string, string>();
   /**
    * Error codes not yet reported: a want's, by cid; the connection's, held by each track until its own record, and
-   * here while there is no track, for the next records and for each track that appears.
+   * here while there is no track, for the tracks the next look finds or else the next record without one.
    */
   const wantErrors = new Map<string, string[]>();
   let linkErrors: string[] = [];
@@ -326,7 +326,9 @@ export function publishCmcd(
         wantCids.set(key, cid);
         failed.delete(cid);
       } else if (what === 'switched' && typeof event['to'] === 'string') {
-        wantCids.set(key, event['to'].slice(-MAX_CID));
+        const cid = event['to'].slice(-MAX_CID);
+        wantCids.set(key, cid);
+        failed.delete(cid);
       } else if (what === 'first-object' && mediaStartMs === undefined && typeof event['firstObjectMs'] === 'number') {
         mediaStartMs = Math.round(event['firstObjectMs']);
       } else if (what === 'error') {
@@ -378,6 +380,7 @@ export function publishCmcd(
       const cid = cidOf(namespace, trackName);
       let state = tracks.get(scope);
       if (!state || state.cid !== cid || bytes < (state.samples.at(-1)?.bytes ?? 0)) {
+        // A move or a new reader under the same scope: the codes the scope's track still holds go with it.
         state = {
           cid,
           namespace,
@@ -386,7 +389,7 @@ export function publishCmcd(
           scope,
           samples: [],
           objects,
-          linkCodes: [...linkErrors],
+          linkCodes: state ? state.linkCodes : [],
           sta: undefined,
           receive,
           audio,
@@ -408,6 +411,11 @@ export function publishCmcd(
       state.sta = sta;
     }
     for (const scope of [...tracks.keys()]) if (!seen.has(scope)) tracks.delete(scope);
+    // The connection's codes from while there was no track go to the tracks found now, once.
+    if (linkErrors.length > 0 && tracks.size > 0) {
+      for (const state of tracks.values()) for (const code of linkErrors) pushCapped(state.linkCodes, code);
+      linkErrors = [];
+    }
     looked = true;
     return { snapshot, changed };
   };
@@ -469,6 +477,7 @@ export function publishCmcd(
       for (const code of wantErrors.get(state.cid) ?? []) if (!codes.includes(code)) codes.push(code);
     } else if (cid !== undefined) {
       derived['cid'] = cid;
+      if (failed.has(cid)) derived['sta'] = 'f';
       for (const code of wantErrors.get(cid) ?? []) if (!codes.includes(code)) codes.push(code);
     }
     if (codes.length > 0) derived['ec'] = `(${codes.map(sfString).join(' ')})`;
@@ -573,8 +582,8 @@ export function publishCmcd(
     }
     if (only?.cid !== undefined) wantErrors.delete(only.cid);
     for (const state of chosen) state.linkCodes = [];
-    // Each track that exists holds the connection's codes itself; these were for records without one.
-    if (chosen.length === 0 || chosen.length === all.length) linkErrors = [];
+    // Each track holds the connection's codes itself; these went in the record without one.
+    if (chosen.length === 0) linkErrors = [];
     emit(records);
     // A change this trigger's own look saw first is still a ps, after its records.
     if (type !== 'ps' && !seen && view.changed.length > 0) trigger('ps', { states: view.changed }, view);

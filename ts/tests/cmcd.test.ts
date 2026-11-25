@@ -573,6 +573,81 @@ describe('publishCmcd', () => {
     await publication.close();
   });
 
+  it('keeps a track’s connection error across a move', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['t'], enabledKeys: ['cid', 'ec'] });
+    const video = remoteTrack(diagnostics, 'p2/video', ['rooms', 'p2'], 'video');
+    await vi.advanceTimersByTimeAsync(1_000);
+    diagnostics.scope('relay').event('link', { status: 'reconnecting', error: 'x', code: 'TRANSPORT_ERROR' });
+    video.reader.onSwitched({
+      from: { namespace: ['rooms', 'p2'], track: 'video' },
+      to: { namespace: ['rooms', 'p2'], track: 'video-low' },
+      subscribed: { trackProperties: [] } as unknown as SubscribeOk,
+    });
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(records(track.groups).map((record) => record.data)).toEqual([
+      { cid: 'rooms/p2/video-low', e: 't', ec: '("TRANSPORT_ERROR")', v: 2 },
+    ]);
+    await publication.close();
+  });
+
+  it('gives a connection error from before any track to the tracks that come next, and not to later ones', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['ps', 't'], enabledKeys: ['cid', 'ec'] });
+    diagnostics.scope('relay').event('link', { status: 'reconnecting', error: 'x', code: 'TRANSPORT_ERROR' });
+    remoteTrack(diagnostics, 'p2/audio', ['p2'], 'audio');
+    const stats = audioSection(diagnostics, 'p2/audio');
+    remoteTrack(diagnostics, 'p2/video', ['p2'], 'video');
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Only the audio has a ps record; then a third track arrives.
+    stats.playing = true;
+    stats.playStarts = 1;
+    await vi.advanceTimersByTimeAsync(1_000);
+    remoteTrack(diagnostics, 'p3/video', ['p3'], 'video');
+    await vi.advanceTimersByTimeAsync(28_000);
+    expect(records(track.groups).map((record) => record.data)).toEqual([
+      { cid: 'p2/audio', e: 'ps', ec: '("TRANSPORT_ERROR")', sta: 'p', v: 2 },
+      { cid: 'p3/video', e: 'ps', sta: 's', v: 2 },
+      { cid: 'p2/audio', e: 't', v: 2 },
+      { cid: 'p2/video', e: 't', ec: '("TRANSPORT_ERROR")', v: 2 },
+      { cid: 'p3/video', e: 't', v: 2 },
+    ]);
+    await publication.close();
+  });
+
+  it('says f for a failed want whose reader closed before its e record', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['e'], enabledKeys: ['cid', 'sta', 'ec'] });
+    const video = remoteTrack(diagnostics, 'p2/video', ['rooms', 'p2'], 'video');
+    const relay = diagnostics.scope('relay');
+    relay.event('want', { want: 'v', what: 'subscribed', namespace: 'rooms/p2', track: 'video' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    // As an application does in onError: the reader goes with the want.
+    relay.event('want', { want: 'v', what: 'error', error: 'x', code: 'NOT_FOUND' });
+    video.reader.close();
+    await settle();
+    expect(records(track.groups).map((record) => record.data)).toEqual([
+      { cid: 'rooms/p2/video', e: 'e', ec: '("NOT_FOUND")', sta: 'f', v: 2 },
+    ]);
+    await publication.close();
+  });
+
+  it('clears f when another want moves onto the failed track', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['t'], enabledKeys: ['cid', 'sta'] });
+    remoteTrack(diagnostics, 'p2/video', ['rooms', 'p2'], 'video');
+    const relay = diagnostics.scope('relay');
+    relay.event('want', { want: 'a', what: 'subscribed', namespace: 'rooms/p2', track: 'video' });
+    relay.event('want', { want: 'a', what: 'error', error: 'x', code: 'NOT_FOUND' });
+    relay.event('want', { want: 'b', what: 'subscribed', namespace: 'rooms/p2', track: 'video-low' });
+    relay.event('want', { want: 'b', what: 'switched', from: 'rooms/p2/video-low', to: 'rooms/p2/video' });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(records(track.groups).map((record) => record.data)).toEqual([
+      { cid: 'rooms/p2/video', e: 't', sta: 's', v: 2 },
+    ]);
+    await publication.close();
+  });
+
   it('stops on close', async () => {
     fakeClock();
     const { diagnostics, publication, track } = start({ events: ['t', 'b'] });
