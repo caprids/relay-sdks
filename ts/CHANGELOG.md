@@ -5,6 +5,19 @@ The TypeScript packages release together at one version: `@caprid/relay`, `@capr
 each section says what changed and what to do about it. How to cut a release is in
 [docs/releasing.md](../docs/releasing.md).
 
+## Unreleased
+
+- `@caprid/relay/diagnostics`: `publishCmcd(diagnostics, publication, options)` publishes CMCD v2 (CTA-5004-B) records
+  on a third track, `diag.cmcd`, in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them (#435): one record
+  per remote media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each
+  group an MSF Event Timeline array. It derives `br`, `mtp`, `bl`, `tbl`, `dfa`, `bs`, `bsa`, `bsd`, `bsda`, `sta`,
+  `bg`, `ec` and `msd` from what the recorder holds, and the application adds its own keys per track with `keys`.
+  Nothing is sent without demand. `followDiagnostics` takes `onCmcd`. Nothing to change in an application.
+- `@caprid/relay`: a want's `onSubscribed` context carries the `track` beside the `namespace` (a `WantTarget`), and a
+  frame reader on a want names what it reads in its `receive` section (`namespace`, `track`), and how long since its
+  latest object (`sinceObjectMs`). A `link` or `want` event with an error carries its `code`. A test that calls
+  `onSubscribed` by hand with `{ namespace }` alone needs the track too.
+
 ## 0.6.0
 
 - `@caprid/relay-websocket`: `@moq/qmux` 0.3.3 to 0.3.5, which fixes a connection flow-control leak. In 0.3.3, a
