@@ -17,8 +17,19 @@ is in [docs/releasing.md](../docs/releasing.md).
   have a publisher priority behind media (224 and 240, `events_priority` and `stats_priority`), and a snapshot that
   cannot go out within two stats intervals is dropped. The wire is the TypeScript SDK's, field for field, so one
   collector reads both; `spec/vectors/diagnostics.json` holds the cases both suites check. Durations are in seconds
-  (`keep`, `stats_interval`). The SDK's own pieces take no `diagnostics` option yet, and there is no `watch_page` (no
-  browser) or `watch_audio_input` (no audio player input). Nothing to change in an application.
+  (`keep`, `stats_interval`). There is no `watch_page` (no browser) or `watch_audio_input` (no audio player input).
+  Nothing to change in an application.
+- `caprid-relay`: a `diagnostics` option on `connect_supervised_publisher`, `connect_supervised_subscriber`,
+  `connect_supervised_relay`, `FrameWriter` and `FrameReader` reports into a recorder, as in the TypeScript SDK (#435):
+  connection status with the carrier and the relay's host, a `dial` event per connection attempt (carrier, relay host,
+  milliseconds, and `ok`, `timeout`, `refused` or `error`), generations, a `publication` event per root, every want's
+  subscribe (namespace and track), first object, publisher done, restart (with `behindMs` for a catch-up), move (with
+  `firstObjectMs`) and error, and the `link` and `wants` sections. A frame writer reports a `send` section (objects,
+  bytes, groups, backlog, outcomes, slow writes, keyframe requests, input gaps) and `input-gap` events; a frame reader a
+  `receive` section (objects, bytes, arrival gaps, reordering, the delay spread, the sequencer's counters) and
+  `arrival-gap` events. While a connection is live, a `transport` section carries what the aioquic transport's new
+  `get_stats()` gives: `rttMs`, `rttVarMs`, `minRttMs`, `sentBytes`, `receivedBytes`, `sentPackets`, `lostPackets`,
+  `lostBytes` and `sendRateKbps` (aioquic's pacing rate). Without the option nothing changes.
 
 ## 0.5.0
 

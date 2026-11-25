@@ -2109,10 +2109,10 @@ write and read the same track names, object shapes and field names (camelCase, u
 milliseconds on the wire whatever the language's own durations are), and
 [`vectors/diagnostics.json`](vectors/diagnostics.json) holds the cases both test suites check. The
 recorder, `publishDiagnostics` / `publish_diagnostics` and `followDiagnostics` / `follow_diagnostics`
-are in both. What the SDK reports into a `diagnostics` option (below) is TypeScript only for now:
-Python's supervised connections, frame writer and frame reader take no such option yet. Python has no
-`watchPage`, since it runs in no browser, and no `watchAudioInput`, since `moq_media` has no audio
-player input.
+are in both, and so is what the SDK reports into a `diagnostics` option (below), each item saying
+where the two differ. Python has no `watchPage`, since it runs in no browser, no `watchAudioInput`,
+since `moq_media` has no audio player input, and no `fallback` event, since it has no WebSocket
+fallback factory.
 
 - Where: by convention `<account>/diag/<app>/<group>/<client>`. The application's server mints the
   client's token, so the server fixes the path: `group` is the id the application already groups
@@ -2190,8 +2190,8 @@ player input.
   that is the `diag` subtree alone; a client that publishes them on its media broadcast instead
   exposes its media to anyone who reads them, and a central collector with a credential that reads
   every client's broadcast is for debugging only.
-- What the SDK reports into a `diagnostics` option, TypeScript only for now. An error in an event is a RelayError's code and
-  phase, or an error's name, then its message, with `jwt=` values and JWT-shaped strings redacted,
+- What the SDK reports into a `diagnostics` option, in both SDKs unless an item says otherwise. An
+  error in an event is a RelayError's code and phase, or an error's name (Python: its class name), then its message, with `jwt=` values and JWT-shaped strings redacted,
   at most 300 characters.
   - A supervised publisher, under its scope `publisher`, a supervised subscriber, under
     `subscriber`, and a supervised relay, under `relay`: a `link` event on each status change
@@ -2209,20 +2209,23 @@ player input.
     `ok` with `error` as above. An attempt the client's own `close()` cut short is not reported. A
     field the attempt never reached is absent: no `relay` when the token never came, no `carrier`
     before a transport was made. When the transport factory fell back to a second carrier
-    (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`), a `fallback`
-    event comes first: `attempt`, `from` and `to` (the carriers), and `reason`: `unavailable` (no
+    (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`; TypeScript only,
+    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the carriers), and `reason`: `unavailable` (no
     usable `WebTransport`, or the runtime refused the dial, with `error`), `slow` (its handshake had
     not completed within the WebSocket delay, 250 ms by default) or `failed` (with `error`). It is
     reported whichever dial then won, and whether the attempt succeeded: a WebSocket dial stuck
     behind a proxy reads as a `fallback` then a `dial` that timed out on `websocket`. A factory
     tells the supervisor through a `fallback` field beside its `framing`, read when the attempt
-    ends; the SDK does not import the WebSocket package.
+    ends; the SDK does not import the WebSocket package. Python's connection attempt fills in what
+    it reached for the supervisor through an internal context variable, so the public connect
+    functions take no extra argument.
   - A `publication` event when the publisher or relay publishes a root (`what: 'published'`) and
     when its publication closes (`closed`), with the root as `namespace`, so a client's diagnostics
     name what it publishes; each generation adds its field, as the `generation` events say. A
     `want` event's `subscribed` names what the client reads, with `namespace` and `track`.
-  - While a connection is live, a `transport` section from the transport's `getStats()`, where it
-    has one, read about once a second and cached, so a snapshot never waits for it. Each field is
+  - While a connection is live, a `transport` section from the transport's `getStats()` (Python
+    `get_stats()`, which may also answer synchronously), where it has one, read about once a second
+    and cached, so a snapshot never waits for it. Each field is
     present only when the runtime gives it, units in the names: `rttMs`, `rttVarMs` and `minRttMs`
     (WebTransport's `smoothedRtt`, `rttVariation` and `minRtt`, to a tenth), `sentBytes`,
     `receivedBytes`, `sentPackets`, `receivedPackets`, `lostPackets`, `lostBytes`, `sendRateKbps`
@@ -2230,7 +2233,15 @@ player input.
     RTTs and the send rate, none of the counters (its WebTransportConnectionStats has only those and
     the datagram counters). The WebSocket transport and the native QUIC transport
     (`@caprid/relay-quic`) give none: QMux hides the WebSocket's `bufferedAmount`, and the native
-    addon exposes no connection stats, so no section. There is no section until a read gives at
+    addon exposes no connection stats, so no section. Python's aioquic transport
+    (`caprid_relay.quic`) gives the three RTTs once a first RTT sample has arrived (aioquic's
+    smoothed RTT, RTT variance and minimum RTT), `sentBytes` (UDP payload bytes sent),
+    `receivedBytes` (UDP payload bytes received, which the SDK counts because aioquic stops counting
+    once a path is validated), `sentPackets` (packets built, ACK-only ones included), `lostPackets`
+    and `lostBytes` (what aioquic's loss detection declared lost, which the SDK counts by wrapping
+    its loss hook), and `sendRateKbps`, aioquic's pacing rate: its congestion window over the
+    smoothed RTT. It has no `receivedPackets` (the SDK sees datagrams, not packets) and no
+    `atSendCapacity`. All of these are aioquic internals, pinned by the SDK's tests. There is no section until a read gives at
     least one of the fields, and none while a read gives none (an empty section would read as a
     transport that measured nothing). The section leaves when the connection ends.
     The three RTTs are what qlog's `quic:recovery_metrics_updated` calls `smoothed_rtt`,
@@ -2250,7 +2261,7 @@ player input.
     `subscribed`, the `objects` delivered, its `restarts` and the last restart's reason,
     `firstObjectMs` once there is one, `groupResets` (subgroup streams reset before their end) and
     `deliveryTimeouts` (of those, the ones reset with DELIVERY_TIMEOUT, `0x2`, read from the stream
-    error's `streamErrorCode`, [TA-22](transport-adapter.md#error-shape)). A want that is unwanted
+    error's `streamErrorCode`, Python `stream_error_code`, [TA-22](transport-adapter.md#error-shape)). A want that is unwanted
     or fails for good leaves the section, and every want leaves it when the subscriber or relay
     closes.
   - What a client cannot see of a give-up: a group the relay never opens a stream for (it dropped
@@ -2263,10 +2274,10 @@ player input.
     writer's `objects`, their payload `bytes`, `groups` and `backlog`, how many frames ended each way
     (`outcomes`), `slowWrites`, writes that took over 100 ms from the call to the outcome,
     `keyframeRequests`, the times it came to need a keyframe after its start (each call of
-    `onKeyframeNeeded`), and `inputGaps` and `longestInputGapMs`, gaps in the media timestamps of the
+    `onKeyframeNeeded`, Python `on_keyframe_needed`), and `inputGaps` and `longestInputGapMs`, gaps in the media timestamps of the
     frames handed to it, judged by the arrival-gap rule below: frames lost before the writer, at the
     encoder, while everything after it looks healthy. Each is an `input-gap` event (`ms`). A frame's
-    media time is its `timestampUs`, else the LOC Timestamp (`0x10`) among its properties in the
+    media time is its `timestampUs` (Python: a `timestamp_us` attribute), else the LOC Timestamp (`0x10`) among its properties in the
     Timescale (`0x08`) beside it, microseconds without one; a frame with neither is skipped. An interval
     is measured from the latest media time so far, so frames in decode order (B-frames) are no gap; a
     timestamp at or behind it is not one either, and one over a second behind it starts a new timeline,
@@ -2275,7 +2286,8 @@ player input.
     their payload `bytes`, the `arrivalGaps` and `longestGapMs`, `reordered` (objects that arrived
     after a later group or object of the same subscription) and `longestReorderWaitMs` (the longest
     one arrived after the first object that overtook it), `delaySpreadMs` (below), and the
-    sequencer's `stats` when it has them; an
+    sequencer's `stats` when it has them, as `sequencer` (Python's `FrameSequencerStats` under the
+    TypeScript names, `skipped_groups` as `skippedGroups`; it has no `early`); an
     `arrival-gap` event (`ms`) when the silence before an object is longer than 250 ms and than eight
     times the moving average of the ordinary intervals. That average starts from the median of the
     first four intervals, before which no gap is judged, so a slow cadence is learned rather than
@@ -2295,7 +2307,7 @@ player input.
     `bg` (backgrounded) from the `page` section's `visibility` and the `hidden` events; `sid`
     (session ID) from the recorder's `instance`. CMCD has no key for RTT, loss, dial attempts or
     fallbacks; those stay in `diag.events` and `diag.stats`. The SDK sends no CMCD itself.
-  - `watchPage(diagnostics)`, in a browser: a `page` event on each change, with `what`: `visible` or
+  - `watchPage(diagnostics)`, in a browser, TypeScript only: a `page` event on each change, with `what`: `visible` or
     `hidden` (`visibilitychange`), `freeze` or `resume`, `pagehide` or `pageshow` (with `persisted`,
     whether the page goes into or comes back from the back/forward cache), `online` or `offline`,
     and `connection` (`effectiveType`, `rttMs`, `downlinkMbps`) when `navigator.connection` changes,
@@ -2304,7 +2316,8 @@ player input.
     timers are slowed, which looks like network trouble, and a frozen or cached page looks like a
     client that left. Where there is no `document` it records nothing. It returns the function that
     stops.
-  - `watchAudioInput(diagnostics, input)`, for an audio player input: an `audio` section with the
+  - `watchAudioInput(diagnostics, input)`, for an audio player input, TypeScript only (`moq_media`
+    has no audio player input): an `audio` section with the
     input's stats, and, from a look every 100 ms, one event per episode of filled audio (concealed
     or synthesized instead of received) once 300 ms pass with none: `audio-dropout` for 250 ms or
     more of filled audio, `audio-conceal` for 60 ms or more, with the episode's `ms`,

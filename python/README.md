@@ -1433,7 +1433,7 @@ from caprid_relay.diagnostics import DiagnosticsApp, create_diagnostics, publish
 
 # Name the app and its build: they go in the recorder's start event, with the SDK's and Python's versions.
 diagnostics = create_diagnostics(app=DiagnosticsApp("huddle", BUILD_SHA))
-relay = await connect_supervised_relay(get_token=get_token)
+relay = await connect_supervised_relay(get_token=get_token, diagnostics=diagnostics)
 media = relay.publish(["rooms", room, "p", pid])
 publication = publish_diagnostics(diagnostics, relay.publish(["diag", "huddle", room, pid]))
 
@@ -1471,10 +1471,30 @@ unfollow = follow_diagnostics(
 )
 ```
 
-The SDK's own pieces do not report into a recorder yet: the TypeScript SDK's `diagnostics` option on
-the supervised connections, frame writers and frame readers has no Python counterpart so far. There is
-no `watch_page`, since Python runs in no browser, and no `watch_audio_input`, since `moq_media` has no
-audio player input.
+The SDK reports into the recorder when you give it one: the supervised connections (their status, the
+carrier and relay host they ended up on, each dial attempt with how long it took and whether it came up,
+timed out or was refused, generations, each root they publish, and every want's subscribe, first object,
+restart, move and error, with how long a move waited for its first object and how far behind a catch-up
+was), frame writers (what became of each frame, bytes sent, slow writes, keyframe requests, and gaps in
+the media timestamps the encoder hands over) and frame readers (bytes, arrival gaps, objects that
+arrived out of order, the spread of arrival delays, and the sequencer's counters). While a connection
+is live, a `transport` section carries what aioquic knows of it: RTTs, bytes and packets sent, bytes
+received, packets and bytes lost, and its pacing rate. A supervised publisher reports under the scope
+`publisher`, a supervised subscriber under `subscriber`, and a supervised relay under `relay`. Give
+each writer and reader a scope of its own:
+
+```python
+from caprid_relay.media import FrameReader, FrameWriter
+
+relay = await connect_supervised_relay(get_token=get_token, diagnostics=diagnostics)
+audio = FrameWriter(track, grouping="frame", diagnostics=diagnostics.scope("audio"))
+reader = FrameReader(sequencer, diagnostics=diagnostics.scope(f"{peer}/audio"))
+```
+
+The field names are the TypeScript SDK's, so a collector reads both the same way: spec/behavior.md,
+"Client diagnostics", lists every field. There is no `watch_page`, since Python runs in no browser, no
+`watch_audio_input`, since `moq_media` has no audio player input, and no `fallback` event, since there
+is no WebSocket fallback factory.
 
 ## Errors and recovery
 
