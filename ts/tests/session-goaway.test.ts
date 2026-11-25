@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encodeGoaway, encodeSetup, SETUP_OPTION } from '../packages/moq-core/src/protocol/control-messages.js';
 import type { MoqtSessionCallbacks, MoqtTransport } from '../packages/moq-core/src/protocol/session.js';
+import { solicitNamespace } from '../packages/moq-core/src/tests/helpers/raw-peer.js';
 import { createTransportPair } from '../packages/moq-core/src/tests/helpers/transport-pair.js';
 import { onSessionGoaway, openRelaySession, type RelaySessionHooks } from '../src/connect-session.js';
 import {
@@ -109,6 +110,56 @@ describe('a GOAWAY with the supervisor hook', () => {
     await vi.waitFor(() => expect(hook).toHaveBeenCalledTimes(1));
     expect(await settled(publisher.closed)).toBe(false);
     expect(() => publisher.registerTrack({ track: 'video' })).not.toThrow();
+  });
+
+  it('still ends a publisher connection whose namespace the relay stops soliciting after the GOAWAY', async () => {
+    const pair = createTransportPair();
+    const controlling = relayControl(pair.server, []);
+    const hook = vi.fn();
+    const options: ConnectRelayPublisherOptions & RelaySessionHooks = {
+      url,
+      namespace: ['room', 'alice'],
+      createTransport: () => ({ transport: pair.client, ready: Promise.resolve() }),
+      [onSessionGoaway]: hook,
+    };
+    const publisher = await connectRelayPublisher(options);
+    cleanup.push(() => publisher.close());
+    publisher.registerTrack({ track: 'video' });
+    await controlling;
+    const solicitation = await solicitNamespace(pair.server, [], 1);
+    await publisher.announced;
+
+    await solicitation.send(encodeGoaway(10_000));
+    await vi.waitFor(() => expect(hook).toHaveBeenCalled());
+    // Serving on after the GOAWAY, the namespace is lost when its solicitation ends: the supervisor must hear it.
+    void solicitation.reset();
+    const { error } = await publisher.closed;
+    expect(error).toMatchObject({ code: 'NAMESPACE_ENDED' });
+  });
+
+  it('still ends a duplex publication whose namespace the relay stops soliciting after the GOAWAY', async () => {
+    const pair = createTransportPair();
+    const controlling = relayControl(pair.server);
+    const hook = vi.fn();
+    const options: ConnectRelaySessionOptions & RelaySessionHooks = {
+      url,
+      createTransport: () => ({ transport: pair.client, ready: Promise.resolve() }),
+      [onSessionGoaway]: hook,
+    };
+    const session = await connectRelay(options);
+    cleanup.push(() => session.close());
+    const control = await controlling;
+    const publication = session.publish(['room', 'alice']);
+    publication.registerTrack({ track: 'video' });
+    const solicitation = await solicitNamespace(pair.server, [], 1);
+    await publication.announced;
+
+    await control.write(encodeGoaway(10_000));
+    await vi.waitFor(() => expect(hook).toHaveBeenCalled());
+    void solicitation.reset();
+    const { error } = await publication.closed;
+    expect(error).toMatchObject({ code: 'NAMESPACE_ENDED' });
+    expect(await settled(session.closed)).toBe(false);
   });
 
   it('still fails the attempt on a GOAWAY during setup', async () => {

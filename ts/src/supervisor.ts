@@ -607,15 +607,16 @@ export function createSupervisor<O extends ConnectRelayOptions>(
 
   /**
    * How a GOAWAY's rotation dials `live`'s replacement. A non-empty New Session URI is dialed in place of the endpoint
-   * when it names the same host, or any host with `allowGoawayHostChange`, carrying the endpoint's own `jwt` if it has
-   * none. The live connection's token is reused while more than the rotation's overlap is left of it, so a draining
-   * relay does not send every client to its token provider at once; a `rotate()` asks for a fresh one.
+   * when it names the same host, or any host with `allowGoawayHostChange` ({@link sessionUri}). On the same host, the
+   * live connection's token is reused while more than the rotation's overlap is left of it, so a draining relay does
+   * not send every client to its token provider at once; a `rotate()` asks for a fresh one, and so does another host.
    */
   const goawayDial = (live: Live, goaway: Goaway, manual: boolean): Dial => {
     const dial: Dial = {};
     const url = sessionUri(goaway.newSessionUri, live.endpoint, allowGoawayHostChange === true);
     if (url !== undefined) dial.url = url;
-    if (!manual && live.credential) {
+    // The live token goes only to the host it was issued for: another host gets the provider's.
+    if (!manual && live.credential && (url === undefined || sameHost(url, live.endpoint))) {
       const expiresAt = live.session.expiresAt?.getTime();
       if (expiresAt === undefined || expiresAt - Date.now() > ROTATION_OVERLAP_MS) dial.credential = live.credential;
     }
@@ -973,7 +974,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
 /**
  * The New Session URI a GOAWAY's rotation dials, or `undefined` to dial the endpoint again. An empty URI, which
  * moq-relay sends, means the same address. A URI that is not a valid relay endpoint is ignored, and so is one naming
- * another host than `endpoint` unless `anyHost`. The endpoint's `jwt` is carried over to a URI that has none.
+ * another host than `endpoint` unless `anyHost`. The endpoint's `jwt` is carried over to a URI that has none only when
+ * the URI names the same host and path.
  */
 export function sessionUri(uri: string, endpoint: string | undefined, anyHost: boolean): string | undefined {
   if (uri.length === 0) return undefined;
@@ -990,7 +992,18 @@ export function sessionUri(uri: string, endpoint: string | undefined, anyHost: b
     from = undefined;
   }
   if (!anyHost && from?.host !== next.host) return undefined;
-  const jwt = from?.searchParams.get('jwt');
+  // The endpoint's token was granted for its path on its host: it goes only to the same endpoint.
+  const jwt = from?.host === next.host && from.pathname === next.pathname ? from.searchParams.get('jwt') : null;
   if (jwt && !next.searchParams.has('jwt')) next.searchParams.set('jwt', jwt);
   return next.href;
+}
+
+/** Whether `url` names the host and port `endpoint` does. */
+function sameHost(url: string, endpoint: string | undefined): boolean {
+  if (endpoint === undefined) return false;
+  try {
+    return new URL(url).host === new URL(endpoint).host;
+  } catch {
+    return false;
+  }
 }

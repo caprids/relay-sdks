@@ -432,6 +432,24 @@ describe('the New Session URI', () => {
     expect(attempts[2]!.url).toBe(URL_);
   });
 
+  it('calls the provider for a URI on another host instead of reusing the live token', async () => {
+    const getToken = vi.fn(() => ({ token: 'tok', expiresAt: later(3_600_000) }));
+    const { connections, attempts } = await publishers({ getToken, allowGoawayHostChange: true });
+    attempts[0]!.goaway(goaway('https://elsewhere.example.net/moq'));
+    await until(() => connections[0]!.closeCalls === 1, 'rotated');
+    expect(attempts[1]!.url).toBe('https://elsewhere.example.net/moq');
+    expect(getToken).toHaveBeenCalledTimes(2);
+  });
+
+  it('reuses the live token for a URI on the same host', async () => {
+    const getToken = vi.fn(() => ({ token: 'tok', expiresAt: later(3_600_000) }));
+    const { connections, attempts } = await publishers({ getToken, allowGoawayHostChange: true });
+    attempts[0]!.goaway(goaway('https://relay.example.com/moq2'));
+    await until(() => connections[0]!.closeCalls === 1, 'rotated');
+    expect(attempts[1]!.url).toBe('https://relay.example.com/moq2');
+    expect(getToken).toHaveBeenCalledTimes(1);
+  });
+
   it('checks allowGoawayHostChange at once', async () => {
     await expect(
       superviseRelayPublisher(async () => fakePublisher(['room', 'x']), {
@@ -463,9 +481,16 @@ describe('the New Session URI', () => {
     ]) {
       expect(sessionUri(bad, from, true)).toBeUndefined();
     }
-    // The endpoint's own jwt goes with it, unless the URI carries one.
+    // The endpoint's own jwt goes with it to the same host and path, unless the URI carries one.
+    expect(sessionUri('https://relay.example.com/a?x=1', 'https://relay.example.com/a?jwt=abc', false)).toBe(
+      'https://relay.example.com/a?x=1&jwt=abc',
+    );
+    // Never to another path, which the token may not grant, nor to another host.
     expect(sessionUri('https://relay.example.com/b', 'https://relay.example.com/a?jwt=abc', false)).toBe(
-      'https://relay.example.com/b?jwt=abc',
+      'https://relay.example.com/b',
+    );
+    expect(sessionUri('https://elsewhere.example.net/a', 'https://relay.example.com/a?jwt=abc', true)).toBe(
+      'https://elsewhere.example.net/a',
     );
     expect(sessionUri('https://relay.example.com/b?jwt=new', 'https://relay.example.com/a?jwt=abc', false)).toBe(
       'https://relay.example.com/b?jwt=new',

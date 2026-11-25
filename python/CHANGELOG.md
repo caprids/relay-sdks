@@ -13,11 +13,16 @@ is in [docs/releasing.md](../docs/releasing.md).
   and the supervisor reconnected after its 0.5-10 s backoff. The rotation always takes the replacement, whatever its
   credential. It waits a random share of 1 s (or of a tenth of the GOAWAY's timeout) before dialing, reuses the live
   token while more than 10 s of it is left instead of calling `get_token`, and dials a non-empty New Session URI that
-  has the live connection's host. The new keyword `allow_goaway_host_change` lets the URI name another host.
+  has the live connection's host. The new keyword `allow_goaway_host_change` lets the URI name another host, which
+  gets a token from `get_token`; an endpoint's own `jwt` goes only to a URI with the same host and path. A namespace
+  the relay stops soliciting after the GOAWAY, while the connection still serves, is still a lost root.
   Repeated GOAWAYs from replacements that landed on the draining relay again are paced with the reconnection backoff
   from the third. The primitives still end with `GOAWAY`. In the same drain test as the TypeScript SDK's
   (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-43 ms in 4 runs.
   Nothing to change in an application.
+- `caprid-moq-core`: `MoqtPublishSessionConfig` takes `serves_after_goaway`. With it, a namespace whose announce
+  carrier ends after a GOAWAY is reported through `on_announce_ended`, for an application that keeps the session
+  serving after the GOAWAY. Without it, nothing changes.
 
 ## 0.5.0
 

@@ -178,12 +178,15 @@ subscriber.want(
 );
 
 let sequence = 0;
+/** When each sequence number was sent, by sequence number. */
+const sentAt = [];
 let group;
 let groupStarted = Number.NEGATIVE_INFINITY;
 let sending = Promise.resolve();
 const outcomes = {};
 const send = async () => {
   const payload = new Uint8Array(200);
+  sentAt.push(performance.now());
   new DataView(payload.buffer).setUint32(0, sequence++);
   try {
     const now = performance.now();
@@ -233,7 +236,9 @@ for (let i = 1; i < inWindow.length; i++) {
   }
 }
 const received = new Set(arrivals.map(([, seq]) => seq));
-const firstInWindow = inWindow[0]?.[1] ?? 0;
+// The first object sent in the window, not the first received: one lost at the window's start counts too.
+const firstSent = sentAt.findIndex((time) => time >= windowStart);
+const firstInWindow = firstSent === -1 ? sent : firstSent;
 const lost = [];
 // Every object sent from the window's start counts, up to the last: the probe waited half a second after the writer
 // stopped for those in flight, so delivery that stopped during the drain counts as lost, not as a short run.

@@ -7,7 +7,13 @@ import {
   type RegisteredTrack,
   type SubgroupWriter,
 } from '@caprid/moq-core';
-import { assertTimeoutMs, type ConnectRelayOptions, openRelaySession } from './connect-session.js';
+import {
+  assertTimeoutMs,
+  type ConnectRelayOptions,
+  onSessionGoaway,
+  openRelaySession,
+  type RelaySessionHooks,
+} from './connect-session.js';
 import {
   type DeliveryTimeouts,
   NO_DELIVERY_TIMEOUTS,
@@ -517,6 +523,8 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       implementationName: '@caprid/relay publisher',
       setupOptions,
       callbacks: { ...callbacks, ...host.callbacks },
+      // A supervisor that keeps the connection serving after GOAWAY still hears the namespace's loss.
+      servesAfterGoaway: (options as RelaySessionHooks)[onSessionGoaway] !== undefined,
     });
   });
   host.bind(lifetime.session, lifetime);
