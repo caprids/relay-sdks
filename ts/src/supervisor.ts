@@ -7,9 +7,11 @@
  * connection they open. See spec/behavior.md, "Supervised connections".
  */
 import type { Goaway } from '@caprid/moq-core';
+import type { Diagnostics } from './client-diagnostics.js';
 import type { RelaySubscriber } from './connect.js';
-import type { ConnectRelayOptions, RelayCredential, RelaySessionHooks } from './connect-session.js';
+import type { ConnectRelayOptions, RelayCredential, RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { assertTimeoutMs, onSessionGoaway, reportEndpoint } from './connect-session.js';
+import { linkDiagnostics } from './diagnostics-report.js';
 import { createDiscoveryIndex, DISCOVERY_CAPACITY } from './discovery.js';
 import { RelayError } from './errors.js';
 import type { RegisterTrackOptions, RelayPublication, RelayTrackWriter } from './publish.js';
@@ -62,6 +64,12 @@ export interface SupervisorConfig<O extends ConnectRelayOptions> {
   onGeneration?: ((generation: string) => void) | undefined;
   /** Dial a GOAWAY's New Session URI that names another host than the live connection's; same host only otherwise. */
   allowGoawayHostChange?: boolean | undefined;
+  /**
+   * The scope the supervisor reports its link into (spec/behavior.md, "Client diagnostics"): a `link` event on each
+   * status change, with the carrier once live, a `generation` event for each generation a publishing connection
+   * serves, and the `link` section. Nothing is reported without it.
+   */
+  diagnostics?: Diagnostics | undefined;
 }
 
 /** What the token provider returned for one connection. */
@@ -172,6 +180,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
 ): Supervisor {
   const { what, connection, signal, backoff, rotateBeforeMs, onStatus, onGeneration, allowGoawayHostChange } = config;
   const paceGoaway = goawayPacer(backoff);
+  const linkReport = config.diagnostics && linkDiagnostics(config.diagnostics);
   const publications = new Set<Publication>();
   /** Every root ever published, by key and as given: a closed publication's root stays taken. */
   const roots = new Set<string>();
@@ -219,6 +228,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   const setStatus = (next: SupervisedStatus, error?: unknown) => {
     if (status === next && error === undefined) return;
     status = next;
+    linkReport?.status(next, error);
     onStatus?.(next, error);
   };
 
@@ -440,9 +450,10 @@ export function createSupervisor<O extends ConnectRelayOptions>(
           ...(dial.url === undefined ? {} : { url: dial.url }),
           ...issue,
           signal: signal ? AbortSignal.any([signal, attemptInProgress.signal]) : attemptInProgress.signal,
-          [reportEndpoint]: (reported: string) => {
+          [reportEndpoint]: (reported: string, framing: TransportFraming) => {
             endpoint = reported;
             connection.url ??= reported;
+            linkReport?.carrier(framing, reported);
           },
           [onSessionGoaway]: (goaway: Goaway) => {
             if (held) onGoaway(held, goaway);
@@ -565,6 +576,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   };
 
   const report = (live: Live) => {
+    // A generation is a namespace field: one that only subscribes serves none, so there is nothing to report.
+    if (live.session.publish) linkReport?.generation(live.generation);
     onGeneration?.(live.generation);
   };
 

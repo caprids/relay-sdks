@@ -57,7 +57,7 @@ async function dial(options: Hooks, attempts: Attempt[], expiry?: (attempt: numb
     expiry?.(attempts.length) ?? (typeof token === 'object' && token !== null ? token.expiresAt : undefined);
   const hook = options[onSessionGoaway];
   attempts.push({ url: options.url, token, goaway: (message = goaway()) => hook?.(message) });
-  if (options.url !== undefined) options[reportEndpoint]?.(new URL(options.url).href);
+  if (options.url !== undefined) options[reportEndpoint]?.(new URL(options.url).href, 'native-quic');
   return expiresAt;
 }
 
