@@ -16,7 +16,7 @@ is in [docs/releasing.md](../docs/releasing.md).
   has the live connection's host. The new keyword `allow_goaway_host_change` lets the URI name another host.
   Repeated GOAWAYs from replacements that landed on the draining relay again are paced with the reconnection backoff
   from the third. The primitives still end with `GOAWAY`. In the same drain test as the TypeScript SDK's
-  (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-39 ms in 3 runs.
+  (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-43 ms in 4 runs.
   Nothing to change in an application.
 
 ## 0.5.0

@@ -737,7 +737,7 @@ client to your token endpoint at once, and it dials after a random wait of up to
 don't all redial in the same instant. If the relay names a new URI on the same host, the replacement
 dials it; set `allowGoawayHostChange: true` to follow a URI on another host. In a local test where
 new connections went to a second relay half a second before the first was stopped with a 10 s
-drain, a supervised publisher and subscriber lost no object, with no gap longer than 32 ms.
+drain, a supervised publisher and subscriber lost no object, with no gap longer than 37 ms.
 
 For video, viewers keep the old generation's picture until the new generation's first keyframe. A
 frame writer asks for that keyframe through `onKeyframeNeeded` as soon as viewers subscribe to the

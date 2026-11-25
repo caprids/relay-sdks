@@ -434,6 +434,10 @@ async def open_relay_session(
 ) -> RelaySessionLifetime[T]:
     """Resolve the token, connect the transport, run SETUP, and bind the session to the lifetime."""
     hooks = _SESSION_HOOKS.get()
+    if hooks is not None:
+        # Kept here for this connection only. The tasks this connection starts, and the application callbacks they
+        # run, copy the context: a connection one of them opens must not take this one's GOAWAY, URL or token.
+        _SESSION_HOOKS.set(None)
     given = options.url if hooks is None or hooks.url is None else hooks.url
     url, has_jwt = (None, False) if given is None else _parse_endpoint(given)
     if url is None and options.get_token is None:

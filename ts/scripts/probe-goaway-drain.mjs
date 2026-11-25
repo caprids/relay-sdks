@@ -235,9 +235,10 @@ for (let i = 1; i < inWindow.length; i++) {
 const received = new Set(arrivals.map(([, seq]) => seq));
 const firstInWindow = inWindow[0]?.[1] ?? 0;
 const lost = [];
-// The last frames may still be in flight when the writer stops: count up to the last one received.
-const lastReceived = Math.max(...received);
-for (let seq = firstInWindow; seq <= lastReceived; seq++) if (!received.has(seq)) lost.push(seq);
+// Every object sent from the window's start counts, up to the last: the probe waited half a second after the writer
+// stopped for those in flight, so delivery that stopped during the drain counts as lost, not as a short run.
+const lastReceived = received.size === 0 ? -1 : Math.max(...received);
+for (let seq = firstInWindow; seq < sent; seq++) if (!received.has(seq)) lost.push(seq);
 const duplicates = arrivals.length - received.size;
 
 const summary = {

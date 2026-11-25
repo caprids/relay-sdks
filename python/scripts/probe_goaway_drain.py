@@ -286,9 +286,10 @@ async def main() -> int:
             gap_at = round(previous[0] - drain_at)
     received = {seq for _, seq in arrivals}
     first_in_window = in_window[0][1] if in_window else 0
-    # The last frames may still be in flight when the writer stops: count up to the last one received.
-    last_received = max(received, default=0)
-    lost = [seq for seq in range(first_in_window, last_received + 1) if seq not in received]
+    # Every object sent from the window's start counts, up to the last: the probe waited half a second after the
+    # writer stopped for those in flight, so delivery that stopped during the drain counts as lost, not as a short run.
+    last_received = max(received, default=-1)
+    lost = [seq for seq in range(first_in_window, sent) if seq not in received]
     duplicates = len(arrivals) - len(received)
 
     summary = {

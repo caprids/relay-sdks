@@ -20,6 +20,7 @@ from core_helpers.waiting import wait_for
 from caprid_relay import (
     ConnectingTransport,
     RelayError,
+    RelaySubscriber,
     RelaySubscriptionHandlers,
     connect_relay,
     connect_relay_publisher,
@@ -33,7 +34,14 @@ from caprid_relay.connect_session import (
     open_relay_session,
 )
 from moq_core import Goaway
-from moq_core.control_messages import SETUP_OPTION, KeyValuePair, encode_control_message, encode_goaway, encode_setup
+from moq_core.control_messages import (
+    SETUP_OPTION,
+    KeyValuePair,
+    encode_control_message,
+    encode_goaway,
+    encode_request_error,
+    encode_setup,
+)
 
 URL = "https://relay.example.com/moq"
 T = TypeVar("T")
@@ -191,6 +199,40 @@ class TestAGoawayWithTheSupervisorHook:
             await opening
         assert (failure.value.code, failure.value.phase) == ("GOAWAY", "connecting")
         assert heard == []
+
+    async def test_keeps_the_hooks_from_a_connection_opened_by_the_connection_s_own_tasks(
+        self, cleanup: Cleanup
+    ) -> None:
+        fake = create_fake_transport()
+        control = fake.open_controlled_data_stream()
+        seen: list[_SessionHooks | None] = []
+
+        async def opening() -> RelaySubscriber:
+            connection = await connect_relay_subscriber(
+                URL, create_transport=lambda _url, _protocols: ConnectingTransport(fake, completed())
+            )
+            # What the rest of the connect call, and anything it goes on to open, sees.
+            seen.append(_SESSION_HOOKS.get())
+            return connection
+
+        connecting = connect_with(_SessionHooks(on_goaway=lambda _goaway: None), opening)
+        await control.write(encode_setup([]))
+        connection = await connecting
+        cleanup.append(connection.close)
+        assert seen == [None]
+
+        # A callback the session runs from its own reader task, as an application's would.
+        heard: list[_SessionHooks | None] = []
+        connection.subscribe(
+            ["live"],
+            "video",
+            RelaySubscriptionHandlers(on_error=lambda _error: heard.append(_SESSION_HOOKS.get())),
+        )
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_request_error(0x10, "unroutable"))
+        await wait_for(lambda: bool(heard))
+        assert heard == [None]
 
 
 class TestAGoawayWithoutTheHook:
