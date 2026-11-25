@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from typing import Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 
 from moq_core import KeyValuePair, MoqtObject, PublishDone, RequestError, SubgroupEnd, SubgroupReset, SubscribeOk
 
+from ._diagnostics_report import ArrivalReport, diagnostics_option
 from .connect import RelaySubscriptionHandlers
-from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo
+from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo, _with_track
+
+if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
 
 F = TypeVar("F")
 F_co = TypeVar("F_co", covariant=True)
@@ -59,12 +63,22 @@ class FrameReader(Generic[F]):
     group's. A want read through a reader keeps ``drain`` at 0, the default: a drained old subscription's groups would
     arrive after the Move, indistinguishable from the new one's. Frames wait in the sequencer until they are read, and
     lateness is judged then, so a slow reader gets fresh frames rather than a backlog.
+
+    ``diagnostics`` is a scope from :mod:`caprid_relay.diagnostics` (spec/behavior.md, "Client diagnostics"), such as
+    ``diagnostics.scope("p2/audio")``. The reader reports a ``receive`` section with what it reads (the ``namespace``
+    and ``track`` of a want's current subscription), the objects it read and their payload bytes, how long since the
+    latest (``sinceObjectMs``), its arrival gaps and the longest, the objects that arrived after a later one and the
+    longest such wait, the spread of arrival delays over the last five seconds, and the sequencer's counters
+    (``sequencer``, under the TypeScript SDK's names), and an ``arrival-gap`` event when objects stop for longer than
+    250 ms, or eight times their usual interval if that is longer. Give each reader its own scope.
     """
 
-    def __init__(self, sequencer: FrameReaderSequencer[F]) -> None:
+    def __init__(self, sequencer: FrameReaderSequencer[F], *, diagnostics: Diagnostics | None = None) -> None:
+        reporting = diagnostics_option(diagnostics)
         self._sequencer = sequencer
         self._changed: asyncio.Event | None = None
         self._closed = False
+        self._arrivals = None if reporting is None else ArrivalReport(reporting, sequencer)
 
     @property
     def closed(self) -> bool:
@@ -74,6 +88,8 @@ class FrameReader(Generic[F]):
     def close(self) -> None:
         """Stop delivering and drop frames not yet read. Later events are ignored."""
         self._closed = True
+        if self._arrivals is not None:
+            self._arrivals.close()
         self._wake()
 
     def __aiter__(self) -> FrameReader[F]:
@@ -115,20 +131,28 @@ class FrameReader(Generic[F]):
     def want_handlers(
         self,
         *,
-        on_subscribed: Callable[[SubscribeOk, tuple[str, ...]], None] | None = None,
+        on_subscribed: (
+            Callable[[SubscribeOk, tuple[str, ...]], None] | Callable[[SubscribeOk, tuple[str, ...], str], None] | None
+        ) = None,
         on_publisher_done: Callable[[PublishDone], None] | None = None,
         on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None,
         on_switched: Callable[[WantSwitchedInfo], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> WantHandlers:
-        """Handlers for a want. A Restart and a Move start the sequencer over; the application's callbacks run after."""
+        """Handlers for a want. A Restart and a Move start the sequencer over; the application's callbacks run after.
+        ``on_subscribed`` gets the track as its third argument when it takes one, as a want's own does."""
+        application_subscribed = None if on_subscribed is None else _with_track(on_subscribed)
 
-        def subscribed(info: SubscribeOk, namespace: tuple[str, ...]) -> None:
+        def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str | None = None) -> None:
             self._subscribed(info)
-            if on_subscribed is not None:
-                on_subscribed(info, namespace)
+            if track is not None and self._arrivals is not None and not self._closed:
+                self._arrivals.target(namespace, track)
+            if application_subscribed is not None:
+                application_subscribed(info, namespace, "" if track is None else track)
 
         def restarted(reason: RestartReason, namespace: tuple[str, ...]) -> None:
+            if self._arrivals is not None:
+                self._arrivals.restarted()
             self._event(self._sequencer.restart)
             if on_restarted is not None:
                 on_restarted(reason, namespace)
@@ -138,6 +162,9 @@ class FrameReader(Generic[F]):
                 self._sequencer.restart()
                 self._sequencer.track_properties = info.subscribed.track_properties
 
+            if self._arrivals is not None:
+                self._arrivals.restarted()
+                self._arrivals.target(info.to_namespace, info.to_track)
             self._event(move)
             if on_switched is not None:
                 on_switched(info)
@@ -158,6 +185,8 @@ class FrameReader(Generic[F]):
             self._sequencer.track_properties = info.track_properties
 
     def _object(self, obj: MoqtObject) -> None:
+        if self._arrivals is not None and not self._closed:
+            self._arrivals.arrived(obj)
         self._event(lambda: self._sequencer.object(obj))
 
     def _subgroup_end(self, end: SubgroupEnd) -> None:

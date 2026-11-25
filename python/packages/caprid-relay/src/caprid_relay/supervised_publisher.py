@@ -14,11 +14,12 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from moq_core import Closed, KeyValuePair
 
 from ._awaitable import RelayAwaitable
+from ._diagnostics_report import diagnostics_option
 from ._supervision import (
     RECONNECT_BACKOFF,
     SupervisedStatus,
@@ -34,6 +35,9 @@ from ._write_slot import RelayTrackWriter
 from .cancellation import CancellationToken
 from .connect_session import DEFAULT_CONNECT_TIMEOUT, RelayTransportFactory, TokenProvider
 from .publish import DEFAULT_WRITE_TIMEOUT, RelayPublisher, connect_relay_publisher
+
+if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +139,7 @@ async def connect_supervised_publisher(
     allow_goaway_host_change: bool = False,
     on_generation: Callable[[PublisherGeneration], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedPublisher:
     """Open a publisher that reconnects: each connection serves ``namespace`` plus a fresh generation
     field, and the writers :meth:`SupervisedPublisher.register_track` returns outlive the connections.
@@ -154,6 +159,11 @@ async def connect_supervised_publisher(
     connection to another host; by default only a URI on the live connection's host is dialed, and an empty one
     dials the same endpoint again. See ``spec/behavior.md``, "Supervised connections";
     :func:`connect_relay_publisher` never reconnects.
+    ``diagnostics`` is a recorder, or a scope of one, from :mod:`caprid_relay.diagnostics`. The connections
+    report into its scope ``publisher`` (spec/behavior.md, "Client diagnostics"): a ``link`` event on each
+    status change and a ``link`` section, a ``dial`` event per connection attempt, a ``generation`` event per
+    generation, a ``publication`` event per root, and while a connection is live a ``transport`` section with
+    what its transport's ``get_stats()`` gives.
     """
 
     async def connect(fields: tuple[str, ...], attempt: CancellationToken) -> RelayPublisher:
@@ -179,6 +189,7 @@ async def connect_supervised_publisher(
         allow_goaway_host_change=allow_goaway_host_change,
         on_generation=on_generation,
         on_status=on_status,
+        diagnostics=diagnostics,
     )
 
 
@@ -192,8 +203,10 @@ async def _supervise_relay_publisher(
     allow_goaway_host_change: bool = False,
     on_generation: Callable[[PublisherGeneration], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedPublisher:
     """Open a supervised publisher with ``connect``; the tests drive it with scripted connections."""
+    reporting = diagnostics_option(diagnostics)
     root = namespace_fields(namespace)
     # A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
     namespace_fields((*root, new_generation()))
@@ -230,6 +243,7 @@ async def _supervise_relay_publisher(
         on_status=on_status,
         on_generation=report,
         allow_goaway_host_change=allow_host_change,
+        diagnostics=None if reporting is None else reporting.scope("publisher"),
     )
     publication = supervisor.publish(root)
     await supervisor.start()

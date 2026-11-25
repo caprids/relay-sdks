@@ -1,8 +1,10 @@
+import { readFile } from 'node:fs/promises';
 import type { KeyValuePair, MoqtObject, SubscribeOk } from '@caprid/moq-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { publisherTimeouts } from '../src/delivery-timeouts.js';
 import {
   type CmcdRecord,
+  type CmcdValue,
   createDiagnostics,
   DIAGNOSTICS_TRACKS,
   type Diagnostics,
@@ -702,4 +704,84 @@ describe('followDiagnostics with onCmcd', () => {
     unfollow();
     expect(subscriber.wants.size).toBe(0);
   });
+});
+
+interface CmcdVectors {
+  track: string;
+  trackProperties: { type: number; value: number }[];
+  bannedKeys: string[];
+  cases: {
+    name: string;
+    options: {
+      events: ('t' | 'ps' | 'e' | 'b')[];
+      enabledKeys?: string[];
+      sid: string;
+      batchCount?: number;
+      keys?: Record<string, unknown>;
+    };
+    readers: { scope: string; namespace: string[]; track: string; sequencer?: { late?: number; behind?: number } }[];
+    events?: { scope: string; kind: string; fields: Record<string, unknown> }[];
+    advanceMs: number;
+    groups: string[];
+  }[];
+  malformed: unknown[];
+}
+
+/** spec/vectors/cmcd.json: the records both SDKs write and read, checked in each so the two cannot drift. */
+describe('spec/vectors/cmcd.json', async () => {
+  const vectors = JSON.parse(
+    await readFile(new URL('../../spec/vectors/cmcd.json', import.meta.url), 'utf8'),
+  ) as CmcdVectors;
+
+  it('registers the track with its properties, and refuses each banned key', async () => {
+    const { publisher, publication } = start();
+    expect(DIAGNOSTICS_TRACKS.cmcd).toBe(vectors.track);
+    expect(publisher.registered.get(vectors.track)?.trackProperties).toEqual(vectors.trackProperties);
+    await publication.close();
+    for (const banned of vectors.bannedKeys) {
+      expect(() => publishCmcd(createDiagnostics(), fakePublisher(), { enabledKeys: [banned] })).toThrow(RangeError);
+    }
+  });
+
+  it.each(vectors.cases)('writes the groups of $name', async ({ options, readers, events, advanceMs, groups }) => {
+    fakeClock();
+    const { keys: added, ...rest } = options;
+    // In the vector, null leaves a key out: undefined here.
+    const keys = added
+      ? Object.fromEntries(Object.entries(added).map(([key, value]) => [key, value ?? undefined]))
+      : undefined;
+    const { diagnostics, publication, track } = start({
+      ...rest,
+      ...(keys ? { keys: () => keys as Record<string, CmcdValue | undefined> } : {}),
+    });
+    for (const reader of readers) {
+      Object.assign(remoteTrack(diagnostics, reader.scope, reader.namespace, reader.track).sequencer.stats, {
+        ...reader.sequencer,
+      });
+    }
+    for (const event of events ?? []) diagnostics.scope(event.scope).event(event.kind, event.fields);
+    await vi.advanceTimersByTimeAsync(advanceMs);
+    expect(track.groups.map((group) => decoder.decode(group.objects[0]?.bytes))).toEqual(groups);
+    await publication.close();
+  });
+
+  it.each(vectors.malformed.map((payload) => [JSON.stringify(payload), payload]))(
+    'skips the malformed object %s',
+    (_name, payload) => {
+      const wants = new Map<string, WantHandlers>();
+      const subscriber = {
+        want(key: string, _options: WantOptions, handlers: WantHandlers = {}) {
+          wants.set(key, handlers);
+        },
+        unwant(key: string) {
+          wants.delete(key);
+        },
+      };
+      const delivered: CmcdRecord[][] = [];
+      followDiagnostics(subscriber, { namespace: ['diag', 'p1'] }, { onCmcd: (records) => delivered.push(records) });
+      const bytes = new TextEncoder().encode(JSON.stringify(payload));
+      wants.get('diag/p1/diag.cmcd')?.onObject?.({ groupId: 0, objectId: 0, payload: bytes } as MoqtObject);
+      expect(delivered).toEqual([]);
+    },
+  );
 });

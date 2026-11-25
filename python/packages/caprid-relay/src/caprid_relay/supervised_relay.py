@@ -13,11 +13,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from types import TracebackType
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from moq_core import Closed, MessageParameters
 
 from ._awaitable import RelayAwaitable
+from ._diagnostics_report import diagnostics_option
 from ._supervision import (
     RECONNECT_BACKOFF,
     SupervisedStatus,
@@ -35,6 +36,9 @@ from .publishing_roots import PublishingRoots, PublishingRootsHandlers
 from .relay_session import RelaySession, connect_relay
 from .supervised_subscriber import WantHandlers, _WantSurface
 from .switchable import Until
+
+if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
 
 
 class SupervisedRelay:
@@ -169,6 +173,7 @@ async def connect_supervised_relay(
     allow_goaway_host_change: bool = False,
     on_generation: Callable[[str], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedRelay:
     """Open one connection that publishes, subscribes and reconnects. Each connection is a generation, and
     every published root, want and publishing-roots view moves to the next one together.
@@ -188,6 +193,12 @@ async def connect_supervised_relay(
     GOAWAY's New Session URI move the connection to another host; by default only a URI on the live
     connection's host is dialed, and an empty one dials the same endpoint again. See ``spec/behavior.md``,
     "Supervised relay"; :func:`connect_relay` never reconnects.
+    ``diagnostics`` is a recorder, or a scope of one, from :mod:`caprid_relay.diagnostics`. The connections
+    report into its scope ``relay`` (spec/behavior.md, "Client diagnostics"): a ``link`` event on each status
+    change and a ``link`` section, a ``dial`` event per connection attempt, a ``generation`` event per
+    generation, a ``publication`` event per root, and while a connection is live a ``transport`` section with
+    what its transport's ``get_stats()`` gives. Each want reports a ``want`` event at each turn of its life and
+    a row of the ``wants`` section.
     """
 
     async def connect(attempt: CancellationToken) -> RelaySession:
@@ -212,6 +223,7 @@ async def connect_supervised_relay(
         allow_goaway_host_change=allow_goaway_host_change,
         on_generation=on_generation,
         on_status=on_status,
+        diagnostics=diagnostics,
     )
 
 
@@ -228,8 +240,10 @@ async def _supervise_relay(
     allow_goaway_host_change: bool = False,
     on_generation: Callable[[str], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedRelay:
     """Open a supervised relay with ``connect``; the tests drive it with scripted connections."""
+    reporting = diagnostics_option(diagnostics)
     backoff = backoff_options("reconnect", reconnect, RECONNECT_BACKOFF)
     rotate_margin = rotate_before_option(rotate_before)
     allow_host_change = goaway_host_option(allow_goaway_host_change)
@@ -255,6 +269,7 @@ async def _supervise_relay(
         on_status=on_status,
         on_generation=on_generation,
         allow_goaway_host_change=allow_host_change,
+        diagnostics=None if reporting is None else reporting.scope("relay"),
     )
     relay = SupervisedRelay(supervisor)
     await supervisor.start()

@@ -21,7 +21,7 @@ from aioquic.quic.stream import QuicStream
 from moq_core._tasks import observe
 from moq_core.transport import BidirectionalStream, ReceiveStream
 
-from ._aioquic import acknowledged, live_stream, reset_pending, transmitted
+from ._aioquic import acknowledged, connection_stats, live_stream, reset_pending, transmitted
 from ._errors import QuicTransportError, _session_error, _stream_error
 from ._protocol import QuicProtocol
 from ._streams import _ReceiveHalf, _SendHalf, _StreamQueue
@@ -93,6 +93,23 @@ class QuicStreamSession(Generic[P]):
             await protocol.transport_closed.wait()
 
         self._closed.result()
+
+    def get_stats(self) -> dict[str, float]:
+        """The connection's numbers for client diagnostics, under WebTransportConnectionStats' names: the three RTTs in
+        milliseconds once measured (``smoothedRtt``, ``rttVariation``, ``minRtt``), ``bytesSent``,
+        ``bytesReceived`` (UDP payload bytes), ``packetsSent``, ``packetsLost``, ``bytesLost`` and
+        ``estimatedSendRate`` (bits per second, aioquic's pacing rate). Empty before the connection exists.
+        """
+        protocol = self._transport_protocol()
+
+        if protocol is None:
+            return {}
+
+        stats = connection_stats(protocol._quic)
+        stats["bytesReceived"] = protocol.bytes_received
+        stats["packetsLost"] = protocol.losses.packets
+        stats["bytesLost"] = protocol.losses.bytes
+        return stats
 
     # ------------------------------------------------------------------ framing hooks
 

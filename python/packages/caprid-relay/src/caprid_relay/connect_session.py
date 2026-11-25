@@ -26,6 +26,7 @@ from moq_core._tasks import call_later, observe, spawn
 from moq_core.control_messages import SETUP_OPTION, resolve_moqt_protocol
 from moq_core.transport import transport_ended
 
+from ._diagnostics_report import DIAL_REPORT
 from .cancellation import CancellationToken
 from .errors import RelayError, RelayErrorPhase, _peer_close, _refusal, _transport_error, _unauthorized
 from .room_endpoint import DEFAULT_ENDPOINT, _parse_endpoint, room_endpoint
@@ -442,6 +443,8 @@ async def open_relay_session(
         # Kept here for this connection only. The tasks this connection starts, and the application callbacks they
         # run, copy the context: a connection one of them opens must not take this one's GOAWAY, URL or token.
         _SESSION_HOOKS.set(None)
+    # A supervisor with client diagnostics hears what this attempt reached (spec/behavior.md, "Client diagnostics").
+    dial_report = DIAL_REPORT.get()
     given = options.url if hooks is None or hooks.url is None else hooks.url
     url, has_jwt = (None, False) if given is None else _parse_endpoint(given)
     if url is None and options.get_token is None:
@@ -591,10 +594,14 @@ async def open_relay_session(
                 hooks.on_token(resolved)
 
         target = _dial_target(url, issued)
+        if dial_report is not None:
+            dial_report.endpoint = target.endpoint
         connect_url = target.url
         assert_open()
         using_transport = True
         created = (options.create_transport or _default_transport)(connect_url, list(MOQT_PROTOCOL_IDS))
+        if dial_report is not None:
+            dial_report.framing = created.framing
         transport = created.transport
         state.transport = transport
         ready = asyncio.ensure_future(created.ready)
@@ -655,6 +662,8 @@ async def open_relay_session(
     established = True
     assert state.transport is not None
     assert target is not None
+    if dial_report is not None:
+        dial_report.transport = state.transport
 
     if hooks is not None and hooks.on_endpoint is not None:
         hooks.on_endpoint(target.endpoint)
