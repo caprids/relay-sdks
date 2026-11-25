@@ -48,7 +48,7 @@ export interface FrameReaderOptions<F> {
   /**
    * A scope from `@caprid/relay/diagnostics` (spec/behavior.md, "Client diagnostics"), such as
    * `diagnostics.scope('p2/audio')`: the reader reports a `receive` section with what it reads (the `namespace` and
-   * `track` of a want's current subscription), the objects it read and their payload bytes, its arrival gaps and the longest, the objects that arrived after a later one and the longest such
+   * `track` of a want's current subscription), the objects it read and their payload bytes, how long since the latest, its arrival gaps and the longest, the objects that arrived after a later one and the longest such
    * wait, the spread of arrival delays over the last five seconds, and the sequencer's `stats`, and an `arrival-gap`
    * event when objects stop for longer than 250 ms, or eight times their usual interval if that is longer. The usual
    * interval is learned from the first four before any gap is judged. Give each reader its own scope.
@@ -205,13 +205,16 @@ function arrivalDiagnostics(sequencer: FrameReaderSequencer<unknown>, diagnostic
   let gaps = 0;
   let longestGapMs = 0;
   let lastAt: number | undefined;
+  /** When the latest object arrived, across restarts: for `sinceObjectMs`. */
+  let lastObjectAt: number | undefined;
   /** Where a want's current subscription was made, once it says. */
   let reading: { namespace: string; track: string } | undefined;
   const isGap = gapJudge();
   const reorder = reorderCount();
   const spread = delaySpread();
   const removeSection = diagnostics.section('receive', () => {
-    const delaySpreadMs = spread.read(performance.now());
+    const now = performance.now();
+    const delaySpreadMs = spread.read(now);
     return {
       ...reading,
       objects,
@@ -220,6 +223,7 @@ function arrivalDiagnostics(sequencer: FrameReaderSequencer<unknown>, diagnostic
       longestGapMs: Math.round(longestGapMs),
       reordered: reorder.reordered,
       longestReorderWaitMs: reorder.longestWaitMs,
+      ...(lastObjectAt === undefined ? {} : { sinceObjectMs: Math.round(now - lastObjectAt) }),
       ...(delaySpreadMs ? { delaySpreadMs } : {}),
       ...(sequencer.stats ? { sequencer: { ...sequencer.stats } } : {}),
     };
@@ -238,6 +242,7 @@ function arrivalDiagnostics(sequencer: FrameReaderSequencer<unknown>, diagnostic
         }
       }
       lastAt = now;
+      lastObjectAt = now;
       reorder.arrived(object, now);
       const mediaMs = mediaTimeMs(object.properties, sequencer.trackProperties);
       if (mediaMs !== undefined) spread.add(now, now - mediaMs);

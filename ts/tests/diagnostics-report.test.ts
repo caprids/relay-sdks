@@ -739,6 +739,7 @@ describe('a frame reader with diagnostics', () => {
       longestGapMs: 420,
       reordered: 0,
       longestReorderWaitMs: 0,
+      sinceObjectMs: 0,
       sequencer: { delivered: 0, late: 3 },
     });
     reader.close();

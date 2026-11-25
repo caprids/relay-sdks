@@ -14,10 +14,9 @@ each section says what changed and what to do about it. How to cut a release is 
   `bg`, `ec` and `msd` from what the recorder holds, and the application adds its own keys per track with `keys`.
   Nothing is sent without demand. `followDiagnostics` takes `onCmcd`. Nothing to change in an application.
 - `@caprid/relay`: a want's `onSubscribed` context carries the `track` beside the `namespace` (a `WantTarget`), and a
-  frame reader on a want names what it reads in its `receive` section (`namespace`, `track`). A `link` or `want`
-  event with an error carries its `code`. A test that calls `onSubscribed` by hand with `{ namespace }` alone needs
-  the track too.
-
+  frame reader on a want names what it reads in its `receive` section (`namespace`, `track`), and how long since its
+  latest object (`sinceObjectMs`). A `link` or `want` event with an error carries its `code`. A test that calls
+  `onSubscribed` by hand with `{ namespace }` alone needs the track too.
 - `@caprid/relay-websocket`: `@moq/qmux` 0.3.3 to 0.3.5, which fixes a connection flow-control leak. In 0.3.3, a
   receive stream cancelled with data still in flight was forgotten at once, so the data that arrived after the
   cancel, and the gap up to a RESET_STREAM's final size, were never credited back to the connection's window

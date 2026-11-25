@@ -92,7 +92,7 @@ export interface PublishCmcdOptions {
   /**
    * Add keys to a track's record, or override the SDK's, such as a video freeze count the application keeps: return
    * the keys, `undefined` for a key to leave it out. Called synchronously for each record. `v`, `e`, `sn` and `sid`
-   * stay the SDK's. A value that is not a {@link CmcdValue}, or an application key that is neither one of the draft's
+   * stay the SDK's, and `sta` on a `ps` record and `ec` on an `e` record, left out, go back in. A value that is not a {@link CmcdValue}, or an application key that is neither one of the draft's
    * allowed keys nor a custom key (with a `-`, a string of at most 64 characters, as CTA-5004-B asks), is left out.
    */
   keys?(track: CmcdTrack): Readonly<Record<string, CmcdValue | undefined>> | undefined;
@@ -191,7 +191,7 @@ const LOOK_MS = 1_000;
 /** The window byte rates are measured over, and the least span that gives one. */
 const RATE_WINDOW_MS = 10_000;
 const RATE_MIN_SPAN_MS = 1_000;
-/** A video track that has read no object for this long is rebuffering. */
+/** A video track that has read no object for longer than this is rebuffering. */
 const VIDEO_STALL_MS = 1_000;
 /** The Default Publisher Priority of `diag.cmcd`, between `diag.events` (224) and `diag.stats` (240). */
 const CMCD_PRIORITY = 232;
@@ -210,8 +210,8 @@ interface TrackState {
   /** Cumulative payload bytes at each look, newest last, over the rate window. */
   samples: { at: number; bytes: number }[];
   objects: number;
-  /** When `objects` last grew. */
-  progressAt: number;
+  /** Error codes of the connection not yet in one of this track's records. */
+  linkCodes: string[];
   sta: PlayState | undefined;
   /** The receive and audio sections at the last look. */
   receive: Record<string, unknown>;
@@ -270,9 +270,16 @@ export function publishCmcd(
   const dropouts = new Map<string, Starvations>();
   /** Which cid each want reads, by the scope that reported it and its key. */
   const wantCids = new Map<string, string>();
-  /** Error codes not yet reported: a want's, by cid, and the connection's, for every record. */
+  /**
+   * Error codes not yet reported: a want's, by cid; the connection's, held by each track until its own record, and
+   * here while there is no track, for the next records and for each track that appears.
+   */
   const wantErrors = new Map<string, string[]>();
   let linkErrors: string[] = [];
+  const linkError = (code: string) => {
+    if (tracks.size === 0) pushCapped(linkErrors, code);
+    for (const state of tracks.values()) pushCapped(state.linkCodes, code);
+  };
   /** The cids whose want failed for good, until a want subscribes to one again. */
   const failed = new Set<string>();
   /** The session's first `first-object`: how long the first want took to its first object. */
@@ -326,7 +333,7 @@ export function publishCmcd(
         const cid = wantCids.get(key);
         const code = typeof event['code'] === 'string' ? event['code'] : 'error';
         if (cid === undefined) {
-          pushCapped(linkErrors, code);
+          linkError(code);
           return { type: 'e' };
         }
         let list = wantErrors.get(cid);
@@ -341,7 +348,7 @@ export function publishCmcd(
       return undefined;
     }
     if (event.kind === 'link' && typeof event['error'] === 'string') {
-      pushCapped(linkErrors, typeof event['code'] === 'string' ? event['code'] : 'error');
+      linkError(typeof event['code'] === 'string' ? event['code'] : 'error');
       return { type: 'e' };
     }
     if (event.kind === 'page' && (event['what'] === 'hidden' || event['what'] === 'visible')) return { type: 'b' };
@@ -379,7 +386,7 @@ export function publishCmcd(
           scope,
           samples: [],
           objects,
-          progressAt: now,
+          linkCodes: [...linkErrors],
           sta: undefined,
           receive,
           audio,
@@ -390,13 +397,13 @@ export function publishCmcd(
       state.type = audio ? 'a' : 'v';
       state.receive = receive;
       state.audio = audio;
-      if (objects > state.objects) state.progressAt = now;
       state.objects = objects;
-      state.samples.push({ at: now, bytes });
-      while (state.samples.length > 2 && (state.samples[1] as { at: number }).at <= now - RATE_WINDOW_MS) {
+      // Only samples inside the window: after a stretch without demand, unlooked at, the rate starts again.
+      while (state.samples.length > 0 && (state.samples[0] as { at: number }).at < now - RATE_WINDOW_MS) {
         state.samples.shift();
       }
-      const sta = failed.has(cid) ? 'f' : playState(state, now);
+      state.samples.push({ at: now, bytes });
+      const sta = failed.has(cid) ? 'f' : playState(state);
       if (sta !== state.sta && (state.sta !== undefined || looked)) changed.push(state);
       state.sta = sta;
     }
@@ -430,7 +437,7 @@ export function publishCmcd(
     if (throughput !== undefined) derived['mtp'] = throughput;
     if (backgrounded(snapshot)) derived['bg'] = true;
     if (mediaStartMs !== undefined && !msdSent) derived['msd'] = mediaStartMs;
-    const codes = [...linkErrors];
+    const codes = state ? [...state.linkCodes] : [...linkErrors];
     if (state) {
       derived['cid'] = state.cid;
       const token = state.type;
@@ -488,8 +495,9 @@ export function publishCmcd(
     // CTA-5004-B: `e` on every event report, `sta` with `ps`, `ec` with `e`; the draft: `v` on every record.
     data['e'] = type;
     data['v'] = 2;
-    if (type === 'ps' && derived['sta'] !== undefined) data['sta'] = derived['sta'];
-    if (type === 'e' && derived['ec'] !== undefined) data['ec'] = derived['ec'];
+    // An application's own value stands; one it left out is put back, since CTA-5004-B requires it.
+    if (type === 'ps' && data['sta'] === undefined && derived['sta'] !== undefined) data['sta'] = derived['sta'];
+    if (type === 'e' && data['ec'] === undefined && derived['ec'] !== undefined) data['ec'] = derived['ec'];
     if (enabled.has('sn')) data['sn'] = sn;
     sn++;
     // Once per session ID: on this record, and no other.
@@ -513,13 +521,19 @@ export function publishCmcd(
       return;
     }
     batch.push(...records);
+    let wrote = false;
     if (batchCount !== undefined) {
-      while (batch.length >= batchCount) write(batch.splice(0, batchCount));
+      while (batch.length >= batchCount) {
+        write(batch.splice(0, batchCount));
+        wrote = true;
+      }
     }
-    if (batch.length === 0) {
+    // A group written ends its interval: what is left starts a group of its own, timed from now.
+    if (wrote || batch.length === 0) {
       if (batchTimer !== undefined) clearTimeout(batchTimer);
       batchTimer = undefined;
-    } else if (batchIntervalMs !== undefined && batchTimer === undefined) {
+    }
+    if (batch.length > 0 && batchIntervalMs !== undefined && batchTimer === undefined) {
       batchTimer = setTimeout(flush, batchIntervalMs);
     }
   };
@@ -531,7 +545,8 @@ export function publishCmcd(
     seen?: ReturnType<typeof look>,
   ) => {
     if (closed || !track.hasDemand || !events.has(type)) return;
-    const { snapshot } = seen ?? look();
+    const view = seen ?? look();
+    const { snapshot } = view;
     const T = Date.now();
     const all = [...tracks.values()];
     const chosen = only?.states ?? (only?.cid === undefined ? all : all.filter((state) => state.cid === only.cid));
@@ -557,8 +572,12 @@ export function publishCmcd(
       wantErrors.delete(state.cid);
     }
     if (only?.cid !== undefined) wantErrors.delete(only.cid);
-    linkErrors = [];
+    for (const state of chosen) state.linkCodes = [];
+    // Each track that exists holds the connection's codes itself; these were for records without one.
+    if (chosen.length === 0 || chosen.length === all.length) linkErrors = [];
     emit(records);
+    // A change this trigger's own look saw first is still a ps, after its records.
+    if (type !== 'ps' && !seen && view.changed.length > 0) trigger('ps', { states: view.changed }, view);
   };
 
   const unlisten = diagnostics.listen((event) => {
@@ -601,13 +620,14 @@ export function publishCmcd(
 }
 
 /** A track's play state now, from its audio input when it has one, else from its reader's arrivals. */
-function playState(state: TrackState, now: number): PlayState {
+function playState(state: TrackState): PlayState {
   if (state.audio) {
     if (state.audio['playing'] === true) return 'p';
     return (finite(state.audio['playStarts']) ?? 0) > 0 ? 'r' : 's';
   }
   if (state.objects === 0) return 's';
-  return now - state.progressAt >= VIDEO_STALL_MS ? 'r' : 'p';
+  const since = finite(state.receive['sinceObjectMs']);
+  return since !== undefined && since > VIDEO_STALL_MS ? 'r' : 'p';
 }
 
 /** Whether a `page` section says the page is hidden. */

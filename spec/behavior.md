@@ -2264,7 +2264,8 @@ while something subscribes, so a client nobody watches sends nothing.
   - A frame reader, under the scope it is given: a `receive` section with what it reads, once a
     want says (`namespace`, joined with `/`, and `track`, from its `onSubscribed` and each move's
     `onSwitched`; a reader on a plain subscription has neither), the `objects` read and
-    their payload `bytes`, the `arrivalGaps` and `longestGapMs`, `reordered` (objects that arrived
+    their payload `bytes`, `sinceObjectMs` (how long since the latest object, across restarts, once
+    there is one), the `arrivalGaps` and `longestGapMs`, `reordered` (objects that arrived
     after a later group or object of the same subscription) and `longestReorderWaitMs` (the longest
     one arrived after the first object that overtook it), `delaySpreadMs` (below), and the
     sequencer's `stats` when it has them; an
@@ -2342,6 +2343,7 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   - `sid`: the session ID, 1 to 64 characters; by default the recorder's `instance`.
   - `batchCount` and `batchIntervalMs`: records gather in a group until there are `batchCount` of
     them, or `batchIntervalMs` has passed since the group's first record, whichever comes first.
+    Records left over when `batchCount` writes a group start a group of their own, timed from then.
 - Remote tracks. A remote media track is a frame reader whose `receive` section names what it reads,
   which a want's reader does. Its `cid` is that namespace and track joined with `/`: the namespace the
   current subscription was made on, the generation's when following one, so it is the broadcast path
@@ -2352,10 +2354,13 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   `page` events `hidden` and `visible`) make one record per remote track. A `ps` makes one for the
   track whose `sta` changed; the tracks are looked at once a second while `diag.cmcd` has demand,
   and the first look learns each state without a record (a track that appears later makes one with
-  its first state). An `e` is made at once when a want fails
+  its first state). Every other trigger looks too, and a change its look saw first makes its `ps`
+  records right after its own. An `e` is made at once when a want fails
   for good, for its track, or when a `link` event carries an error, for every track. With no remote
   track, a trigger makes one record without `cid`. An error whose `e` is not among the events, or
-  that comes without demand, is held for the next record.
+  that comes without demand, is held: a want's for its track's next record, the connection's for
+  each track's next record (and, while there is no track, for the next records and each track that
+  appears).
 - The keys, each sent only when known:
 
   | Key | Type and unit | From |
@@ -2366,8 +2371,8 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   | `sn` | Integer | from 0, one per record of this publication |
   | `st` | Token | `ll`, low-latency live |
   | `cid` | String | the track's namespace and name |
-  | `sta` | Token | audio: `p` while the input's `playing`, else `r` once it has played (`playStarts`), else `s`. Video: `s` before its first object, `r` after a second with none, else `p`. `f` once its want failed for good, until a want subscribes to it again |
-  | `br` | Inner list, integer kbps | the track's payload bytes over the last 10 seconds (at least one), times 8 over 1000; absent when none arrived |
+  | `sta` | Token | audio: `p` while the input's `playing`, else `r` once it has played (`playStarts`), else `s`. Video: `s` before its first object, `r` once the reader's `sinceObjectMs` is over a second, else `p`. `f` once its want failed for good, until a want subscribes to it again |
+  | `br` | Inner list, integer kbps | the track's payload bytes over the looks of the last 10 seconds (spanning at least one), times 8 over 1000; absent when none arrived. Looks stop without demand, so after a stretch without it the rate starts again |
   | `mtp` | Inner list, kbps to the nearest 100 | every remote track's `br` rate summed by type, `(1700;v 0;a)` |
   | `bl` | Inner list, ms to the nearest 100 | audio: the input's `bufferedUs` |
   | `tbl` | Inner list, ms to the nearest 100 | audio: the input's `jitterTargetUs` |
@@ -2377,7 +2382,7 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   | `bsd` | Inner list, integer ms | each starvation since the track's last record, its duration, reported once |
   | `bsda` | Inner list, integer ms | the starvations' durations summed since the session's start |
   | `bg` | Boolean | a `page` section reads `hidden`; only when true |
-  | `ec` | Inner list of strings | the `code` of each error since the track's last record: its want's, and the connection's, reported once |
+  | `ec` | Inner list of strings | the `code` of each error since the track's last record: its want's, and the connection's, each reported once per track |
   | `msd` | Integer ms | the session's first `first-object` event's `firstObjectMs`, once per `sid` |
 
   How each estimate is made. `br` is CTA-5004-B's encoded bitrate of the current representation,
@@ -2401,7 +2406,9 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   application sees.
 - Application keys. `keys(track)` is called for each track's record with its `cid`, `namespace`,
   `track`, `type`, `scope` and the trigger, and returns keys to add or override, `undefined` to leave
-  one out, such as Huddle's video freeze count. `v`, `e`, `sn` and `sid` stay the SDK's. A returned
+  one out, such as Huddle's video freeze count. `v`, `e`, `sn` and `sid` stay the SDK's. An
+  application's `sta` on a `ps` record and `ec` on an `e` record stand; left out, the SDK's go back
+  in, since CTA-5004-B requires them there. A returned
   key goes in only when `enabledKeys` lists it and it is one the draft allows, or a custom key (with a
   `-`, a string of at most 64 characters, as CTA-5004-B §4.1 asks); a value that is not a number,
   string or boolean is left out.

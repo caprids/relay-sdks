@@ -469,6 +469,110 @@ describe('publishCmcd', () => {
     await publication.close();
   });
 
+  it('sends ps for a change another trigger saw first', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['ps', 'b'], enabledKeys: ['cid'] });
+    const video = remoteTrack(diagnostics, 'p2/video', ['p2'], 'video');
+    await vi.advanceTimersByTimeAsync(1_500);
+    // The b record's look is the first to see the video playing.
+    video.objects(1, 100);
+    diagnostics.event('page', { what: 'hidden' });
+    await settle();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(records(track.groups).map((record) => [record.T, record.data])).toEqual([
+      [1_500, { cid: 'p2/video', e: 'b', v: 2 }],
+      [1_500, { cid: 'p2/video', e: 'ps', sta: 'p', v: 2 }],
+    ]);
+    await publication.close();
+  });
+
+  it('measures br and video sta from after a demand gap, not across it', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['t'], enabledKeys: ['cid', 'br', 'sta'] });
+    const video = remoteTrack(diagnostics, 'p2/video', ['p2'], 'video');
+    await flow(30, [{ to: video, perSecond: 10, bytes: 1250 }]);
+    track.demand(false);
+    // Unwatched: 400 kbps for 30 s, then the video stops for good.
+    await flow(30, [{ to: video, perSecond: 40, bytes: 1250 }]);
+    await vi.advanceTimersByTimeAsync(29_500);
+    track.demand(true);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(records(track.groups).map((record) => record.data)).toEqual([
+      { br: '(100;v)', cid: 'p2/video', e: 't', sta: 'p', v: 2 },
+      // Nothing has arrived for 30 s: no bitrate, and rebuffering.
+      { cid: 'p2/video', e: 't', sta: 'r', v: 2 },
+    ]);
+    await publication.close();
+  });
+
+  it('lets the application override sta on a ps record and ec on an e record', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({
+      events: ['ps', 'e'],
+      enabledKeys: ['cid', 'sta', 'ec'],
+      keys: ({ event }) => (event === 'ps' ? { sta: 'a' } : { ec: '("app.stopped")' }),
+    });
+    const video = remoteTrack(diagnostics, 'p2/video', ['p2'], 'video');
+    await vi.advanceTimersByTimeAsync(1_000);
+    video.objects(1, 100);
+    await vi.advanceTimersByTimeAsync(1_000);
+    diagnostics.scope('relay').event('link', { status: 'reconnecting', error: 'x', code: 'TRANSPORT_ERROR' });
+    await settle();
+    expect(records(track.groups).map((record) => record.data)).toEqual([
+      { cid: 'p2/video', e: 'ps', sta: 'a', v: 2 },
+      // The application's ec stands; it gave no sta for an e record, so the SDK's goes.
+      { cid: 'p2/video', e: 'e', ec: '("app.stopped")', sta: 'p', v: 2 },
+    ]);
+    await publication.close();
+  });
+
+  it('restarts the batch interval for records left over after a batchCount write', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({
+      events: ['b'],
+      enabledKeys: ['cid'],
+      batchCount: 2,
+      batchIntervalMs: 20_000,
+    });
+    remoteTrack(diagnostics, 'p1', ['rooms', 'p1'], 'video');
+    await vi.advanceTimersByTimeAsync(30_000);
+    // One record at 30 s starts a group due at 50 s.
+    diagnostics.event('page', { what: 'hidden' });
+    await settle();
+    await vi.advanceTimersByTimeAsync(5_000);
+    remoteTrack(diagnostics, 'p2', ['rooms', 'p2'], 'video');
+    await vi.advanceTimersByTimeAsync(5_000);
+    // Two more at 40 s: two go at once, and the third starts a group of its own, due at 60 s.
+    diagnostics.event('page', { what: 'visible' });
+    await settle();
+    expect(payloads(track.groups).map((payload) => payload.length)).toEqual([2]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(payloads(track.groups).map((payload) => payload.length)).toEqual([2]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(payloads(track.groups).map((payload) => payload.length)).toEqual([2, 1]);
+    await publication.close();
+  });
+
+  it('keeps a connection error for each track until that track’s own record', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['ps', 't'], enabledKeys: ['cid', 'ec'] });
+    remoteTrack(diagnostics, 'p2/audio', ['p2'], 'audio');
+    const stats = audioSection(diagnostics, 'p2/audio');
+    remoteTrack(diagnostics, 'p2/video', ['p2'], 'video');
+    await vi.advanceTimersByTimeAsync(1_500);
+    diagnostics.scope('relay').event('link', { status: 'reconnecting', error: 'x', code: 'TRANSPORT_ERROR' });
+    // Only the audio changes state, so only it has a ps record.
+    stats.playing = true;
+    stats.playStarts = 1;
+    await vi.advanceTimersByTimeAsync(28_500);
+    expect(records(track.groups).map((record) => record.data)).toEqual([
+      { cid: 'p2/audio', e: 'ps', ec: '("TRANSPORT_ERROR")', sta: 'p', v: 2 },
+      { cid: 'p2/audio', e: 't', v: 2 },
+      { cid: 'p2/video', e: 't', ec: '("TRANSPORT_ERROR")', v: 2 },
+    ]);
+    await publication.close();
+  });
+
   it('stops on close', async () => {
     fakeClock();
     const { diagnostics, publication, track } = start({ events: ['t', 'b'] });
