@@ -2113,9 +2113,10 @@ while something subscribes, so a client nobody watches sends nothing.
   `{ root: "huddle", get: ["rooms/<room>"], put: ["rooms/<room>/p/<pid>", "diag/huddle/<room>/<pid>"] }`
   for a participant and `{ root: "pulse", get: ["events/<id>"], put: ["diag/player/<id>/<viewer>"] }`
   for a viewer that only plays. A collector's key then reads diagnostics and never media:
-  `{ root: "<account>", get: ["diag"] }`. (moq-relay 0.17.17's source checks the token itself, matches
-  a `put` or `get` prefix on segment boundaries as its whole subtree, and takes several prefixes per
-  role; read in the source, not yet tested on the fleet.)
+  `{ root: "<account>", get: ["diag"] }`. (moq-relay 0.17.17 checks no token itself: it admits each
+  session through its auth server (`--auth-url`; Switchboard on Caprid's fleet), which matches a `put`
+  or `get` prefix on segment boundaries as its whole subtree and takes several prefixes per role.
+  Tested on a local Switchboard and three 0.17.17 relays, muxinc/relay-stats#2; not yet on the fleet.)
 
 - A recorder (`createDiagnostics`) holds events and stats sections. It has a random `instance` id,
   twelve base-36 characters. An event is a JSON object with `t` (wall clock, milliseconds since the
