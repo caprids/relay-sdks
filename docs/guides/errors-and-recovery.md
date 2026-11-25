@@ -52,7 +52,7 @@ except RelayError as error:
 | `CONNECTION_TIMEOUT` | Connecting exceeded `connectTimeoutMs` / `connect_timeout`. Retry with backoff (supervised connections do this automatically). |
 | `TRANSPORT_ERROR` | Underlying QUIC/WebTransport/WebSocket failure. Inspect `error.cause` / `error.__cause__` and connection state. In browsers, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake; treat it like `CONNECTION_TIMEOUT`. |
 | `TRANSPORT_UNAVAILABLE` | No usable transport in this runtime. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed; in browsers without WebTransport protocol negotiation, use `@caprid/relay-websocket`. |
-| `GOAWAY` | The relay requested migration. Open a replacement connection (supervised connections handle this automatically). |
+| `GOAWAY` | The relay requested migration. Open a replacement connection. Supervised connections never report it: they keep serving and move to a new connection make-before-break. |
 | `RECONNECTING` | A supervised publisher or relay had no live generation during the write. Nothing was replayed; write the next fresh object or keyframe once live. |
 | `WRITE_TIMEOUT` | A write or group open exceeded `writeTimeoutMs` / `write_timeout`. Inspect `phase` before deciding what to write next. |
 | `DELIVERY_TIMEOUT` | An object outlived its `0x02` delivery timeout before reaching the transport, resetting its group. Data is stale—write fresh data or the next keyframe. |

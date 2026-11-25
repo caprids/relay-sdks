@@ -7,6 +7,21 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: supervised connections (`connectSupervisedPublisher`, `connectSupervisedSubscriber`,
+  `connectSupervisedRelay`) now treat a relay's GOAWAY as a request to rotate. The connection keeps serving, and the
+  supervisor moves to a new one make-before-break, through the same rotation that replaces a connection before its
+  token expires, with no `reconnecting` status. Before, a GOAWAY ended the connection and the supervisor reconnected
+  after its 0.5-10 s backoff, so a draining relay meant about half a second of silence or more. The rotation always
+  takes the replacement, whatever its credential. It waits a random share of 1 s (or of a tenth of the GOAWAY's
+  timeout) before dialing, reuses the live token while more than 10 s of it is left instead of calling `getToken`,
+  and dials a non-empty New Session URI that has the live connection's host. The new option
+  `allowGoawayHostChange` lets the URI name another host. Repeated GOAWAYs from replacements that landed on the
+  draining relay again are paced with the reconnection backoff from the third. The primitives still end with
+  `GOAWAY`. Against two moq-relay 0.17.18 relays on loopback, with new connections steered to the second relay half
+  a second before the first was stopped with `--drain-timeout 10s`, a supervised publisher and subscriber lost no
+  object and the longest gap between objects was 24-32 ms in 8 runs, against 401-482 ms and 19-23 objects lost with
+  0.5.0 (`scripts/probe-goaway-drain.mjs`, one object every 20 ms). Nothing to change in an application.
+
 - `@caprid/relay-websocket`: `@moq/qmux` 0.3.3 to 0.3.5, which fixes a connection flow-control leak. In 0.3.3, a
   receive stream cancelled with data still in flight was forgotten at once, so the data that arrived after the
   cancel, and the gap up to a RESET_STREAM's final size, were never credited back to the connection's window

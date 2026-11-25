@@ -4,6 +4,21 @@ The Python packages release together at one version: `caprid-relay`, `caprid-moq
 1.0, a minor version can break the API; each section says what changed and what to do about it. How to cut a release
 is in [docs/releasing.md](../docs/releasing.md).
 
+## Unreleased
+
+- `caprid-relay`: supervised connections (`connect_supervised_publisher`, `connect_supervised_subscriber`,
+  `connect_supervised_relay`) now treat a relay's GOAWAY as a request to rotate, as in the TypeScript SDK. The
+  connection keeps serving, and the supervisor moves to a new one make-before-break, through the same rotation that
+  replaces a connection before its token expires, with no `reconnecting` status. Before, a GOAWAY ended the connection
+  and the supervisor reconnected after its 0.5-10 s backoff. The rotation always takes the replacement, whatever its
+  credential. It waits a random share of 1 s (or of a tenth of the GOAWAY's timeout) before dialing, reuses the live
+  token while more than 10 s of it is left instead of calling `get_token`, and dials a non-empty New Session URI that
+  has the live connection's host. The new keyword `allow_goaway_host_change` lets the URI name another host.
+  Repeated GOAWAYs from replacements that landed on the draining relay again are paced with the reconnection backoff
+  from the third. The primitives still end with `GOAWAY`. In the same drain test as the TypeScript SDK's
+  (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-39 ms in 3 runs.
+  Nothing to change in an application.
+
 ## 0.5.0
 
 - `caprid-relay`: `connect_supervised_relay(url, ...)` supervises one connection that publishes and subscribes, as in

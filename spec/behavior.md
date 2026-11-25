@@ -69,7 +69,8 @@ against that file.
   Subscriptions still awaiting their first response end as terminated by the closure (see
   "Subscription lifecycle"). Accepted or cancelled requests do not receive a second initial
   response. The core's own track source still fails pending requests through their error callback.
-  Opt-in [supervised connections](#supervised-connections) reconnect. The primitives never do.
+  Opt-in [supervised connections](#supervised-connections) keep serving and move to a new connection
+  make-before-break ([rotation](#rotation)). The primitives never do.
 
 ### Credential lifetime
 
@@ -118,7 +119,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `UPDATE_QUEUE_FULL` | More than eight updates were issued before the subscription was accepted; await acceptance (`onSubscribed` / `on_subscribed`) before updating again. Nothing was sent for the refused update. |
 | `SUBSCRIPTION_CHANGED` | Upstream demand ended or changed during an operation; choose fresh data or a new random-access point. It can be group-level: the relay may stop one group's stream while its subscription continues, so check `hasDemand` / `has_demand` rather than assume demand ended. |
 | `RECONNECTING` | A [supervised publisher](#supervised-publisher) had no live generation for the operation, or the connection under it ended (phase `connection`). Nothing is replayed: write the next object once the publisher is live again. |
-| `GOAWAY` | The relay requested migration; open a replacement connection. |
+| `GOAWAY` | The relay requested migration; open a replacement connection. A supervised connection never reports it: it rotates instead ([rotation](#rotation)). |
 | `TRANSPORT_ERROR` | Inspect the original cause and connection state before deciding whether to reconnect or publish again. In TypeScript, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake, so a retry policy should treat it like `CONNECTION_TIMEOUT` (see [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits)). |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without a WebTransport that can negotiate protocols; in Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed (TypeScript). |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. In phase `connection`, the relay ended a live session because its credential expired or its grant was revoked ([credential lifetime](#credential-lifetime)); connect again with a fresh token. TypeScript reports it in browsers and over native QUIC (`@caprid/relay/node`); against relays before moq-relay 0.17.0 a browser does not see the close, so there it arrives as `TRANSPORT_ERROR`. |
@@ -736,8 +737,8 @@ Every supervisor:
   failure is retried with backoff, bounded only by the cancellation primitive, whose abort rejects
   with its reason. After the first connection, every ending is retried, `UNAUTHORIZED` included,
   since the token provider runs again on each attempt.
-- Reconnect whenever the connection ends without the application closing it: error, GOAWAY, or a
-  clean close by the relay. The delay starts at 500 ms and doubles up to 10 s. Each delay is drawn
+- Reconnect whenever the connection ends without the application closing it: an error, or a clean
+  close by the relay. The delay starts at 500 ms and doubles up to 10 s. Each delay is drawn
   from the upper half of its ceiling (jitter), and the backoff starts over after a connection that
   stayed up longer than the longest delay. Both bounds are options.
 - Report `connecting`, `live`, `reconnecting` and `closed` through a status callback, with the
@@ -746,6 +747,10 @@ Every supervisor:
   attempt that is not retried (that failure). It never rejects. A [rotation](#rotation) reports
   nothing: the status stays `live`.
 - Replace their connection before its credential expires, make-before-break ([rotation](#rotation)).
+- Treat a GOAWAY from the relay as a request to rotate, not as the connection ending: the connection
+  keeps serving, and a [rotation](#rotation) replaces it, with no `reconnecting` status (draft-22
+  §6.6.1). The status stays `live`. A GOAWAY while a connection is still being set up fails that
+  attempt, which is retried as any other failure.
 - Given no endpoint, dial the [token-rooted endpoint](#token-rooted-endpoint) their first connection
   dialed, once it is up, for every later connection, so a later token whose grant does not cover it
   fails `UNAUTHORIZED` instead of moving to another room.
@@ -761,13 +766,35 @@ taken over.
   `expiresAt` / `expires_at`, but never earlier than halfway through the time left when it
   connected, so a credential shorter than the margin still serves half its life. A connection whose
   expiry is unknown never rotates on its own. `rotate()` rotates now, for an application that
-  revokes credentials or wants a fresh token. It is a no-op while no connection is up.
+  revokes credentials or wants a fresh token. It is a no-op while no connection is up. A GOAWAY
+  from the relay rotates too, as below.
+- **GOAWAY.** The relay sends GOAWAY when it drains: it serves its
+  sessions on for a while and asks them to move. The supervisor rotates:
+  - **Pacing.** The first GOAWAY rotates at once. A GOAWAY on a connection that was up for less
+    than the reconnection backoff's longest delay continues a streak, since its connection landed on
+    the draining relay again before anything steered new connections away from it. The first two in
+    a streak rotate at once; from the third, the rotation waits out the reconnection backoff first,
+    so the supervisor does not redial a draining relay in a loop while its connection still serves.
+    A GOAWAY that reaches a replacement before it has taken over rotates it once it has.
+  - **Spread.** Before dialing, it waits a random share of 1 s, or of a tenth of the GOAWAY's
+    timeout when that is shorter, so the clients of a draining relay do not all redial in the same
+    instant. The old connection serves meanwhile.
+  - **Token.** It reuses the live connection's token while its expiry is unknown or more than the
+    overlap (10 s) away, so a drain does not send every client to its token provider at once. Close
+    to the expiry, after a failed attempt with the reused token, or for a `rotate()` that arrived
+    first, the provider runs as for any rotation.
+  - **New Session URI.** An empty URI, which moq-relay sends, dials the same endpoint again. A
+    non-empty one (draft-22 §6.6.1) is dialed for the replacement when it is a valid relay endpoint
+    with the live connection's host and port, carrying the endpoint's `jwt` if it has none. A URI on
+    another host is ignored unless `allowGoawayHostChange` / `allow_goaway_host_change` is set.
+    Later connections dial the configured endpoint again.
+  - The replacement is always taken, whatever its credential: the live connection is draining.
 - **The replacement** connects with the same options, so the token provider runs again. A failed
   attempt is retried with the reconnection backoff while the old connection lives. If the old one
   ends first, the supervisor reconnects as after any other ending. When a rotation the supervisor
   started on its own gets a credential that expires no later than the live one, it discards the
   replacement and lets the live connection run to its end: two connections the relay ends together
-  replace nothing. `rotate()` always takes the replacement.
+  replace nothing. `rotate()` and a GOAWAY's rotation always take the replacement.
 - **Overlap.** The old connection closes once everything has moved to the new one, after 10 s at
   most, or sooner if it ends on its own.
 - **Publisher.** The replacement is the next generation. Every registered track is registered on it,
