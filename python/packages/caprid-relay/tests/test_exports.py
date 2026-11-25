@@ -125,6 +125,10 @@ MEDIA_NAMES = [
 
 DIAGNOSTICS_NAMES = [
     "DIAGNOSTICS_TRACKS",
+    "CmcdEventType",
+    "CmcdRecord",
+    "CmcdTrack",
+    "CmcdValue",
     "DiagnosticEvent",
     "Diagnostics",
     "DiagnosticsApp",
@@ -135,6 +139,7 @@ DIAGNOSTICS_NAMES = [
     "FollowDiagnosticsHandlers",
     "create_diagnostics",
     "follow_diagnostics",
+    "publish_cmcd",
     "publish_diagnostics",
 ]
 """The public interface of ``caprid_relay.diagnostics``, client diagnostics; the root exports none of it, as

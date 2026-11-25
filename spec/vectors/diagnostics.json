@@ -1,7 +1,7 @@
 {
   "source": "spec/behavior.md, \"Client diagnostics\": the two tracks and their properties, the JSON each object carries, how a replay is cut, the start event, the stand-in for a value JSON cannot encode, and how a follower reads the objects",
   "note": "`objects` and `malformed` are exact UTF-8 payloads as they arrive on the wire. `follow.delivered` is what a follower delivers for `follow.objects` in that order: per object, the recorder's instance, whether it came from a replay, and the sequence numbers not delivered before; an object with nothing new delivers nothing. In `unencodable`, the string \"$unencodable\" stands for a value the language's JSON encoder refuses (a BigInt in TypeScript, an object of no JSON type in Python). `start` lists the fields each language's start event carries, beyond `t`, `seq` and `kind`; `app` and `build` are present only when the recorder was given an app. `replay.cases` give the events held (the start event included) and the number of events in each backlog object of one replay. Track properties are for the default stats interval of one second.",
-  "tracks": { "events": "diag.events", "stats": "diag.stats" },
+  "tracks": { "events": "diag.events", "stats": "diag.stats", "cmcd": "diag.cmcd" },
   "trackProperties": {
     "diag.events": [{ "type": 14, "value": 224 }],
     "diag.stats": [{ "type": 14, "value": 240 }, { "type": 2, "value": 2000 }]

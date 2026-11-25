@@ -3,9 +3,10 @@ on two tracks of a publication of the client's own while something subscribes, a
 
 By convention a client publishes them at ``<account>/diag/<app>/<group>/<client>``, which its token grants beside its
 media. ``diag.events`` carries events, each with a sequence number; ``diag.stats`` carries a snapshot of every stats
-section once a second. Every client can report, whether it publishes media or only plays it. The root package does
-not export this module, as ``@caprid/relay`` keeps it in the ``@caprid/relay/diagnostics`` subpath. The wire is the
-TypeScript SDK's, field for field, so one collector reads both::
+section once a second. :func:`publish_cmcd` adds a third track, ``diag.cmcd``: CMCD v2 records, one per remote media
+track, derived from the same recorder. Every client can report, whether it publishes media or only plays it. The root
+package does not export this module, as ``@caprid/relay`` keeps it in the ``@caprid/relay/diagnostics`` subpath. The
+wire is the TypeScript SDK's, field for field, so one collector reads both::
 
     from caprid_relay import connect_supervised_relay
     from caprid_relay.diagnostics import DiagnosticsApp, create_diagnostics, publish_diagnostics
@@ -38,6 +39,7 @@ from typing import Any, NamedTuple, NotRequired, Protocol, TypeAlias, TypedDict
 
 from moq_core import KeyValuePair, MessageParameters, MoqtObject
 
+from ._cmcd import CmcdEventType, CmcdRecord, CmcdTrack, CmcdValue, publish_cmcd
 from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY
 from ._write_slot import OBJECT_DELIVERY_TIMEOUT, _observe
 from .connect_session import validate_timeout
@@ -59,11 +61,13 @@ class _DiagnosticsTracks(NamedTuple):
     """Events, as :class:`DiagnosticsEventsObject` objects."""
     stats: str
     """Stats snapshots, as :class:`DiagnosticsStatsObject` objects."""
+    cmcd: str
+    """CMCD v2 records, each object an MSF Event Timeline array of :class:`CmcdRecord` objects."""
 
 
-DIAGNOSTICS_TRACKS = _DiagnosticsTracks(events="diag.events", stats="diag.stats")
-"""The two track names: ``DIAGNOSTICS_TRACKS.events`` (``diag.events``) and ``DIAGNOSTICS_TRACKS.stats``
-(``diag.stats``)."""
+DIAGNOSTICS_TRACKS = _DiagnosticsTracks(events="diag.events", stats="diag.stats", cmcd="diag.cmcd")
+"""The track names: ``DIAGNOSTICS_TRACKS.events`` (``diag.events``), ``DIAGNOSTICS_TRACKS.stats`` (``diag.stats``) and,
+when :func:`publish_cmcd` publishes it, ``DIAGNOSTICS_TRACKS.cmcd`` (``diag.cmcd``)."""
 
 
 class DiagnosticsEventsObject(TypedDict):
@@ -351,7 +355,7 @@ _NOT_ENCODABLE = "not encodable as JSON"
 
 
 class DiagnosticsPublication:
-    """The two diagnostics tracks being published. Returned by :func:`publish_diagnostics`."""
+    """Diagnostics tracks being published. Returned by :func:`publish_diagnostics` and :func:`publish_cmcd`."""
 
     __slots__ = ("_close", "_closing")
 
@@ -360,7 +364,7 @@ class DiagnosticsPublication:
         self._closing: asyncio.Future[None] | None = None
 
     async def close(self) -> None:
-        """Stop publishing and close both tracks. Idempotent."""
+        """Stop publishing and close the tracks. Idempotent."""
         if self._closing is None:
             self._closing = asyncio.ensure_future(self._close())
         await asyncio.shield(self._closing)
@@ -505,6 +509,9 @@ class FollowDiagnosticsHandlers:
     from a replay (``backlog``)."""
     on_stats: Callable[[DiagnosticsStatsObject], None] | None = None
     """One stats snapshot."""
+    on_cmcd: Callable[[list[CmcdRecord]], None] | None = None
+    """One ``diag.cmcd`` object's CMCD records, oldest first: one, or a batch. Given this handler, ``diag.cmcd`` is
+    wanted too; without it, it is not, since a client publishes it only with :func:`publish_cmcd`."""
     on_error: Callable[[BaseException], None] | None = None
     """A want's failure that it does not retry, as ``WantHandlers.on_error``. Objects that do not parse are skipped."""
 
@@ -540,11 +547,12 @@ def follow_diagnostics(
 ) -> Callable[[], None]:
     """Follow a client's diagnostics with a ``SupervisedSubscriber`` or a ``SupervisedRelay``: want its ``diag.events``
     and ``diag.stats`` under ``namespace`` (with ``generations``, the newest generation under a supervised publisher's
-    root), deliver each recorder's events once (a replay repeats sequence numbers already delivered), and skip objects
-    that are not valid JSON of the two shapes. ``key`` prefixes the two want keys, ``<key>/diag.events`` and
-    ``<key>/diag.stats``, by default the namespace joined by ``/``. ``events_parameters`` go on the ``diag.events``
-    subscription, such as a location filter that asks the relay for the groups it still holds: a follower that
-    subscribes while another already does gets no replay from the client. Returns the function that unwants both::
+    root), and ``diag.cmcd`` when ``handlers.on_cmcd`` is given, deliver each recorder's events once (a replay repeats
+    sequence numbers already delivered), and skip objects that are not valid JSON of their track's shape. ``key``
+    prefixes the want keys, ``<key>/diag.events``, ``<key>/diag.stats`` and with ``on_cmcd`` ``<key>/diag.cmcd``, by
+    default the namespace joined by ``/``. ``events_parameters`` go on the ``diag.events`` subscription, such as a
+    location filter that asks the relay for the groups it still holds: a follower that subscribes while another
+    already does gets no replay from the client. Returns the function that unwants them::
 
         unfollow = follow_diagnostics(subscriber, root, FollowDiagnosticsHandlers(on_events=log), generations=True)
     """
@@ -605,9 +613,29 @@ def follow_diagnostics(
         generations=generations,
     )
 
+    cmcd_key = None
+    if handlers.on_cmcd is not None:
+        on_cmcd = handlers.on_cmcd
+
+        def on_cmcd_object(obj: MoqtObject) -> None:
+            records = _parse(obj, _is_cmcd_records)
+            if records:
+                on_cmcd(records)
+
+        cmcd_key = f"{key}/{DIAGNOSTICS_TRACKS.cmcd}"
+        subscriber.want(
+            cmcd_key,
+            namespace,
+            DIAGNOSTICS_TRACKS.cmcd,
+            WantHandlers(on_object=on_cmcd_object, on_error=on_error),
+            generations=generations,
+        )
+
     def unfollow() -> None:
         subscriber.unwant(events_key)
         subscriber.unwant(stats_key)
+        if cmcd_key is not None:
+            subscriber.unwant(cmcd_key)
 
     return unfollow
 
@@ -729,8 +757,24 @@ def _is_stats_object(value: object) -> bool:
     )
 
 
+def _is_cmcd_records(value: object) -> bool:
+    """An MSF Event Timeline array of CMCD records: each with a numeric ``T`` and a ``data`` object whose ``v`` is 2."""
+    return isinstance(value, list) and all(
+        isinstance(record, dict)
+        and _is_number(record.get("T"))
+        and isinstance(record.get("data"), dict)
+        and _is_number(record["data"].get("v"))
+        and record["data"]["v"] == 2
+        for record in value
+    )
+
+
 __all__ = [
     "DIAGNOSTICS_TRACKS",
+    "CmcdEventType",
+    "CmcdRecord",
+    "CmcdTrack",
+    "CmcdValue",
     "DiagnosticEvent",
     "Diagnostics",
     "DiagnosticsApp",
@@ -741,5 +785,6 @@ __all__ = [
     "FollowDiagnosticsHandlers",
     "create_diagnostics",
     "follow_diagnostics",
+    "publish_cmcd",
     "publish_diagnostics",
 ]

@@ -2109,8 +2109,8 @@ write and read the same track names, object shapes and field names (camelCase, u
 milliseconds on the wire whatever the language's own durations are), and
 [`vectors/diagnostics.json`](vectors/diagnostics.json) holds the cases both test suites check. The
 recorder, `publishDiagnostics` / `publish_diagnostics` and `followDiagnostics` / `follow_diagnostics`
-are in both, and so is what the SDK reports into a `diagnostics` option (below), each item saying
-where the two differ. Python has no `watchPage`, since it runs in no browser, no `watchAudioInput`,
+are in both, and so are what the SDK reports into a `diagnostics` option (below), each item saying
+where the two differ, and [CMCD](#cmcd) on a third track (`vectors/cmcd.json`). Python has no `watchPage`, since it runs in no browser, no `watchAudioInput`,
 since `moq_media` has no audio player input, and no `fallback` event, since it has no WebSocket
 fallback factory.
 
@@ -2193,13 +2193,13 @@ fallback factory.
   every client's broadcast is for debugging only.
 - What the SDK reports into a `diagnostics` option, in both SDKs unless an item says otherwise. An
   error in an event is a RelayError's code and phase, or an error's name (Python: its class name), then its message, with `jwt=` values and JWT-shaped strings redacted,
-  at most 300 characters. Where an event has `code` beside it (TypeScript only for now), that is the RelayError's code, or
+  at most 300 characters. Where an event has `code` beside it, that is the RelayError's code, or
   the error's name, with nothing but letters, digits, `_`, `.` and `-`, at most 64 characters: what
   CMCD's `ec` carries.
   - A supervised publisher, under its scope `publisher`, a supervised subscriber, under
     `subscriber`, and a supervised relay, under `relay`: a `link` event on each status change
     (`status`; `carrier`, the transport's framing, and `relay`, the endpoint's host and port, when it
-    goes live; `error`, what ended the last connection, with `code` in TypeScript), and a `link` section (`status`, `carrier`,
+    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `carrier`,
     `relay`, `connects`, and the `generation` of a publisher or relay). `relay` is never the path or
     the query, which can carry the token; it joins a client's lines with that relay's logs. The publisher and the relay add a `generation` event for each generation
     they serve, a reconnect's or a rotation's; a subscriber's connections serve no namespace, so it
@@ -2257,8 +2257,9 @@ fallback factory.
     once per want: from the `want` call to its first object), `publisher-done` (`statusCode`),
     `restarted` (`reason`), `switched` (`from`, `to`, and `firstObjectMs`: from the replacement's
     SUBSCRIBE to the object that cut over, the wait a layer move spends on a keyframe) or `error`
-    (with `code` in TypeScript). A want's `onSubscribed` is told where the subscription was made, `namespace`
-    and `track` (TypeScript; Python's `on_subscribed` gets the namespace).
+    (with `code`). A want's `onSubscribed` is told where the subscription was made, `namespace`
+    and `track` (Python: `on_subscribed(info, namespace, track)` for a callback that takes a third
+    positional argument, `on_subscribed(info, namespace)` for one that does not).
     A `restarted` for `catch-up` adds `behindMs` when the want's objects carry a LOC Timestamp: the
     latest object's arrival delay (arrival time less media time) over the least since the
     subscription was accepted, which is how much later than its best the want was receiving, so no
@@ -2288,9 +2289,9 @@ fallback factory.
     timestamp at or behind it is not one either, and one over a second behind it starts a new timeline,
     measured from there. Removed when the writer closes.
   - A frame reader, under the scope it is given: a `receive` section with what it reads, once a
-    want says (TypeScript: `namespace`, joined with `/`, and `track`, from its `onSubscribed` and each move's
+    want says (`namespace`, joined with `/`, and `track`, from its `onSubscribed` and each move's
     `onSwitched`; a reader on a plain subscription has neither), the `objects` read and
-    their payload `bytes`, `sinceObjectMs` (TypeScript: how long since the latest object, across restarts, once
+    their payload `bytes`, `sinceObjectMs` (how long since the latest object, across restarts, once
     there is one), the `arrivalGaps` and `longestGapMs`, `reordered` (objects that arrived
     after a later group or object of the same subscription) and `longestReorderWaitMs` (the longest
     one arrived after the first object that overtook it), `delaySpreadMs` (below), and the
@@ -2324,8 +2325,9 @@ fallback factory.
 
 ### CMCD
 
-TypeScript only. `publishCmcd(diagnostics, publication, options?)` publishes a third track,
-`diag.cmcd`, on the same publication as `diag.events` and `diag.stats`: CMCD v2 (CTA-5004-B) Event
+Both SDKs. `publishCmcd(diagnostics, publication, options?)` (Python
+`publish_cmcd(diagnostics, publisher, **options)`) publishes a third track, `diag.cmcd`, on the same
+publication as `diag.events` and `diag.stats`: CMCD v2 (CTA-5004-B) Event
 mode records, one per remote media track at each trigger, derived from what the recorder already
 holds. The records are in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them, so they are
 **record-compatible, not conformant**: the draft has a broadcaster's MSF catalog ask for the track
@@ -2334,7 +2336,10 @@ in `publishTracks` (its namespace and name, packaging `eventtimeline`, eventType
 `publishCmcd` with the configuration itself, and the track goes on the client's diag path.
 Catalog-driven `publishTracks` (CMCD, and later `moqlog` and `moqmetrics` tracks) is the route to
 conformance. CMCD has no keys for send-side, link, transport or call signals (RTT, loss, dial
-attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
+attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`. Both SDKs derive the
+records by the same rules from the same sections and events, and write the same bytes:
+`spec/vectors/cmcd.json` holds cases both test suites check (a framed record, a batched group, a
+record with application keys), the track's properties, the banned keys and objects a follower skips.
 
 - Framing. Each group is one object, sent as a keyframe, whose payload is UTF-8 JSON: an MSF Event
   Timeline array (draft-ietf-moq-msf-02 §8) of records `{ "T", "data" }`, each with the `T` index
@@ -2357,19 +2362,20 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   seconds, and it carries starvation durations and error codes that are reported once, so losing one
   loses them, unlike a snapshot the next supersedes; it still goes behind the events it summarizes. It
   declares no delivery timeout, for the same reason.
-- Configuration, after the draft's `cmcdConfig`:
+- Configuration, after the draft's `cmcdConfig`. Python spells each option in snake case, takes its
+  durations in seconds, and raises a ValueError where TypeScript throws a RangeError:
   - `events`: the triggers, a non-empty array of `t`, `ps`, `e` and `b`, all four by default. The
     draft's other events (ads, mute, player size, content and bitrate changes, custom) are a
     RangeError: the SDK cannot see them.
-  - `intervalMs`: how often a `t` record goes, 30000 by default. Below 5000 counts as 5000, as the
-    draft's §6 asks a client to coerce a low interval.
-  - `enabledKeys`: the keys a record may carry. Default every key the SDK derives (the table below).
+  - `intervalMs` (Python `interval`, seconds): how often a `t` record goes, 30000 by default. Below
+    5000 counts as 5000, as the draft's §6 asks a client to coerce a low interval.
+  - `enabledKeys` (Python `enabled_keys`): the keys a record may carry. Default every key the SDK derives (the table below).
     `v` and `e` go in every record whatever it says, and so does a key CTA-5004-B requires beside an
     event: `sta` with `ps`, `ec` with `e`. A key the draft bans (`ab`, `cmsdd`, `cmsds`, `d`, `dl`,
     `h`, `lab`, `nor`, `nr`, `ot`, `rc`, `rtp`, `sf`, `smrt`, `su`, `tab`, `ttfb`, `ttfbb`, `ttlb`,
     `url`, and `ts`) is a RangeError, and none is ever sent.
   - `sid`: the session ID, 1 to 64 characters; by default the recorder's `instance`.
-  - `batchCount` and `batchIntervalMs`: records gather in a group until there are `batchCount` of
+  - `batchCount` and `batchIntervalMs` (Python `batch_count`, and `batch_interval` in seconds): records gather in a group until there are `batchCount` of
     them, or `batchIntervalMs` has passed since the group's first record, whichever comes first.
     Records left over when `batchCount` writes a group start a group of their own, timed from then.
 - Remote tracks. A remote media track is a frame reader whose `receive` section names what it reads,
@@ -2377,7 +2383,9 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   current subscription was made on, the generation's when following one, so it is the broadcast path
   the relay serves and joins with the relay's own logs, and it changes when the publisher's
   generation does. Longer than CTA-5004-B's 128 characters, its last 128 are kept. Its type token is
-  `a` when an `audio` section (`watchAudioInput`) sits under the same scope, and `v` otherwise.
+  `a` when an `audio` section (`watchAudioInput`) sits under the same scope, and `v` otherwise. A
+  Python reader learns what it reads from its want's `on_subscribed`, which passes the track as a
+  third argument to a callback that takes one, as the frame reader's does.
 - Triggers. A `t` every interval and a `b` (the page went to the background or came back, from the
   `page` events `hidden` and `visible`) make one record per remote track. A `ps` makes one for the
   track whose `sta` changed; the tracks are looked at once a second while `diag.cmcd` has demand,
@@ -2428,22 +2436,31 @@ attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`.
   which is CTA's rebuffering. `msd` runs to the first object, not to the first rendered frame, and
   `dfa` counts the frames the sequencer dropped before the decoder, not the video player's own drops.
   Starvations and errors count from the events the recorder still holds when `publishCmcd` starts.
+- In Python, the SDK records no `audio` or `page` section and no `audio-dropout` or `page` event:
+  `moq_media` has no audio player, and there is no page. So a Python client's tracks are `v`, as a
+  Node client's are, and it derives no `bl`, `tbl`, audio `sta` or audio starvation (`bs`, `bsa`,
+  `bsd`, `bsda` for an `a` track), no `bg`, and makes no `b` record, unless the application records
+  those sections and events itself in TypeScript's shapes (they then follow by the same rules), or
+  sets the keys with `keys`. Everything else in the table comes from what the Python SDK records.
 - Left out, because the SDK cannot know them honestly: `ltc` (needs the publisher's and the client's
   clocks in sync), `pt` (the SDK renders nothing, so it has no playhead), `pb`, `tb`, `lb` and `tpb`
   (no catalog, so no ladder), `pr` (the player's rate is the application's), `cs` and `cen`; and the
   `sta` tokens `k`, `a`, `e`, `q` and `d` (seeking, paused, ended, quit, preloading), which only the
   application sees.
 - Application keys. `keys(track)` is called for each track's record with its `cid`, `namespace`,
-  `track`, `type`, `scope` and the trigger, and returns keys to add or override, `undefined` to leave
-  one out, such as Huddle's video freeze count. `v`, `e`, `sn` and `sid` stay the SDK's. An
+  `track`, `type`, `scope` and the trigger (Python: a frozen `CmcdTrack`), and returns keys to add or
+  override, `undefined` (Python `None`) to leave one out, such as Huddle's video freeze count. A
+  callback that throws is logged, and the record goes without its keys. `v`, `e`, `sn` and `sid` stay
+  the SDK's. An
   application's `sta` on a `ps` record and `ec` on an `e` record stand; left out, the SDK's go back
   in, since CTA-5004-B requires them there. A returned
   key goes in only when `enabledKeys` lists it and it is one the draft allows, or a custom key (with a
   `-`, a string of at most 64 characters, as CTA-5004-B §4.1 asks); a value that is not a number,
   string or boolean is left out.
-- `followDiagnostics` given `onCmcd` also wants `diag.cmcd` and delivers each object's records, and
-  skips an object that is not an array of records with a numeric `T` and `v` 2. Without `onCmcd` it
-  does not want the track, which a client publishes only with `publishCmcd`.
+- `followDiagnostics` given `onCmcd` (Python `on_cmcd` in `FollowDiagnosticsHandlers`) also wants
+  `diag.cmcd` and delivers each object's records, and skips an object that is not an array of records
+  with a numeric `T` and `v` 2. Without it, it does not want the track, which a client publishes only
+  with `publishCmcd`.
 
 ## Package boundaries
 

@@ -1496,6 +1496,35 @@ The field names are the TypeScript SDK's, so a collector reads both the same way
 `watch_audio_input`, since `moq_media` has no audio player input, and no `fallback` event, since there
 is no WebSocket fallback factory.
 
+### CMCD
+
+`publish_cmcd` publishes a third track beside the other two, `diag.cmcd`: CMCD v2 (CTA-5004-B) records,
+one per remote media track, derived from what the recorder holds, in the shape
+draft-wilaw-moq-cmcd-event-timeline-00 gives them. The records are the TypeScript SDK's, byte for byte:
+
+```python
+from caprid_relay.diagnostics import publish_cmcd
+
+root = relay.publish(["diag", "huddle", room, pid])
+publication = publish_diagnostics(diagnostics, root)
+cmcd = publish_cmcd(
+    diagnostics,
+    root,
+    events=("t", "ps", "e"),  # every 10 s, on a play state change, on an error
+    interval=10.0,
+    keys=lambda track: {"com.example-freezes": str(freezes[track.cid])},
+    enabled_keys=["cid", "br", "mtp", "sta", "bs", "bsa", "bsd", "dfa", "ec", "msd", "com.example-freezes"],
+)
+```
+
+A remote media track is a frame reader that reads a want, with `cid` its namespace and track. From what
+the SDK records, a record carries `sta`, `br`, `mtp`, `dfa`, video starvation (`bs`, `bsa`, `bsd`,
+`bsda`, from arrival gaps), `ec`, `msd`, `sid`, `sn` and `st`. Nothing in Python records an audio
+player's buffer or a page, so there is no `bl`, `tbl`, audio starvation or `bg`, and every track is `v`,
+unless you record an `audio` or `page` section the way the TypeScript SDK's `watchAudioInput` and
+`watchPage` do, or set the keys with `keys`. A collector reads the records with
+`FollowDiagnosticsHandlers(on_cmcd=...)`. spec/behavior.md, "CMCD", has every key and rule.
+
 ## Errors and recovery
 
 Branch on `code` and `phase`, not on message wording. SDK errors use these stable codes:

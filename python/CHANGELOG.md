@@ -30,6 +30,19 @@ is in [docs/releasing.md](../docs/releasing.md).
   `arrival-gap` events. While a connection is live, a `transport` section carries what the aioquic transport's new
   `get_stats()` gives: `rttMs`, `rttVarMs`, `minRttMs`, `sentBytes`, `receivedBytes`, `sentPackets`, `lostPackets`,
   `lostBytes` and `sendRateKbps` (aioquic's pacing rate). Without the option nothing changes.
+- `caprid_relay.diagnostics`: `publish_cmcd(diagnostics, publisher, ...)` publishes CMCD v2 (CTA-5004-B) records on a
+  third track, `diag.cmcd`, as the TypeScript SDK's `publishCmcd` does, byte for byte (#435): one record per remote
+  media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each group an MSF
+  Event Timeline array, nothing sent without demand. It derives `sta`, `br`, `mtp`, `dfa`, `bs`, `bsa`, `bsd`,
+  `bsda`, `ec` and `msd` from what the recorder holds; `bl`, `tbl`, audio starvation and `bg` follow only an `audio` or
+  `page` section the application records, since Python has no audio player or page. The application adds keys per
+  track with `keys`. Durations are in seconds (`interval`, `batch_interval`). `follow_diagnostics` takes
+  `FollowDiagnosticsHandlers(on_cmcd=...)`, and `DIAGNOSTICS_TRACKS.cmcd` names the track.
+  `spec/vectors/cmcd.json` holds cases both suites check. Nothing to change in an application.
+- `caprid-relay`: a want's `on_subscribed` also gets the track the subscription was made on, as a third argument, when
+  the callback takes one; a two-argument callback is called as before. A frame reader on a want names what it reads in
+  its `receive` section (`namespace`, `track`) and how long since its latest object (`sinceObjectMs`). A `link` or
+  `want` event with an error carries its `code`. Nothing to change in an application.
 
 ## 0.5.0
 
