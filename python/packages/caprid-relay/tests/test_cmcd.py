@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -924,3 +925,27 @@ def test_vector_skips_a_malformed_object(payload: object) -> None:
     follow_diagnostics(subscriber, ["diag", "p1"], FollowDiagnosticsHandlers(on_cmcd=delivered.append))
     subscriber.deliver("diag/p1/diag.cmcd", json.dumps(payload))
     assert delivered == []
+
+
+# ---------------------------------------------------------------------------------------------- the timer
+
+
+async def test_the_interval_timer_skips_the_ticks_a_late_loop_missed_rather_than_firing_twice() -> None:
+    loop = asyncio.get_running_loop()
+    ticks: list[float] = []
+
+    def tick() -> None:
+        ticks.append(loop.time())
+        if len(ticks) == 1:
+            # Hold the loop for two and a half periods: the next tick runs late, once.
+            time.sleep(0.25)
+
+    stop = cmcd._every(100, tick)
+    try:
+        while len(ticks) < 3:
+            await asyncio.sleep(0.005)
+    finally:
+        stop()
+    # The late tick runs when the loop is free (at about 0.35 s), and the next keeps the timer's phase (0.4 s), not
+    # at once.
+    assert ticks[2] - ticks[1] > 0.03

@@ -185,8 +185,11 @@ def _every(period_ms: float, tick: Callable[[], None]) -> Callable[[], None]:
 
     def fire() -> None:
         nonlocal due, handle
-        # A loop that fell behind skips the ticks it missed rather than running them all at once.
-        due = max(due + period, loop.time())
+        # A loop that fell behind skips the ticks it missed: the next is the first still ahead, on the timer's phase.
+        due += period
+        now = loop.time()
+        if due <= now:
+            due += period * (math.floor((now - due) / period) + 1)
         handle = loop.call_at(due, fire)
         tick()
 
