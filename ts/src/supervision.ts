@@ -112,21 +112,21 @@ export function rotationDue(deadline: number | undefined, manual: Promise<void>,
 }
 
 /**
- * Paces the rotations a relay's GOAWAY asks for. The first GOAWAY on a connection rotates at once. A GOAWAY on a
- * connection that was up for less than the backoff's longest delay counts as another in a streak: a replacement that
- * landed on the draining relay again, before anything steered new connections away from it. From the third in a streak
- * the rotation waits out the reconnection backoff first, so a supervisor does not redial a draining relay in a loop
- * while the connection it has still serves.
+ * Paces the rotations a relay's GOAWAY asks for. A GOAWAY on a connection that was up for less than the backoff's
+ * longest delay continues a streak: its connection was a replacement that landed on the draining relay again, before
+ * anything steered new connections away from it. Any other GOAWAY starts a streak. The first two in a streak rotate at
+ * once; from the third, the rotation waits out the reconnection backoff first, so a supervisor does not redial a
+ * draining relay in a loop while the connection it has still serves.
  */
 export function goawayPacer(backoff: Required<SupervisionBackoff>) {
   let streak = 0;
   return (upAt: number, rotate: () => void, signal: AbortSignal): void => {
-    streak = performance.now() - upAt < backoff.maxDelayMs ? streak + 1 : 0;
-    if (streak <= 1) {
+    streak = streak > 0 && performance.now() - upAt < backoff.maxDelayMs ? streak + 1 : 1;
+    if (streak < 3) {
       rotate();
       return;
     }
-    sleep(backoffDelay(streak - 2, backoff), signal).then(rotate, () => {});
+    sleep(backoffDelay(streak - 3, backoff), signal).then(rotate, () => {});
   };
 }
 
