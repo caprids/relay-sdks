@@ -166,6 +166,62 @@ class TestAGoawayWithTheSupervisorHook:
         assert not await settled(publisher.closed)
         publisher.register_track("video")
 
+    async def test_still_ends_a_publisher_connection_whose_namespace_the_relay_stops_soliciting_after_the_goaway(
+        self, cleanup: Cleanup
+    ) -> None:
+        pair = create_transport_pair()
+        heard: list[Goaway] = []
+        connecting = connect_with(
+            _SessionHooks(on_goaway=heard.append),
+            lambda: connect_relay_publisher(
+                URL,
+                namespace=["room", "alice"],
+                create_transport=lambda _url, _protocols: ConnectingTransport(pair.client, completed()),
+            ),
+        )
+        control = await relay_control(pair.server)
+        publisher = await connecting
+        cleanup.append(publisher.close)
+        publisher.register_track("video")
+        solicitation = await solicit_namespace(pair.server, [], 1)
+        await publisher.announced
+
+        await solicitation.send(encode_goaway(10_000))
+        await wait_for(lambda: bool(heard))
+        # Serving on after the GOAWAY, the namespace is lost when its solicitation ends: the supervisor must hear it.
+        solicitation.reset()
+        error = (await asyncio.wait_for(publisher.closed, 1)).error
+        assert isinstance(error, RelayError)
+        assert error.code == "NAMESPACE_ENDED"
+        del control
+
+    async def test_still_ends_a_duplex_publication_whose_namespace_the_relay_stops_soliciting_after_the_goaway(
+        self, cleanup: Cleanup
+    ) -> None:
+        pair = create_transport_pair()
+        heard: list[Goaway] = []
+        connecting = connect_with(
+            _SessionHooks(on_goaway=heard.append),
+            lambda: connect_relay(
+                URL, create_transport=lambda _url, _protocols: ConnectingTransport(pair.client, completed())
+            ),
+        )
+        control = await relay_control(pair.server)
+        session = await connecting
+        cleanup.append(session.close)
+        publication = session.publish(["room", "alice"])
+        publication.register_track("video")
+        solicitation = await solicit_namespace(pair.server, [], 1)
+        await publication.announced
+
+        await control.write(encode_goaway(10_000))
+        await wait_for(lambda: bool(heard))
+        solicitation.reset()
+        error = (await asyncio.wait_for(publication.closed, 1)).error
+        assert isinstance(error, RelayError)
+        assert error.code == "NAMESPACE_ENDED"
+        assert not await settled(session.closed)
+
     async def test_still_fails_the_attempt_on_a_goaway_during_setup(self) -> None:
         fake = create_fake_transport()
         heard: list[Goaway] = []

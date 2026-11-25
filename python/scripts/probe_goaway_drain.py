@@ -40,7 +40,7 @@ from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from aioquic.quic.configuration import QuicConfiguration
 
@@ -164,8 +164,10 @@ async def main() -> int:
         if host == "relay.test":
             host, port = "127.0.0.1", routed
         dials.append([round(now_ms()), str(port)])
+        # Only the authority is rewritten: the query string carries the jwt the relay needs.
+        netloc = host if port is None else f"{host}:{port}"
         return connect_quic(
-            f"https://{host}:{port}{target.path or '/'}",
+            urlunsplit(target._replace(netloc=netloc or "")),
             protocols,
             configuration=QuicConfiguration(is_client=True, cafile=configuration_ca),
         )
@@ -218,6 +220,7 @@ async def main() -> int:
     )
 
     sequence = 0
+    sent_at: list[float] = []  # When each sequence number was sent, by sequence number.
     group: Any = None
     group_started = float("-inf")
     outcomes: dict[str, int] = {}
@@ -225,6 +228,7 @@ async def main() -> int:
     async def send() -> None:
         nonlocal sequence, group, group_started
         payload = struct.pack(">I", sequence) + bytes(196)
+        sent_at.append(now_ms())
         sequence += 1
         try:
             now = now_ms()
@@ -285,7 +289,8 @@ async def main() -> int:
             longest_gap = gap
             gap_at = round(previous[0] - drain_at)
     received = {seq for _, seq in arrivals}
-    first_in_window = in_window[0][1] if in_window else 0
+    # The first object sent in the window, not the first received: one lost at the window's start counts too.
+    first_in_window = next((seq for seq, time_sent in enumerate(sent_at) if time_sent >= window_start), sent)
     # Every object sent from the window's start counts, up to the last: the probe waited half a second after the
     # writer stopped for those in flight, so delivery that stopped during the drain counts as lost, not as a short run.
     last_received = max(received, default=-1)

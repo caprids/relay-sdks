@@ -260,6 +260,10 @@ class LifetimeCallbacks:
 
     on_closed: Callable[[Closed], None]
     on_goaway: Callable[[Goaway], None]
+    serves_after_goaway: bool = False
+    """Whether the connection keeps serving after a GOAWAY, because a supervisor asked to hear it. A publishing
+    half then still reports a namespace its relay stops soliciting after the GOAWAY, which ends its
+    publication: the supervisor must hear that loss."""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -615,6 +619,7 @@ async def open_relay_session(
             LifetimeCallbacks(
                 on_closed=lambda info: finish(closure(info, "connection" if established else "connecting")),
                 on_goaway=on_goaway,
+                serves_after_goaway=hooks is not None and hooks.on_goaway is not None,
             ),
             setup_options,
         )

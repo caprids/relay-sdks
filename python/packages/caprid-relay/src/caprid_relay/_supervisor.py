@@ -733,13 +733,14 @@ class Supervisor:
         """How a GOAWAY's rotation dials ``live``'s replacement.
 
         A non-empty New Session URI is dialed in place of the endpoint when it names the same host, or any host
-        with ``allow_goaway_host_change``, carrying the endpoint's own ``jwt`` if it has none. The live
-        connection's token is reused while more than the rotation's overlap is left of it, so a draining relay
-        does not send every client to its token provider at once; a ``rotate()`` asks for a fresh one.
+        with ``allow_goaway_host_change`` (:func:`_session_uri`). On the same host, the live connection's token
+        is reused while more than the rotation's overlap is left of it, so a draining relay does not send every
+        client to its token provider at once; a ``rotate()`` asks for a fresh one, and so does another host.
         """
         url = _session_uri(goaway.new_session_uri, live.endpoint, self._allow_goaway_host_change)
         credential = None
-        if not manual and live.credential is not None:
+        # The live token goes only to the host it was issued for: another host gets the provider's.
+        if not manual and live.credential is not None and (url is None or _same_host(url, live.endpoint)):
             expires_at = live.session.expires_at
             if expires_at is None or expires_at.timestamp() - time.time() > ROTATION_OVERLAP:
                 credential = live.credential
@@ -1045,7 +1046,7 @@ def _session_uri(uri: str, endpoint: str | None, any_host: bool) -> str | None:
 
     An empty URI, which moq-relay sends, means the same address. A URI that is not a valid relay endpoint is
     ignored, and so is one naming another host than ``endpoint`` unless ``any_host``. The endpoint's ``jwt`` is
-    carried over to a URI that has none.
+    carried over to a URI that has none only when the URI names the same host and path.
     """
     if not uri:
         return None
@@ -1060,11 +1061,19 @@ def _session_uri(uri: str, endpoint: str | None, any_host: bool) -> str | None:
     # Spelled as a URL parser spells it, so the same host reads the same: the scheme is `https://`.
     target = f"https://{_host(netloc)}{target[len('https://') + len(netloc) :]}"
     jwt = None
-    if source is not None:
+    # The endpoint's token was granted for its path on its host: it goes only to the same endpoint.
+    if source is not None and _host(source.netloc) == _host(netloc) and source.path == urlsplit(target).path:
         jwt = next((value for key, value in parse_qsl(source.query, keep_blank_values=True) if key == "jwt"), None)
     if jwt and not any(key == "jwt" for key, _ in parse_qsl(urlsplit(target).query, keep_blank_values=True)):
         target = _with_token(target, jwt)
     return target
+
+
+def _same_host(url: str, endpoint: str | None) -> bool:
+    """Whether ``url`` names the host and port ``endpoint`` does."""
+    if endpoint is None:
+        return False
+    return _host(urlsplit(url).netloc) == _host(urlsplit(endpoint).netloc)
 
 
 def _host(netloc: str) -> str:

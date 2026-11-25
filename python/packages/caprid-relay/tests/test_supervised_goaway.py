@@ -526,6 +526,26 @@ async def test_dials_a_uri_on_another_host_with_allow_goaway_host_change(cleanup
     assert p.attempts[2].url is None
 
 
+async def test_calls_the_provider_for_a_uri_on_another_host_instead_of_reusing_the_live_token(
+    cleanup: Cleanup,
+) -> None:
+    get_token = Mock(return_value=RelayCredential("tok", later(3600)))
+    _, p = await publishers(cleanup, get_token=get_token, allow_goaway_host_change=True)
+    p.attempts[0].goaway(goaway("https://elsewhere.example.net/moq"))
+    await until(lambda: p.connections[0].close_calls == 1, "rotated")
+    assert p.attempts[1].url == "https://elsewhere.example.net/moq"
+    assert get_token.call_count == 2
+
+
+async def test_reuses_the_live_token_for_a_uri_on_the_same_host(cleanup: Cleanup) -> None:
+    get_token = Mock(return_value=RelayCredential("tok", later(3600)))
+    _, p = await publishers(cleanup, get_token=get_token, allow_goaway_host_change=True)
+    p.attempts[0].goaway(goaway("https://relay.example.com/moq2"))
+    await until(lambda: p.connections[0].close_calls == 1, "rotated")
+    assert p.attempts[1].url == "https://relay.example.com/moq2"
+    assert get_token.call_count == 1
+
+
 @pytest.mark.parametrize("value", ["yes", 1])
 async def test_allow_goaway_host_change_is_checked_at_once(value: object) -> None:
     p = Publishers()
@@ -549,9 +569,12 @@ def test_picks_the_uri_to_dial() -> None:
     # Not a relay endpoint: ignored, whatever the option.
     for bad in ("not a url", "http://relay.example.com:4443/x", "https://relay.example.com:4443/x#f", "/relative"):
         assert _session_uri(bad, source, True) is None
-    # The endpoint's own jwt goes with it, unless the URI carries one.
+    # The endpoint's own jwt goes with it to the same host and path, unless the URI carries one.
     with_jwt = "https://relay.example.com/a?jwt=abc"
-    assert _session_uri("https://relay.example.com/b", with_jwt, False) == "https://relay.example.com/b?jwt=abc"
+    assert _session_uri("https://relay.example.com/a?x=1", with_jwt, False) == "https://relay.example.com/a?x=1&jwt=abc"
+    # Never to another path, which the token may not grant, nor to another host.
+    assert _session_uri("https://relay.example.com/b", with_jwt, False) == "https://relay.example.com/b"
+    assert _session_uri("https://elsewhere.example.net/a", with_jwt, True) == "https://elsewhere.example.net/a"
     assert _session_uri("https://relay.example.com/b?jwt=new", with_jwt, False) == "https://relay.example.com/b?jwt=new"
 
 

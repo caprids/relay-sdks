@@ -242,6 +242,11 @@ class MoqtPublishSessionConfig:
     other. :func:`moq_core.create_moqt_duplex_session` passes one.
     """
     callbacks: MoqtPublishSessionCallbacks = field(default_factory=MoqtPublishSessionCallbacks)
+    serves_after_goaway: bool = False
+    """Whether the application keeps this session serving after a GOAWAY, as a supervisor that moves to a new
+    session make-before-break does. A namespace whose announce carrier ends after the GOAWAY is then still
+    reported through ``on_announce_ended``: the session serves on, and the namespace is lost there. Default
+    ``False``: after a GOAWAY the peer's streams ending is the orderly drain, and is not reported."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -875,7 +880,8 @@ class MoqtPublishSession:
 
         Shared by the read-loop cleanup and the response-write failure path; ``cause`` is the stream
         failure that ended the carrier. Silent while closing, destroyed, or migrating (a GOAWAY makes
-        the peer's streams ending the orderly drain), and once the transport has ended: an ended
+        the peer's streams ending the orderly drain, unless the application keeps the session serving:
+        ``serves_after_goaway``), and once the transport has ended: an ended
         transport fails every stream before the session learns of it, and that is connection loss,
         which ``_handle_closed`` reports, not a withdrawal. A ``source="session"`` failure (TA-23) or the
         transport's own flag decides, not which of the two wakes first. It does not report a namespace
@@ -897,7 +903,7 @@ class MoqtPublishSession:
             _call(self._callbacks.on_announce_ended, AnnounceEnded(namespace=list(record.namespace), error=error))
 
     def _announce_loss_silenced(self) -> bool:
-        return self._destroyed or self._closing or self._received_goaway
+        return self._destroyed or self._closing or (self._received_goaway and not self._config.serves_after_goaway)
 
     def _still_lost(self, record: _AnnounceRecord) -> bool:
         """Whether ``record`` is still announced and no solicitation carries it."""
