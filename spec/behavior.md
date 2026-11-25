@@ -781,13 +781,14 @@ taken over.
     instant. The old connection serves meanwhile.
   - **Token.** It reuses the live connection's token while its expiry is unknown or more than the
     overlap (10 s) away, so a drain does not send every client to its token provider at once. Close
-    to the expiry, after a failed attempt with the reused token, or for a `rotate()` that arrived
-    first, the provider runs as for any rotation.
+    to the expiry, after a failed attempt, or for a `rotate()` that arrived first, the provider runs
+    as for any rotation. A `rotate()` made while the reused token is dialing is not answered by that
+    replacement: it rotates again, with a fresh token, once it has taken over.
   - **New Session URI.** An empty URI, which moq-relay sends, dials the same endpoint again. A
     non-empty one (draft-22 §6.6.1) is dialed for the replacement when it is a valid relay endpoint
     with the live connection's host and port, carrying the endpoint's `jwt` if it has none. A URI on
     another host is ignored unless `allowGoawayHostChange` / `allow_goaway_host_change` is set.
-    Later connections dial the configured endpoint again.
+    If the attempt fails, the retries dial the configured endpoint, as do later connections.
   - The replacement is always taken, whatever its credential: the live connection is draining.
 - **The replacement** connects with the same options, so the token provider runs again. A failed
   attempt is retried with the reconnection backoff while the old connection lives. If the old one

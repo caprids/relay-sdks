@@ -429,6 +429,27 @@ async def test_calls_the_provider_again_after_the_reused_token_failed_to_connect
     assert get_token.call_count == 2
 
 
+async def test_rotates_again_with_a_fresh_token_for_a_rotate_made_while_a_reused_token_was_dialing(
+    cleanup: Cleanup,
+) -> None:
+    get_token = Mock(return_value=RelayCredential("tok", later(3600)))
+    dialing: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def before(attempt: int) -> None:
+        if attempt == 1:
+            await dialing
+
+    publisher, p = await publishers(cleanup, get_token=get_token, before=before)
+    p.attempts[0].goaway()
+    await tick(0.01)
+    # The application revokes its token while the replacement dials with it.
+    publisher.rotate()
+    dialing.set_result(None)
+    await until(lambda: len(p.connections) == 3, "rotated again for the rotate()")
+    assert get_token.call_count == 2
+    await until(lambda: p.connections[1].close_calls == 1, "the reused-token connection closed")
+
+
 async def test_calls_the_provider_for_rotate_which_asks_for_a_fresh_token(cleanup: Cleanup) -> None:
     get_token = Mock(return_value=RelayCredential("tok", later(3600)))
     publisher, p = await publishers(cleanup, get_token=get_token)
@@ -476,6 +497,22 @@ async def test_dials_a_uri_on_the_same_host_and_ignores_one_on_another_host(clea
     other.attempts[0].goaway(goaway("https://elsewhere.example.net/moq"))
     await until(lambda: other.connections[0].close_calls == 1, "rotated")
     assert other.attempts[1].url is None
+
+
+async def test_dials_the_configured_endpoint_after_the_new_session_uri_failed(cleanup: Cleanup) -> None:
+    failed = False
+
+    def before(attempt: int) -> None:
+        nonlocal failed
+        if attempt == 1 and not failed:
+            failed = True
+            raise RuntimeError("the URI does not answer")
+
+    _, p = await publishers(cleanup, before=before)
+    # The failed attempt raises before it is recorded: the next recorded attempt is the retry.
+    p.attempts[0].goaway(goaway("https://relay.example.com/gone"))
+    await until(lambda: p.connections[0].close_calls == 1, "rotated")
+    assert p.attempts[1].url is None
 
 
 async def test_dials_a_uri_on_another_host_with_allow_goaway_host_change(cleanup: Cleanup) -> None:

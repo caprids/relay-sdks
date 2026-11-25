@@ -14,7 +14,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Literal, NoReturn, TypeAlias, cast
 from urllib.parse import parse_qsl, urlsplit
@@ -784,8 +784,10 @@ class Supervisor:
             except Exception:
                 if self.stopped:
                     return None
-                # A reused token that did not connect is not tried again: the provider runs from now on.
-                dial = replace(dial, credential=None)
+                # What a GOAWAY changed did not connect: the retries dial the configured endpoint, and the provider
+                # runs, as for any rotation. A New Session URI that never answers would otherwise be redialed until
+                # the drain ends.
+                dial = _Dial()
                 # The live connection keeps serving; try again after the backoff unless it ends first.
                 await wait_any(
                     [self._lifetime, live.ended],
@@ -796,8 +798,10 @@ class Supervisor:
         # stop() may have run while the helper's result was on its way here: it closed this connection.
         if nxt is None or self.stopped:
             return None
-        # Consulted whatever happened to the old connection: a queued rotate() is answered by this replacement.
-        asked = manual()
+        # Consulted whatever happened to the old connection: a queued rotate() is answered by this replacement. Not by
+        # one that reused the live token, though: a rotate() asks for a fresh one, so it stays queued, and the
+        # replacement rotates again once it is current.
+        asked = False if dial.credential is not None and self._rotate_requested else manual()
         # A connection the relay is draining is replaced whatever the replacement's credential.
         if not live.ended.cancelled and not live.session.closed.done() and not asked and live.goaway is None:
             # A credential that expires no later than the live one replaces nothing: the relay would end both together.

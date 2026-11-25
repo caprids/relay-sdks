@@ -337,6 +337,28 @@ describe('the token on a GOAWAY rotation', () => {
     expect(getToken).toHaveBeenCalledTimes(2);
   });
 
+  it('rotates again with a fresh token for a rotate() made while a reused token was dialing', async () => {
+    const getToken = vi.fn(() => ({ token: 'tok', expiresAt: later(3_600_000) }));
+    const dialing = deferred();
+    const { publisher, connections, attempts } = await publishers({
+      getToken,
+      before: async (attempt) => {
+        if (attempt === 1) await dialing.promise;
+      },
+    });
+    attempts[0]!.goaway();
+    await until(() => getToken.mock.calls.length === 1 && attempts.length === 1, 'replacement dialing');
+    await tick(5);
+    // The application revokes its token while the replacement dials with it.
+    publisher.rotate();
+    dialing.resolve();
+    await until(() => connections.length === 3, 'rotated again for the rotate()');
+    expect(getToken).toHaveBeenCalledTimes(2);
+    expect(attempts[1]!.token).toMatchObject({ token: 'tok' });
+    await until(() => connections[1]!.closeCalls === 1, 'the reused-token connection closed');
+    expect(publisher.generation?.namespace).toEqual(connections[2]!.namespace);
+  });
+
   it('calls the provider for rotate(), which asks for a fresh token', async () => {
     const getToken = vi.fn(() => ({ token: 'tok', expiresAt: later(3_600_000) }));
     const { publisher, connections } = await publishers({ getToken });
@@ -381,6 +403,22 @@ describe('the New Session URI', () => {
     other.attempts[0]!.goaway(goaway('https://elsewhere.example.net/moq'));
     await until(() => other.connections[0]!.closeCalls === 1, 'rotated');
     expect(other.attempts[1]!.url).toBe(URL_);
+  });
+
+  it('dials the configured endpoint after the New Session URI failed', async () => {
+    let failed = false;
+    const { connections, attempts } = await publishers({
+      before: (attempt) => {
+        if (attempt === 1 && !failed) {
+          failed = true;
+          throw new Error('the URI does not answer');
+        }
+      },
+    });
+    // The failed attempt throws before it is recorded: the next recorded attempt is the retry.
+    attempts[0]!.goaway(goaway('https://relay.example.com/gone'));
+    await until(() => connections[0]!.closeCalls === 1, 'rotated');
+    expect(attempts[1]!.url).toBe(URL_);
   });
 
   it('dials a URI on another host with allowGoawayHostChange', async () => {
