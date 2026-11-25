@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, NoReturn, TypeAlias, cast
 from moq_core import Closed, KeyValuePair
 
 from ._awaitable import RelayAwaitable
+from ._diagnostics_report import DIAL_REPORT, DialReport, LinkReport, monotonic_ms
 from ._discovery import DISCOVERY_CAPACITY, DiscoveryIndex
 from ._supervised_track import SupervisedTrackWriter, TrackGeneration, TrackPublisher
 from ._supervision import (
@@ -43,6 +44,7 @@ from .errors import RelayError
 from .publish import DEFAULT_WRITE_TIMEOUT
 
 if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
     from .supervised_subscriber import _NamespaceWake
 
 
@@ -107,6 +109,8 @@ class _Connection:
     """When it is due to rotate, on the loop's clock; ``None`` for an unknown expiry."""
     over: asyncio.Future[Closed]
     """Settles once the connection ended, or once a publication was lost under it (its ``error``)."""
+    transport: object | None = None
+    """The transport under it, as the connection attempt reported it, for the diagnostics' transport stats."""
     end: Literal["session", "fault"] | None = None
     """What ended it: the session reporting its end, or a publication lost while the session stayed open."""
     closing: bool = False
@@ -224,9 +228,16 @@ class Supervisor:
         cancellation: CancellationToken | None = None,
         on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
         on_generation: Callable[[str], None] | None = None,
+        diagnostics: Diagnostics | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         self.name = name
+        self.diagnostics = diagnostics
+        """The scope the supervisor and its wants report into (spec/behavior.md, "Client diagnostics"): a ``link``
+        event on each status change, with the carrier once live, a ``dial`` event per connection attempt, a
+        ``generation`` event for each generation a publishing connection serves, a ``publication`` event per root, the
+        ``link`` section, and the ``transport`` section while a connection is live. Nothing is reported without it."""
+        self._link = None if diagnostics is None else LinkReport(diagnostics)
         self._connect = connect
         self._backoff = backoff
         self._rotate_before = rotate_before
@@ -332,6 +343,8 @@ class Supervisor:
         self._roots.add(root)
         publication = _Publication(root)
         self._publications.append(publication)
+        if self._link is not None:
+            self._link.publication(root, "published")
         current = self.current
         if current is not None:
             self._attach(current, publication, hand_over=False)
@@ -381,7 +394,11 @@ class Supervisor:
         """Move to ``phase``, reporting its status when it changed or comes with what caused it."""
         was = self._phase.status
         self._phase = phase
-        if (phase.status != was or error is not None) and self._on_status is not None:
+        if phase.status == was and error is None:
+            return
+        if self._link is not None:
+            self._link.status(phase.status, error)
+        if self._on_status is not None:
             self._on_status(phase.status, error)
 
     def _open(self) -> list[_Connection]:
@@ -400,6 +417,12 @@ class Supervisor:
                 waiter.set_result(None)
 
     def _report(self, live: _Connection) -> None:
+        link = self._link
+        if link is not None:
+            # A generation is a namespace field: a connection that only subscribes serves none, so nothing to report.
+            if live.session.publish is not None:
+                link.generation(live.generation)
+            link.watch(live.transport, live.ended)
         if self._on_generation is not None:
             self._on_generation(live.generation)
 
@@ -569,14 +592,28 @@ class Supervisor:
         generation = new_generation()
         self._attempt = attempt = CancellationToken()
         self._connecting = connecting = asyncio.get_running_loop().create_future()
+        link = self._link
+        # What the attempt reaches, which open_relay_session fills in, for the `dial` event.
+        dialed = DialReport()
+        started = monotonic_ms()
+        reporting = None if link is None else DIAL_REPORT.set(dialed)
         try:
             session = await self._connect(attempt, generation)
-        except BaseException:
+        except BaseException as error:
             connecting.cancel()
             self._connecting = None
+            # An attempt stop() cut short is no failure of the dial.
+            if link is not None and not self.stopped and isinstance(error, Exception):
+                link.dial(started, dialed, error)
             raise
         finally:
             self._attempt = None
+            if reporting is not None:
+                DIAL_REPORT.reset(reporting)
+        # An attempt stop() cut short is no dial, whatever it brought back, and its connection never goes live.
+        if link is not None and not self.stopped:
+            link.dial(started, dialed)
+            link.carrier(dialed.framing, dialed.endpoint)
         connecting.set_result(session)
         # stop() ran while the attempt was in progress: it closes what the attempt brought back.
         if self.stopped:
@@ -591,6 +628,7 @@ class Supervisor:
             up_at=loop.time(),
             rotate_at=rotation_deadline(session.expires_at, self._rotate_before),
             over=loop.create_future(),
+            transport=dialed.transport,
         )
         session.closed.add_done_callback(lambda done: self._end(live, "session", done.result()))
         return live
@@ -900,6 +938,8 @@ class Supervisor:
 
     async def _close_publication(self, publication: _Publication) -> None:
         publication.closed = True
+        if self._link is not None:
+            self._link.publication(publication.root, "closed")
         for track in list(publication.tracks.values()):
             track.close()
         if publication in self._publications:
