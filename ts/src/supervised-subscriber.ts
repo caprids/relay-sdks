@@ -1228,11 +1228,12 @@ async function follow(
     // does not.
     const continues = !endedTargets.has(slot.key) && active.ended !== 'publisher-done';
     const repeated = continues && atOrBefore(object, later(active.latest, active.skipThrough));
-    // A catch-up's replacement on the same connection is the same track too, so a repeat is a duplicate (§3.1). It cuts
-    // over only at an object the late subscription had not delivered: until then the late one may still be catching up
-    // by itself. A rotation that took a catch-up over cuts over as a rotation does.
-    if (repeated && slot.catchUp && !rotation) return;
-    if (repeated && rotation) {
+    // A catch-up's replacement on the same connection is the same track too, so a repeat is a duplicate (§3.1). While
+    // the late subscription still delivers, it cuts over only at an object the late one had not delivered: until then
+    // the late one may still be catching up by itself. Once the late one has ended (stale, terminated), nothing else
+    // delivers, so the replacement takes over at its first object, a repeat not delivered again, as a rotation does.
+    if (repeated && slot.catchUp && !rotation && !active.ended) return;
+    if (repeated && (rotation || slot.catchUp)) {
       cutover(slot, object, true);
       return;
     }

@@ -3350,6 +3350,40 @@ describe('SupervisedSubscriber.catchUp', () => {
     ]);
   });
 
+  it("cuts over at the replacement's first object, even a repeat, once the late subscription has ended", async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    first.object(4);
+    first.object(5);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    // The late subscription ends before the replacement delivers anything new.
+    first.terminate({ errorCode: 0x0, retryInterval: 0, reason: 'internal' });
+    await pause(10);
+    second.accept();
+    // A repeat of what the late one delivered: nothing else delivers now, so the replacement takes over here.
+    second.object(5);
+    // Cut over already, without waiting for an object the late one had not delivered.
+    expect(seen.slice(-2)).toEqual(['restarted terminated', 'subscribed']);
+    second.object(6);
+    expect(seen).toEqual([
+      'subscribed',
+      'object 3',
+      'object 4',
+      'object 5',
+      'restarted terminated',
+      'subscribed',
+      'object 6',
+    ]);
+    // Still the same attempt: no restart through the retry loop.
+    expect(connections[0]!.subscriptions).toHaveLength(2);
+  });
+
   it('still reports the replacement acceptance at a catch-up cutover when onRestarted throws', async () => {
     const { subscriber, connections, seen, handlers } = await start();
     const logged: unknown[] = [];

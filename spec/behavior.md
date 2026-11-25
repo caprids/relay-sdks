@@ -963,7 +963,9 @@ taken over.
   replacement repeats them, and skipped if they arrive late afterwards
   ([draft-22 Section 3.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.1)
   allows the two subscriptions; [Section 7.4.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-7.4.1)
-  is the same make-before-break). At that cutover `onRestarted` reports `catch-up` (or the late
+  is the same make-before-break). If the late subscription ends first (`stale`, `terminated`),
+  nothing else is delivering, so the replacement takes over at its first object, a repeat included,
+  which is not delivered again. At that cutover `onRestarted` reports `catch-up` (or the late
   subscription's own ending, if it ended meanwhile), then `onSubscribed` the replacement's
   acceptance, before its first object, as after any restart. The late subscription is not drained.
   The replacement opens without delay when the late subscription had progressed (delivered an
