@@ -610,7 +610,8 @@ class Supervisor:
             self._attempt = None
             if reporting is not None:
                 DIAL_REPORT.reset(reporting)
-        if link is not None:
+        # An attempt stop() cut short is no dial, whatever it brought back, and its connection never goes live.
+        if link is not None and not self.stopped:
             link.dial(started, dialed)
             link.carrier(dialed.framing, dialed.endpoint)
         connecting.set_result(session)
