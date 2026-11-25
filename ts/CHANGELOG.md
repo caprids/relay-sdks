@@ -21,7 +21,7 @@ each section says what changed and what to do about it. How to cut a release is 
   draining relay again are paced with the reconnection backoff from the third. The primitives still end with
   `GOAWAY`. Against two moq-relay 0.17.18 relays on loopback, with new connections steered to the second relay half
   a second before the first was stopped with `--drain-timeout 10s`, a supervised publisher and subscriber lost no
-  object and the longest gap between objects was 24-37 ms in 9 runs, against 401-482 ms and 19-23 objects lost with
+  object and the longest gap between objects was 32-44 ms in 9 runs, against 401-482 ms and 19-23 objects lost with
   0.5.0 (`scripts/probe-goaway-drain.mjs`, one object every 20 ms). Nothing to change in an application.
 
 - `@caprid/moq-core`: `createMoqtPublishSession` takes `servesAfterGoaway`. With it, a namespace whose announce carrier

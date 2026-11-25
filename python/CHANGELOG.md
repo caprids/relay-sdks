@@ -18,7 +18,7 @@ is in [docs/releasing.md](../docs/releasing.md).
   the relay stops soliciting after the GOAWAY, while the connection still serves, is still a lost root.
   Repeated GOAWAYs from replacements that landed on the draining relay again are paced with the reconnection backoff
   from the third. The primitives still end with `GOAWAY`. In the same drain test as the TypeScript SDK's
-  (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-43 ms in 4 runs.
+  (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-38 ms in 4 runs.
   Nothing to change in an application.
 - `caprid-moq-core`: `MoqtPublishSessionConfig` takes `serves_after_goaway`. With it, a namespace whose announce
   carrier ends after a GOAWAY is reported through `on_announce_ended`, for an application that keeps the session
