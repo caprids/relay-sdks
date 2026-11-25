@@ -667,7 +667,10 @@ def _encode_body(body: DiagnosticsEventsObject | DiagnosticsStatsObject) -> byte
             if _encodes(event):
                 replaced.append(event)
                 continue
-            kept = {name: event[name] for name in ("t", "seq", "kind", "source") if name in event}
+            # Only what encodes: an application can give the root recorder a `source` of any type.
+            kept = {
+                name: event[name] for name in ("t", "seq", "kind", "source") if name in event and _encodes(event[name])
+            }
             replaced.append({**kept, "error": _NOT_ENCODABLE})
         return _json({**body, "events": replaced})
     stats: dict[str, Any] = body.get("stats", {})
@@ -682,7 +685,7 @@ def _encode_body(body: DiagnosticsEventsObject | DiagnosticsStatsObject) -> byte
 def _parse(obj: MoqtObject, valid: Callable[[object], bool]) -> Any:
     try:
         value = read_json(obj)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     return value if valid(value) else None
 
