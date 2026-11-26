@@ -1824,7 +1824,7 @@ The publisher and the viewer set different things, under similar names:
 
 Every client can record what it saw (links coming and going, dial attempts, subscriptions
 restarting, audio running dry, the tab going to the background) and publish it, for a collector or
-an operator to read while it happens. It is TypeScript only, in `@caprid/relay/diagnostics`.
+an operator to read while it happens. It is in `@caprid/relay/diagnostics`.
 Nothing is sent while nobody subscribes.
 
 A client publishes its diagnostics on a publication of its own, separate from its media, at
