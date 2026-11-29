@@ -34,8 +34,8 @@ each section says what changed and what to do about it. How to cut a release is 
   the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
   upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
   relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
-  carries on, as it does when the replacement's first object shows it caught up by itself. Nothing to change in an
-  application.
+  carries on, as it does when it moves past the group the replacement started in, having caught up by itself. Nothing
+  to change in an application.
 
 ## 0.6.0
 
