@@ -82,7 +82,7 @@ without a row here is a bug.
 | Resubscribe a track that went silent | `staleAfterMs` | `stale_after` (seconds) |
 | Replace a want's subscription at the live edge because it delivers too late | `subscriber.catchUp(key)`; `onRestarted` reason `'catch-up'` | `subscriber.catch_up(key)`; `on_restarted` reason `"catch-up"` |
 | Ask again for groups a want's current subscription missed | `subscriber.fill(key, FillRange, FillOptions)` returns `RelayFill \| undefined`; `onFillObject(object)` on `WantHandlers` | not yet (TypeScript only) |
-| A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace, track })` (a `WantTarget`) | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)` |
+| A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace, track })` (a `WantTarget`) | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)`, or `on_subscribed(info, namespace, track)` for a callback that takes a third argument |
 | A want moved make-before-break (a newer generation, or another track or parameters) | `until` and `drainMs` on `WantOptions`; `onSwitched(info)` with `WantSwitchedInfo` (`from`, `to`, each a `WantTarget` of `namespace` and `track`; `subscribed`) | `until=` and `drain=` (seconds) on `want`; `on_switched(info)` with `WantSwitchedInfo` (`from_namespace`, `from_track`, `to_namespace`, `to_track`, `subscribed`) |
 | Replace a supervisor's connection make-before-break before its credential expires | `rotateBeforeMs` (default 60 000); `publisher.rotate()`, `subscriber.rotate()` | `rotate_before` (seconds, default 60); `publisher.rotate()`, `subscriber.rotate()` |
 | Backoff bounds between attempts | `SupervisionBackoff` (`initialDelayMs`, `maxDelayMs`), given as `reconnect` or `retry` | `SupervisionBackoff` (`initial_delay`, `max_delay`, seconds), as `reconnect=` or `retry=` |
@@ -448,7 +448,9 @@ wish).
 Python's `want` takes the namespace and track as arguments, as `subscribe` does, and its handlers
 receive the namespace as a second argument (`on_subscribed(info, namespace)`,
 `on_restarted(reason, namespace)`), as `on_status(status, error)` does, rather than through a record
-type of their own.
+type of their own. `on_subscribed` also gets the track, as TypeScript's `WantTarget` carries it, but
+only when the callback takes a third positional argument: adding a required argument would break
+every two-argument callback, and a record type would break every one.
 
 **Rotation** names replacing a supervisor's connection before its credential expires, with the old
 one serving until the new one has taken over. It is not a reconnect (nothing was lost) and not a
@@ -1062,23 +1064,24 @@ documents already, and the fields would be wire rules every port must keep); `ge
 
 What a client saw, recorded and published on a diag path of its own for a collector or an operator
 ([issue #435](https://github.com/muxinc/relay-sdks/issues/435)); the contract is spec/behavior.md,
-"Client diagnostics". TypeScript only, in the `@caprid/relay/diagnostics` subpath, which the root
-does not export.
+"Client diagnostics". In the `@caprid/relay/diagnostics` subpath and the `caprid_relay.diagnostics`
+module, which neither root exports. Python takes seconds where TypeScript takes milliseconds, as
+everywhere; the wire is milliseconds in both.
 
 | Concept | TypeScript | Python |
 | --- | --- | --- |
-| The recorder | `createDiagnostics({ keepMs?, keepEvents?, app? })` → `Diagnostics { instance, event, events, listen, section, snapshot, scope }`; `app: DiagnosticsApp { name, build? }` goes in its `start` event | — |
-| The same recorder under a name, for one link, reader or writer | `diagnostics.scope('roster')`: events carry `source`, sections are named `roster.<name>` | — |
-| One recorded event | `DiagnosticEvent { t, seq, kind, source?, ...fields }` | — |
-| The track names | `DIAGNOSTICS_TRACKS` (`{ events: 'diag.events', stats: 'diag.stats', cmcd: 'diag.cmcd' }`) | — |
-| Publish a recorder | `publishDiagnostics(diagnostics, publisher, { statsIntervalMs?, eventsPriority?, statsPriority? })` → `DiagnosticsPublication { close }` | — |
-| What the tracks carry | `DiagnosticsEventsObject { instance, backlog?, events }`, `DiagnosticsStatsObject { instance, t, stats }` | — |
-| Publish CMCD v2 records derived from a recorder | `publishCmcd(diagnostics, publisher, { events?, intervalMs?, enabledKeys?, sid?, batchCount?, batchIntervalMs?, priority?, keys? })` → `DiagnosticsPublication`; `CmcdEventType` (`t`, `ps`, `e`, `b`) | — |
-| What `diag.cmcd` carries | an array of `CmcdRecord { T, data }`, `data` a record of `CmcdValue`s; `keys` sees each remote track as a `CmcdTrack { cid, namespace, track, type, scope, event }` | — |
-| Read a client's diagnostics | `followDiagnostics(subscriber, { namespace, generations?, key?, eventsParameters? }, { onEvents, onStats, onCmcd, onError })` | — |
-| Have the SDK report into it | `diagnostics` on `connectSupervisedPublisher` (scope `publisher`), `connectSupervisedSubscriber` (`subscriber`), `connectSupervisedRelay` (`relay`), `createFrameWriter` and `createFrameReader` | — |
-| Watch an audio player input | `watchAudioInput(diagnostics, input)` (`WatchedAudioInput`), returning the function that stops | — |
-| Watch the page, in a browser | `watchPage(diagnostics)`, returning the function that stops | — |
+| The recorder | `createDiagnostics({ keepMs?, keepEvents?, app? })` → `Diagnostics { instance, event, events, listen, section, snapshot, scope }`; `app: DiagnosticsApp { name, build? }` goes in its `start` event | `create_diagnostics(keep=seconds, keep_events=..., app=DiagnosticsApp(name, build))` → `Diagnostics` (`instance`, `event(kind, fields)`, `events(seq)`, `listen`, `section`, `snapshot`, `scope`) |
+| The same recorder under a name, for one link, reader or writer | `diagnostics.scope('roster')`: events carry `source`, sections are named `roster.<name>` | `diagnostics.scope("roster")`, the same |
+| One recorded event | `DiagnosticEvent { t, seq, kind, source?, ...fields }` | `DiagnosticEvent`, a `dict` with the same keys |
+| The track names | `DIAGNOSTICS_TRACKS` (`{ events: 'diag.events', stats: 'diag.stats', cmcd: 'diag.cmcd' }`) | `DIAGNOSTICS_TRACKS` (`.events`, `.stats`, `.cmcd`) |
+| Publish a recorder | `publishDiagnostics(diagnostics, publisher, { statsIntervalMs?, eventsPriority?, statsPriority? })` → `DiagnosticsPublication { close }` | `publish_diagnostics(diagnostics, publisher, stats_interval=seconds, events_priority=..., stats_priority=...)` → `DiagnosticsPublication` (`await close()`); `publisher` is a `DiagnosticsPublisher` |
+| What the tracks carry | `DiagnosticsEventsObject { instance, backlog?, events }`, `DiagnosticsStatsObject { instance, t, stats }` | `DiagnosticsEventsObject`, `DiagnosticsStatsObject` (`TypedDict`s of the same keys) |
+| Publish CMCD v2 records derived from a recorder | `publishCmcd(diagnostics, publisher, { events?, intervalMs?, enabledKeys?, sid?, batchCount?, batchIntervalMs?, priority?, keys? })` → `DiagnosticsPublication`; `CmcdEventType` (`t`, `ps`, `e`, `b`) | `publish_cmcd(diagnostics, publisher, events=..., interval=seconds, enabled_keys=..., sid=..., batch_count=..., batch_interval=seconds, priority=..., keys=...)` → `DiagnosticsPublication`; `CmcdEventType` |
+| What `diag.cmcd` carries | an array of `CmcdRecord { T, data }`, `data` a record of `CmcdValue`s; `keys` sees each remote track as a `CmcdTrack { cid, namespace, track, type, scope, event }` | a list of `CmcdRecord` (a `TypedDict` of `T` and `data`), `data` a `dict` of `CmcdValue`s; `keys` gets a frozen `CmcdTrack` with the same fields and returns a mapping, `None` to leave a key out |
+| Read a client's diagnostics | `followDiagnostics(subscriber, { namespace, generations?, key?, eventsParameters? }, { onEvents, onStats, onCmcd, onError })` | `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(on_events=..., on_stats=..., on_cmcd=..., on_error=...), generations=..., key=..., events_parameters=...)`; `on_events(events, instance, backlog)` |
+| Have the SDK report into it | `diagnostics` on `connectSupervisedPublisher` (scope `publisher`), `connectSupervisedSubscriber` (`subscriber`), `connectSupervisedRelay` (`relay`), `createFrameWriter` and `createFrameReader` | `diagnostics=` on `connect_supervised_publisher` (scope `publisher`), `connect_supervised_subscriber` (`subscriber`), `connect_supervised_relay` (`relay`), `FrameWriter` and `FrameReader`; the aioquic transport's `get_stats()` feeds the `transport` section |
+| Watch an audio player input | `watchAudioInput(diagnostics, input)` (`WatchedAudioInput`), returning the function that stops | — (`moq_media` has no audio player input) |
+| Watch the page, in a browser | `watchPage(diagnostics)`, returning the function that stops | — (no browser) |
 
 "Diagnostics" over "telemetry" (which suggests a vendor pipeline and sampling) and "debug" (which
 suggests logging). `instance`, not `session`, since a session is a connection here and one recorder
@@ -1088,6 +1091,7 @@ carry their unit (`rttMs`, `sentBytes`, `sendRateKbps`); qlog's names (`smoothed
 taken, since the events are not qlog. CMCD's own names (`br`, `bsd`, `cid`) are kept on `diag.cmcd`, since that track is CMCD, and its
 options follow the draft's `cmcdConfig` (`events`, `enabledKeys`, `sid`, `batchCount`) with the unit
 added where a name has none (`intervalMs`, `batchIntervalMs` for `interval`, `batchInterval`).
+Python keeps the draft's own `interval` and `batch_interval`, in seconds as every Python duration is.
 `publishCmcd`, not a `cmcd` option of `publishDiagnostics`: its configuration is a target's, which a
 catalog's `publishTracks` will hand over one track at a time, and a client can publish it without the
 other two.

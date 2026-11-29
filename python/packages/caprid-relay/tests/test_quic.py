@@ -177,6 +177,33 @@ class TestDial:
         await ready(session, created)
         session.close()
 
+    async def test_get_stats_gives_the_connections_rtts_bytes_and_packets_for_client_diagnostics(
+        self, peer: Peer
+    ) -> None:
+        session, created = peer.dial()
+        assert session.get_stats() == {}
+        await ready(session, created)
+        stream = await session.create_unidirectional_stream()
+        await stream.write(bytes(4000))
+        await asyncio.sleep(0.05)
+        stats = session.get_stats()
+        assert set(stats) == {
+            "smoothedRtt",
+            "rttVariation",
+            "minRtt",
+            "estimatedSendRate",
+            "bytesSent",
+            "bytesReceived",
+            "packetsSent",
+            "packetsLost",
+            "bytesLost",
+        }
+        assert 0 < stats["minRtt"] < 1000 and 0 < stats["smoothedRtt"] < 1000
+        assert stats["bytesSent"] > 4000 and stats["bytesReceived"] > 0 and stats["packetsSent"] > 3
+        assert (stats["packetsLost"], stats["bytesLost"]) == (0, 0)
+        assert stats["estimatedSendRate"] > 0
+        session.close()
+
 
 class TestLifetime:
     async def test_ta9_a_peer_application_close_ends_the_session_cleanly_with_its_code_and_reason(
