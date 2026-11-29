@@ -17,6 +17,10 @@ each section says what changed and what to do about it. How to cut a release is 
   frame reader on a want names what it reads in its `receive` section (`namespace`, `track`), and how long since its
   latest object (`sinceObjectMs`). A `link` or `want` event with an error carries its `code`. A test that calls
   `onSubscribed` by hand with `{ namespace }` alone needs the track too.
+- `@caprid/relay/diagnostics`: a connection attempt that comes up after `close()` reports no `dial` event and leaves
+  the `link` section's `carrier` and `relay` alone. Before, it recorded a `dial` with outcome `ok` and pointed the
+  link at the relay the supervisor then closed. The link now takes an attempt's carrier and relay only when the
+  attempt succeeds, as Python's SDK does. Nothing to change in an application.
 
 ## 0.6.0
 
