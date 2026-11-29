@@ -958,14 +958,15 @@ taken over.
 - **Catch-up**. TypeScript's `catchUp(key)` replaces the want's accepted subscription
   make-before-break: it subscribes again with the want's options while the late subscription keeps
   delivering, so a want with no location filter starts at the newest group, and cancels the late
-  one at the replacement's first object it had not delivered, which makes the relay drop what it
-  still holds queued for it. Objects the late subscription already delivered are dropped when the
-  replacement repeats them, and skipped if they arrive late afterwards
+  one at the replacement's first object, which makes the relay drop what it still holds queued for
+  it. Objects the late subscription already delivered are skipped if they arrive late afterwards
   ([draft-22 Section 3.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.1)
   allows the two subscriptions; [Section 7.4.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-7.4.1)
-  is the same make-before-break). If the late subscription ends first (`stale`, `terminated`),
-  nothing else is delivering, so the replacement takes over at its first object, a repeat included,
-  which is not delivered again. At that cutover `onRestarted` reports `catch-up` (or the late
+  is the same make-before-break). If that first object is one the late subscription already
+  delivered, the late one has caught up by itself: the replacement is cancelled, with no restart,
+  and the late one carries on. If the late subscription ends first (`stale`, `terminated`), nothing
+  else is delivering, so the replacement takes over at its first object even then, and a repeat is
+  not delivered again. At that cutover `onRestarted` reports `catch-up` (or the late
   subscription's own ending, if it ended meanwhile), then `onSubscribed` the replacement's
   acceptance, before its first object, as after any restart. The late subscription is not drained.
   The replacement opens without delay when the late subscription had progressed (delivered an

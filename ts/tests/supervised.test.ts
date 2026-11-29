@@ -3418,7 +3418,7 @@ describe('SupervisedSubscriber.catchUp', () => {
     }
   });
 
-  it('drops objects the late subscription already delivered, and skips them arriving late (§3.1)', async () => {
+  it('skips an object the late subscription delivered when it arrives late after the cutover (§3.1)', async () => {
     const { subscriber, connections, seen, handlers } = await start();
     subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
     await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
@@ -3430,11 +3430,36 @@ describe('SupervisedSubscriber.catchUp', () => {
     await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
     const second = connections[0]!.subscriptions[1]!;
     second.accept();
-    second.object(5); // a duplicate of what the late subscription delivered: no cutover yet
-    expect(first.cancelled).toBe(false);
     second.object(6);
+    expect(first.cancelled).toBe(true);
     second.object(5, 0); // late on another stream
     expect(seen).toEqual(['subscribed', 'object 4', 'object 5', 'restarted catch-up', 'subscribed', 'object 6']);
+  });
+
+  it('cancels the replacement, with no restart, when the late subscription has caught up by itself', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    first.object(4);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    // The late subscription reaches the live edge before the replacement delivers.
+    first.object(5);
+    first.object(6);
+    second.accept();
+    // The replacement's first object is one the late one delivered: no backlog is left to drop.
+    second.object(6);
+    expect(second.cancelled).toBe(true);
+    expect(first.cancelled).toBe(false);
+    first.object(7);
+    expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'object 5', 'object 6', 'object 7']);
+    // Nothing is left under way, so a later catch-up opens a replacement again, at once.
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 3, 'another replacement');
   });
 
   it('keeps catching up at once while each subscription progresses, so the backoff never builds', async () => {

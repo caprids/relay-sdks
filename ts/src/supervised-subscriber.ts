@@ -214,7 +214,9 @@ export interface SupervisedSubscriber {
    * Replace a want's accepted subscription because it delivers too late to use, make-before-break: subscribe again with
    * the same options while the late subscription keeps delivering, so a want without a location filter starts at the
    * newest group, then cancel the late one at the replacement's first object, which makes the relay drop what it still
-   * held queued for it. Objects the late subscription already delivered are not delivered again (draft-22 §3.1).
+   * held queued for it. Objects the late subscription already delivered are not delivered again (draft-22 §3.1). A
+   * replacement whose first object the late one already delivered is cancelled instead, with no restart: the late
+   * subscription caught up by itself.
    * `onRestarted` reports `'catch-up'` at that cutover, then `onSubscribed` the replacement's acceptance, before its
    * first object. Cancelling first instead left the relay with no subscriber, so it dropped its own subscription
    * upstream and the publisher reset the group in flight (voice benchmark finding A-17). A frame reader's `onCatchUp` is
@@ -1228,11 +1230,17 @@ async function follow(
     // does not.
     const continues = !endedTargets.has(slot.key) && active.ended !== 'publisher-done';
     const repeated = continues && atOrBefore(object, later(active.latest, active.skipThrough));
-    // A catch-up's replacement on the same connection is the same track too, so a repeat is a duplicate (§3.1). While
-    // the late subscription still delivers, it cuts over only at an object the late one had not delivered: until then
-    // the late one may still be catching up by itself. Once the late one has ended (stale, terminated), nothing else
-    // delivers, so the replacement takes over at its first object, a repeat not delivered again, as a rotation does.
-    if (repeated && slot.catchUp && !rotation && !active.ended) return;
+    // A catch-up's replacement on the same connection starts at the newest group. Its first object being one the late
+    // subscription already delivered says the late one has caught up by itself: there is no backlog to drop, so the
+    // replacement is cancelled, with no restart, and a later catch-up can open another. Once the late one has ended
+    // (stale, terminated), nothing else delivers, so the replacement takes over at its first object instead, a repeat
+    // not delivered again, as a rotation does.
+    if (repeated && slot.catchUp && !rotation && !active.ended) {
+      pending = undefined;
+      slot.subscription.cancel();
+      catchUpFailures = 0;
+      return;
+    }
     if (repeated && (rotation || slot.catchUp)) {
       cutover(slot, object, true);
       return;
