@@ -686,6 +686,38 @@ describe('a frame writer with diagnostics', () => {
     await writer.close();
   });
 
+  it.each(['frame', 'keyframe'] as const)(
+    'counts no input gap across a time without demand, under %s grouping',
+    async (grouping) => {
+      const diagnostics = createDiagnostics();
+      const track = slotTrack();
+      const writer = createFrameWriter(track.writer, { grouping, diagnostics: diagnostics.scope('video-hi') });
+      const at = (ms: number) => writer.write({ payload: Uint8Array.of(1), key: true, timestampUs: ms * 1000 });
+      for (let ms = 0; ms <= 400; ms += 40) await at(ms);
+      // Nobody wants the layer, so the encoder idles it; minutes later a viewer wants it again, before its next frame.
+      track.demand(false);
+      await settle();
+      track.demand(true);
+      await settle();
+      for (let ms = 729_316; ms <= 729_716; ms += 40) await at(ms);
+      // Frames handed over while nobody wants the track are not measured either, nor the jump to the next wanted one.
+      track.demand(false);
+      await settle();
+      await at(731_000);
+      await at(735_000);
+      track.demand(true);
+      await settle();
+      await at(800_000);
+      await at(800_040);
+      expect(recorded(diagnostics)).toEqual([]);
+      // A jump while the track is wanted is still frames lost before the writer.
+      await at(802_040);
+      expect(brief(recorded(diagnostics), 'ms')).toEqual([['video-hi', 'input-gap', 2_000]]);
+      expect(diagnostics.snapshot()['video-hi.send']).toMatchObject({ inputGaps: 1, longestInputGapMs: 2_000 });
+      await writer.close();
+    },
+  );
+
   it('counts each time it asks for a keyframe after its start', async () => {
     const diagnostics = createDiagnostics();
     const track = slotTrack();
