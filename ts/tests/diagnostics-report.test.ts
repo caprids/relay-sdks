@@ -591,6 +591,41 @@ describe('a supervised relay with diagnostics', () => {
     expect(of(recorded(diagnostics), 'link').at(-1)?.['status']).toBe('closed');
   });
 
+  it('reports no dial for an attempt that comes up after close(), and leaves the link alone', async () => {
+    const diagnostics = createDiagnostics();
+    let attempts = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const relay = await superviseRelay(
+      async (options) => {
+        attempts++;
+        const endpoint = `https://relay${attempts}.example:4443/`;
+        const hooks = options as {
+          [reportEndpoint]?: (endpoint: string, framing: string) => void;
+          [reportDial]?: (report: DialReport) => void;
+        };
+        hooks[reportDial]?.({ endpoint, framing: 'native-quic' });
+        hooks[reportEndpoint]?.(endpoint, 'native-quic');
+        // The second attempt comes back only after close() cut it.
+        if (attempts > 1) await gate;
+        return fakeSession() as unknown as RelaySession;
+      },
+      { url, reconnect: fast, diagnostics },
+    );
+    cleanup.push(() => relay.close());
+    relay.rotate();
+    await until(() => attempts === 2, 'the second attempt');
+    const closing = relay.close();
+    release();
+    await closing;
+    // One dial, the first: the attempt close() cut is no dial, whatever it brought back.
+    expect(of(recorded(diagnostics), 'dial').map((event) => event['outcome'])).toEqual(['ok']);
+    expect(recorded(diagnostics).filter((event) => event['relay'] === 'relay2.example:4443')).toEqual([]);
+    expect(diagnostics.snapshot()['relay.link']).toMatchObject({ relay: 'relay1.example:4443' });
+  });
+
   it('refuses a diagnostics option that is not a recorder', async () => {
     await expect(
       superviseRelay(async () => fakeSession() as unknown as RelaySession, { url, diagnostics: {} as never }),

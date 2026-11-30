@@ -380,6 +380,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     connecting.catch(() => {});
     const startedAt = performance.now();
     let dialed: DialReport | undefined;
+    // What the attempt reached; the link takes it only once the attempt is a connection the loop keeps.
+    let reached: { framing: TransportFraming; endpoint: string } | undefined;
     try {
       attemptInProgress = new AbortController();
       session = await connect(
@@ -388,7 +390,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
           signal: signal ? AbortSignal.any([signal, attemptInProgress.signal]) : attemptInProgress.signal,
           [reportEndpoint]: (endpoint: string, framing: TransportFraming) => {
             connection.url ??= endpoint;
-            linkReport?.carrier(framing, endpoint);
+            reached = { framing, endpoint };
           },
           ...(linkReport
             ? {
@@ -409,7 +411,11 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     } finally {
       attemptInProgress = undefined;
     }
-    linkReport?.dial(startedAt, dialed);
+    // An attempt `stop()` cut short is no dial, whatever it brought back, and its connection never goes live.
+    if (!stopped) {
+      linkReport?.dial(startedAt, dialed);
+      if (reached) linkReport?.carrier(reached.framing, reached.endpoint);
+    }
     arrived.resolve(session);
     // `stop()` ran while the attempt was in progress: it closes what the attempt brought back.
     if (stopped) return undefined;
