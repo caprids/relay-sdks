@@ -10,21 +10,19 @@ import asyncio
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
-from aioquic.quic.packet_builder import QuicDeliveryState, QuicSentPacket
+from aioquic.quic.packet_builder import QuicDeliveryState
 from aioquic.quic.rangeset import RangeSet
 from aioquic.quic.stream import QuicStream, QuicStreamReceiver, QuicStreamSender
 from relay_helpers.quic_pair import QuicPair
 
 from caprid_relay.quic._aioquic import (
     acknowledged,
+    allow_incoming_unidirectional_streams,
     connection_stats,
     count_losses,
-    fin_unsent,
-    finish_receiving_half,
-    fins_in_flight,
     live_stream,
     packets_sent,
-    rearm_fin,
+    reset_code,
     reset_pending,
     serve_resets_first,
     stream_credit_left,
@@ -36,19 +34,15 @@ from caprid_relay.quic._protocol import QuicProtocol
 class TestAioquicInternals:
     """Pins the aioquic internals the adapter reaches into.
 
-    The send half's backpressure, the close drain, stream pruning and the FIN retry depend on state
-    aioquic's public API does not expose. A rename in a later aioquic 1.x would otherwise fail
-    silently and only under load (a write that never settles, a FIN never re-armed), so a dependency
-    bump has to fail here first. Behaviour is asserted alongside the names, since the adapter relies
-    on both.
+    The send half's backpressure, the close drain and stream pruning depend on state aioquic's public
+    API does not expose. A rename in a later aioquic 1.x would otherwise fail silently and only under
+    load (a write that never settles), so a dependency bump has to fail here first. Behaviour is
+    asserted alongside the names, since the adapter relies on both.
     """
 
     async def test_the_private_aioquic_members_the_adapter_relies_on_still_exist(self) -> None:
-        # Verified with `uv run --with "aioquic==<version>" pytest <this file> -k aioquic` on:
-        #   1.3.0 (the locked version): passes.
-        #   1.2.0 (the only other 1.2.x release on PyPI): every QuicStreamSender / QuicStreamReceiver /
-        #     QuicConnection member below exists. The floor of 1.3.0 came from the HTTP/3 layer the package no
-        #     longer carries (#232); the test suite's WebTransport accepting end still needs it.
+        # Verified on aioquic 1.7.1, 1.7.2, 1.8.0, 1.9.0, 1.9.1 and 1.9.2 (the locked version): every release in the
+        # range the package requires.
         # Revisit this list, and the members below, with any aioquic bump.
 
         # QuicStreamSender: what write() queues, what a transmit consumes (settling a write), what an
@@ -79,23 +73,19 @@ class TestAioquicInternals:
         assert len(sender._buffer) == 0
         assert sender.is_finished is True
 
-        # The dropped-FIN retry (`_fin_retry`, #47) re-arms exactly these two after aioquic consumed a FIN it
-        # could not send; delete this block with it.
-        rearmed = QuicStreamSender(stream_id=6, writable=True)
-        rearmed.write(b"", end_stream=True)
-        rearmed._pending_eof = False
-        rearmed.buffer_is_empty = True
-        rearmed.reset(0)
-        assert rearmed._reset_error_code == 0
+        # A reset: the code `reset_code` reads, and the flag resets served first (#160) reads beside the
+        # receiver's `stop_pending`.
+        reset = QuicStreamSender(stream_id=6, writable=True)
+        reset.write(b"abc")
+        reset.reset(error_code=0)
+        assert reset._reset_error_code == 0
+        assert reset.reset_pending is True
 
-        # Resets served first (#160) read this flag and the receiver's `stop_pending`.
-        assert rearmed.reset_pending is True
-
-        # QuicStreamReceiver: the half `_finish_receiving_half` marks done on a send-only stream.
-        receiver = QuicStreamReceiver(stream_id=2, readable=False)
-        assert receiver.is_finished is False  # aioquic ignores `readable` here; the adapter sets it
-        assert receiver.stop_pending is False
-        receiver.is_finished = True
+        # QuicStreamReceiver: the half of a stream this end opened unidirectional is finished from the start,
+        # so the acknowledged FIN or reset alone lets aioquic discard the stream and the settle path prune it.
+        assert QuicStreamReceiver(stream_id=2, readable=False).is_finished is True
+        assert QuicStreamReceiver(stream_id=0, readable=True).is_finished is False
+        assert QuicStreamReceiver(stream_id=0, readable=True).stop_pending is False
 
         # The mirror image, which the adapter relies on and does not set: the unused send half of a
         # peer-initiated unidirectional stream is finished from the start, so the FIN alone lets
@@ -111,17 +101,13 @@ class TestAioquicInternals:
         assert isinstance(stream, QuicStream)
         assert isinstance(stream.sender, QuicStreamSender)
         assert isinstance(stream.receiver, QuicStreamReceiver)
-        # The per-packet stream service order, and the sent packets whose delivery handlers show a FIN in flight.
+        # The per-packet stream service order.
         assert stream in connection._streams_queue
-        assert isinstance(connection._loss.spaces, list)
         pair = QuicPair()
-        [fin_stream] = pair.open_streams(1, 10, fin=True)
+        pair.open_streams(1, 10, fin=True)
         pair.send_unpaced()
         packets = [packet for space in pair.client._loss.spaces for packet in space.sent_packets.values()]
-        handlers = [(handler, args) for packet in packets for handler, args in packet.delivery_handlers]
-        sender = pair.client._streams[fin_stream].sender
-        assert (sender.on_data_delivery, (0, 10, True)) in handlers
-        assert isinstance(packets[0], QuicSentPacket)
+        assert packets
 
         # QuicConnection._packet_number: the keepalive's send clock, one per packet built.
         assert connection._packet_number == 0
@@ -130,6 +116,10 @@ class TestAioquicInternals:
         # creates check before opening a stream aioquic would otherwise hold blocked (TA-21).
         assert connection._remote_max_streams_uni == 0
         assert connection._remote_max_streams_bidi == 0
+
+        # QuicConnection._local_max_streams_uni: the MAX_STREAMS this end grants, which the dial raises.
+        granted = connection._local_max_streams_uni
+        assert (granted.value, granted.sent, granted.used) == (128, 128, 0)
 
         # QuicConnection._loss's RTT estimate, congestion window and loss hook, and each network path's bytes_sent:
         # what client diagnostics report as the transport section (`connection_stats`, `count_losses`).
@@ -218,7 +208,7 @@ class TestAioquicFunctions:
         stream = self._stream_with(self._connection(), b"abc")
         assert not reset_pending(stream)
 
-        stream.sender.reset(5)
+        stream.sender.reset(error_code=5)
 
         assert reset_pending(stream)
         assert not acknowledged(stream)
@@ -228,55 +218,63 @@ class TestAioquicFunctions:
         assert not reset_pending(stream)
         assert acknowledged(stream)
 
-    def test_fin_unsent_names_a_consumed_unacknowledged_fin_and_rearm_requeues_it(self) -> None:
-        stream = self._stream_with(self._connection(), b"", fin=True)
-        assert not fin_unsent(stream, set())  # queued, not yet consumed
-
-        frame = stream.sender.get_frame(1024)
-        assert frame is not None and frame.fin
-        assert fin_unsent(stream, set())
-
-        rearm_fin(stream)
-
-        assert not fin_unsent(stream, set())
-        assert stream.sender._pending_eof is True
-        assert stream.sender.buffer_is_empty is False
-        again = stream.sender.get_frame(1024)
-        assert again is not None and again.fin  # the next packet carries it
-
-        stream.sender.on_data_delivery(QuicDeliveryState.ACKED, 0, 0, True)
-
-        assert not fin_unsent(stream, set())
-
-    def test_fin_unsent_is_false_once_the_stream_is_reset(self) -> None:
-        stream = self._stream_with(self._connection(), b"", fin=True)
-        assert stream.sender.get_frame(1024) is not None
-        assert fin_unsent(stream, set())
-
-        stream.sender.reset(0)
-
-        assert not fin_unsent(stream, set())
-
-    def test_fins_in_flight_names_a_sent_fin_until_it_is_acknowledged(self) -> None:
+    def test_reset_code_is_the_code_of_a_reset_from_either_end(self) -> None:
         pair = QuicPair()
-        with_fin = pair.open_streams(2, 100, fin=True)
-        [without_fin] = pair.open_streams(1, 100)
-        assert fins_in_flight(pair.client) == set()  # queued, not yet in a packet
+        stream_id = pair.client.get_next_available_stream_id()
+        pair.client.send_stream_data(stream_id, b"abc")
+        pair.deliver()
+        ours = pair.client._streams[stream_id]
+        assert pair.server is not None
+        theirs = pair.server._streams[stream_id]
+        assert reset_code(ours) is None
 
-        pair.send_unpaced()
+        # The peer's STOP_SENDING: aioquic answers with a reset carrying the peer's code (RFC 9000 §3.5).
+        pair.server.stop_stream(stream_id, 7)
+        pair.deliver()
+        pair.deliver()
 
-        streams = [pair.client._streams[stream_id] for stream_id in with_fin]
-        assert fins_in_flight(pair.client) == {stream.sender for stream in streams}
-        assert pair.client._streams[without_fin].sender not in fins_in_flight(pair.client)
-        assert not fin_unsent(streams[0], fins_in_flight(pair.client))  # sent, so not a dropped FIN
+        assert reset_code(ours) == 7
+        assert reset_code(theirs) is None
 
-        pair.deliver()  # the server acknowledges them
+        pair.server.send_stream_data(stream_id, b"x")
+        pair.server.reset_stream(stream_id, 9)
 
-        assert fins_in_flight(pair.client) == set()
+        assert reset_code(theirs) == 9
+
+    def test_a_peer_stop_after_the_fin_shows_as_a_reset_on_the_sender(self) -> None:
+        # What `_settle_stream` relies on to hear of it (TA-15): from aioquic 1.9.0 there is no
+        # StopSendingReceived once the application ended the sending part, only the reset on the sender.
+        pair = QuicPair()
+        stream_id = pair.client.get_next_available_stream_id()
+        pair.client.send_stream_data(stream_id, b"abc", end_stream=True)
+        pair.client._loss._pacer.packet_time = None
+        held = pair.client.datagrams_to_send(pair.now)  # the FIN is on the wire, and lost
+        assert held
+        while pair.client.next_event() is not None:
+            pass
+        assert pair.server is not None
+        pair.server._get_or_create_stream(0, stream_id)  # the server knows the stream without having its data
+        pair.server.stop_stream(stream_id, 7)
+        pair.deliver()
+
+        assert reset_code(pair.client._streams[stream_id]) == 7
+
+    def test_a_fin_that_does_not_fit_in_a_packet_leaves_in_a_later_one(self) -> None:
+        # aioquic before 1.7.1 consumed a FIN-only frame it had no room for and never sent it, so the peer
+        # never saw the stream end. The adapter carried a retry for that until its floor moved past it.
+        pair = QuicPair()
+        pair.open_streams(40, 1000)  # more than the congestion window, so every packet is full
+        fin_only = pair.client.get_next_available_stream_id(is_unidirectional=True)
+        pair.client.send_stream_data(fin_only, b"", end_stream=True)
+
+        for _ in range(100):
+            pair.deliver(step=0.05)
+
+        assert live_stream(pair.client, fin_only) is None  # acknowledged and discarded
 
     def test_a_reset_behind_queued_data_holds_a_transmit_to_one_packet_until_served_first(self) -> None:
-        # What aioquic 1.3 does (#160): the RESET_STREAM's `start_frame` raises QuicPacketBuilderStop in a
-        # full packet, which ends the whole transmit. If this starts sending more, aioquic fixed it.
+        # What aioquic does, 1.9.2 included (#160): the RESET_STREAM's `start_frame` raises QuicPacketBuilderStop
+        # in a full packet, which ends the whole transmit. If this starts sending more, aioquic fixed it.
         stalled = QuicPair()
         stream_ids = stalled.open_streams(40, 1000)
         stalled.client.reset_stream(stream_ids[-1], 0)
@@ -315,17 +313,12 @@ class TestAioquicFunctions:
 
         assert pair.client._streams_queue == before
 
-    def test_finish_receiving_half_marks_our_unidirectional_stream_done(self) -> None:
-        quic = self._connection()
-        stream = self._stream_with(quic, b"x")
-        assert stream.receiver.is_finished is False
+    def test_allow_incoming_unidirectional_streams_sets_the_limit_the_peer_is_granted(self) -> None:
+        pair = QuicPair(prepare=lambda quic: allow_incoming_unidirectional_streams(quic, 300))
 
-        stream_id = stream.stream_id
-        assert stream_id is not None
-        finish_receiving_half(quic, stream_id)
-
-        assert stream.receiver.is_finished is True
-        finish_receiving_half(quic, 998)  # a stream aioquic does not hold: nothing to do
+        assert pair.server is not None
+        assert pair.server._remote_max_streams_uni == 300
+        assert pair.server._remote_max_streams_bidi == 128  # the other kind keeps aioquic's own
 
     def test_packets_sent_counts_every_packet_built(self) -> None:
         quic = self._connection()
@@ -410,4 +403,3 @@ class TestProtocolTransmit:
 
         assert len(transport.sent) > 5
         assert not pair.client._streams[stream_ids[-1]].sender.reset_pending  # the RESET_STREAM went out
-        protocol.fin_retry.stop()

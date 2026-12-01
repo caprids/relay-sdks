@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from aioquic.buffer import Buffer
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
@@ -16,7 +18,8 @@ SERVER_ADDRESS = ("192.0.2.2", 443)
 class QuicPair:
     """Datagrams move only when the test calls :meth:`deliver`, so anything in between is an outage."""
 
-    def __init__(self) -> None:
+    def __init__(self, prepare: Callable[[QuicConnection], None] | None = None) -> None:
+        """``prepare`` sees the client connection before it connects, when its transport parameters can still change."""
         certificate, key, _pem = generate_self_signed_certificate()
         server_configuration = QuicConfiguration(is_client=False, alpn_protocols=["h3"])
         server_configuration.certificate = certificate
@@ -28,6 +31,10 @@ class QuicPair:
         )
         self.server: QuicConnection | None = None
         self._sent: list[tuple[bytes, tuple[str, int]]] = []
+
+        if prepare is not None:
+            prepare(self.client)
+
         self.client.connect(SERVER_ADDRESS, now=self.now)
 
         for _ in range(10):
