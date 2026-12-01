@@ -548,15 +548,22 @@ exception. Other custom awaitables are diagnosed and discarded without running t
 `TypeError` to `console.error` once per handler per subscription and observes every returned
 promise's rejection. JS promises cannot be cancelled, so already-started work may continue.
 Delivery never awaits these results, and such callbacks are unsupported. Ordinary synchronous
-return values remain ignored. In the TypeScript SDK, a callback of a `subscribe`,
-`subscribeSwitchable` or supervised `want` subscription that throws synchronously does not end the
-subscription: the SDK reports the exception to `console.error`, with the thrown value as the
-error's cause, and keeps delivering to that handler and to the others. Handlers given to the
-generic core or to `subscriber.trackSource.subscribe` are not contained, and neither are the Python
-SDK's yet ([issue #510](https://github.com/muxinc/relay-sdks/issues/510)). Use the iterator for
-awaited work. If starting independent work
-deliberately, use a synchronous callback that returns nothing and arrange its task lifetime and
-error handling explicitly.
+return values remain ignored.
+
+A callback that throws or raises synchronously does not end the subscription. Both SDKs contain the
+exception, report it, and keep delivering to that handler and to the others. This covers the
+callbacks of `subscribe`, `subscribeSwitchable` and a supervised `want` in TypeScript, and of
+`subscribe`, `subscribe_switchable` and a supervised `want` in Python. TypeScript reports to
+`console.error`, with the thrown value as the error's cause. Python logs the exception and its
+traceback at error level on the `caprid_relay` logger. Python contains `Exception` only, so a
+cancellation still propagates. Handlers given to the generic core or to
+`subscriber.trackSource.subscribe` (`subscriber.track_source.subscribe` in Python) are not
+contained: there the core reports a raising object callback as a reset of the subgroup and drops
+the rest of it, and a raising control-message callback cancels the subscription without ending it
+([issue #575](https://github.com/muxinc/relay-sdks/issues/575)).
+
+Use the iterator for awaited work. If starting independent work deliberately, use a synchronous
+callback that returns nothing and arrange its task lifetime and error handling explicitly.
 
 Handlers are validated and snapshotted when `subscribe` is called. Set them all before subscribing.
 Later assignments to the original handler object do not change an existing subscription. Request

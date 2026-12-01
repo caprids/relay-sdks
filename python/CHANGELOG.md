@@ -25,6 +25,15 @@ is in [docs/releasing.md](../docs/releasing.md).
     bitrates are far below both.
 
   Nothing to change in an application that leaves aioquic to the package.
+- `caprid-relay`: a subscription callback that raises no longer ends or damages the subscription (#510). An
+  exception from `on_object` or `on_subgroup_end` used to be reported as `on_subgroup_reset`, carrying the
+  application's own error, and the rest of that subgroup was dropped. An exception from a handler such as
+  `on_publisher_done`, `on_goaway` or `on_subscribed` used to cancel the subscription on the wire with nothing
+  logged: no later callback ran and `ended` never settled. A handler that raised `MoqtProtocolError` closed the
+  connection. The SDK now logs the exception with its traceback on the `caprid_relay` logger, at error level, and
+  keeps delivering to every handler. This covers `subscribe`, `subscribe_switchable` and a supervised subscriber's
+  `want`. Handlers given to `subscriber.track_source.subscribe` are not covered. Nothing to change in an
+  application.
 - `caprid-moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
   every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
   message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a

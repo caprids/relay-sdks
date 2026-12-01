@@ -139,6 +139,36 @@ class TestSwitchable:
         assert harness.switchable.pending is None
         assert calls == [("subscribed", "video-mid"), ("object", 5, 0, "video-mid")]
 
+    async def test_contains_a_raising_handler_in_steady_delivery_and_keeps_delivering(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Issue #510: the subscription underneath contains the raise, so the core's readers see none.
+        calls, handlers = recording()
+
+        def on_object(value: MoqtObject, track: str) -> None:
+            calls.append(("object", value.group_id, value.object_id, track))
+            if value.object_id == 0:
+                raise RuntimeError("application on_object failed")
+
+        handlers.on_object = on_object
+        harness = Harness(handlers)
+        mid = harness.track("video-mid")
+        mid.ok()
+        mid.object(obj(5))
+        mid.object(obj(5, 1))
+        mid.subgroup_end(5)
+        assert calls == [
+            ("subscribed", "video-mid"),
+            ("object", 5, 0, "video-mid"),
+            ("object", 5, 1, "video-mid"),
+            ("subgroup_end", 5, "video-mid"),
+        ]
+        assert [record.getMessage() for record in caplog.records] == [
+            "A consumer raised during delivery; the subscription delivers regardless"
+        ]
+        assert not harness.switchable.ended.done()
+        mid.cancel.assert_not_called()
+
     async def test_keeps_the_old_track_delivering_until_the_new_one_cuts_over_then_cancels_it(self) -> None:
         calls, handlers = recording()
         harness = Harness(handlers)
