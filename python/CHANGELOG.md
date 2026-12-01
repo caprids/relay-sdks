@@ -6,6 +6,16 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-core`: a publish session fails when the peer stops or resets the session's control stream (#508).
+  Draft-22 §6.3 keeps a control stream open for the session's lifetime, so a peer that stops it has ended the
+  session. `MoqtPublishSession` used to notice only when the whole transport closed. Until then the session stayed
+  live, a publisher kept opening streams and writing objects that went nowhere, and `on_closed` did not fire. When
+  the transport then closed cleanly, the session reported a clean close. The session now closes the transport with
+  `INTERNAL_ERROR` (0x1) and calls `on_closed` with the stream's error as soon as the stop arrives, as the
+  TypeScript publish session does. A `caprid-relay` publisher reports it as `TRANSPORT_ERROR` in phase
+  `connection`. A control stream that fails because the session itself ended is not a stop: the session still
+  reports the transport's own closure, so a relay's close code such as `UNAUTHORIZED` at credential expiry is
+  reported as before. Nothing to change in an application.
 - `caprid-moq-media`: the frame sequencer resyncs forward through a wait for a missing video frame (#511). When a
   gap inside a group, or a next group that started without its keyframe, coincided with a clock anchored on a
   backlog, the sequencer used to wait out the gap deadline even though a newer keyframe was more than the target

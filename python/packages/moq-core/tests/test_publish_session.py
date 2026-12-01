@@ -2037,6 +2037,55 @@ class ControlStreamTransport:
         await self._inner.wait_closed()
 
 
+class SessionEnded(Exception):
+    """An operation failed because the session ended (TA-23), carrying the peer's close code (TA-24)."""
+
+    source = "session"
+
+    def __init__(self, close_code: int = 0) -> None:
+        super().__init__(f"peer closed the session (code 0x{close_code:x})")
+        self.close_code = close_code
+
+
+class EndingControlStreamTransport(ControlStreamTransport):
+    """A transport that ends the way the native one does: its streams fail before ``wait_closed`` settles.
+
+    :meth:`end` fails the control stream in the turn the session ends. ``wait_closed`` settles only
+    at :meth:`release`, as the native transport's does once its UDP socket is released, and then
+    returns or raises ``closure``. ``end_aware`` chooses whether the optional ``ended`` property
+    reports the end; ``closes`` records what the session passed to ``close``.
+    """
+
+    def __init__(self, inner: MoqtTransport, *, end_aware: bool, closure: BaseException | None = None) -> None:
+        super().__init__(inner)
+        self._end_aware = end_aware
+        self._closure = closure
+        self._session_ended = False
+        self._released: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.closes: list[tuple[int, str]] = []
+
+    @property
+    def ended(self) -> bool:
+        return self._end_aware and self._session_ended
+
+    def end(self, stream_error: BaseException) -> None:
+        """The session ended: the control stream fails with ``stream_error`` in the same turn."""
+        assert self.control is not None
+        self._session_ended = True
+        self.control.peer_stop(stream_error)
+
+    def release(self) -> None:
+        self._released.set_result(None)
+
+    def close(self, close_code: int = 0, reason: str = "") -> None:
+        self.closes.append((close_code, reason))
+
+    async def wait_closed(self) -> None:
+        await self._released
+        if self._closure is not None:
+            raise self._closure
+
+
 class TestControlStreamWatcher:
     """§6.3: a peer stopping the publisher's control stream ends the session immediately."""
 
@@ -2153,4 +2202,61 @@ class TestControlStreamWatcher:
 
         await wait_for(lambda: len(closes) == 1)
         assert closes[0].error is stop
+        subscriber.destroy()
+
+    async def _ended_harness(
+        self, *, end_aware: bool, closure: BaseException | None = None
+    ) -> tuple[EndingControlStreamTransport, MoqtSession, MoqtPublishSession, list[Any]]:
+        closes: list[Any] = []
+        pair = create_transport_pair()
+        client = EndingControlStreamTransport(pair.client, end_aware=end_aware, closure=closure)
+        subscriber = create_moqt_session(
+            with_server_request_ids(pair.server), MoqtSessionConfig(unknown_alias_timeout=0.5)
+        )
+        session = create_moqt_publish_session(
+            client, MoqtPublishSessionConfig(callbacks=MoqtPublishSessionCallbacks(on_closed=closes.append))
+        )
+        await session.ready
+        return client, subscriber, session, closes
+
+    async def test_a_session_error_on_the_control_stream_leaves_the_closure_to_the_transport(self) -> None:
+        # The peer closed the session cleanly. The transport fails the control stream with a session
+        # error (TA-23) before wait_closed returns. The watcher must not turn that into a failure.
+        client, subscriber, session, closes = await self._ended_harness(end_aware=False)
+
+        client.end(SessionEnded())
+        await settle(0.05)
+
+        # The watcher stood aside: the session did not close the transport with INTERNAL_ERROR and
+        # reported nothing while the transport's own closure was still pending.
+        assert client.closes == []
+        assert closes == []
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is None
+        assert client.closes == []
+
+        subscriber.destroy()
+
+    async def test_a_stream_failure_from_an_ended_transport_does_not_hide_the_close_code(self) -> None:
+        # The peer ended the session with an application close code, and its teardown also stopped
+        # the control stream. The stop is a stream error, so only the transport's `ended` tells the
+        # watcher the closure caused it. The session must report the peer's close, not the stop.
+        peer_close = SessionEnded(close_code=SESSION_ERROR.UNAUTHORIZED)
+        client, subscriber, session, closes = await self._ended_harness(end_aware=True, closure=peer_close)
+
+        client.end(StreamStopped())
+        await settle(0.05)
+
+        assert client.closes == []
+        assert closes == []
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is peer_close
+        assert client.closes == []
+
         subscriber.destroy()
