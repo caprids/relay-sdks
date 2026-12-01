@@ -646,9 +646,8 @@ ends the request, the iterator first reports every remaining namespace `unannoun
 
 If you track who is present from these events, do not report a publisher gone on its `unannounced`.
 When a supervised publisher rotates to its next generation, the relay can deliver the old
-generation's `unannounced` before the new generation's `announced`. For a publisher with no
-subscribers, it did so in 24 of 75 rotations on 2026-11-03, by at most 0.2 ms. When a publisher's
-last namespace goes, wait 100 ms. Report the publisher gone only if the relay announces none of its
+generation's `unannounced` just before the new generation's `announced`. When a publisher's last
+namespace goes, wait 100 ms. Report the publisher gone only if the relay announces none of its
 namespaces in that time. `publishingRoots()` applies this wait for you.
 
 Subscribing on the same connection once `announced` arrives avoids the announce race, so it needs no
