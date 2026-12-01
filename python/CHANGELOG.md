@@ -6,14 +6,141 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay` requires `aioquic>=1.7.1,<1.10`, in place of `>=1.3,<1.4` (#569). aioquic 1.9 needs
+  `cryptography` 48 or later; 1.7.1 to 1.8.0 take 43. A project that pins aioquic below 1.7.1 has to lift that pin.
+  A `QuicConfiguration` passed to `connect_quic` must be built with keyword arguments, which aioquic 1.8.0 requires.
+  What changes with the newer aioquic:
+  - aioquic 1.7.1 sends a FIN that did not fit in the packet being built, so the adapter's retry for a dropped FIN
+    is gone.
+  - aioquic 1.7.0 no longer keeps the ID of every finished stream, so a long-lived publisher's connection no longer
+    grows by about 28 bytes for each group it has sent.
+  - aioquic now returns stream credit only as the peer's streams finish, and starts at 128 with no option. The
+    connection grants the relay 1000 unidirectional streams at once instead, as `@caprid/relay-quic` does, so a
+    subscriber whose uplink stalls for a moment does not stall a track that takes a stream per object.
+  - A peer that selects no application protocol, or one that was not offered, still fails the dial with
+    `TRANSPORT_ERROR`. aioquic now refuses that handshake itself, so the message reads
+    `QUIC connection terminated: No common ALPN protocols (code 0x178)`.
+  - aioquic encrypts and decrypts packets through `cryptography` instead of its own C extension. Receiving costs
+    about a fifth more CPU for each MB: roughly 30 MB/s on an idle core, where aioquic 1.3 reached roughly 40. Media
+    bitrates are far below both.
+
+  Nothing to change in an application that leaves aioquic to the package.
+- `caprid-moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
+  every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
+  message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
+  peer's tracks, so a publisher on an older SDK would lose its connection there. A malformed SUBSCRIBE_TRACKS is
+  still a protocol violation. Nothing to change in an application.
+
+## 0.6.0
+
+- `caprid_relay.diagnostics`, a new module: client diagnostics, as in the TypeScript SDK's `@caprid/relay/diagnostics`
+  (#435). `create_diagnostics()` records events, each with a sequence number, holding the last 10 minutes, and stats
+  sections read at each snapshot. It records a `start` event first (the SDK's version, `app` and `build` from
+  `create_diagnostics(app=DiagnosticsApp(name, build))`, and the interpreter: `python`, `implementation`, `platform`)
+  and holds it for its life. `publish_diagnostics(diagnostics, publisher)` publishes them on `diag.events` and
+  `diag.stats` of a publication of the client's own, by convention `<account>/diag/<app>/<group>/<client>`, sending
+  nothing while nobody subscribes and replaying what it holds each time the relay subscribes.
+  `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(...))` reads them, each event once. Both tracks
+  have a publisher priority behind media (224 and 240, `events_priority` and `stats_priority`), and a snapshot that
+  cannot go out within two stats intervals is dropped. The wire is the TypeScript SDK's, field for field, so one
+  collector reads both; `spec/vectors/diagnostics.json` holds the cases both suites check. Durations are in seconds
+  (`keep`, `stats_interval`). There is no `watch_page` (no browser) or `watch_audio_input` (no audio player input).
+  Nothing to change in an application.
+- `caprid-relay`: a `diagnostics` option on `connect_supervised_publisher`, `connect_supervised_subscriber`,
+  `connect_supervised_relay`, `FrameWriter` and `FrameReader` reports into a recorder, as in the TypeScript SDK (#435):
+  connection status with the carrier and the relay's host, a `dial` event per connection attempt (carrier, relay host,
+  milliseconds, and `ok`, `timeout`, `refused` or `error`), generations, a `publication` event per root, every want's
+  subscribe (namespace and track), first object, publisher done, restart (with `behindMs` for a catch-up), move (with
+  `firstObjectMs`) and error, and the `link` and `wants` sections. A frame writer reports a `send` section (objects,
+  bytes, groups, backlog, outcomes, slow writes, keyframe requests, input gaps) and `input-gap` events; a frame reader a
+  `receive` section (objects, bytes, arrival gaps, reordering, the delay spread, the sequencer's counters) and
+  `arrival-gap` events. While a connection is live, a `transport` section carries what the aioquic transport's new
+  `get_stats()` gives: `rttMs`, `rttVarMs`, `minRttMs`, `sentBytes`, `receivedBytes`, `sentPackets`, `lostPackets`,
+  `lostBytes` and `sendRateKbps` (aioquic's pacing rate). Without the option nothing changes.
+- `caprid_relay.diagnostics`: `publish_cmcd(diagnostics, publisher, ...)` publishes CMCD v2 (CTA-5004-B) records on a
+  third track, `diag.cmcd`, as the TypeScript SDK's `publishCmcd` does, byte for byte (#435): one record per remote
+  media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each group an MSF
+  Event Timeline array, nothing sent without demand. It derives `sta`, `br`, `mtp`, `dfa`, `bs`, `bsa`, `bsd`,
+  `bsda`, `ec` and `msd` from what the recorder holds; `bl`, `tbl`, audio starvation and `bg` follow only an `audio` or
+  `page` section the application records, since Python has no audio player or page. The application adds keys per
+  track with `keys`. Durations are in seconds (`interval`, `batch_interval`). `follow_diagnostics` takes
+  `FollowDiagnosticsHandlers(on_cmcd=...)`, and `DIAGNOSTICS_TRACKS.cmcd` names the track.
+  `spec/vectors/cmcd.json` holds cases both suites check. Nothing to change in an application.
+- `caprid-relay`: a want's `on_subscribed` also gets the track the subscription was made on, as a third argument, when
+  the callback takes one; a two-argument callback is called as before. A frame reader on a want names what it reads in
+  its `receive` section (`namespace`, `track`) and how long since its latest object (`sinceObjectMs`). A `link` or
+  `want` event with an error carries its `code`. Nothing to change in an application.
+
+## 0.5.0
+
+- `caprid-relay`: `connect_supervised_relay(url, ...)` supervises one connection that publishes and subscribes, as in
+  the TypeScript SDK (#529). It takes `connect_relay`'s options plus `reconnect`, `rotate_before`, `on_generation` and
+  `on_status`, and returns a `SupervisedRelay`. A `SupervisedRelay` has the supervised subscriber's `want`, `unwant`,
+  `catch_up` and `publishing_roots`, plus `generation`, `rotate()` and an awaitable `close()`. Its `publish(root)`
+  returns a `SupervisedPublication` with `root`, `namespace`, `register_track` and `close`, whose track writers
+  outlive the connections. Each connection is one generation, and it serves every root as the root followed by that
+  generation's field, so a reconnect or rotation moves every root, track and want together. If the relay stops
+  soliciting a root, the supervisor replaces the whole connection. `publishing_roots` never reports the supervised
+  relay's own roots. `on_generation` receives the generation field itself, where TypeScript passes `{ generation }`.
+  On ord.relay.mux.global, two peers each published two roots, followed the other's roots and wanted the other's
+  tracks with `generations=True`, and one peer rotated halfway. They passed all eight checks of
+  `mise run python:probe:supervised-relay` in 3 of 3 runs.
+- `caprid-relay`: the supervised publisher and subscriber now run on one supervision loop, which the supervised relay
+  shares, as in the TypeScript SDK. Their API is unchanged. Some timing at the edges changed. `close()` and a
+  cancellation now retire every track and close the open connections in the same turn, and a supervised subscriber's
+  `close()` reports `closed` before it returns. A write between connections raises `RECONNECTING` with the message
+  "The supervisor is between connections". Applications need no change.
+- `caprid-relay`: `connect_relay(url, ...)` opens one connection that publishes and subscribes, as in the TypeScript
+  SDK (#525). It takes `connect_relay_subscriber`'s options and returns a `RelaySession`. A `RelaySession` has every
+  `RelaySubscriber` method and property and an awaitable `close()`. Its `publish(namespace)` announces a namespace and
+  returns a `RelayPublication` with `register_track`, `announced`, `closed` and `close`. A connection announces any
+  number of namespaces with one token. A namespace the relay stops soliciting ends only its publication, with
+  `NAMESPACE_ENDED`. The relay does not route a connection's own announcements back to it. Its discovery leaves them
+  out, and the relay refuses a subscribe to one of the connection's own tracks. The connection does not declare MoQ
+  Active Count, so its `namespace_events` loads by the timing rules. No deployed moq-relay declares that option, so a
+  subscriber connection's discovery loads the same way today. A `RelaySession` is not a `RelaySubscriber` instance,
+  because its `close()` is a coroutine. `connect_relay_publisher` and `connect_relay_subscriber` behave as before. On
+  ord.relay.mux.global, two peers each opened one connection, announced two namespaces and subscribed to the other's
+  two tracks. All four tracks delivered 30 of 30 objects in 3 of 3 runs (`mise run python:probe:relay-session`).
+- `caprid-moq-core`: `create_moqt_duplex_session(transport, config)` runs the subscribe and publish drivers on one
+  transport. `MoqtPublishSession` announces several namespaces. `announce()` now adds a namespace instead of
+  replacing the one announced, `withdraw(namespace)` sends NAMESPACE_DONE, and `is_solicited(namespace)` reports
+  whether a solicitation covers one namespace. The session announces each namespace once a track in it is registered.
+  `on_announced` runs once per namespace, `AnnounceEnded` carries the `namespace` it lost, and `TrackBinding` and
+  `SubscribeFailed` carry `track_namespace`. Code that builds them itself must pass it. Code that called `announce()`
+  twice to move to another namespace must `withdraw()` the first. Both drivers' configs take `peer_request_ids`, the
+  set of the peer's request IDs that two drivers on one transport share.
+- `caprid-moq-core`: after a session's `on_closed`, none of its callbacks run, as in the TypeScript SDK (#530). A
+  subscribe session that has ended starts no request, and at its end it stops every request stream and data stream it
+  was reading, so a fetch reports no entry and a namespace subscription no end after `on_closed`. A request that is
+  over finishes or resets its stream: a fetch FINs its side once the peer's FIN or a REQUEST_ERROR completes it, and a
+  request that fails resets it. A publish session that is closing refuses SUBSCRIBE, TRACK_STATUS and
+  SUBSCRIBE_NAMESPACE with `GOING_AWAY`, and from `close()` to `on_closed` reports only ends (`on_subscribe_end`, an
+  `on_track_binding` with no alias). At its end it resets every data stream the application has not closed and every
+  response but an announce carrier whose FIN the transport has not taken yet. Nothing to change in an application.
+- `caprid-relay`: a supervised subscriber's rotation no longer holds the old connection open for the 10 s overlap
+  when a want's track has delivered nothing, such as an interrupt or transcript track before its first object, as in
+  the TypeScript SDK (#524). Such a want now moves when the replacement's SUBSCRIBE is accepted. On ord the old
+  connection closed 10.1 to 10.3 s after `rotate()` before, in 12 of 12 rotations, and 0.13 to 0.18 s after (median
+  0.15 s, 12 rotations). Nothing to change in an application.
+- `caprid-relay`: a supervised subscriber's rotation no longer holds the old connection open for the 10 s overlap
+  when the old connection delivers every object first, as in the TypeScript SDK (#430). A want whose target is
+  unchanged now cuts over at the replacement's first object, not at the first object the old subscription had not
+  delivered. Both connections receive each object within a fraction of a millisecond, so the old rule could wait out the whole overlap, and did whenever the track sent nothing new during it. Objects are still delivered once
+  each, and a subgroup end the old subscription reported is not reported again. On ord, with one want on a track
+  written every 100 ms, the old connection closed about 10 s after `rotate()` in 5 of 24 rotations before (over 1 s in
+  8), and 0.18 to 0.28 s after in all 72 (median 0.19 s). Nothing to change in an
+  application.
 - `caprid-relay`: `SupervisedSubscriber.publishing_roots(prefix, PublishingRootsHandlers(on_changed=..., on_error=...))`
   reports the roots that are publishing now under a prefix, across reconnects and the subscriber's own rotations, as in
   the TypeScript SDK (#422). Publishing means announced, not necessarily sending objects. Each namespace one field below
   the prefix is a root (`PublishingRoot`: `id`, `namespace`), and one a field below a root is read as that root's
   generation, so a supervised publisher's rotations and reconnects report nothing. The first `on_changed` is the load
   (`PublishingRootsChange.initial` true, every root publishing in `added`, possibly none), and `PublishingRoots.loaded`
-  tells "no root here" from "not loaded yet". After a reconnect the view reports only the roots added or removed
-  meanwhile, in one call. An application can build a room roster with no roster server.
+  tells "no root here" from "not loaded yet". After a reconnect or rotation the view reports only the roots added
+  or removed meanwhile. New roots come in one call at the load. A root the new discovery misses is removed in a later
+  call, once the new discovery has shown it nothing for 0.1 s, so a snapshot taken inside a publisher rotation's gap
+  reports nothing (#427). An application can build a room roster with no roster server.
   `SupervisedSubscriber.close()` also closes every publishing-roots view, without calling its handlers.
 - `caprid-relay`: a supervised subscriber connection now opens one namespace request per prefix tree and shares it
   between every want that follows generations, every want waiting for its namespace to be announced again, and every
