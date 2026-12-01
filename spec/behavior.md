@@ -2579,6 +2579,7 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   (FETCH, PUBLISH_NAMESPACE, SUBSCRIBE_TRACKS) with `NOT_SUPPORTED`: a non-relay endpoint may
   implement a subset and should answer the rest that way
   ([Section 1.6](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-1.6)).
+  A subscriber connection answers SUBSCRIBE_TRACKS with `NOT_SUPPORTED` too.
 - TRACK_STATUS_OK from either SDK publisher carries LARGEST_OBJECT once the track has written an object, as
   [Section 9.20.17](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.20.17)
   requires ("If Objects have been published on this Track the Publisher MUST include this
