@@ -30,6 +30,7 @@ afterEach(() => {
   for (const connection of connections.splice(0)) connection.close();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 async function connectFake(options: Partial<ConnectRelaySubscriberOptions> = {}) {
@@ -230,7 +231,7 @@ describe('connectRelaySubscriber', () => {
     await expect(other.subscribed).resolves.toMatchObject({ trackAlias: 11 });
   });
 
-  it('contains a throwing onPublisherDone so later control frames on the request stream keep arriving (issue #94)', async () => {
+  it('contains a throwing onPublisherDone so later control frames on the request stream keep arriving (issue #509)', async () => {
     // Regression: before per-consumer containment in deliver(), a synchronous throw from an
     // application handler escaped into the core's request-stream read loop and ended it, so every
     // later control frame (GOAWAY, REQUEST_OK, post-acceptance REQUEST_ERROR) was silently lost

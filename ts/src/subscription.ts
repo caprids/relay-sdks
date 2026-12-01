@@ -349,8 +349,8 @@ export function createSubscription(
       try {
         finish({ kind: 'rejected', cause: 'request-error', accepted: false, error });
       } catch {
-        // Inside the core's request reader a throwing callback is caught and dropped. This runs
-        // outside it, so contain the throw the same way rather than let it escape the microtask.
+        // finish() contains a throwing consumer itself. This catches anything else it throws, which
+        // would otherwise escape the microtask.
       }
     };
     // The core fails a pending request before it reports the closure that killed it, in the same

@@ -548,8 +548,11 @@ exception. Other custom awaitables are diagnosed and discarded without running t
 `TypeError` to `console.error` once per handler per subscription and observes every returned
 promise's rejection. JS promises cannot be cancelled, so already-started work may continue.
 Delivery never awaits these results, and such callbacks are unsupported. Ordinary synchronous
-return values remain ignored, and ordinary synchronous callback exceptions retain the existing
-callback error behavior. Use the iterator for awaited work. If starting independent work
+return values remain ignored. In the TypeScript SDK, a subscription callback that throws
+synchronously does not end the subscription: the SDK reports the exception to `console.error`, with
+the thrown value as the error's cause, and keeps delivering to that handler and to the others. The
+Python SDK does not contain such an exception yet
+([issue #510](https://github.com/muxinc/relay-sdks/issues/510)). Use the iterator for awaited work. If starting independent work
 deliberately, use a synchronous callback that returns nothing and arrange its task lifetime and
 error handling explicitly.
 

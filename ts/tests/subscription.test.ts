@@ -204,6 +204,28 @@ describe('subscription: translating the core once', () => {
     expect(diagnostic).toHaveBeenCalledTimes(1);
   });
 
+  it('contains a consumer that throws on an object, so the core sees no failure and the subgroup still ends', () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const h = harness();
+    // A throw that escaped here would reach the core's stream reader, which reports it as a reset
+    // of the subgroup and drops the rest of the stream.
+    const throwing: SubscriptionConsumer = {
+      event: (event) => {
+        if (event.type === 'object') throw new Error('application object handler failed');
+      },
+      ended: () => {},
+    };
+    const other = recorder();
+    const subscription = createSubscription(h.deps, [throwing, other.consumer]);
+    h.core().onOk?.(ok);
+    expect(() => h.core().onObject?.({ groupId: 1 } as never)).not.toThrow();
+    expect(() => h.core().onObject?.({ groupId: 1 } as never)).not.toThrow();
+    h.core().onSubgroupEnd?.({ groupId: 1, subgroupId: 0, endOfGroup: true });
+    expect(other.events.map((event) => event.type)).toEqual(['subscribed', 'object', 'object', 'subgroupEnd']);
+    expect(diagnostic).toHaveBeenCalledTimes(2);
+    expect(subscription.end).toBeUndefined();
+  });
+
   it('contains a consumer whose event() throws on the first delivery but recovers on later ones, logging each throw independently', () => {
     const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
     const h = harness();
