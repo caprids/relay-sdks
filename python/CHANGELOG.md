@@ -6,6 +6,84 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-core`: a subscribe session fails when the peer stops or resets the session's control stream (#577).
+  This is the subscribe-side twin of the #508 fix below. `MoqtSession` used to notice a stopped control stream only
+  when the whole transport closed. Until then the session stayed live, its subscriptions waited on a dead session,
+  and `on_closed` did not fire. When the transport then closed cleanly, the session reported a clean close. The
+  session now closes the transport with `INTERNAL_ERROR` (0x1) and calls `on_closed` with the stream's error as
+  soon as the stop arrives, as the TypeScript subscribe session does. A request still waiting for its first
+  response fails with the session. A `caprid-relay` subscriber reports it as `TRANSPORT_ERROR` in phase
+  `connection`, and so does a `connect_relay` session, whose one control stream the subscribe session owns. A
+  control stream that fails because the session itself ended is not a stop: the session still reports the
+  transport's own closure, so a relay's close code such as `UNAUTHORIZED` at credential expiry is reported as
+  before, and a local `close()` is still a clean close. Nothing to change in an application.
+- `caprid-moq-core`: a publish session fails when the peer stops or resets the session's control stream (#508).
+  Draft-22 §6.3 keeps a control stream open for the session's lifetime, so a peer that stops it has ended the
+  session. `MoqtPublishSession` used to notice only when the whole transport closed. Until then the session stayed
+  live, a publisher kept opening streams and writing objects that went nowhere, and `on_closed` did not fire. When
+  the transport then closed cleanly, the session reported a clean close. The session now closes the transport with
+  `INTERNAL_ERROR` (0x1) and calls `on_closed` with the stream's error as soon as the stop arrives, as the
+  TypeScript publish session does. A `caprid-relay` publisher reports it as `TRANSPORT_ERROR` in phase
+  `connection`. A control stream that fails because the session itself ended is not a stop: the session still
+  reports the transport's own closure, so a relay's close code such as `UNAUTHORIZED` at credential expiry is
+  reported as before. Nothing to change in an application.
+- `caprid-moq-core` and `caprid-relay`: an object whose status is not normal can no longer carry properties, in
+  either direction (#514). MOQT draft-22 §11.1.2 allows properties only on an object with status Normal, and requires
+  an endpoint that receives them on any other object to close the session.
+  - Receiving: a subgroup object with an end-of-group or end-of-track status and a non-empty Properties block now
+    closes the session with `PROTOCOL_VIOLATION`. The SDK used to deliver it to `on_object` with the properties
+    attached. A conforming peer never sends one, and moq-relay does not.
+  - Sending: a group writer's `write`, `write_text` and `write_json` raise `ValueError` when called with an empty
+    payload, a `status` of `end-of-group` or `end-of-track`, and a non-empty `properties` list. This is a behaviour
+    change: the call used to succeed and send an object that a conforming receiver answers by closing the session.
+    Nothing is written and the group stays open, so drop `properties` from the marker and write again. A status
+    passed with a payload was never sent and still is not, so that object keeps its properties.
+  - The core subgroup writer's `write_object` rejects the same object with a `MoqtProtocolError`, for a caller that
+    writes through `caprid-moq-core` directly.
+- `caprid-moq-media`: the frame sequencer resyncs forward through a wait for a missing video frame (#511). When a
+  gap inside a group, or a next group that started without its keyframe, coincided with a clock anchored on a
+  backlog, the sequencer used to wait out the gap deadline even though a newer keyframe was more than the target
+  latency ahead of the position. The keyframe then went out marked `gap`, `stats.resyncs` did not count it, the
+  clock was not reset, and the backlog stayed as added latency for the rest of the stream. An audio track on the
+  same clock hid this, so it showed on video-only streams and while audio was silent. The sequencer now passes
+  over the group it was waiting on, resets the clock and delivers the keyframe marked `resync`, as it already did
+  with no gap in the way. Nothing to change in an application.
+- `caprid-relay` requires `aioquic>=1.7.1,<1.10`, in place of `>=1.3,<1.4` (#569). aioquic 1.9 needs
+  `cryptography` 48 or later; 1.7.1 to 1.8.0 take 43. A project that pins aioquic below 1.7.1 has to lift that pin.
+  A `QuicConfiguration` passed to `connect_quic` must be built with keyword arguments, which aioquic 1.8.0 requires.
+  What changes with the newer aioquic:
+  - aioquic 1.7.1 sends a FIN that did not fit in the packet being built, so the adapter's retry for a dropped FIN
+    is gone.
+  - aioquic 1.7.0 no longer keeps the ID of every finished stream, so a long-lived publisher's connection no longer
+    grows by about 28 bytes for each group it has sent.
+  - aioquic now returns stream credit only as the peer's streams finish, and starts at 128 with no option. The
+    connection grants the relay 1000 unidirectional streams at once instead, as `@caprid/relay-quic` does, so a
+    subscriber whose uplink stalls for a moment does not stall a track that takes a stream per object.
+  - A peer that selects no application protocol, or one that was not offered, still fails the dial with
+    `TRANSPORT_ERROR`. aioquic now refuses that handshake itself, so the message reads
+    `QUIC connection terminated: No common ALPN protocols (code 0x178)`.
+  - aioquic encrypts and decrypts packets through `cryptography` instead of its own C extension. Receiving costs
+    about a fifth more CPU for each MB: roughly 30 MB/s on an idle core, where aioquic 1.3 reached roughly 40. Media
+    bitrates are far below both.
+
+  Nothing to change in an application that leaves aioquic to the package.
+- `caprid-relay`: a subscription callback that raises no longer ends or damages the subscription (#510). An
+  exception from `on_object` or `on_subgroup_end` used to be reported as `on_subgroup_reset`, carrying the
+  application's own error, and the rest of that subgroup was dropped. An exception from a handler such as
+  `on_publisher_done`, `on_goaway` or `on_subscribed` used to cancel the subscription on the wire with nothing
+  logged: no later callback ran and `ended` never settled. A handler that raised `MoqtProtocolError` closed the
+  connection. The SDK now logs the exception with its traceback on the `caprid_relay` logger, at error level, and
+  keeps delivering to every handler. This covers `subscribe`, `subscribe_switchable` and a supervised subscriber's
+  `want`. Handlers given to `subscriber.track_source.subscribe` are not covered. Nothing to change in an
+  application.
+- `caprid-moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
+  every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
+  message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
+  peer's tracks, so a publisher on an older SDK would lose its connection there. A malformed SUBSCRIBE_TRACKS is
+  still a protocol violation. Nothing to change in an application.
+
+## 0.6.0
+
 - `caprid_relay.diagnostics`, a new module: client diagnostics, as in the TypeScript SDK's `@caprid/relay/diagnostics`
   (#435). `create_diagnostics()` records events, each with a sequence number, holding the last 10 minutes, and stats
   sections read at each snapshot. It records a `start` event first (the SDK's version, `app` and `build` from

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import logging
 import math
 import sys
 from collections.abc import AsyncIterator, Sequence
@@ -31,9 +32,13 @@ from moq_core import (
     PUBLISH_DONE_STATUS,
     REQUEST_ERROR_CODE,
     Closed,
+    Goaway,
+    MessageParameters,
     MoqtObject,
     MoqtSubscribeOptions,
     PublishDone,
+    SubgroupEnd,
+    SubgroupReset,
     SubscribeOk,
     SubscriptionHandlers,
 )
@@ -44,6 +49,7 @@ from moq_core.control_messages import (
     encode_goaway,
     encode_publish_done,
     encode_request_error,
+    encode_request_ok,
     encode_setup,
     encode_subscribe_ok,
 )
@@ -400,6 +406,106 @@ class TestConnectRelay:
         await second.send(encode_publish_done(PUBLISH_DONE_STATUS.TRACK_ENDED, 0, "track ended"))
         await wait_for(lambda: len(core_accepted) == 1 and len(core_done) == 1)
         assert core_accepted[0].track_alias == 12
+
+    async def test_contains_a_raising_on_publisher_done_so_later_control_messages_keep_arriving(
+        self, connections: list[RelaySubscriber], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Issue #510. Before the subscription contained its consumers, the raise escaped into the
+        # core's request-stream reader, which cancelled the request stream and dropped the error:
+        # the relay saw the subscription cancelled while the application saw nothing end.
+        fake, connection, _ = await connect_fake(connections)
+        accepted: list[SubscribeOk] = []
+        done: list[PublishDone] = []
+        goaways: list[Goaway] = []
+        update_oks: list[None] = []
+        errors: list[Any] = []
+
+        def on_publisher_done(value: PublishDone) -> None:
+            done.append(value)
+            raise RuntimeError("application on_publisher_done failed")
+
+        subscription = connection.subscribe(
+            ["live"],
+            "events",
+            RelaySubscriptionHandlers(
+                on_subscribed=accepted.append,
+                on_publisher_done=on_publisher_done,
+                on_goaway=goaways.append,
+                on_update_ok=lambda: update_oks.append(None),
+                on_error=errors.append,
+            ),
+        )
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(11))
+        await wait_for(lambda: len(accepted) == 1)
+
+        await request.send(encode_publish_done(PUBLISH_DONE_STATUS.TRACK_ENDED, 0, "track ended"))
+        await wait_for(lambda: len(done) == 1)
+        await settle()
+        assert not request.client_end.done()
+        assert errors == []
+
+        await request.send(encode_goaway(1000))
+        await wait_for(lambda: len(goaways) == 1)
+
+        subscription.update(MessageParameters(forward=0))
+        await request.send(encode_request_ok())
+        await wait_for(lambda: len(update_oks) == 1)
+
+        # A REQUEST_ERROR after acceptance (issue #94) still ends the subscription.
+        await request.send(encode_request_error(REQUEST_ERROR_CODE.INTERNAL_ERROR, "gone"))
+        end = await asyncio.wait_for(subscription.ended, 1)
+        assert (end.kind, end.cause, end.accepted) == ("terminated", "request-error", True)
+        assert [error.error_code for error in errors] == [REQUEST_ERROR_CODE.INTERNAL_ERROR]
+        assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == [
+            "A consumer raised during delivery; the subscription delivers regardless"
+        ]
+        assert fake.close_calls == 0
+
+    async def test_contains_a_raising_on_object_so_the_rest_of_the_subgroup_arrives_and_no_reset_is_reported(
+        self, connections: list[RelaySubscriber], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Issue #510. Before, the core's subgroup reader took the raise for a stream failure: it
+        # reported an on_subgroup_reset carrying the application's error and dropped the rest.
+        fake, connection, _ = await connect_fake(connections)
+        objects: list[MoqtObject] = []
+        ends: list[SubgroupEnd] = []
+        resets: list[SubgroupReset] = []
+
+        def on_object(value: MoqtObject) -> None:
+            objects.append(value)
+            if len(objects) == 1:
+                raise RuntimeError("application on_object failed")
+
+        subscription = connection.subscribe(
+            ["live"],
+            "events",
+            RelaySubscriptionHandlers(
+                on_object=on_object, on_subgroup_end=ends.append, on_subgroup_reset=resets.append
+            ),
+        )
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(11))
+        await subscription.subscribed
+
+        stream = fake.open_controlled_data_stream()
+        await stream.write(encode_subgroup(11, 4, bytes([1])))
+        await wait_for(lambda: len(objects) == 1)
+        # The second object of the same subgroup: object ID delta 0, then the payload. Bounded,
+        # because a reader that gave up on the stream never takes these bytes.
+        async with asyncio.timeout(2):
+            await stream.write(bytes([0, 1, 2]))
+            await stream.close()
+        await wait_for(lambda: len(ends) == 1)
+        assert [(value.object_id, value.payload) for value in objects] == [(0, bytes([1])), (1, bytes([2]))]
+        assert ends[0].group_id == 4
+        assert resets == []
+        assert [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR] == [
+            "A consumer raised during delivery; the subscription delivers regardless"
+        ]
+        assert fake.close_calls == 0
 
     async def test_provides_a_borrowed_generic_track_interface_without_connection_shutdown(
         self, connections: list[RelaySubscriber]

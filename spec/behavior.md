@@ -33,6 +33,20 @@ against that file.
   them. See [browser token exposure](../docs/guides/connecting.md#browser-token-exposure).
 - Connecting has one deadline that covers token resolution and both handshakes, transport and
   MOQT setup.
+- A session's control stream stays open for the session's lifetime (draft-22 §6.3). When the peer
+  stops or resets the control stream a session opened, the session fails at once in both SDKs,
+  whether it publishes or subscribes: it closes the transport with session termination code
+  `INTERNAL_ERROR` (0x1), and the connection reports `TRANSPORT_ERROR` in phase `connection` with
+  the stream's error as its cause. A subscription still waiting for its first response fails with
+  the connection. A connection that publishes and subscribes has one control stream, which its
+  subscribe session watches.
+  A control stream that fails because the session ended is not such a stop: the connection reports
+  how the session ended, with the peer's close code when it sent one. A relay's `UNAUTHORIZED`
+  close at [credential expiry](#credential-lifetime) is reported that way, apart from the Chromium
+  publisher exception described there
+  ([#279](https://github.com/muxinc/relay-sdks/issues/279)). A local close is not a stop either,
+  and is still reported as a clean close
+  ([#577](https://github.com/muxinc/relay-sdks/issues/577)).
 - The browser transport may end a silent connection after about 5 s while data is outstanding.
   The SDK reports it as `TRANSPORT_ERROR` in phase `connection` and cannot tell it apart from other
   losses. See [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits).
@@ -51,7 +65,11 @@ against that file.
 - `withWebSocketFallback()` dials WebTransport first. If that handshake has not completed within
   `webSocketDelayMs` (default 250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it
   dials QMux over WebSocket alongside it, and a WebTransport handshake that fails sooner starts the
-  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. The
+  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. A
+  connection that ends up on WebSocket reports why, as one value on the connection and to the
+  `onFallback` callback: `unavailable` (no usable WebTransport, or the runtime refused the dial),
+  `slow` (WebSocket was ready before the WebTransport handshake completed) or `failed` (the
+  handshake failed, including after the WebSocket dial had started as `slow`). The
   connection fails only once both dials have failed, with the WebSocket dial's failure. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
   afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
@@ -203,7 +221,7 @@ connection state, because it depends on the connection's registry.
 | Track registration | A track name not yet registered on this publisher connection, including after its writer closed. Checked after the track name, properties and deadline, and after connection state. | | a name already registered | `registerTrack` / `register_track` |
 | Media track timing | A media kind, `'audio'` or `'video'`; every duration a positive integer number of microseconds (a safe integer in TypeScript, an `int` other than a boolean in Python) of at most 2147483647000, the deadline bound in whole milliseconds. Video needs a keyframe interval, and a target latency is at least the keyframe interval. A publisher priority, when given, is an integer from 0 to 255. | a kind that is not a string; video without a keyframe interval; a duration or publisher priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a target latency below the keyframe interval; a duration that is zero, negative or above the bound, and in TypeScript also fractional, NaN or infinite; a publisher priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaTrackProperties` / `media_track_properties` |
 | Media subscribe parameters | A media kind, `'audio'` or `'video'`; overrides that are message parameters (an object in TypeScript, `MessageParameters` in Python); a subscriber priority in them, when given, is an integer from 0 to 255. | a kind that is not a string; overrides that are not an object (TypeScript) or not `MessageParameters` (Python); a subscriber priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a subscriber priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaSubscribeParameters` / `media_subscribe_parameters` |
-| Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. | not a string | any other string | `write`, `writeText`, `writeJSON` on a group writer |
+| Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. The status is sent only with an empty payload, where it marks the end of the group or track; an object with a payload is sent as `normal`. An object sent with another status carries no properties ([draft-22 protocol boundaries](#draft-22-protocol-boundaries)). | not a string | any other string; `end-of-group` or `end-of-track` with an empty payload and a non-empty property list | `write`, `writeText`, `writeJSON` on a group writer |
 | Event capacity | A positive integer (a safe integer in TypeScript); defaults to 64. | not a number, including a boolean | zero, negative, fractional, NaN, or infinite | `subscribeEvents` / `subscribe_events`, `namespaceEvents` / `namespace_events` |
 | Payload | A byte sequence: any `ArrayBufferView` in TypeScript; any object supporting the buffer protocol in Python (`bytes`, `bytearray`, `memoryview`, ...). Copied once. At most `limits.maxObjectPayloadBytes`. | a string, an `ArrayBuffer`, a list of integers, anything else | longer than the object payload limit | `write`, `writeText`, `writeJSON` on a track or group writer |
 
@@ -544,10 +562,22 @@ exception. Other custom awaitables are diagnosed and discarded without running t
 `TypeError` to `console.error` once per handler per subscription and observes every returned
 promise's rejection. JS promises cannot be cancelled, so already-started work may continue.
 Delivery never awaits these results, and such callbacks are unsupported. Ordinary synchronous
-return values remain ignored, and ordinary synchronous callback exceptions retain the existing
-callback error behavior. Use the iterator for awaited work. If starting independent work
-deliberately, use a synchronous callback that returns nothing and arrange its task lifetime and
-error handling explicitly.
+return values remain ignored.
+
+A callback that throws or raises synchronously does not end the subscription. Both SDKs contain the
+exception, report it, and keep delivering to that handler and to the others. This covers the
+callbacks of `subscribe`, `subscribeSwitchable` and a supervised `want` in TypeScript, and of
+`subscribe`, `subscribe_switchable` and a supervised `want` in Python. TypeScript reports to
+`console.error`, with the thrown value as the error's cause. Python logs the exception and its
+traceback at error level on the `caprid_relay` logger. Python contains `Exception` only, so a
+cancellation still propagates. Handlers given to the generic core or to
+`subscriber.trackSource.subscribe` (`subscriber.track_source.subscribe` in Python) are not
+contained: there the core reports a raising object callback as a reset of the subgroup and drops
+the rest of it, and a raising control-message callback cancels the subscription without ending it
+([issue #575](https://github.com/muxinc/relay-sdks/issues/575)).
+
+Use the iterator for awaited work. If starting independent work deliberately, use a synchronous
+callback that returns nothing and arrange its task lifetime and error handling explicitly.
 
 Handlers are validated and snapshotted when `subscribe` is called. Set them all before subscribing.
 Later assignments to the original handler object do not change an existing subscription. Request
@@ -1939,7 +1969,10 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   next frame has not arrived, or the next group's object 0), later frames wait only while a newer
   group's keyframe is waiting, and only until the position passes the last delivered frame's
   timestamp plus the target latency (at once if nothing was delivered yet), and while the clock is
-  idle until the group ends or is reset. The group is then passed over. A group whose stream ended with
+  idle until the group ends or is reset. The group is then passed over. The wait does not hold when
+  the waiting keyframe (the one of the lowest newer group that has its keyframe) is more than the
+  target latency ahead of the position: the sequencer then resyncs forward on that keyframe at once,
+  as described under Resync forward below (#511). A group whose stream ended with
   a hole, or was reset, is passed over at once. A group that ended after its last object was
   delivered is followed by the next group with no discontinuity. Any other group that ends or is
   reset without its keyframe is discarded, since it can never be delivered, and the end or reset of
@@ -2005,6 +2038,14 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   backlog, as after a resync during a long stall. The sequencer resets the clock and marks that
   frame `resync`, so the backlog does not become lasting latency. It does so in a poll of its own:
   frames before it in the same poll are returned first, with a wait of 0.
+  A wait for a missing frame does not put this off (#511). When the sequencer is waiting on a gap
+  inside the group being delivered, or on a next group that started without its keyframe, and the
+  waiting keyframe is more than the target latency ahead of the position, it passes over the group
+  it was waiting on and every group below the keyframe's (each started without its keyframe, and
+  each counted once in `skippedGroups` / `skipped_groups`), resets the clock, and delivers the
+  keyframe marked `resync` with `resyncs` counted. Waiting out the gap deadline first would
+  deliver the keyframe marked `gap` on a clock that was never reset, and the backlog would stay as
+  latency for the rest of the stream.
   A lasting increase in delay therefore costs one target latency, not a black or silent player.
 - Timestamp playout (TypeScript only, frame grouping only, off by default): `timestampPlayout`
   holds a frame that arrives ahead of its timestamp, for a talker that sends faster than real time
@@ -2559,6 +2600,28 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   The `UNKNOWN_OBJECT_STATUS` stream-reset code has a different meaning: a FETCH publisher cannot
   determine whether an object exists ([Section 12.5](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-12.5)).
   Ordinary subgroup transport resets remain per-stream delivery events.
+- Only an Object with status Normal can have properties
+  ([Section 11.1.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.2),
+  [#514](https://github.com/muxinc/relay-sdks/issues/514)).
+  - On receipt, a subgroup object whose status is not Normal and whose Properties block is not empty
+    terminates the session with `PROTOCOL_VIOLATION`. The object is not delivered, and the
+    subscription sees the session close, not a subgroup reset. An empty Properties block on such an
+    object is accepted, because a subgroup stream with the PROPERTIES bit writes one on every object.
+  - A publisher never sends one. A group writer's `write`, `writeText` and `writeJSON` refuse an
+    end-of-group or end-of-track status together with an empty payload and a non-empty property
+    list. They raise `RangeError` (TypeScript) or `ValueError` (Python) with the other argument
+    checks, before the group's state is read and before anything is written, and the group stays
+    usable ([Arguments](#arguments)). The core subgroup writer refuses the same object with a
+    protocol error as a second barrier, for a caller that writes through `@caprid/moq-core` or
+    `caprid-moq-core` directly. It sends nothing of the refused object and does not close the session.
+  - The status is on the wire only when the payload is empty
+    ([Section 11.1.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.1)),
+    so an object with a payload is Normal whatever status the caller named, and it keeps its
+    properties.
+  - Nothing else can carry the combination. A track writer's `write`, `openGroup` with a first
+    object, and the media frame writer send only Normal objects. An object in a FETCH response has
+    no status field, and its end-of-range markers have no Properties block. Datagrams are not
+    read ([Not yet specified](#not-yet-specified)).
 - A publisher retains no objects, so it serves no fills
   ([Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4)).
   A SUBSCRIBE or REQUEST_UPDATE with `FILL_PARAMETERS` is answered as if the parameter were absent
@@ -2575,6 +2638,7 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   (FETCH, PUBLISH_NAMESPACE, SUBSCRIBE_TRACKS) with `NOT_SUPPORTED`: a non-relay endpoint may
   implement a subset and should answer the rest that way
   ([Section 1.6](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-1.6)).
+  A subscriber connection answers SUBSCRIBE_TRACKS with `NOT_SUPPORTED` too.
 - TRACK_STATUS_OK from either SDK publisher carries LARGEST_OBJECT once the track has written an object, as
   [Section 9.20.17](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.20.17)
   requires ("If Objects have been published on this Track the Publisher MUST include this

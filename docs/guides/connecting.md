@@ -106,7 +106,8 @@ const subscriber = await connectSupervisedSubscriber({
   getToken,
   createTransport: withWebSocketFallback({
     webSocketDelayMs: 250,
-    onFallback: () => console.log('connected over WebSocket'),
+    // reason: 'unavailable' | 'slow' | 'failed'
+    onFallback: ({ reason }) => console.log(`connected over WebSocket: WebTransport ${reason}`),
   }),
 });
 
