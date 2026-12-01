@@ -1948,7 +1948,10 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   next frame has not arrived, or the next group's object 0), later frames wait only while a newer
   group's keyframe is waiting, and only until the position passes the last delivered frame's
   timestamp plus the target latency (at once if nothing was delivered yet), and while the clock is
-  idle until the group ends or is reset. The group is then passed over. A group whose stream ended with
+  idle until the group ends or is reset. The group is then passed over. The wait does not hold when
+  the waiting keyframe (the one of the lowest newer group that has its keyframe) is more than the
+  target latency ahead of the position: the sequencer then resyncs forward on that keyframe at once,
+  as described under Resync forward below (#511). A group whose stream ended with
   a hole, or was reset, is passed over at once. A group that ended after its last object was
   delivered is followed by the next group with no discontinuity. Any other group that ends or is
   reset without its keyframe is discarded, since it can never be delivered, and the end or reset of
@@ -2014,6 +2017,14 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   backlog, as after a resync during a long stall. The sequencer resets the clock and marks that
   frame `resync`, so the backlog does not become lasting latency. It does so in a poll of its own:
   frames before it in the same poll are returned first, with a wait of 0.
+  A wait for a missing frame does not put this off (#511). When the sequencer is waiting on a gap
+  inside the group being delivered, or on a next group that started without its keyframe, and the
+  waiting keyframe is more than the target latency ahead of the position, it passes over the group
+  it was waiting on and every group below the keyframe's (each started without its keyframe, and
+  each counted once in `skippedGroups` / `skipped_groups`), resets the clock, and delivers the
+  keyframe marked `resync` with `resyncs` counted. Waiting out the gap deadline first would
+  deliver the keyframe marked `gap` on a clock that was never reset, and the backlog would stay as
+  latency for the rest of the stream.
   A lasting increase in delay therefore costs one target latency, not a black or silent player.
 - Timestamp playout (TypeScript only, frame grouping only, off by default): `timestampPlayout`
   holds a frame that arrives ahead of its timestamp, for a talker that sends faster than real time
