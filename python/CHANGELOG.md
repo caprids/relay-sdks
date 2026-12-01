@@ -6,6 +6,11 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: a frame writer's diagnostics count an input gap only while the relay wants the track, as in the
+  TypeScript SDK. A frame handed over without demand is not measured, and the end of demand forgets the latest media
+  time, so a simulcast layer the encoder idled while nobody subscribed no longer reports its idle minutes as an
+  `input-gap` when a viewer wants it again. With diagnostics, the writer watches demand under frame grouping too.
+  Nothing to change in an application.
 - `caprid-moq-core`: a subscribe session fails when the peer stops or resets the session's control stream (#577).
   This is the subscribe-side twin of the #508 fix below. `MoqtSession` used to notice a stopped control stream only
   when the whole transport closed. Until then the session stayed live, its subscriptions waited on a dead session,
@@ -121,11 +126,6 @@ is in [docs/releasing.md](../docs/releasing.md).
   the callback takes one; a two-argument callback is called as before. A frame reader on a want names what it reads in
   its `receive` section (`namespace`, `track`) and how long since its latest object (`sinceObjectMs`). A `link` or
   `want` event with an error carries its `code`. Nothing to change in an application.
-- `caprid-relay`: a frame writer's diagnostics count an input gap only while the relay wants the track, as in the
-  TypeScript SDK. A frame handed over without demand is not measured, and the end of demand forgets the latest media
-  time, so a simulcast layer the encoder idled while nobody subscribed no longer reports its idle minutes as an
-  `input-gap` when a viewer wants it again. With diagnostics, the writer watches demand under frame grouping too.
-  Nothing to change in an application.
 
 ## 0.5.0
 
