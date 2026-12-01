@@ -51,7 +51,11 @@ against that file.
 - `withWebSocketFallback()` dials WebTransport first. If that handshake has not completed within
   `webSocketDelayMs` (default 250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it
   dials QMux over WebSocket alongside it, and a WebTransport handshake that fails sooner starts the
-  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. The
+  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. A
+  connection that ends up on WebSocket reports why, as one value on the connection and to the
+  `onFallback` callback: `unavailable` (no usable WebTransport, or the runtime refused the dial),
+  `slow` (WebSocket was ready before the WebTransport handshake completed) or `failed` (the
+  handshake failed, including after the WebSocket dial had started as `slow`). The
   connection fails only once both dials have failed, with the WebSocket dial's failure. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
   afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
