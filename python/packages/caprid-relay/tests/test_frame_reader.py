@@ -83,7 +83,8 @@ async def test_polls_again_when_a_wait_ends() -> None:
 
 
 async def test_resyncs_forward_through_a_mid_group_hole_when_a_newer_keyframe_is_more_than_target_ahead() -> None:
-    clock = PlayoutClock(now_us=Clock(), target_latency_us=50_000)
+    # A fixed clock: the keyframe's lead over the position must not shrink while the event loop schedules the poll.
+    clock = PlayoutClock(now_us=lambda: 0, target_latency_us=50_000)
     clock.due(0)
     reader = FrameReader(FrameSequencer(clock))
     handlers = reader.subscription_handlers()
