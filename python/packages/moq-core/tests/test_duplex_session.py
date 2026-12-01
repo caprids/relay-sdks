@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from core_helpers.control_stream import ControlStreamTransport, StreamStopped
 from core_helpers.raw_peer import raw_subscribe, solicit_namespace
 from core_helpers.streams import StreamClosedError
 from core_helpers.transport_pair import CloseInfo, PairTransport, TransportPair, create_transport_pair
@@ -448,3 +449,36 @@ async def test_ends_the_publisher_cleanly_when_the_transport_closes_before_its_s
     await wait_for(lambda: len(publisher_closed) == 1)
     # Not "peer closed its control stream": the driver had ended before its control stream did.
     assert publisher_closed == [Closed()]
+
+
+async def test_a_stopped_control_stream_fails_both_drivers_and_closes_the_transport() -> None:
+    # The subscribe driver owns the session's one control stream and watches it (§6.3). The publish
+    # driver's own control stream is a discard, so it has nothing to watch.
+    subscriber_closes: list[Closed] = []
+    publisher_closes: list[Closed] = []
+    pair = create_transport_pair()
+    client = ControlStreamTransport(pair.client)
+    session = create_moqt_duplex_session(
+        client,
+        MoqtDuplexSessionConfig(
+            subscriber=MoqtSessionConfig(callbacks=MoqtSessionCallbacks(on_closed=subscriber_closes.append)),
+            publisher=MoqtPublishSessionConfig(
+                callbacks=MoqtPublishSessionCallbacks(on_closed=publisher_closes.append)
+            ),
+        ),
+    )
+    control = await pair.server.create_unidirectional_stream()
+    await control.write(encode_setup([SOLICIT]))
+    await asyncio.gather(session.subscriber.ready, session.publisher.ready)
+
+    assert client.control is not None
+    stop = StreamStopped()
+    client.control.peer_stop(stop)
+
+    await wait_for(lambda: len(subscriber_closes) == 1 and len(publisher_closes) == 1)
+    assert subscriber_closes[0].error is stop
+    close_info = pair.client._shared.close_info
+    assert close_info is not None
+    assert close_info.close_code == SESSION_ERROR.INTERNAL_ERROR
+    pair.server.close()
+    await settle()

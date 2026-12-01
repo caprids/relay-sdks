@@ -6,6 +6,17 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-core`: a subscribe session fails when the peer stops or resets the session's control stream (#577).
+  This is the subscribe-side twin of the #508 fix below. `MoqtSession` used to notice a stopped control stream only
+  when the whole transport closed. Until then the session stayed live, its subscriptions waited on a dead session,
+  and `on_closed` did not fire. When the transport then closed cleanly, the session reported a clean close. The
+  session now closes the transport with `INTERNAL_ERROR` (0x1) and calls `on_closed` with the stream's error as
+  soon as the stop arrives, as the TypeScript subscribe session does. A request still waiting for its first
+  response fails with the session. A `caprid-relay` subscriber reports it as `TRANSPORT_ERROR` in phase
+  `connection`, and so does a `connect_relay` session, whose one control stream the subscribe session owns. A
+  control stream that fails because the session itself ended is not a stop: the session still reports the
+  transport's own closure, so a relay's close code such as `UNAUTHORIZED` at credential expiry is reported as
+  before, and a local `close()` is still a clean close. Nothing to change in an application.
 - `caprid-moq-core`: a publish session fails when the peer stops or resets the session's control stream (#508).
   Draft-22 §6.3 keeps a control stream open for the session's lifetime, so a peer that stops it has ended the
   session. `MoqtPublishSession` used to notice only when the whole transport closed. Until then the session stayed
