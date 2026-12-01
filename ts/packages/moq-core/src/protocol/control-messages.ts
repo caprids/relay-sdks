@@ -1268,6 +1268,29 @@ export function encodeSubscribeNamespace(
   return frameMessage(MESSAGE_TYPE.SUBSCRIBE_NAMESPACE, body);
 }
 
+/** The body of a SUBSCRIBE_TRACKS (§9.18) — same shape as SUBSCRIBE_NAMESPACE. */
+export interface SubscribeTracksRequest {
+  /** The sender's Request ID (§6.4.2.1). */
+  requestId: number;
+  /** The namespace prefix to subscribe to tracks under (§9.18). */
+  trackNamespacePrefix: TrackNamespace;
+  /** Message parameters; none when omitted. */
+  parameters?: MessageParameters | undefined;
+}
+
+/** SUBSCRIBE_TRACKS (§9.18) — first message on a new request stream; same body as SUBSCRIBE_NAMESPACE. */
+export function encodeSubscribeTracks(
+  request: SubscribeTracksRequest,
+  protocol: MoqtProtocolId = MOQT_PROTOCOL_ID
+): Uint8Array {
+  const body = new ByteWriter();
+
+  body.writeVarint(request.requestId);
+  writeTrackNamespace(body, request.trackNamespacePrefix);
+  encodeMessageParameters(body, request.parameters, protocol);
+  return frameMessage(MESSAGE_TYPE.SUBSCRIBE_TRACKS, body);
+}
+
 /**
  * REQUEST_UPDATE (§9.5) — sent on an existing request stream. `requestId` is the update's own, freshly allocated
  * Request ID (§6.4.2.1 counts REQUEST_UPDATE among the messages that consume one); the stream identifies the request being
@@ -1286,13 +1309,15 @@ export function encodeRequestUpdate(
 }
 
 /**
- * GOAWAY (§9.2). Clients MUST send a zero-length New Session URI, so the encoder takes only the timeout (milliseconds;
- * 0 = no specific timeout).
+ * GOAWAY (§9.2). `timeout` is in milliseconds (0 = no specific timeout). Clients MUST send a zero-length New Session
+ * URI, the default; `newSessionUri` is for a server, or for replaying a GOAWAY received from one.
  */
-export function encodeGoaway(timeout = 0): Uint8Array {
+export function encodeGoaway(timeout = 0, newSessionUri = ''): Uint8Array {
   const body = new ByteWriter();
+  const uri = utf8Encode(newSessionUri);
 
-  body.writeVarint(0);
+  body.writeVarint(uri.length);
+  body.writeBytes(uri);
   body.writeVarint(timeout);
   return frameMessage(MESSAGE_TYPE.GOAWAY, body);
 }
@@ -1517,6 +1542,16 @@ export type ControlMessage =
       /** The sender's Request ID. */
       requestId: number;
       /** The namespace prefix to hear about. */
+      trackNamespacePrefix: TrackNamespace;
+      /** The message parameters. */
+      parameters: MessageParameters;
+    }
+  | {
+      /** SUBSCRIBE_TRACKS (§9.18); same body shape as SUBSCRIBE_NAMESPACE. */
+      kind: 'subscribe-tracks';
+      /** The sender's Request ID. */
+      requestId: number;
+      /** The namespace prefix to subscribe to tracks under. */
       trackNamespacePrefix: TrackNamespace;
       /** The message parameters. */
       parameters: MessageParameters;
@@ -1802,6 +1837,17 @@ function decodeControlMessageBody(
 
       return {
         kind: 'subscribe-namespace',
+        requestId,
+        trackNamespacePrefix,
+        parameters: decodeMessageParameters(reader, protocol),
+      };
+    }
+    case MESSAGE_TYPE.SUBSCRIBE_TRACKS: {
+      const requestId = reader.readVarint();
+      const trackNamespacePrefix = readTrackNamespace(reader);
+
+      return {
+        kind: 'subscribe-tracks',
         requestId,
         trackNamespacePrefix,
         parameters: decodeMessageParameters(reader, protocol),

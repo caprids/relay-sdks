@@ -239,8 +239,9 @@ class TestEndings:
         with pytest.raises(SubscriptionRequestError):
             await subscription.subscribed
         h.core.cancel.assert_called_once_with(REQUEST_ERROR)
-        assert [record.getMessage() for record in caplog.records] == [
-            "subscription callback failed while recording a rejection"
+        # The fan-out contains the raise and reports it once, as an error, not at debug level.
+        assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+            (logging.ERROR, "A consumer raised on ending; the subscription ends regardless")
         ]
 
     async def test_lets_a_closure_reported_in_the_same_turn_as_a_pending_request_failure_win(self) -> None:
@@ -640,3 +641,157 @@ class TestSynchronousCallbacks:
             callback(OK)
         assert seen == [OK]
         assert isinstance(SubscribedEvent(OK), SubscribedEvent)
+
+
+class Raising:
+    """A consumer whose handlers raise: ``on`` names the event types that raise, or every one."""
+
+    def __init__(self, *, on: set[str] | None = None, on_ended: bool = False) -> None:
+        self.on = on
+        self.on_ended = on_ended
+
+    def event(self, event: SubscriptionEvent) -> None:
+        if self.on is None or event.type in self.on:
+            raise RuntimeError("application event handler failed")
+
+    def ended(self, end: SubscriptionEnd) -> None:
+        if self.on_ended:
+            raise RuntimeError("application ended handler failed")
+
+
+def logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+DELIVERY_LOG = "A consumer raised during delivery; the subscription delivers regardless"
+ENDING_LOG = "A consumer raised on ending; the subscription ends regardless"
+
+
+class TestContainingARaisingConsumer:
+    """Issue #510: a raising handler must not escape into the core's readers or starve the rest."""
+
+    async def test_contains_a_consumer_that_raises_on_a_control_event_and_still_tells_the_rest(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        h = Harness()
+        first = Recorder()
+        second = Recorder()
+        subscription = RelaySubscription(h.deps, [first, Raising()])
+        subscription._attach(second)
+        on_done = h.core_handlers().on_done
+        assert on_done
+        # A raise that escaped here would reach the core's request-stream reader.
+        on_done(cast(Any, Mock(name="done")))
+        assert types(first.events) == ["publisher_done"]
+        assert types(second.events) == ["publisher_done"]
+        assert logged(caplog) == [DELIVERY_LOG]
+        failure = caplog.records[0].exc_info
+        assert failure is not None and isinstance(failure[1], RuntimeError)
+        assert subscription._end is None
+        h.core.cancel.assert_not_called()
+
+    async def test_keeps_delivering_later_events_to_every_consumer_after_one_raises(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        h = Harness()
+        other = Recorder()
+        subscription = RelaySubscription(h.deps, [Raising(on={"publisher_done"}), other])
+        core = h.core_handlers()
+        assert core.on_done and core.on_goaway and core.on_update_ok and core.on_state_notify
+        h.accept()
+        core.on_done(cast(Any, Mock(name="done")))
+        core.on_goaway(cast(Any, Mock(name="goaway")))
+        core.on_update_ok()
+        core.on_state_notify(cast(Any, Mock(name="notify")))
+        assert types(other.events) == ["subscribed", "publisher_done", "goaway", "update_ok", "state_notify"]
+        assert logged(caplog) == [DELIVERY_LOG]
+        assert subscription._end is None
+
+    async def test_contains_a_consumer_that_raises_on_an_object_so_the_core_sees_no_failure(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        h = Harness()
+        other = Recorder()
+        subscription = RelaySubscription(h.deps, [Raising(on={"object"}), other])
+        core = h.core_handlers()
+        assert core.on_object and core.on_subgroup_end
+        h.accept()
+        # A raise that escaped here would reach the core's subgroup reader, which reports it as a
+        # reset of the subgroup and drops the rest of the stream.
+        core.on_object(cast(Any, Mock(name="object")))
+        core.on_object(cast(Any, Mock(name="object")))
+        core.on_subgroup_end(cast(Any, Mock(name="end")))
+        assert types(other.events) == ["subscribed", "object", "object", "subgroup_end"]
+        assert logged(caplog) == [DELIVERY_LOG, DELIVERY_LOG]
+        assert subscription._end is None
+
+    async def test_logs_each_raise_of_a_consumer_that_recovers(self, caplog: pytest.LogCaptureFixture) -> None:
+        h = Harness()
+        intermittent = Raising(on={"update_ok"})
+        other = Recorder()
+        RelaySubscription(h.deps, [intermittent, other])
+        core = h.core_handlers()
+        assert core.on_update_ok
+        h.accept()
+        core.on_update_ok()
+        intermittent.on = set()
+        core.on_update_ok()
+        core.on_update_ok()
+        assert types(other.events) == ["subscribed", "update_ok", "update_ok", "update_ok"]
+        assert logged(caplog) == [DELIVERY_LOG]
+
+    async def test_does_not_contain_a_cancellation(self) -> None:
+        h = Harness()
+
+        class Cancelling(Recorder):
+            def event(self, event: SubscriptionEvent) -> None:
+                raise asyncio.CancelledError
+
+        RelaySubscription(h.deps, [Cancelling()])
+        with pytest.raises(asyncio.CancelledError):
+            h.accept()
+
+    async def test_contains_a_consumer_that_raises_on_ending_after_a_request_error_following_acceptance(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        h = Harness()
+        other = Recorder()
+        subscription = RelaySubscription(h.deps, [Raising(on=set(), on_ended=True), other])
+        h.accept()
+        # A REQUEST_ERROR after acceptance (issue #94) ends the subscription from the request reader.
+        h.reject()
+        end = SubscriptionEnd(kind="terminated", cause="request-error", accepted=True, error=REQUEST_ERROR)
+        assert subscription._end == end
+        assert other.endings == [end]
+        h.core.cancel.assert_called_once_with(REQUEST_ERROR)
+        assert logged(caplog) == [ENDING_LOG]
+        failure = caplog.records[0].exc_info
+        assert failure is not None and isinstance(failure[1], RuntimeError)
+
+    async def test_contains_a_consumer_that_raises_on_ending_after_a_cancel_and_still_tells_the_rest(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        h = Harness()
+        other = Recorder()
+        subscription = RelaySubscription(h.deps, [Raising(on=set(), on_ended=True), other])
+        h.accept()
+        reason = RuntimeError("done")
+        subscription.cancel(reason)
+        end = SubscriptionEnd(kind="cancelled", cause="cancelled", accepted=True, error=reason)
+        assert subscription._end == end
+        assert other.endings == [end]
+        assert logged(caplog) == [ENDING_LOG]
+
+    async def test_contains_a_consumer_that_raises_on_ending_after_the_connection_closes(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        h = Harness()
+        other = Recorder()
+        subscription = RelaySubscription(h.deps, [Raising(on=set(), on_ended=True), other])
+        h.accept()
+        lost = RuntimeError("connection lost")
+        h.close_connection(lost)
+        end = SubscriptionEnd(kind="terminated", cause="connection-closed", accepted=True, error=lost)
+        assert subscription._end == end
+        assert other.endings == [end]
+        assert logged(caplog) == [ENDING_LOG]

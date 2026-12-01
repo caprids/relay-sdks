@@ -1,6 +1,7 @@
 """Publish-side session driver tests, ported from the Video.js publish session tests (Apache-2.0)."""
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -38,6 +39,7 @@ from moq_core.control_messages import (
     Subscribe,
     SubscribeNamespace,
     SubscribeOk,
+    SubscribeTracks,
     TrackStatus,
     decode_control_message,
     encode_goaway,
@@ -48,6 +50,7 @@ from moq_core.control_messages import (
     encode_subscribe,
     encode_subscribe_namespace,
     encode_subscribe_ok,
+    encode_subscribe_tracks,
     encode_track_status,
 )
 from moq_core.errors import SESSION_ERROR, MoqtProtocolError
@@ -94,6 +97,22 @@ def raw_track_status(
             server,
             encode_track_status(
                 TrackStatus(request_id=request_id, track_namespace=NAMESPACE, track_name=track_name), protocol
+            ),
+        )
+    )
+
+
+def raw_subscribe_tracks(
+    server: PairTransport, request_id: int, prefix: Sequence[str] | None = None
+) -> asyncio.Future[RawRequest]:
+    """A peer-initiated draft-22 §9.18 SUBSCRIBE_TRACKS request this publish-only endpoint refuses."""
+    return asyncio.ensure_future(
+        open_raw_request(
+            server,
+            encode_subscribe_tracks(
+                SubscribeTracks(
+                    request_id=request_id, track_namespace_prefix=list(prefix if prefix is not None else NAMESPACE)
+                )
             ),
         )
     )
@@ -197,6 +216,37 @@ class TestCreateMoqtPublishSession:
         assert await harness.session.ready is None
         assert await harness.subscriber.ready is None
         harness.destroy()
+
+    async def test_rejects_incoming_subscribe_tracks_with_not_supported_and_keeps_session_open(self) -> None:
+        harness = Harness()
+
+        await harness.session.ready
+
+        # A draft-22 §9.18 SUBSCRIBE_TRACKS request this publish-only endpoint does not serve:
+        # answered with REQUEST_ERROR NOT_SUPPORTED, not by tearing down the session (spec/behavior.md).
+        request = await raw_subscribe_tracks(harness.pair.server, 1, ["live"])
+
+        await wait_for(lambda: request.kinds() == ["request-error"] and request.ended())
+        assert isinstance(request.received[0], RequestError)
+        assert request.received[0].error_code == REQUEST_ERROR_CODE.NOT_SUPPORTED
+        assert harness.pair.client._shared.close_info is None
+        harness.destroy()
+
+    async def test_counts_a_rejected_subscribe_tracks_as_consuming_its_request_id(self) -> None:
+        closes: list[Any] = []
+        harness = Harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await harness.session.ready
+
+        await raw_subscribe_tracks(harness.pair.server, 1, ["live"])
+        # A second request reusing the id is session-fatal even though the first was refused.
+        await raw_subscribe_tracks(harness.pair.server, 1, ["live"])
+
+        await wait_for(lambda: len(closes) == 1)
+        assert harness.pair.client._shared.close_info == CloseInfo(
+            SESSION_ERROR.INVALID_REQUEST_ID, "peer reused request id 1"
+        )
+        harness.subscriber.destroy()
 
     async def test_accepts_a_namespace_solicitation_and_announces_the_namespace_on_it(self) -> None:
         announced: list[list[str]] = []
@@ -1047,19 +1097,31 @@ class TestCreateMoqtPublishSession:
 
         await wait_for(lambda: sub.kinds() == ["subscribe-ok"] and len(bindings) == 1)
         assert bindings[0] == TrackBinding(
-            track_name="video", track_alias=121, object_delivery_timeout=40, subgroup_delivery_timeout=300
+            track_namespace=NAMESPACE,
+            track_name="video",
+            track_alias=121,
+            object_delivery_timeout=40,
+            subgroup_delivery_timeout=300,
         )
 
         await sub.send(encode_request_update(123, MessageParameters(subgroup_delivery_timeout=50)))
         await wait_for(lambda: sub.kinds() == ["subscribe-ok", "request-ok"])
         assert bindings[-1] == TrackBinding(
-            track_name="video", track_alias=121, object_delivery_timeout=40, subgroup_delivery_timeout=50
+            track_namespace=NAMESPACE,
+            track_name="video",
+            track_alias=121,
+            object_delivery_timeout=40,
+            subgroup_delivery_timeout=50,
         )
 
         await sub.send(encode_request_update(125, MessageParameters(object_delivery_timeout=0)))
         await wait_for(lambda: sub.kinds() == ["subscribe-ok", "request-ok", "request-ok"])
         assert bindings[-1] == TrackBinding(
-            track_name="video", track_alias=121, object_delivery_timeout=0, subgroup_delivery_timeout=50
+            track_namespace=NAMESPACE,
+            track_name="video",
+            track_alias=121,
+            object_delivery_timeout=0,
+            subgroup_delivery_timeout=50,
         )
         assert ended_requests == []
         assert not sub.ended()
@@ -1099,7 +1161,7 @@ class TestCreateMoqtPublishSession:
         await raw_subscribe(harness.pair.server, "video", 131)
 
         await wait_for(lambda: len(bindings) == 1)
-        assert bindings[0] == TrackBinding(track_name="video", track_alias=131)
+        assert bindings[0] == TrackBinding(track_namespace=NAMESPACE, track_name="video", track_alias=131)
         harness.destroy()
 
     async def test_teardown_does_not_reset_a_request_stream_that_already_carried_its_publish_done_and_fin(

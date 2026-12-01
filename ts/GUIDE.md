@@ -1,7 +1,14 @@
 # Relay JavaScript SDK
 
-Publish and subscribe to arbitrary track objects through Relay without Video.js, a media catalog,
-or a player. `@caprid/relay` runs in a browser page, and its default transport is **browser
+> **Note:** The published task-oriented Relay and media guides now live in [`../docs/guides/`](../docs/guides/connecting.md) and at [caprid.com/docs](https://www.caprid.com/docs/). This file is retained for local reference and repo-checkout walkthroughs.
+
+Publish and subscribe to arbitrary track objects through Relay from a browser page or Node, or to
+live video and audio with WebCodecs and the headless players in `@caprid/moq-media`. A track of data
+needs no Video.js, media catalog, or player. For media, go to [publishing media](#publishing-media)
+and [subscribing to media](#subscribing-to-media), which covers [playing audio](#playing-audio) and
+[playing video](#playing-video).
+
+`@caprid/relay` runs in a browser page, and its default transport is **browser
 WebTransport in a secure context** (HTTPS or localhost). In Node 24 or later, import from
 `@caprid/relay/node`, which connects over native QUIC through the optional `@caprid/relay-quic`
 package (see the [README's Node section](README.md#node)). Other runtimes must supply a compatible
@@ -526,6 +533,9 @@ WebTransport handshake has not completed within `webSocketDelayMs` (default 250 
 Eyeballs), the WebSocket dial starts alongside it, and whichever is ready first carries the
 connection; the other is closed. A WebTransport handshake that fails sooner starts the WebSocket at
 once, and where the runtime has no usable WebTransport the fallback dials WebSocket straight away.
+`onFallback(report)` gets a `WebSocketFallbackReport`, the same one the connection's `fallback`
+holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket was ready first) or `'failed'`, and
+`error` holds what the WebTransport dial failed with.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the
@@ -598,10 +608,12 @@ subscription, so later assignments do not change that subscription.
 
 ## Discover namespaces
 
-`namespaceEvents` tells a subscriber which namespaces under a prefix are announced. A call room, a
-set of cameras, or a channel list can keep its roster this way without a server of its own. It is the
-same bounded iterator as `subscribeEvents`, with the same capacity, signal, overflow, and error
-classes. It owns one request, never the connection.
+`namespaceEvents` tells a subscriber which namespaces under a prefix are announced. It is the raw
+discovery stream, and the same bounded iterator as `subscribeEvents`, with the same capacity,
+signal, overflow, and error classes. It owns one request, never the connection. To keep a list of
+live publishers, such as a call roster or a set of cameras, use
+[`publishingRoots()`](#discover-who-is-publishing-with-no-server) on a supervised subscriber
+instead. It reads these events for you and stays correct across reconnects and rotations.
 
 ```ts
 const roster = new Map<string, readonly string[]>();
@@ -773,10 +785,268 @@ other transports, wrap `nativeQuicTransport()` from `@caprid/relay-quic` (on Nod
 `withWebSocketFallback()` from `@caprid/relay-websocket` the same way. The Python SDK does the same
 by wrapping `caprid_relay.quic.connect_quic`.
 
+## Discover who is publishing, with no server
+
+A call needs the list of people in it, and a dashboard needs the list of cameras that are up. The
+relay already knows which namespaces its publishers have announced, so an application can read that
+list from the relay and run no roster server of its own. `subscriber.publishingRoots()` reads the
+list and keeps it correct across reconnects and token rotations. The presence helpers add a small
+document and a heartbeat for each publisher. The example below is a room roster, but the API has no
+notion of a room. It follows whatever prefix you give it.
+
+### The namespace layout
+
+A publishing-roots view reads one layout and treats it as a contract: a prefix, then a root, then a
+generation.
+
+```text
+room/standup                     the prefix, which you choose
+room/standup/ada                 a root: one live party, named by its last field
+room/standup/ada/0mwmoh58v0da3   a generation: one connection of ada's supervised publisher
+```
+
+- The **prefix** is any namespace the subscriber's token allows it to discover.
+- Each namespace one field below the prefix is a **root**. A root is one entry in the list, and its
+  last field is its `id`.
+- A [supervised publisher](#stay-connected-supervised-connections) on `[...prefix, id]` announces
+  each of its connections one field below its root, as a **generation**. The view counts a root
+  once, however many generations it has had.
+- An unsupervised publisher (`connectRelayPublisher`) on `[...prefix, id]` announces the root itself.
+  It counts too.
+- The view ignores anything deeper than a generation, and the prefix itself.
+
+Publishing here means announced. A publisher announces its namespace when it registers its first
+track, before it writes anything. A publisher with no track announces nothing, so it is never a
+root.
+
+### Follow the roots
+
+Each party publishes under the prefix at its own id. Any party that wants the list opens a view on
+the prefix.
+
+```ts
+import { connectSupervisedPublisher, connectSupervisedSubscriber } from '@caprid/relay';
+
+const prefix = ['room', roomId];
+
+// Every party publishes under the prefix, at its own id.
+const publisher = await connectSupervisedPublisher({ url, namespace: [...prefix, myId], getToken });
+const camera = publisher.registerTrack({ track: 'video' });
+
+// Any party that wants the list follows the prefix.
+const subscriber = await connectSupervisedSubscriber({ url, getToken });
+const roots = subscriber.publishingRoots(
+  { prefix },
+  {
+    onChanged({ added, removed, present, initial }) {
+      for (const root of added) {
+        if (root.id === myId) continue; // the view reports your own publisher too
+        subscriber.want(
+          `video/${root.id}`,
+          { namespace: root.namespace, track: 'video', generations: true },
+          { onObject: (object) => showFrame(root.id, object) },
+        );
+      }
+      for (const root of removed) subscriber.unwant(`video/${root.id}`);
+      console.log(initial ? 'loaded' : 'changed', [...present.keys()]);
+    },
+    onError: (error) => console.error('discovery failed for good', error),
+  },
+);
+```
+
+With ada already in the room, bob joining and then closing the publisher, ada's console shows:
+
+```text
+loaded [ 'ada' ]
+changed [ 'ada', 'bob' ]
+changed [ 'ada' ]
+```
+
+`onChanged` receives one change:
+
+- `added` lists the roots that started publishing. On the first call it lists every root that was
+  already publishing, which can be none.
+- `removed` lists the roots that stopped. It is empty on the first call.
+- `present` is a `Map` of every root after the change, by `id`, in the order the view first saw
+  them.
+- `initial` is true on the first call only. That call is the load, and it always comes, even for an
+  empty prefix. A UI that announces arrivals skips it. Every later call names at least one root in
+  `added` or `removed`.
+
+The view itself has the same state. `roots.loaded` is false until the first `onChanged`, so you can
+tell an empty room from one that has not loaded yet. `roots.present` is the same map `onChanged` last
+received, and stays the same object until the roots change. `roots.close()` stops the view. It is
+idempotent, and the view delivers nothing after it. `subscriber.close()` closes every view too, without
+calling its handlers.
+
+Each `root.namespace` is the prefix followed by the root's `id`. Hand it to `want()` with
+`generations: true`, as above, to follow that root's media across its publisher's reconnects and
+rotations. Unwant the key when the view removes the root.
+
+What the view reports, and when:
+
+- The load comes about one round trip and 50 ms after the call.
+- A publisher's clean `close()` removes its root about 105 ms later on the same relay, and about 210
+  ms later from another relay of the cluster. The view waits 100 ms after the relay withdraws a
+  root's last namespace before it removes the root.
+- A crashed or frozen publisher stays announced until the relay's idle timeout. The view removes its
+  root 10 to 13 s after the crash.
+- A publisher's token rotation reports nothing. Neither does the subscriber's own rotation.
+- While the subscriber reconnects, the view keeps its last state. Once the new connection has
+  loaded, one `onChanged` reports what changed meanwhile, with additions and removals together. A
+  root whose removal was already pending when the connection dropped can be removed in a later call.
+
+`onError` runs only for a failure that no retry fixes, such as a relay without namespace discovery.
+The view has closed by then. See the [publishing-roots contract](../spec/behavior.md#publishing-roots).
+
+### Presence: a document and a heartbeat for each root
+
+A root tells you that something is announced. It does not tell you who it is, and a frozen publisher
+stays announced for about 10 s. The presence helpers in `@caprid/relay/media` cover both. Each party
+publishes a small JSON document that describes it and resends it as a heartbeat. Everyone else reads
+those documents and learns within 6 s when a party stops sending.
+
+```ts
+import { createPresenceView, publishPresence } from '@caprid/relay/media';
+
+interface Profile {
+  name: string;
+  handRaised: boolean;
+}
+
+// Every party: describe yourself on your own supervised publisher.
+const me = publishPresence<Profile>(publisher, { name: 'Ada', handRaised: false });
+
+// Check what other parties sent. A throw skips that document.
+function parseProfile(value: unknown): Profile {
+  const { name, handRaised } = value as Partial<Profile>;
+  if (typeof name !== 'string' || typeof handRaised !== 'boolean') throw new TypeError('not a profile');
+  return { name, handRaised };
+}
+
+const room = createPresenceView(
+  subscriber,
+  { prefix, parse: parseProfile },
+  {
+    onChanged({ joined, left, updated, stale, resumed, present, initial }) {
+      for (const member of joined) console.log(initial ? 'here' : 'joined', member.id, member.document.name);
+      for (const member of left) console.log('left', member.id);
+      for (const member of updated) console.log('updated', member.id, member.document);
+      for (const member of stale) console.log('stale', member.id);
+      for (const member of resumed) console.log('resumed', member.id);
+      render([...present.values()].filter((member) => !member.stale));
+    },
+  },
+);
+
+// Later: change the document. The helper sends it only if its JSON changed.
+me.update({ ...me.document, handRaised: true });
+```
+
+`publishPresence(publisher, document)` registers a `presence` track on the supervised publisher and
+serves the document on it. The document goes out when a viewer subscribes, on every `update()` that
+changes its JSON, and again every 2 s (`PRESENCE_HEARTBEAT_MS`) as a heartbeat. `me.document` is the
+latest document you gave. Presence lasts as long as the publisher. To leave, close the publisher:
+
+```ts
+await publisher.close(); // viewers report you as left once the relay withdraws your namespace
+```
+
+`createPresenceView(subscriber, { prefix, parse }, { onChanged })` follows the publishing roots
+under the prefix and reads each root's document. A root with a document is a **member**. A member
+has the root's `id` and `namespace`, its newest `document`, `since` (when the view first read it, as
+`Date.now()`), and `stale`. A change carries five lists:
+
+- `joined`: members whose first document arrived. On the first call, everyone who had one at the
+  load.
+- `left`: members whose root stopped publishing.
+- `updated`: members whose document changed.
+- `stale`: members that sent nothing new for three heartbeats (6 s). A stale member is still
+  announced, so it stays in `present` with `stale: true`. Most UIs hide it, as `render` does above.
+- `resumed`: stale members that sent a document again.
+
+`present`, `initial`, `room.loaded`, `room.present` and `room.close()` mean what they mean on a
+publishing-roots view. The first call waits until every root present at the load has a document, for
+at most 1 s. A root that never publishes a presence document is never a member. Use
+`publishingRoots()` to see it.
+
+Without `parse`, documents are the parsed JSON, typed `unknown`. Treat a document as untrusted input.
+Any party whose token can publish under the prefix can send any JSON. The view reports a document
+that `parse` rejects nowhere, so log inside `parse` if you want to see those.
+
+`createPresenceView` throws a `RelayError` with code `CLOSED` if its subscriber is already closed,
+and so does `publishingRoots()`.
+
+How fast a view learns that a member has gone:
+
+| What happened | What the view reports | When |
+| --- | --- | --- |
+| The member closed its publisher | `left` | About 105 ms later on the same relay |
+| The member crashed or froze | `stale` | 6 s after its last heartbeat, with the default 2 s heartbeat |
+| The member crashed or froze | `left` | 10 to 13 s later, at the relay's idle timeout |
+
+To change the track name or the heartbeat, pass the same `track` and `heartbeatMs` to both
+`publishPresence` and `createPresenceView`. The track format is plain JSON with no added fields, so
+any MoQ client can read it. See the [presence track](../spec/media-layer.md#presence-track).
+
+### Select one kind of party with a label
+
+To list one kind of party, put a label in the namespace before the id, and view the prefix that ends
+with the label:
+
+```ts
+const ada = await connectSupervisedPublisher({ url, namespace: ['room', id, 'participant', 'ada'], getToken });
+const scribe = await connectSupervisedPublisher({ url, namespace: ['room', id, 'bot', 'scribe'], getToken });
+ada.registerTrack({ track: 'video' });
+scribe.registerTrack({ track: 'notes' });
+
+const participants = subscriber.publishingRoots(
+  { prefix: ['room', id, 'participant'] },
+  { onChanged: ({ present }) => console.log('participants', [...present.keys()]) },
+);
+const bots = subscriber.publishingRoots(
+  { prefix: ['room', id, 'bot'] },
+  { onChanged: ({ present }) => console.log('bots', [...present.keys()]) },
+);
+```
+
+This prints `participants [ 'ada' ]` and `bots [ 'scribe' ]`. The relay filters by prefix, so it
+sends the participants view nothing about bots. A label after the id, or inside a presence document,
+would make every viewer discover everything and filter it locally.
+
+The view's prefix must end one field above the ids. With this layout a view on `['room', id]` loads
+empty, because every generation is three fields below it.
+
+### Things to check
+
+- **An empty list with no error can mean a token problem.** If the subscriber's token does not grant
+  the prefix, the relay accepts the request and sends nothing. The view loads empty, and `onError`
+  never runs.
+- **A publisher needs a track to be listed.** A publisher announces its namespace when it registers
+  its first track. `publishPresence` registers one.
+- **Handlers must be synchronous.** Passing an `async` `onChanged` or `onError` throws a `TypeError`
+  from `publishingRoots()` or `createPresenceView()`. The SDK logs a handler that throws, and the
+  view carries on.
+- **The view includes you.** Your own publisher is a root under the prefix like any other. Skip your
+  own `id` where it matters.
+- **Views and wants can overlap.** One connection can hold a view on a prefix, more views on
+  prefixes under it, and wants on the roots, all at once. They share one discovery request. Only
+  [`namespaceEvents`](#discover-namespaces), on an unsupervised subscriber, refuses an overlapping
+  prefix with `PREFIX_OVERLAP`.
+- **A publisher's own reconnect can look like a leave.** A rotation opens the new connection before
+  it closes the old one, so it reports nothing. A reconnect after a lost connection has no old
+  connection to overlap with. If the relay sees the old connection close before the new one
+  announces, the view removes the root and then adds it again, and a presence view reports `left`
+  then `joined`. Want the root again when the view adds it, as the sample above does. If the old
+  connection only went silent, a presence view can report `stale` then `resumed` instead.
+
 ## Publishing lifecycle
 
 A dedicated publisher connection serves one namespace with multiple tracks. It uses a separate
-transport from subscriber connections. It needs no camera, microphone, catalog, or timestamps.
+transport from subscriber connections. It needs no camera, microphone, catalog, or timestamps. To
+publish and subscribe on one connection, use [`connectRelay`](#publish-and-subscribe-on-one-connection):
+its publications behave as described here.
 
 Publishing follows Relay's announce-and-serve ingest flow. `registerTrack()` registers the track and
 sends nothing. `write()` waits for the relay to subscribe upstream (demand) before it sends bytes.
@@ -851,6 +1121,66 @@ guidance.
 `track.close()` cancels an outstanding write and ends that track, and other tracks keep running.
 `publisher.close()` ends all tracks, retracts the namespace, and waits for the transport to shut
 down. You cannot reuse a track name within a publisher connection, even after its writer closes.
+
+### Publish and subscribe on one connection
+
+`connectRelay` opens one connection that subscribes as `connectRelaySubscriber` does and publishes any
+number of namespaces. A participant in a room needs one connection and one token for both directions:
+
+```ts
+import { connectRelay } from '@caprid/relay';
+
+const session = await connectRelay({ getToken });
+const me = session.publish(['room', 'p', myId]);
+const video = me.registerTrack({ track: 'video' });
+
+session.subscribe({ namespace: ['room', 'p', theirId], track: 'video' }, { onObject: render });
+for await (const event of session.namespaceEvents({ prefix: ['room', 'p'] })) {
+  // Everyone else under the prefix: the relay never reports this connection's own namespaces.
+}
+```
+
+`publish()` returns a `RelayPublication`. Its tracks work as on a publisher connection, and
+`announced` settles the same way. Publish another namespace with another `publish()` call. The token
+must grant every namespace the connection publishes and every one it subscribes to.
+
+- `publication.close()` ends that namespace's tracks, waits for their last groups, and withdraws the
+  namespace. The connection stays open. The namespace stays taken on this connection.
+- If the relay stops soliciting a namespace, only its publication ends: `publication.closed` resolves
+  with a `NAMESPACE_ENDED` error, and its writes fail with it. A publisher connection would end
+  instead.
+- The relay does not route the connection's own announcements back to it. Its discovery leaves them
+  out, and subscribing to one of its own tracks is refused with request error 16.
+- `session.close()` closes every publication, then the connection.
+
+`connectSupervisedRelay` does the same and reconnects. Each connection is one generation, and every
+root you publish is served as the root followed by that generation's field, so all of a client's
+namespaces move to a new connection together:
+
+```ts
+import { connectSupervisedRelay } from '@caprid/relay';
+
+const relay = await connectSupervisedRelay({ getToken, onStatus: (status) => showStatus(status) });
+const me = relay.publish(['room', 'p', myId]); // served as room/p/<myId>/<generation>
+const video = me.registerTrack({ track: 'video' }); // the writer outlives the connections
+
+relay.publishingRoots(
+  { prefix: ['room', 'p'] },
+  {
+    onChanged({ added, removed }) {
+      // Your own root is not reported: the relay never routes a connection's own announcements back to it.
+      for (const root of added) {
+        relay.want(`video/${root.id}`, { namespace: root.namespace, track: 'video', generations: true }, { onObject: render });
+      }
+      for (const root of removed) relay.unwant(`video/${root.id}`);
+    },
+  },
+);
+```
+
+It has every `want()` and `publishingRoots()` feature of the supervised subscriber, and the track
+writers of the supervised publisher. If the relay stops soliciting one of your roots, the whole
+connection is replaced, so every root moves to the next generation together.
 
 ### Text and JSON
 
@@ -1492,6 +1822,186 @@ The publisher and the viewer set different things, under similar names:
 | `staleAfterMs` on `want` | viewer | Resubscribes a track that has been silent that long. The want restarts with reason `'stale'`. Use it only for tracks that are never silent while live. |
 | `mediaTrackProperties(kind, { targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
+
+## Client diagnostics
+
+Every client can record what it saw (links coming and going, dial attempts, subscriptions
+restarting, audio running dry, the tab going to the background) and publish it, for a collector or
+an operator to read while it happens. It is TypeScript only, in `@caprid/relay/diagnostics`.
+Nothing is sent while nobody subscribes.
+
+A client publishes its diagnostics on a publication of its own, separate from its media, at
+`<account>/diag/<app>/<group>/<client>`. Your server mints the client's token, so your server fixes
+the path: `group` is the id you already group clients by (a room, an event), and `client` is the id
+you give this client, random per session and never a person's name. One token and one connection
+carry both, the token granting the media and that one diag path:
+
+```json
+{ "root": "huddle", "get": ["rooms/<room>"], "put": ["rooms/<room>/p/<pid>", "diag/huddle/<room>/<pid>"] }
+```
+
+A collector's key then reads diagnostics and never media: `{ "root": "<account>", "get": ["diag"] }`.
+
+```ts
+import { createDiagnostics, publishDiagnostics, watchPage } from '@caprid/relay/diagnostics';
+
+// Name the app and its build: they go in the recorder's start event, with the SDK's version and the browser.
+const diagnostics = createDiagnostics({ app: { name: 'huddle', build: BUILD_SHA } });
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+const media = relay.publish(['rooms', room, 'p', pid]);
+const publication = publishDiagnostics(diagnostics, relay.publish(['diag', 'huddle', room, pid]));
+
+// Your own events and counters, alongside the SDK's. Ids and counters only: they leave the client.
+diagnostics.event('app.joined', { participant: pid });
+diagnostics.section('app.video', () => ({ layer, freezes }));
+```
+
+A client that only plays reports the same way. It wants its media and publishes nothing but its
+diagnostics:
+
+```ts
+const diagnostics = createDiagnostics({ app: { name: 'player', build: BUILD_SHA } });
+// The token grants { get: ["events/<id>"], put: ["diag/player/<id>/<viewer>"] }.
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+relay.want('video', { namespace: ['events', id], track: 'video', generations: true }, { onObject });
+relay.want('audio', { namespace: ['events', id], track: 'audio', generations: true }, { onObject });
+const unwatch = watchPage(diagnostics);
+publishDiagnostics(diagnostics, relay.publish(['diag', 'player', id, viewer]));
+```
+
+Each published root's tracks move to each new connection with it, so the diag tracks follow
+reconnects and rotations. A supervised publisher can also carry them on its media broadcast,
+`publishDiagnostics(diagnostics, publisher)`, but then whoever reads them can read the media too.
+
+The SDK reports into the recorder when you give it one: the supervised connections (their status,
+the transport and relay host they ended up on, generations, and every want's subscribe, first object,
+restart, move and error, with how long a move waited for its first object and how far behind a
+catch-up was), frame writers (what became of each frame, bytes sent, keyframe requests, and gaps in
+the timestamps the encoder hands over), frame readers (bytes, arrival gaps, objects that arrived out
+of order, the spread of arrival delays, and the sequencer's counters) and, through
+`watchAudioInput`, audio player inputs (their counters, and each stretch of concealed audio). The
+supervised connections also report each dial attempt (carrier, relay host, how long, and whether it
+came up, timed out or was refused), why a `withWebSocketFallback` transport fell back to WebSocket,
+each root they publish, and, while live, the transport's RTT and send rate where the browser's
+WebTransport `getStats()` gives them. `watchPage(diagnostics)` adds the page: visibility, freezes,
+the back/forward cache, going offline, and network changes. A supervised publisher reports under the scope `publisher`, a supervised subscriber under
+`subscriber`, and a supervised relay, which carries the links and wants of both, under `relay`. Give
+each writer and reader a scope of its own, and a second subscriber too:
+
+```ts
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+publishDiagnostics(diagnostics, relay.publish(root));
+// Or, on separate connections:
+const subscriber = await connectSupervisedSubscriber({ getToken, diagnostics });
+const roster = await connectSupervisedSubscriber({ getToken, diagnostics: diagnostics.scope('roster') });
+const audio = createFrameWriter(track, { grouping: 'frame', diagnostics: diagnostics.scope('audio') });
+const reader = createFrameReader(sequencer, { onFrame: input.push, diagnostics: diagnostics.scope(`${peer}/audio`) });
+watchAudioInput(diagnostics.scope(`${peer}/audio`), input);
+```
+
+The recorder holds the last 10 minutes of events. `diag.events` carries them, and `diag.stats`
+carries a snapshot of every section once a second. When the relay subscribes to `diag.events`, the
+client first sends everything it holds, so a collector that starts following after a complaint
+still sees what led up to it. Another follower that joins while one already reads gets live events
+only; give its subscription a location filter to ask the relay for the groups it still holds.
+
+Counters run from the start, so a collector takes rates from the change between two snapshots: bits
+per second from `bytes`, for instance. spec/behavior.md, "Client diagnostics", lists every field.
+
+Both tracks go behind media on a congested uplink: their publisher priorities are 224 for events and
+240 for stats, where audio has 16 and video 96 (`eventsPriority` and `statsPriority` change them). A
+snapshot that cannot go out within two stats intervals is dropped, since the next one replaces it.
+Events are never dropped that way.
+
+```ts
+import { followDiagnostics } from '@caprid/relay/diagnostics';
+
+const unfollow = followDiagnostics(subscriber, { namespace: clientRoot, generations: true }, {
+  onEvents: (events, { instance }) => events.forEach((event) => log(instance, event)),
+  onStats: (snapshot) => store(snapshot),
+});
+```
+
+A collector follows a client's diag path, here one participant's, each generation as it appears:
+
+```ts
+const unfollow = followDiagnostics(collector, { namespace: ['diag', 'huddle', room, pid], generations: true }, handlers);
+```
+
+Diagnostics published on a client's media broadcast instead can be read only with read access to
+that broadcast, media included. A central collector whose credential reads every client's broadcast
+is for debugging, and should be off before anyone else's clients are on the relay.
+
+### CMCD
+
+`publishCmcd` adds a third track, `diag.cmcd`, for tools that speak CMCD v2 (CTA-5004-B): Event mode
+records, one per remote media track, derived from the same recorder. A remote media track is a frame
+reader on a want, so give each one a scope, and watch each audio input under the same scope as its
+reader. Each record's `cid` is the track's broadcast path and name. The records are in the shape
+draft-wilaw-moq-cmcd-event-timeline-00 gives them, each object an MSF Event Timeline array, but no MSF
+catalog asks for the track yet: you call `publishCmcd` with the configuration yourself.
+
+```ts
+import { publishCmcd } from '@caprid/relay/diagnostics';
+
+const diag = relay.publish(['diag', 'huddle', room, pid]);
+publishDiagnostics(diagnostics, diag);
+const cmcd = publishCmcd(diagnostics, diag, {
+  // A record every 10 s, and at each play state change, error and trip to the background.
+  events: ['t', 'ps', 'e', 'b'],
+  intervalMs: 10_000,
+  enabledKeys: ['sid', 'cid', 'sta', 'br', 'mtp', 'bl', 'bs', 'bsa', 'bsd', 'dfa', 'ec', 'msd', 'com.mux-freezes'],
+  // Keys only the app knows: here, the video freezes Huddle counts, as a custom key, and its own dropped frames.
+  keys: ({ cid, type }) =>
+    type === 'v' ? { 'com.mux-freezes': String(freezes(cid)), dfa: videoPlayer(cid).stats.dropped } : undefined,
+});
+```
+
+A collector reads the records with `onCmcd`:
+
+```ts
+followDiagnostics(collector, { namespace: ['diag', 'huddle', room, pid], generations: true }, {
+  onCmcd: (records) => records.forEach(({ T, data }) => send(T, data)),
+});
+```
+
+`intervalMs` below 5000 counts as 5000. `batchCount` and `batchIntervalMs` gather records into fewer
+groups. Values follow CTA-5004-B's types: numbers, `true`, strings, and lists as their Structured
+Field text, such as `"br": "(1200;v)"`. The SDK leaves out what it cannot know honestly, such as
+`ltc` and `pt`. spec/behavior.md, "CMCD", has every key and how it is estimated.
+
+### When the first connection fails
+
+A client that never connects publishes nothing, and that is the client you most want to hear from.
+The recorder holds its `start` event and every `dial` attempt (with the carrier, the relay host, the
+outcome and, behind a WebSocket fallback, why it fell back) whether or not a connection came up.
+Send what it holds to your own server when the first connection fails. `connectSupervisedRelay`
+rejects at once only when the relay refuses the token or an argument is wrong; a timeout or a lost
+network is retried with backoff until the connection comes up or `signal` aborts. So report on a
+rejection, and on a first connection that is not up in the time you will wait:
+
+```ts
+const diagnostics = createDiagnostics({ app: { name: 'huddle', build: BUILD_SHA } });
+// `sendBeacon` survives the page closing; keep the body under its 64 KiB limit.
+const report = () => {
+  // The start event, then the latest 200.
+  const [start, ...rest] = diagnostics.events();
+  const body = { instance: diagnostics.instance, events: [start, ...rest.slice(-200)], stats: diagnostics.snapshot() };
+  navigator.sendBeacon(`/api/rooms/${room}/diagnostics/${pid}`, JSON.stringify(body));
+};
+const notUp = setTimeout(report, 15_000);
+try {
+  relay = await connectSupervisedRelay({ getToken, diagnostics, signal });
+} catch (error) {
+  report();
+  throw error;
+} finally {
+  clearTimeout(notUp);
+}
+```
+
+`events()` returns the `start` event first, then the rest, oldest first. The SDK sends diagnostics
+nowhere but the relay.
 
 ## Errors and recovery
 

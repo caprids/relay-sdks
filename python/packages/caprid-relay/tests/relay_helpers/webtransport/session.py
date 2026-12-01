@@ -15,13 +15,12 @@ from aioquic.h3.connection import ErrorCode
 from aioquic.h3.events import HeadersReceived, WebTransportStreamDataReceived
 from aioquic.quic.packet import QuicErrorCode
 
-from caprid_relay.quic._aioquic import finish_receiving_half
 from caprid_relay.quic._errors import QuicTransportError
 from caprid_relay.quic._session import _CLOSE_DRAIN_TIMEOUT, QuicStreamSession
 from moq_core._tasks import spawn
 from moq_core.transport import BidirectionalStream, SendStream
 
-from .h3 import forget_h3_stream, mark_webtransport_stream
+from .h3 import forget_h3_stream
 from .protocol import WebTransportProtocol
 from .wire import (
     CAPSULE_CLOSE_WEBTRANSPORT_SESSION,
@@ -51,7 +50,6 @@ class WebTransportSessionBase(QuicStreamSession[WebTransportProtocol]):
     async def create_unidirectional_stream(self) -> SendStream:
         protocol = self._require_live()
         stream_id = protocol.h3.create_webtransport_stream(self.session_id, is_unidirectional=True)
-        finish_receiving_half(protocol._quic, stream_id)
         send = self._add_send(protocol, stream_id)
         protocol.transmit()
         return send
@@ -59,7 +57,6 @@ class WebTransportSessionBase(QuicStreamSession[WebTransportProtocol]):
     async def create_bidirectional_stream(self) -> BidirectionalStream:
         protocol = self._require_live()
         stream_id = protocol.h3.create_webtransport_stream(self.session_id)
-        mark_webtransport_stream(protocol.h3, stream_id, self.session_id)
         stream = self._add_bidirectional(protocol, stream_id)
         protocol.transmit()
         return stream
