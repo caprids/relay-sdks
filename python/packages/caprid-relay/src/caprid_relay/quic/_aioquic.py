@@ -5,10 +5,12 @@ first, the keepalive and the stream-credit check depend on state aioquic's publi
 ``QuicStreamSender._pending``, ``_pending_eof``, ``_buffer``, ``_buffer_fin``, ``_acked_fin`` and
 ``_reset_error_code`` (with the public ``buffer_is_empty``, ``is_finished`` and ``reset_pending``),
 ``QuicStreamReceiver.is_finished`` and ``stop_pending``, ``QuicConnection._streams``, ``_streams_queue``,
-``_packet_number``, ``_remote_max_streams_uni``, ``_remote_max_streams_bidi`` and ``_loss`` (its ``spaces``,
-their ``sent_packets`` and each packet's ``delivery_handlers``). This module is the only place that names
-them, so a rename in a later aioquic 1.x fails in ``tests/test_quic_aioquic.py`` (which pins every member
-and the behaviour of every function here) before it can fail silently under load, as a write that never
+``_packet_number``, ``_remote_max_streams_uni``, ``_remote_max_streams_bidi``, ``_network_paths`` (each path's
+``bytes_sent``) and ``_loss`` (its ``spaces``, their ``sent_packets`` and each packet's ``delivery_handlers``; for
+client diagnostics its ``_rtt_initialized``, ``_rtt_smoothed``, ``_rtt_variance``, ``_rtt_min``, the public
+``congestion_window``, and ``_on_packets_lost``, which :func:`count_losses` wraps). This module is the only
+place that names them, so a rename in a later aioquic 1.x fails in ``tests/test_quic_aioquic.py`` (which pins
+every member and the behaviour of every function here) before it can fail silently under load, as a write that never
 settles or a FIN that is never re-armed. The package pins ``aioquic>=1.3,<1.4`` for the same reason; widen
 it after re-running that test module against the new minor.
 
@@ -19,7 +21,9 @@ The asyncio glue our own :class:`~._protocol.QuicProtocol` subclass reaches on i
 
 from __future__ import annotations
 
-from collections.abc import Collection
+import math
+from collections.abc import Collection, Iterable
+from typing import Any
 
 from aioquic.quic.connection import QuicConnection
 from aioquic.quic.stream import QuicStream, QuicStreamSender
@@ -158,3 +162,59 @@ def packets_sent(quic: QuicConnection) -> int:
     transmit means something left for the peer. The keepalive measures send silence with it.
     """
     return quic._packet_number
+
+
+def connection_stats(quic: QuicConnection) -> dict[str, float]:
+    """What aioquic knows of the connection, under WebTransportConnectionStats' names and units, for client diagnostics.
+
+    The three RTTs in milliseconds, once a first RTT sample has arrived (``smoothedRtt``, ``rttVariation``,
+    ``minRtt``); the UDP payload bytes sent on every path the connection still holds (``bytesSent``); the packets it
+    has built, ACK-only ones included (``packetsSent``); and ``estimatedSendRate``, in bits per second: the rate
+    aioquic paces at, its congestion window over the smoothed RTT. aioquic counts no bytes received once a path is
+    validated and no lost packets; :class:`~._protocol.QuicProtocol` and :func:`count_losses` count those.
+    """
+    loss = quic._loss
+    stats: dict[str, float] = {}
+
+    if loss._rtt_initialized:
+        stats["smoothedRtt"] = loss._rtt_smoothed * 1000
+        stats["rttVariation"] = loss._rtt_variance * 1000
+
+        if math.isfinite(loss._rtt_min):
+            stats["minRtt"] = loss._rtt_min * 1000
+
+        if loss._rtt_smoothed > 0:
+            stats["estimatedSendRate"] = loss.congestion_window * 8 / loss._rtt_smoothed
+
+    stats["bytesSent"] = sum(path.bytes_sent for path in quic._network_paths)
+    stats["packetsSent"] = quic._packet_number
+    return stats
+
+
+class LossCount:
+    """The packets aioquic declared lost on one connection, and their bytes."""
+
+    __slots__ = ("bytes", "packets")
+
+    def __init__(self) -> None:
+        self.packets = 0
+        self.bytes = 0
+
+
+def count_losses(quic: QuicConnection) -> LossCount:
+    """Count every packet aioquic's loss detection declares lost on ``quic``, by wrapping its ``_on_packets_lost``.
+
+    Loss detection and a PTO's probe both end there, once per lost packet, so the count is aioquic's own.
+    """
+    loss = quic._loss
+    original = loss._on_packets_lost
+    count = LossCount()
+
+    def on_packets_lost(*, packets: Iterable[Any], **rest: Any) -> None:
+        lost = list(packets)
+        count.packets += len(lost)
+        count.bytes += sum(packet.sent_bytes for packet in lost)
+        original(packets=lost, **rest)
+
+    loss._on_packets_lost = on_packets_lost  # ty: ignore[invalid-assignment]
+    return count

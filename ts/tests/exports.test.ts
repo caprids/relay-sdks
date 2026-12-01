@@ -16,7 +16,7 @@ import type { DocumentService, FrameOutcomeKind, FrameWriter, FrameWriterOptions
  * and nothing else, so a rename in the source fails to compile here until the record is updated.
  */
 describe('public vocabulary', () => {
-  it('exports one entry point per connection role and nothing under the old names', () => {
+  it('exports one entry point per connection kind', () => {
     expect(Object.keys(relay).sort()).toEqual([
       'DEFAULT_ENDPOINT',
       'RelayError',
@@ -25,16 +25,17 @@ describe('public vocabulary', () => {
       'SubscriptionConnectionClosedError',
       'SubscriptionOverflowError',
       'SubscriptionRequestError',
+      'connectRelay',
       'connectRelayPublisher',
       'connectRelaySubscriber',
       'connectSupervisedPublisher',
+      'connectSupervisedRelay',
       'connectSupervisedSubscriber',
       'readJSON',
       'readText',
       'roomEndpoint',
       'webTransport',
     ]);
-    expect(relay).not.toHaveProperty('connectRelay');
   });
 
   it('spells subscription events after what happened, not after the protocol message', () => {
@@ -107,6 +108,25 @@ describe('public vocabulary', () => {
   });
 });
 
+/** `@caprid/relay/diagnostics`: client diagnostics, which the root does not export (spec/vocabulary.md). */
+describe('diagnostics vocabulary', () => {
+  it('exports the recorder, its three track names, publishing, CMCD, following, and the audio and page watches, and nothing else', async () => {
+    const diagnostics = await import('../src/diagnostics.js');
+    expect(Object.keys(diagnostics).sort()).toEqual([
+      'DIAGNOSTICS_TRACKS',
+      'createDiagnostics',
+      'followDiagnostics',
+      'publishCmcd',
+      'publishDiagnostics',
+      'watchAudioInput',
+      'watchPage',
+    ]);
+    expect(diagnostics.DIAGNOSTICS_TRACKS).toEqual({ events: 'diag.events', stats: 'diag.stats', cmcd: 'diag.cmcd' });
+    expect(relay).not.toHaveProperty('createDiagnostics');
+    expect(relay).not.toHaveProperty('publishCmcd');
+  });
+});
+
 /** `@caprid/relay/media`: the media policy, which the root does not export (spec/vocabulary.md). */
 describe('media vocabulary', () => {
   it('exports factories for the frame writer, the frame reader, the latest-value reader, the replaceable track and the two document-shaped services, the track properties and subscribe parameters helpers, and nothing else', async () => {
@@ -144,6 +164,7 @@ describe('media vocabulary', () => {
       stale: true,
       maxBacklog: true,
       onKeyframeNeeded: true,
+      diagnostics: true,
     } satisfies Record<keyof FrameWriterOptions, true>;
     const kinds = {
       sent: true,
