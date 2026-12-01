@@ -342,8 +342,11 @@ class MoqtDuplexSession:
             _call(subscriber_callbacks.on_goaway, goaway)
 
         def on_publisher_closed(info: Closed) -> None:
-            _call(publisher_callbacks.on_closed, info)
-            publisher_view.end()
+            # A cancellation passes _call; the publisher's view still ends.
+            try:
+                _call(publisher_callbacks.on_closed, info)
+            finally:
+                publisher_view.end()
 
         self.subscriber: MoqtSession = _DuplexSubscriber(
             self,
