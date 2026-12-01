@@ -298,6 +298,9 @@ class TestSendBackpressure:
 
             stream.abort(_stream_error("reset", 2))
 
+            # aioquic's probe timeout retransmits the FIN during the blackout. One sent in the same loop turn as
+            # the abort is still on its way, so the blackout outlasts it: the peer must see only the reset.
+            await asyncio.sleep(0.05)
             sessions[0].impair()
             with pytest.raises(QuicTransportError):
                 await asyncio.wait_for(acknowledged, 5)
@@ -817,13 +820,12 @@ class TestReceivePruning:
         )
 
     async def test_received_streams_leave_no_per_stream_state_behind(self) -> None:
-        # Hundreds of received groups must not grow the adapter's maps, the settle map or the FIN
-        # sweep: a peer-initiated unidirectional stream has no send half of ours to finish.
+        # Hundreds of received groups must not grow the adapter's maps or the settle map: a
+        # peer-initiated unidirectional stream has no send half of ours to finish.
         sessions: list[Any] = []
         server = await start_quic_server(sessions.append)
         transport = await self._connect(server)
         await wait_for(lambda: len(sessions) == 1, timeout=5)
-        protocol = transport._protocol
         baseline = self._maps(transport)
         received: list[int] = []
 
@@ -849,7 +851,6 @@ class TestReceivePruning:
             await wait_for(lambda: len(received) == count, timeout=30)
             # Pruning follows aioquic's own discard, which follows the acknowledgement.
             await wait_for(lambda: self._maps(transport) == baseline, timeout=10)
-            await wait_for(lambda: protocol.fin_retry.idle, timeout=5)
         finally:
             reader.cancel()
             transport.close()
