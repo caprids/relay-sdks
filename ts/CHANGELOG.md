@@ -7,6 +7,14 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay-websocket`: `withWebSocketFallback`'s `onFallback` is called with the
+  `WebSocketFallbackReport` the connection's `fallback` holds, not with `undefined` or an error (#383). Branch on
+  `report.reason`: `'unavailable'` (the runtime has no usable WebTransport, or refused the dial), `'slow'` (the
+  WebSocket was ready before the WebTransport handshake completed) or `'failed'` (the handshake failed);
+  `report.error` holds what failed or refused it. A callback that read its argument as an error reads `report.error`
+  instead; one that checked for `undefined` checks `report.reason === 'unavailable'`; one that matched
+  `err.name === 'WebTransportOutpaced'` checks `report.reason === 'slow'`, and that error is gone. A callback that
+  ignores its argument needs no change.
 - `@caprid/relay/diagnostics`: `publishCmcd(diagnostics, publication, options)` publishes CMCD v2 (CTA-5004-B) records
   on a third track, `diag.cmcd`, in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them (#435): one record
   per remote media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each
