@@ -81,7 +81,15 @@ from .object_stream import (
     read_subgroup_objects,
 )
 from .request_stream import RequestStream, RequestStreamHandlers, open_request_stream
-from .transport import BidirectionalStream, MoqtTransport, ReceiveStream, SendStream
+from .transport import (
+    BidirectionalStream,
+    MoqtTransport,
+    ReceiveStream,
+    SendStream,
+    is_session_error,
+    transport_ended,
+    wait_acknowledged,
+)
 
 # ============================================================================
 # Public session surface
@@ -662,12 +670,31 @@ class MoqtSession:
         try:
             control = await self._transport.create_unidirectional_stream()
             self._control_writer = control
+            # A control stream stays open for the session's lifetime (§6.3), so a peer that stops it
+            # has ended the session. The session writes only SETUP on it, so nothing else would
+            # notice the stop before the transport closes. On a transport that reports
+            # acknowledgement, ``wait_acknowledged`` raises the peer's stop as soon as it arrives,
+            # even on an idle stream. On one that cannot, the watcher returns at once.
+            spawn(self._watch_control_stream(control))
             options = [
                 KeyValuePair(SETUP_OPTION.MOQT_IMPLEMENTATION, utf8_encode(self._config.implementation_name)),
                 *self._config.setup_options,
             ]
             await control.write(encode_setup(options))
         except Exception as error:  # any failure to open the control stream ends the session
+            self._fatal(error)
+
+    async def _watch_control_stream(self, control: SendStream) -> None:
+        try:
+            await wait_acknowledged(control)
+        except Exception as error:  # a stop or reset of the control stream has ended the session (§6.3)
+            # A session error (TA-23), or a stream failure from a transport that has already ended,
+            # is the closure's doing and not a stop the peer sent. ``_watch_transport`` reports that
+            # closure, with the peer's close code when it sent one. A local ``close()`` or
+            # ``destroy()`` sets ``_destroyed`` in the call that closes the transport, so ``_fatal``
+            # returns for a failure that close causes.
+            if is_session_error(error) or transport_ended(self._transport):
+                return
             self._fatal(error)
 
     async def _watch_transport(self) -> None:
