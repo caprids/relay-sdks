@@ -193,6 +193,65 @@ describe('createSubgroupWriter', () => {
     ).rejects.toThrow(MoqtProtocolError);
   });
 
+  it('rejects an end-of-group marker carrying properties', async () => {
+    const sink = collectingStream();
+    const writer = createSubgroupWriter(sink.stream, { trackAlias: 1, groupId: 0 });
+
+    await expect(
+      writer.writeObject({
+        objectId: 0,
+        properties: [{ type: TIMESTAMP, value: 1 }],
+        payload: new Uint8Array(0),
+        status: 'end-of-group',
+      })
+    ).rejects.toThrow(MoqtProtocolError);
+  });
+
+  it('rejects an end-of-track marker carrying properties', async () => {
+    const sink = collectingStream();
+    const writer = createSubgroupWriter(sink.stream, { trackAlias: 1, groupId: 0 });
+
+    await expect(
+      writer.writeObject({
+        objectId: 0,
+        properties: [{ type: TIMESTAMP, value: 1 }],
+        payload: new Uint8Array(0),
+        status: 'end-of-track',
+      })
+    ).rejects.toThrow(MoqtProtocolError);
+  });
+
+  it('still accepts a non-Normal status with empty properties', async () => {
+    const sink = collectingStream();
+    const writer = createSubgroupWriter(sink.stream, { trackAlias: 1, groupId: 0 });
+
+    await writer.writeObject({ objectId: 0, properties: [], payload: new Uint8Array(0), status: 'end-of-group' });
+    await writer.fin();
+
+    const { objects } = await parseSubgroup(sink.chunks);
+
+    expect(objects[0]).toMatchObject({ status: 'end-of-group', properties: [] });
+  });
+
+  it('still accepts a payload-bearing object whose input status is non-Normal (status is ignored on the wire)', async () => {
+    const sink = collectingStream();
+    const writer = createSubgroupWriter(sink.stream, { trackAlias: 1, groupId: 0 });
+
+    await writer.writeObject({
+      objectId: 0,
+      properties: [{ type: TIMESTAMP, value: 1 }],
+      payload: new Uint8Array([0xaa]),
+      status: 'end-of-group',
+    });
+    await writer.fin();
+
+    const { objects } = await parseSubgroup(sink.chunks);
+
+    expect(objects[0]).toMatchObject({ status: 'normal' });
+    expect(objects[0]!.properties).toEqual([{ type: TIMESTAMP, value: 1 }]);
+    expect(objects[0]!.payload).toEqual(new Uint8Array([0xaa]));
+  });
+
   it('rejects writes after fin', async () => {
     const sink = collectingStream();
     const writer = createSubgroupWriter(sink.stream, { trackAlias: 1, groupId: 0 });

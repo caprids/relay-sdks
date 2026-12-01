@@ -515,6 +515,8 @@ class RelayGroupWriter:
         Properties are encoded as supplied; the relay may transform them before delivery.
         Each call has its own ``write_timeout`` deadline; expiry resets the group and leaves the
         track open. ``status`` is only meaningful for an empty payload (an end-of-group or end-of-track marker).
+        Such a marker cannot carry properties (draft-22 section 11.1.2): the call raises ``ValueError``
+        and writes nothing.
         On the group's first object, a 0x02 or 0x06 property sets the group's delivery timeout
         instead of the track's; on a later object it is only sent. An object older than the
         group's OBJECT_DELIVERY_TIMEOUT when it reaches the transport raises ``DELIVERY_TIMEOUT``
@@ -530,6 +532,11 @@ class RelayGroupWriter:
 
         if status not in ("normal", "end-of-group", "end-of-track"):
             raise ValueError("Unknown object status")
+
+        # Only an object with status normal can have properties (draft-22 section 11.1.2). The status
+        # is sent only with an empty payload.
+        if status != "normal" and len(data) == 0 and object_properties:
+            raise ValueError("An object with a non-normal status cannot carry properties")
 
         self._check()
         object_id = self._next_object_id

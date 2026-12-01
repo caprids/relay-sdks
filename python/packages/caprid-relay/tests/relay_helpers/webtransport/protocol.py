@@ -31,7 +31,7 @@ class WebTransportProtocol(QuicProtocol):
     Routes HTTP/3 stream events to the :class:`WebTransportSessionBase` that owns them and hands
     request headers that belong to no session (a server's incoming CONNECT) to the
     :meth:`_on_request_headers` hook, which only a server role overrides. The QUIC-level half (the
-    keepalive, the ICMP reports, settling, the dropped-FIN retry) is :class:`QuicProtocol`'s.
+    keepalive, the ICMP reports, settling) is :class:`QuicProtocol`'s.
     """
 
     def __init__(

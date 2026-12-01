@@ -6,12 +6,13 @@ handling, and the ``H3Connection`` private members ``relay_helpers.webtransport.
 here before it fails in a browser.
 """
 
+import aioquic
 import pytest
-from aioquic.h3.connection import ErrorCode, FrameType, H3Connection, H3Stream
+from aioquic.h3.connection import ErrorCode, FrameType, H3Connection
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import StreamDataReceived
-from relay_helpers.webtransport.h3 import forget_h3_stream, mark_webtransport_stream, peer_control_stream_id
+from relay_helpers.webtransport.h3 import forget_h3_stream, peer_control_stream_id
 from relay_helpers.webtransport.session import WebTransportSessionBase
 from relay_helpers.webtransport.wire import (
     CAPSULE_CLOSE_WEBTRANSPORT_SESSION,
@@ -98,34 +99,34 @@ class TestH3Internals:
 
     @staticmethod
     def _connection() -> QuicConnection:
-        return QuicConnection(configuration=QuicConfiguration(is_client=True))
+        # WebTransport needs HTTP/3 datagrams, which aioquic refuses to enable unless QUIC accepts DATAGRAM frames.
+        return QuicConnection(configuration=QuicConfiguration(is_client=True, max_datagram_frame_size=65536))
 
     def test_the_private_h3_members_still_exist(self) -> None:
-        # `_get_or_create_stream` became a context manager in aioquic 1.3.0; under 1.2 it is a plain method.
         quic = self._connection()
         h3 = H3Connection(quic, enable_webtransport=True)
-        stream_id = quic.get_next_available_stream_id(is_unidirectional=True)
         assert isinstance(h3._stream, dict)
-        with h3._get_or_create_stream(stream_id) as h3_stream:
-            assert isinstance(h3_stream, H3Stream)
-        assert stream_id in h3._stream
         assert h3._peer_control_stream_id is None  # set once the peer's control stream type is read
 
-    def test_mark_webtransport_stream_records_the_frame_type_and_session(self) -> None:
+    @pytest.mark.skipif(
+        tuple(int(part) for part in aioquic.__version__.split(".")[:2]) < (1, 8),
+        reason="aioquic before 1.8.0 does not record the stream; the accepting end needs the locked version",
+    )
+    def test_a_bidirectional_stream_we_open_is_recorded_as_a_webtransport_stream(self) -> None:
+        # What lets the peer's reply through as WebTransport data. aioquic before 1.8.0 did not record it, and the
+        # accepting end did.
         quic = self._connection()
         h3 = H3Connection(quic, enable_webtransport=True)
-        stream_id = quic.get_next_available_stream_id()
 
-        mark_webtransport_stream(h3, stream_id, 4)
+        stream_id = h3.create_webtransport_stream(0)
 
         assert h3._stream[stream_id].frame_type == FrameType.WEBTRANSPORT_STREAM
-        assert h3._stream[stream_id].session_id == 4
+        assert h3._stream[stream_id].session_id == 0
 
     def test_forget_h3_stream_drops_the_record(self) -> None:
         quic = self._connection()
         h3 = H3Connection(quic, enable_webtransport=True)
-        stream_id = quic.get_next_available_stream_id()
-        mark_webtransport_stream(h3, stream_id, 4)
+        stream_id = h3.create_webtransport_stream(0)
 
         forget_h3_stream(h3, stream_id)
 

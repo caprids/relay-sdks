@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, NoReturn, TypeAlias, cast
 from moq_core import Closed, KeyValuePair
 
 from ._awaitable import RelayAwaitable
+from ._diagnostics_report import DIAL_REPORT, DialReport, LinkReport, monotonic_ms
 from ._discovery import DISCOVERY_CAPACITY, DiscoveryIndex
 from ._supervised_track import SupervisedTrackWriter, TrackGeneration, TrackPublisher
 from ._supervision import (
@@ -43,6 +44,7 @@ from .errors import RelayError
 from .publish import DEFAULT_WRITE_TIMEOUT
 
 if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
     from .supervised_subscriber import _NamespaceWake
 
 
@@ -107,6 +109,8 @@ class _Connection:
     """When it is due to rotate, on the loop's clock; ``None`` for an unknown expiry."""
     over: asyncio.Future[Closed]
     """Settles once the connection ended, or once a publication was lost under it (its ``error``)."""
+    transport: object | None = None
+    """The transport under it, as the connection attempt reported it, for the diagnostics' transport stats."""
     end: Literal["session", "fault"] | None = None
     """What ended it: the session reporting its end, or a publication lost while the session stayed open."""
     closing: bool = False
@@ -192,6 +196,16 @@ def _close_session(session: SupervisedConnection) -> asyncio.Future[None] | None
     return None if closing is None else asyncio.ensure_future(_quietly(closing))
 
 
+async def _close_arriving(connecting: asyncio.Future[SupervisedConnection]) -> None:
+    """Close the connection an attempt brings back after the loop stopped, if it brings one back."""
+    await asyncio.wait([connecting])
+    if connecting.cancelled():
+        return
+    closing = _close_session(connecting.result())
+    if closing is not None:
+        await closing
+
+
 async def _quietly(operation: Awaitable[object]) -> None:
     with contextlib.suppress(Exception):
         await operation
@@ -214,9 +228,16 @@ class Supervisor:
         cancellation: CancellationToken | None = None,
         on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
         on_generation: Callable[[str], None] | None = None,
+        diagnostics: Diagnostics | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         self.name = name
+        self.diagnostics = diagnostics
+        """The scope the supervisor and its wants report into (spec/behavior.md, "Client diagnostics"): a ``link``
+        event on each status change, with the carrier once live, a ``dial`` event per connection attempt, a
+        ``generation`` event for each generation a publishing connection serves, a ``publication`` event per root, the
+        ``link`` section, and the ``transport`` section while a connection is live. Nothing is reported without it."""
+        self._link = None if diagnostics is None else LinkReport(diagnostics)
         self._connect = connect
         self._backoff = backoff
         self._rotate_before = rotate_before
@@ -235,6 +256,9 @@ class Supervisor:
         self._lifetime = CancellationToken()
         # The connection attempt in progress only. Once connected, a connection is closed, not cancelled.
         self._attempt: CancellationToken | None = None
+        # The attempt in progress, until the connection it brings back is taken (made current, or discarded):
+        # stop() closes a connection that comes back, or was not taken, before it ran.
+        self._connecting: asyncio.Future[SupervisedConnection] | None = None
         self._publications: list[_Publication] = []
         # Every root ever published. A closed publication's root stays taken.
         self._roots: set[tuple[str, ...]] = set()
@@ -319,6 +343,8 @@ class Supervisor:
         self._roots.add(root)
         publication = _Publication(root)
         self._publications.append(publication)
+        if self._link is not None:
+            self._link.publication(root, "published")
         current = self.current
         if current is not None:
             self._attach(current, publication, hand_over=False)
@@ -368,7 +394,11 @@ class Supervisor:
         """Move to ``phase``, reporting its status when it changed or comes with what caused it."""
         was = self._phase.status
         self._phase = phase
-        if (phase.status != was or error is not None) and self._on_status is not None:
+        if phase.status == was and error is None:
+            return
+        if self._link is not None:
+            self._link.status(phase.status, error)
+        if self._on_status is not None:
             self._on_status(phase.status, error)
 
     def _open(self) -> list[_Connection]:
@@ -387,6 +417,12 @@ class Supervisor:
                 waiter.set_result(None)
 
     def _report(self, live: _Connection) -> None:
+        link = self._link
+        if link is not None:
+            # A generation is a namespace field: a connection that only subscribes serves none, so nothing to report.
+            if live.session.publish is not None:
+                link.generation(live.generation)
+            link.watch(live.transport, live.ended)
         if self._on_generation is not None:
             self._on_generation(live.generation)
 
@@ -421,12 +457,16 @@ class Supervisor:
             track._retire()
         for live in open_:
             # Registered as drains, so a publication's `close()` after this one waits for its groups too.
-            if live not in self._draining:
+            # One the loop already closed, and that closed at once, needs no second close.
+            if live not in self._draining and not live.closing:
                 closing = self._close_live(live)
                 if closing is not None:
                     self._draining[live] = closing
             self._settle_ended(live)
         pending = list(self._draining.values())
+        # A connection still on its way back to the loop, or not yet taken: only this stop sees it.
+        if self._connecting is not None:
+            pending.append(asyncio.ensure_future(_close_arriving(self._connecting)))
         self._wake_waiters()
 
         def finish() -> None:
@@ -487,8 +527,14 @@ class Supervisor:
             if after is not None:
                 already.add_done_callback(lambda _: after())
             return
+        drained: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        _observe(drained)
+        # Registered before the close runs: a close that stops the supervisor finds it among the drains to wait for.
+        self._draining[live] = drained
         closing = None if live.closing else self._close_live(live)
         if closing is None:
+            self._draining.pop(live, None)
+            drained.set_result(None)
             if after is not None:
                 after()
             return
@@ -499,9 +545,15 @@ class Supervisor:
             if after is not None:
                 after()
 
-        drained = asyncio.ensure_future(drain())
-        _observe(drained)
-        self._draining[live] = drained
+        def settle(done: asyncio.Future[None]) -> None:
+            if done.cancelled():
+                drained.cancel()
+            elif (failure := done.exception()) is not None:
+                drained.set_exception(failure)
+            else:
+                drained.set_result(None)
+
+        asyncio.ensure_future(drain()).add_done_callback(settle)
 
     def _settle_ended(self, live: _Connection) -> None:
         """Release what an ended or given-up connection ran, and stop anything still waiting on it."""
@@ -539,14 +591,32 @@ class Supervisor:
         """Open one connection, or ``None`` if the loop stopped first. Raises the attempt's failure."""
         generation = new_generation()
         self._attempt = attempt = CancellationToken()
+        self._connecting = connecting = asyncio.get_running_loop().create_future()
+        link = self._link
+        # What the attempt reaches, which open_relay_session fills in, for the `dial` event.
+        dialed = DialReport()
+        started = monotonic_ms()
+        reporting = None if link is None else DIAL_REPORT.set(dialed)
         try:
             session = await self._connect(attempt, generation)
+        except BaseException as error:
+            connecting.cancel()
+            self._connecting = None
+            # An attempt stop() cut short is no failure of the dial.
+            if link is not None and not self.stopped and isinstance(error, Exception):
+                link.dial(started, dialed, error)
+            raise
         finally:
             self._attempt = None
+            if reporting is not None:
+                DIAL_REPORT.reset(reporting)
+        # An attempt stop() cut short is no dial, whatever it brought back, and its connection never goes live.
+        if link is not None and not self.stopped:
+            link.dial(started, dialed)
+            link.carrier(dialed.framing, dialed.endpoint)
+        connecting.set_result(session)
+        # stop() ran while the attempt was in progress: it closes what the attempt brought back.
         if self.stopped:
-            closing = _close_session(session)
-            if closing is not None:
-                await closing
             return None
         loop = asyncio.get_running_loop()
         subscriber = session.subscriber if session.subscriber is not None else _NO_SUBSCRIBER
@@ -558,6 +628,7 @@ class Supervisor:
             up_at=loop.time(),
             rotate_at=rotation_deadline(session.expires_at, self._rotate_before),
             over=loop.create_future(),
+            transport=dialed.transport,
         )
         session.closed.add_done_callback(lambda done: self._end(live, "session", done.result()))
         return live
@@ -646,13 +717,8 @@ class Supervisor:
                     limit=backoff_delay(failures, self._backoff),
                 )
                 failures += 1
-        if nxt is None:
-            return None
-        # stop() may have run while the helper's result was on its way here: it could not see this connection.
-        if self.stopped:
-            closing = self._close_live(nxt)
-            if closing is not None:
-                await closing
+        # stop() may have run while the helper's result was on its way here: it closed this connection.
+        if nxt is None or self.stopped:
             return None
         # Consulted whatever happened to the old connection: a queued rotate() is answered by this replacement.
         asked = manual()
@@ -660,13 +726,23 @@ class Supervisor:
             # A credential that expires no later than the live one replaces nothing: the relay would end both together.
             was, now = live.session.expires_at, nxt.session.expires_at
             if was is not None and (now is None or now <= was):
+                if self.stopped:
+                    return None
+                self._connecting = None
                 self._drain_live(nxt)
                 return None
+        # Checked again just before taking it: an application callback above may have stopped the loop.
+        if self.stopped:
+            return None
         moved = [
             handed
             for publication in list(self._publications)
             for handed in self._attach(nxt, publication, hand_over=True)
         ]
+        # A session's publish() may have stopped the loop: stop() closed this connection, still in `_connecting`.
+        if self.stopped:
+            return None
+        self._connecting = None
         self._enter(_Serving(nxt, retiring=live))
         self._report(nxt)
         self._wake_waiters()
@@ -807,16 +883,16 @@ class Supervisor:
                     await wait_any([self._lifetime], limit=backoff_delay(attempt, self._backoff))
                     attempt += 1
                     continue
-                if live is None:
-                    return
-                # stop() may have run while the helper's result was on its way here: it could not see this connection.
-                if self.stopped:
-                    closing = self._close_live(live)
-                    if closing is not None:
-                        await closing
+                # stop() may have run while the helper's result was on its way here: it closed this connection.
+                if live is None or self.stopped:
                     return
                 for publication in list(self._publications):
                     self._attach(live, publication, hand_over=False)
+                # A session's publish() may have stopped the loop: stop() closed this connection, still in
+                # `_connecting`.
+                if self.stopped:
+                    return
+                self._connecting = None
                 self._enter(_Serving(live))
                 first, self._first = self._first, None
                 if first is not None:
@@ -862,6 +938,8 @@ class Supervisor:
 
     async def _close_publication(self, publication: _Publication) -> None:
         publication.closed = True
+        if self._link is not None:
+            self._link.publication(publication.root, "closed")
         for track in list(publication.tracks.values()):
             track.close()
         if publication in self._publications:
