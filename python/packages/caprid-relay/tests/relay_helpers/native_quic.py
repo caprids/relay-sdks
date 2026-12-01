@@ -156,7 +156,7 @@ class NativeQuicSession:
         try:
             self._quic.reset_stream(stream_id, code)
             self._protocol.transmit()
-        except (ValueError, AssertionError):
+        except (ValueError, RuntimeError):
             pass
 
     def stop_stream(self, stream_id: int, code: int) -> None:
@@ -167,5 +167,5 @@ class NativeQuicSession:
         try:
             self._quic.stop_stream(stream_id, code)
             self._protocol.transmit()
-        except (ValueError, AssertionError):
+        except (ValueError, RuntimeError):
             pass

@@ -321,6 +321,125 @@ describe('readSubgroupObjects', () => {
 
     expect(objects[0]!.properties).toEqual([{ type: 0x06, value: 90_000 }]);
   });
+
+  // Two KVPs (even varint + odd byte field) as a hostile peer would encode.
+  function twoKeyValuePairs(): Uint8Array {
+    const props = new ByteWriter();
+
+    // KVP types are delta-encoded from the previous pair (§8.4), so the second pair writes the
+    // difference (7 − 6 = 1), not the absolute type.
+    props.writeVarint(0x06); // type 6 (Timestamp, even) — varint value 90000.
+    props.writeVarint(90_000);
+    props.writeVarint(0x01); // type 7 (Custom, odd) — 3-byte value "xyz".
+    props.writeVarint(3);
+    props.writeBytes(utf8Encode('xyz'));
+    return props.toBytes();
+  }
+
+  it('rejects an end-of-group marker carrying a non-empty properties block', async () => {
+    const bytes = encodeSubgroupStream({
+      type: 0x39, // 0x38 | PROPERTIES
+      trackAlias: 1,
+      groupId: 7,
+      objects: [{ objectIdDelta: 0, status: 0x3, properties: twoKeyValuePairs() }],
+    });
+    const reader = new StreamReader(streamOf(bytes));
+
+    await reader.readVarint();
+    const header = await readSubgroupHeader(reader, 0x39);
+
+    await expect(collect(readSubgroupObjects(reader, header))).rejects.toThrow(MoqtProtocolError);
+  });
+
+  it('rejects an end-of-track marker carrying a non-empty properties block', async () => {
+    const bytes = encodeSubgroupStream({
+      type: 0x39,
+      trackAlias: 1,
+      groupId: 7,
+      objects: [{ objectIdDelta: 0, status: 0x4, properties: twoKeyValuePairs() }],
+    });
+    const reader = new StreamReader(streamOf(bytes));
+
+    await reader.readVarint();
+    const header = await readSubgroupHeader(reader, 0x39);
+
+    await expect(collect(readSubgroupObjects(reader, header))).rejects.toThrow(MoqtProtocolError);
+  });
+
+  it('reports the spec-cited reason when properties appear on a non-Normal status object', async () => {
+    const bytes = encodeSubgroupStream({
+      type: 0x39,
+      trackAlias: 1,
+      groupId: 7,
+      objects: [{ objectIdDelta: 0, status: 0x3, properties: twoKeyValuePairs() }],
+    });
+    const reader = new StreamReader(streamOf(bytes));
+
+    await reader.readVarint();
+    const header = await readSubgroupHeader(reader, 0x39);
+
+    await expect(collect(readSubgroupObjects(reader, header))).rejects.toThrow(/non-Normal status carries properties/);
+  });
+
+  it('still accepts a non-Normal status when the properties block is empty', async () => {
+    const emptyProps = new Uint8Array(0);
+    const bytes = encodeSubgroupStream({
+      type: 0x39, // PROPERTIES bit set, but the object writes a zero-length block.
+      trackAlias: 1,
+      groupId: 7,
+      objects: [{ objectIdDelta: 0, status: 0x3, properties: emptyProps }],
+    });
+    const reader = new StreamReader(streamOf(bytes));
+
+    await reader.readVarint();
+    const header = await readSubgroupHeader(reader, 0x39);
+    const objects = await collect(readSubgroupObjects(reader, header));
+
+    expect(objects[0]).toMatchObject({ status: 'end-of-group', properties: [], payload: new Uint8Array(0) });
+  });
+
+  it('still accepts a Normal status object carrying non-empty properties', async () => {
+    const bytes = encodeSubgroupStream({
+      type: 0x39,
+      trackAlias: 1,
+      groupId: 7,
+      objects: [
+        { objectIdDelta: 0, payload: utf8Encode('a'), properties: twoKeyValuePairs() },
+        { objectIdDelta: 0, status: 0x3, properties: new Uint8Array(0) }, // clean end marker.
+      ],
+    });
+    const reader = new StreamReader(streamOf(bytes));
+
+    await reader.readVarint();
+    const header = await readSubgroupHeader(reader, 0x39);
+    const objects = await collect(readSubgroupObjects(reader, header));
+
+    expect(objects).toHaveLength(2);
+    expect(objects[0]!.status).toBe('normal');
+    expect(objects[0]!.properties).toEqual([
+      { type: 0x06, value: 90_000 },
+      { type: 0x07, value: utf8Encode('xyz') },
+    ]);
+    expect(objects[1]).toMatchObject({ status: 'end-of-group', properties: [] });
+  });
+
+  it('rejects a non-Normal status with properties even when earlier objects parsed cleanly', async () => {
+    const bytes = encodeSubgroupStream({
+      type: 0x39,
+      trackAlias: 1,
+      groupId: 7,
+      objects: [
+        { objectIdDelta: 0, payload: utf8Encode('a'), properties: twoKeyValuePairs() },
+        { objectIdDelta: 0, status: 0x3, properties: twoKeyValuePairs() },
+      ],
+    });
+    const reader = new StreamReader(streamOf(bytes));
+
+    await reader.readVarint();
+    const header = await readSubgroupHeader(reader, 0x39);
+
+    await expect(collect(readSubgroupObjects(reader, header))).rejects.toThrow(MoqtProtocolError);
+  });
 });
 
 describe('readFetchEntries', () => {

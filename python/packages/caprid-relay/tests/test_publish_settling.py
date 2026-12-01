@@ -99,7 +99,9 @@ async def test_writes_and_groups_complete_before_the_acknowledgement(cleanup: Cl
     await track.write(b"\x04")
 
     await wait_for(lambda: len(objects) == 4)
-    assert gate.waiting == 3
+    # Three data/group writes await acknowledgement, plus one for the session's own control stream:
+    # the §6.3 watcher awaits its acknowledgement too, so a peer STOP of it fails the session.
+    assert gate.waiting == 4
     assert not gate.released.done()
 
 

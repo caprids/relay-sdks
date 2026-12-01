@@ -22,6 +22,7 @@ import {
   encodeSetup,
   encodeSubscribe,
   encodeSubscribeOk,
+  encodeSubscribeTracks,
   isEmptyFetchRange,
   isRetryablePublishDoneStatus,
   isRetryableRequestErrorCode,
@@ -322,6 +323,42 @@ describe('encodePublishNamespace', () => {
       trackNamespace: ['anon'],
       parameters: { forward: 1 },
     });
+  });
+});
+
+describe('encodeSubscribeTracks', () => {
+  it('round-trips through the decoder as a subscribe-tracks kind', () => {
+    const [message] = decodeAll(
+      encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'], parameters: { forward: 1 } })
+    );
+
+    expect(message).toEqual({
+      kind: 'subscribe-tracks',
+      requestId: 1,
+      trackNamespacePrefix: ['live'],
+      parameters: { forward: 1 },
+    });
+  });
+
+  it('round-trips with no parameters and a zero-field prefix', () => {
+    const [message] = decodeAll(encodeSubscribeTracks({ requestId: 5, trackNamespacePrefix: [] }));
+
+    expect(message).toEqual({
+      kind: 'subscribe-tracks',
+      requestId: 5,
+      trackNamespacePrefix: [],
+      parameters: {},
+    });
+  });
+
+  it('encodes 0x51 on the wire (draft-22 §9.18), byte-for-byte', () => {
+    // type 0x51 (varint), 16-bit length, request id 1, prefix count 0, parameter count 0.
+    const bytes = encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: [] });
+    const deframer = new ControlMessageDeframer();
+    const [frame] = deframer.push(bytes);
+
+    expect(frame?.type).toBe(MESSAGE_TYPE.SUBSCRIBE_TRACKS);
+    expect([...bytes]).toEqual([0x51, 0x00, 0x03, 0x01, 0x00, 0x00]);
   });
 });
 
