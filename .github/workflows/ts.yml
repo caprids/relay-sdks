@@ -44,6 +44,8 @@ jobs:
 
   conformance:
     runs-on: ubuntu-latest
+    # The job takes about a minute. The limit ends a hung browser download or test (#364) long before GitHub's 6 hours.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: jdx/mise-action@v2
@@ -76,6 +78,9 @@ jobs:
   # end is Node's, so it needs no Python.
   conformance-websocket:
     runs-on: ubuntu-latest
+    # The job takes about 2 minutes with warm caches. The limit leaves room for both tries at the system libraries
+    # (10 and 15 minutes) on a slow mirror, and ends anything stuck after that (#364).
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - uses: jdx/mise-action@v2
