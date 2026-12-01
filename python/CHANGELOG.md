@@ -6,6 +6,14 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-media`: the frame sequencer resyncs forward through a wait for a missing video frame (#511). When a
+  gap inside a group, or a next group that started without its keyframe, coincided with a clock anchored on a
+  backlog, the sequencer used to wait out the gap deadline even though a newer keyframe was more than the target
+  latency ahead of the position. The keyframe then went out marked `gap`, `stats.resyncs` did not count it, the
+  clock was not reset, and the backlog stayed as added latency for the rest of the stream. An audio track on the
+  same clock hid this, so it showed on video-only streams and while audio was silent. The sequencer now passes
+  over the group it was waiting on, resets the clock and delivers the keyframe marked `resync`, as it already did
+  with no gap in the way. Nothing to change in an application.
 - `caprid-relay` requires `aioquic>=1.7.1,<1.10`, in place of `>=1.3,<1.4` (#569). aioquic 1.9 needs
   `cryptography` 48 or later; 1.7.1 to 1.8.0 take 43. A project that pins aioquic below 1.7.1 has to lift that pin.
   A `QuicConfiguration` passed to `connect_quic` must be built with keyword arguments, which aioquic 1.8.0 requires.
