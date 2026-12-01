@@ -161,7 +161,10 @@ class SubscribeFailed:
 
 @dataclass(slots=True, kw_only=True)
 class MoqtPublishSessionCallbacks:
-    """Synchronous callbacks a publish session calls as its state changes. Every one is optional."""
+    """Synchronous callbacks a publish session calls as its state changes. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and the session carries on.
+    """
 
     on_ready: Callable[[list[KeyValuePair]], None] | None = None
     """The server's SETUP arrived; the session is fully established."""

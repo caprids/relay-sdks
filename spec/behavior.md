@@ -564,16 +564,25 @@ promise's rejection. JS promises cannot be cancelled, so already-started work ma
 Delivery never awaits these results, and such callbacks are unsupported. Ordinary synchronous
 return values remain ignored.
 
-A callback that throws or raises synchronously does not end the subscription. Both SDKs contain the
-exception, report it, and keep delivering to that handler and to the others. This covers the
-callbacks of `subscribe`, `subscribeSwitchable` and a supervised `want` in TypeScript, and of
-`subscribe`, `subscribe_switchable` and a supervised `want` in Python. TypeScript reports to
-`console.error`, with the thrown value as the error's cause. Python logs the exception and its
-traceback at error level on the `caprid_relay` logger. Python contains `Exception` only, so a
-cancellation still propagates. Handlers given to the generic core or to
-`subscriber.trackSource.subscribe` (`subscriber.track_source.subscribe` in Python) are not
-contained: there the core reports a raising object callback as a reset of the subgroup and drops
-the rest of it, and a raising control-message callback cancels the subscription without ending it
+A callback that throws or raises synchronously ends nothing. It is the application's code, so the
+SDKs never read its exception as a reset of a subgroup or fetch stream, never as the peer's protocol
+violation (even when it is a `MoqtProtocolError`), and never as a reason to cancel the request. Both
+SDKs contain the exception, report it, and keep delivering to that handler and to the others. The
+rule holds for every callback an application gives either SDK: those of `subscribe`,
+`subscribeSwitchable` / `subscribe_switchable` and a supervised `want`; those given to the borrowed
+track source, `subscriber.trackSource` (`subscriber.track_source` in Python); and those given to the
+generic core directly, for subscribe, fetch, track status, namespace subscriptions, the session
+callbacks and the publish session callbacks. A callback that raises while the session tears down is
+contained the same way, and teardown goes on to its end.
+
+The generic core contains each call it makes into a handler. The product subscription also contains
+each of its consumers, so that with several consumers on one subscription, one that raises keeps
+the event from none of the others. An exception is reported once, by the layer that caught it.
+TypeScript reports to `console.error`, with the thrown value as the error's cause. Python logs the
+exception and its traceback at error level, on the `caprid_relay` logger when the product
+subscription caught it and on the `moq_core` logger when the core did. Python contains `Exception`
+only, so a cancellation still propagates. To end a subscription from inside a handler, call its
+`cancel()`; raising does not end it
 ([issue #575](https://github.com/muxinc/relay-sdks/issues/575)).
 
 Use the iterator for awaited work. If starting independent work deliberately, use a synchronous

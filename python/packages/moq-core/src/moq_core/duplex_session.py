@@ -342,10 +342,8 @@ class MoqtDuplexSession:
             _call(subscriber_callbacks.on_goaway, goaway)
 
         def on_publisher_closed(info: Closed) -> None:
-            try:
-                _call(publisher_callbacks.on_closed, info)
-            finally:
-                publisher_view.end()
+            _call(publisher_callbacks.on_closed, info)
+            publisher_view.end()
 
         self.subscriber: MoqtSession = _DuplexSubscriber(
             self,
@@ -395,7 +393,8 @@ class MoqtDuplexSession:
             return
 
         self._ending = True
-        # A throwing subscriber callback must not leave the publisher, and with it the transport, open.
+        # The subscriber contains its callbacks; should its teardown fail anyway, the publisher, and with it the
+        # transport, still ends.
         try:
             end_subscriber()
         finally:

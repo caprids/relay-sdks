@@ -1253,6 +1253,47 @@ describe('createMoqtPublishSession', () => {
     subscriber.destroy();
   });
 
+  // #575: the publish session contains its callbacks, so a throwing one changes nothing on the wire.
+  it('serves a subscription, its update and its end whatever its callbacks throw', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const thrown: string[] = [];
+    const closes: unknown[] = [];
+    const fail =
+      (name: string) =>
+      (...args: unknown[]) => {
+        thrown.push(name);
+        if (name === 'onTrackBinding') bindings.push((args[0] as { trackAlias?: number }).trackAlias);
+        throw new MoqtProtocolError(name);
+      };
+    const bindings: (number | undefined)[] = [];
+    const { pair, session, subscriber } = makePublishHarness({
+      onSubscribe: fail('onSubscribe'),
+      onTrackBinding: fail('onTrackBinding'),
+      onRequestUpdate: fail('onRequestUpdate'),
+      onSubscribeEnd: fail('onSubscribeEnd'),
+      onClosed: (info) => closes.push(info),
+    });
+
+    await session.ready;
+    const track = session.registerTrack({ trackNamespace: NAMESPACE, trackName: 'video' });
+    const sub = await rawSubscribe(pair.server, 'video', 111);
+
+    await vi.waitFor(() => expect(bindings).toEqual([111]));
+    await sub.send(encodeRequestUpdate(113, { subgroupDeliveryTimeout: 40 }));
+    await vi.waitFor(() => expect(sub.received.map((m) => m.kind)).toEqual(['subscribe-ok', 'request-ok']));
+    track.end();
+    await vi.waitFor(() => expect(sub.ended()).toBe(true));
+    expect(sub.failure()).toBeUndefined();
+    expect(sub.received.map((m) => m.kind)).toEqual(['subscribe-ok', 'request-ok', 'publish-done']);
+    expect(bindings).toEqual([111, undefined]);
+    expect(thrown).toEqual(['onSubscribe', 'onTrackBinding', 'onRequestUpdate', 'onSubscribeEnd', 'onTrackBinding']);
+    expect(closes).toEqual([]);
+    expect(logged.mock.calls.map(([error]) => ((error as Error).cause as Error).message)).toEqual(thrown);
+    logged.mockRestore();
+    session.destroy();
+    subscriber.destroy();
+  });
+
   it('treats announce-carrier loss after a GOAWAY as migration, not failure', async () => {
     const goaways: number[] = [];
     const endings: unknown[] = [];

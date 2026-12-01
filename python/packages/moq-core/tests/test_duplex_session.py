@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -416,7 +417,10 @@ async def test_drops_a_request_to_the_subscriber_still_arriving_when_it_is_destr
     await h.end()
 
 
-async def test_still_drains_and_closes_the_publisher_when_a_subscriber_callback_raises_during_destroy() -> None:
+async def test_still_drains_and_closes_the_publisher_when_a_subscriber_callback_raises_during_destroy(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="moq_core")
     publisher_closed: list[Closed] = []
 
     def on_closed(_: Closed) -> None:
@@ -432,9 +436,11 @@ async def test_still_drains_and_closes_the_publisher_when_a_subscriber_callback_
     )
     solicitation = await solicited(h)
 
-    with pytest.raises(RuntimeError, match="application bug"):
-        h.session.destroy()
+    # The core contains the callback (#575): destroy() returns, and the raise is logged once.
+    h.session.destroy()
     await wait_for(lambda: namespace_done(solicitation) and len(publisher_closed) == 1)
+    logged = [record for record in caplog.records if record.name == "moq_core"]
+    assert [str(record.exc_info[1]) for record in logged if record.exc_info] == ["application bug"]
 
 
 async def test_ends_the_publisher_cleanly_when_the_transport_closes_before_its_synthetic_streams_end() -> None:

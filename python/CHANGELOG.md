@@ -6,6 +6,24 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-core`: the core contains every application callback it calls, so one that raises ends nothing and is never
+  mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `track_status` and
+  `subscribe_namespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to
+  `subscriber.track_source`, which reach the core unchanged. Before, an exception from `on_object` or `on_subgroup_end`
+  was reported as `on_subgroup_reset` carrying the application's own error, and the rest of that subgroup was dropped;
+  an exception from `on_entry` or `on_end` was reported as a fetch `on_reset` in the same way. An exception from a
+  control-message handler such as `on_ok`, `on_done` or `on_goaway` cancelled the request on the wire with nothing
+  logged, and no later callback for it ran. A raised `MoqtProtocolError` closed the session with `PROTOCOL_VIOLATION`.
+  An exception from a session or publish session callback could stop the work in progress: a raising `on_subscribe` left
+  a subscription accepted but never bound; a raising `on_ready` stopped the session reading its control stream, so a
+  later GOAWAY on it was lost; and a raising callback during teardown stopped the teardown before the rest of the
+  pending requests and `on_closed` heard of it. The core now logs the exception with its traceback on the `moq_core`
+  logger, at error level, and carries on delivering, to that callback and to the others. It contains `Exception` only,
+  so a cancellation still propagates. An exception that the subscription from `subscribe`, `subscribe_switchable` or a
+  supervised `want` contains (#510) never reaches the core, so it is still logged once, on the `caprid_relay` logger.
+  This is a behaviour change for an application that raised on purpose. To end a subscription or fetch from a handler,
+  call its `cancel()`. To close the session, call `close()` or `destroy()`. A `destroy()` whose `on_closed` raises no
+  longer raises itself.
 - `caprid-moq-core`: a subscribe session fails when the peer stops or resets the session's control stream (#577).
   This is the subscribe-side twin of the #508 fix below. `MoqtSession` used to notice a stopped control stream only
   when the whole transport closed. Until then the session stayed live, its subscriptions waited on a dead session,
@@ -74,8 +92,8 @@ is in [docs/releasing.md](../docs/releasing.md).
   logged: no later callback ran and `ended` never settled. A handler that raised `MoqtProtocolError` closed the
   connection. The SDK now logs the exception with its traceback on the `caprid_relay` logger, at error level, and
   keeps delivering to every handler. This covers `subscribe`, `subscribe_switchable` and a supervised subscriber's
-  `want`. Handlers given to `subscriber.track_source.subscribe` are not covered. Nothing to change in an
-  application.
+  `want`. Handlers given to `subscriber.track_source.subscribe` are contained by the core instead (#575). Nothing
+  to change in an application.
 - `caprid-moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
   every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
   message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
