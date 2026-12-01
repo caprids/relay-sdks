@@ -4,6 +4,28 @@ The Python packages release together at one version: `caprid-relay`, `caprid-moq
 1.0, a minor version can break the API; each section says what changed and what to do about it. How to cut a release
 is in [docs/releasing.md](../docs/releasing.md).
 
+## Unreleased
+
+- `caprid-relay` requires `aioquic>=1.7.1,<1.10`, in place of `>=1.3,<1.4` (#569). aioquic 1.9 needs
+  `cryptography` 48 or later; 1.7.1 to 1.8.0 take 43. A project that pins aioquic below 1.7.1 has to lift that pin.
+  A `QuicConfiguration` passed to `connect_quic` must be built with keyword arguments, which aioquic 1.8.0 requires.
+  What changes with the newer aioquic:
+  - aioquic 1.7.1 sends a FIN that did not fit in the packet being built, so the adapter's retry for a dropped FIN
+    is gone.
+  - aioquic 1.7.0 no longer keeps the ID of every finished stream, so a long-lived publisher's connection no longer
+    grows by about 28 bytes for each group it has sent.
+  - aioquic now returns stream credit only as the peer's streams finish, and starts at 128 with no option. The
+    connection grants the relay 1000 unidirectional streams at once instead, as `@caprid/relay-quic` does, so a
+    subscriber whose uplink stalls for a moment does not stall a track that takes a stream per object.
+  - A peer that selects no application protocol, or one that was not offered, still fails the dial with
+    `TRANSPORT_ERROR`. aioquic now refuses that handshake itself, so the message reads
+    `QUIC connection terminated: No common ALPN protocols (code 0x178)`.
+  - aioquic encrypts and decrypts packets through `cryptography` instead of its own C extension. Receiving costs
+    about a fifth more CPU for each MB: roughly 30 MB/s on an idle core, where aioquic 1.3 reached roughly 40. Media
+    bitrates are far below both.
+
+  Nothing to change in an application that leaves aioquic to the package.
+
 ## 0.6.0
 
 - `caprid_relay.diagnostics`, a new module: client diagnostics, as in the TypeScript SDK's `@caprid/relay/diagnostics`

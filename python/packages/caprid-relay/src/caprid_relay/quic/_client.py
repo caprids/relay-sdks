@@ -11,13 +11,12 @@ from urllib.parse import urlsplit
 from aioquic.quic import events as quic_events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
-from aioquic.quic.packet import QuicErrorCode, QuicFrameType
 
 from moq_core._tasks import observe, spawn
 from moq_core.transport import BidirectionalStream, SendStream
 
 from ..connect_session import ConnectingTransport
-from ._aioquic import finish_receiving_half, stream_credit_left
+from ._aioquic import allow_incoming_unidirectional_streams, stream_credit_left
 from ._errors import QuicTransportError, _from_native_wire_code, _session_error, _to_h3_error_code
 from ._protocol import QuicProtocol
 from ._session import _CLOSE_DRAIN_TIMEOUT, QuicStreamSession
@@ -27,8 +26,13 @@ _DEFAULT_PORT = 443
 _MAX_DATAGRAM_FRAME_SIZE = 65536
 """MOQT requires the QUIC DATAGRAM extension (draft-22 §6.2), so the dialer offers it; the core sends none."""
 
-_NO_APPLICATION_PROTOCOL = QuicErrorCode.CRYPTO_ERROR + 120
-"""The CONNECTION_CLOSE code for TLS's ``no_application_protocol`` alert (RFC 9001 §4.8, RFC 7301 §3.2)."""
+_INCOMING_UNIDIRECTIONAL_STREAMS = 1000
+"""How many unidirectional streams the relay may have open to this connection at once (MAX_STREAMS, RFC 9000 §4.6).
+
+The relay delivers each group of a track on a stream of its own, so a voice track at 50 frames a second takes 50
+streams a second, and the credit for each closed stream returns over this end's uplink. 1000 is a 20 s stall of
+that uplink on one such track. aioquic's own 128 is under 3 s. ``@caprid/relay-quic`` grants the same 1000.
+"""
 
 
 def _dial_target(url: str) -> tuple[str, int]:
@@ -117,6 +121,7 @@ class QuicSession(QuicStreamSession[NativeQuicProtocol]):
                 raise _session_error(f"could not resolve {host}")
 
             connection = QuicConnection(configuration=self._build_configuration(host))
+            allow_incoming_unidirectional_streams(connection, _INCOMING_UNIDIRECTIONAL_STREAMS)
             sock, addr = open_socket([info[4] for info in infos])
             udp_transport, protocol = await loop.create_datagram_endpoint(
                 lambda: NativeQuicProtocol(connection, self, owns_transport=True, receive_socket=sock, keepalive=True),
@@ -175,24 +180,12 @@ class QuicSession(QuicStreamSession[NativeQuicProtocol]):
         return configuration
 
     def _select_protocol(self, protocol: NativeQuicProtocol) -> None:
-        """Accept the handshake only with an offered ALPN: none, or another, fails the dial (TA-7, TA-8)."""
-        selected = protocol.alpn_protocol
+        """The negotiated ALPN is the protocol identifier (TA-8).
 
-        if selected is not None and selected in self.protocols:
-            self.protocol_id = selected
-            return
-
-        message = (
-            "the peer selected no application protocol"
-            if selected is None
-            else f"the peer selected an unoffered application protocol {selected!r}"
-        )
-        self._closing = True
-        protocol._quic.close(
-            error_code=_NO_APPLICATION_PROTOCOL, frame_type=QuicFrameType.PADDING, reason_phrase=message
-        )
-        protocol.transmit()
-        raise _session_error(message)
+        aioquic fails the handshake itself, with TLS's ``no_application_protocol`` alert, when the peer selects no
+        protocol or one that was not offered (TA-7), so a completed handshake has one of ``protocols``.
+        """
+        self.protocol_id = protocol.alpn_protocol
 
     def _ended_error(self) -> BaseException | None:
         """The error the session already ended with, if it ended with one."""
@@ -208,7 +201,6 @@ class QuicSession(QuicStreamSession[NativeQuicProtocol]):
         stream_id = protocol._quic.get_next_available_stream_id(is_unidirectional=True)
         # Sending nothing creates the stream, so the next create gets the next id.
         protocol._quic.send_stream_data(stream_id, b"", False)
-        finish_receiving_half(protocol._quic, stream_id)
         send = self._add_send(protocol, stream_id)
         protocol.transmit()
         return send

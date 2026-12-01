@@ -21,7 +21,7 @@ from aioquic.quic.stream import QuicStream
 from moq_core._tasks import observe
 from moq_core.transport import BidirectionalStream, ReceiveStream
 
-from ._aioquic import acknowledged, connection_stats, live_stream, reset_pending, transmitted
+from ._aioquic import acknowledged, connection_stats, live_stream, reset_code, reset_pending, transmitted
 from ._errors import QuicTransportError, _session_error, _stream_error
 from ._protocol import QuicProtocol
 from ._streams import _ReceiveHalf, _SendHalf, _StreamQueue
@@ -243,9 +243,8 @@ class QuicStreamSession(Generic[P]):
         pending on the stream), so a caller is not held for a full round trip on a healthy link. A
         closed send half stays watched until aioquic discards the stream, though: that discard is how
         the session learns the FIN was acknowledged, tells the half (which is what a settling group's
-        acknowledgement waits on), and the per-stream state can go. (The dropped-FIN
-        retry in ``_fin_retry`` watches those FINs on its own and re-queues one aioquic consumed without
-        sending; ``close()`` on the session waits for the acknowledgement before tearing the connection down.)
+        acknowledgement waits on), and the per-stream state can go. (``close()`` on the session waits
+        for the acknowledgement before tearing the connection down.)
 
         Per-stream state is dropped only once aioquic itself has discarded the stream (both halves
         done and the FIN or reset acknowledged). Until then a retransmitted FIN still finds the
@@ -270,6 +269,15 @@ class QuicStreamSession(Generic[P]):
 
         if send is None:
             return receive is not None and receive.ended  # until aioquic discards the finished stream
+
+        if not send.resetting:
+            code = reset_code(stream)
+
+            if code is not None:
+                # A reset this end did not ask for is aioquic answering the peer's STOP_SENDING. From aioquic
+                # 1.9.0 a stop that arrives after the FIN was written has no event of its own, so the half
+                # hears of it here (TA-15); any other stop has one, and this repeats it harmlessly.
+                send.stopped(self._from_wire_code(code))
 
         if stream.sender.is_finished:
             if send.closed:
@@ -371,13 +379,8 @@ class QuicStreamSession(Generic[P]):
         protocol._quic.send_stream_data(half.stream_id, data, end_stream)
         waiter = half.transmit_waiter()
         protocol.watch_stream(half.stream_id, self)
-
-        if end_stream:
-            protocol.fin_retry.watch(half.stream_id)
-
         # Coalesce concurrent writes into one transmit per loop turn, the way aioquic's own stream
-        # adapter does. Transmitting per write instead packs packets so tightly that a following
-        # FIN-only frame can be dropped (aioquic consumes it even when the packet is already full).
+        # adapter does.
         protocol._transmit_soon()
         # Shielded: a caller that stops waiting (a deadline, a cancelled task) must not cancel the
         # future that concurrent and later writers on this stream share. Its bytes stay queued and
@@ -401,8 +404,8 @@ class QuicStreamSession(Generic[P]):
             protocol._quic.reset_stream(stream_id, self._to_wire_code(code))
             protocol.watch_stream(stream_id, self)
             protocol.transmit()
-        except (ValueError, AssertionError):
-            pass
+        except (ValueError, RuntimeError):
+            pass  # aioquic refuses a stream it never opened or cannot use that way: nothing to reset or stop
 
     def stop_stream(self, stream_id: int, code: int) -> None:
         protocol = self._protocol
@@ -413,5 +416,5 @@ class QuicStreamSession(Generic[P]):
         try:
             protocol._quic.stop_stream(stream_id, self._to_wire_code(code))
             protocol.transmit()
-        except (ValueError, AssertionError):
-            pass
+        except (ValueError, RuntimeError):
+            pass  # aioquic refuses a stream it never opened or cannot use that way: nothing to reset or stop
