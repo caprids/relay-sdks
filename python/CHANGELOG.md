@@ -6,6 +6,113 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-core`: a publish session fails when the peer stops or resets the session's control stream (#508).
+  Draft-22 §6.3 keeps a control stream open for the session's lifetime, so a peer that stops it has ended the
+  session. `MoqtPublishSession` used to notice only when the whole transport closed. Until then the session stayed
+  live, a publisher kept opening streams and writing objects that went nowhere, and `on_closed` did not fire. When
+  the transport then closed cleanly, the session reported a clean close. The session now closes the transport with
+  `INTERNAL_ERROR` (0x1) and calls `on_closed` with the stream's error as soon as the stop arrives, as the
+  TypeScript publish session does. A `caprid-relay` publisher reports it as `TRANSPORT_ERROR` in phase
+  `connection`. A control stream that fails because the session itself ended is not a stop: the session still
+  reports the transport's own closure, so a relay's close code such as `UNAUTHORIZED` at credential expiry is
+  reported as before. Nothing to change in an application.
+- `caprid-moq-core` and `caprid-relay`: an object whose status is not normal can no longer carry properties, in
+  either direction (#514). MOQT draft-22 §11.1.2 allows properties only on an object with status Normal, and requires
+  an endpoint that receives them on any other object to close the session.
+  - Receiving: a subgroup object with an end-of-group or end-of-track status and a non-empty Properties block now
+    closes the session with `PROTOCOL_VIOLATION`. The SDK used to deliver it to `on_object` with the properties
+    attached. A conforming peer never sends one, and moq-relay does not.
+  - Sending: a group writer's `write`, `write_text` and `write_json` raise `ValueError` when called with an empty
+    payload, a `status` of `end-of-group` or `end-of-track`, and a non-empty `properties` list. This is a behaviour
+    change: the call used to succeed and send an object that a conforming receiver answers by closing the session.
+    Nothing is written and the group stays open, so drop `properties` from the marker and write again. A status
+    passed with a payload was never sent and still is not, so that object keeps its properties.
+  - The core subgroup writer's `write_object` rejects the same object with a `MoqtProtocolError`, for a caller that
+    writes through `caprid-moq-core` directly.
+- `caprid-moq-media`: the frame sequencer resyncs forward through a wait for a missing video frame (#511). When a
+  gap inside a group, or a next group that started without its keyframe, coincided with a clock anchored on a
+  backlog, the sequencer used to wait out the gap deadline even though a newer keyframe was more than the target
+  latency ahead of the position. The keyframe then went out marked `gap`, `stats.resyncs` did not count it, the
+  clock was not reset, and the backlog stayed as added latency for the rest of the stream. An audio track on the
+  same clock hid this, so it showed on video-only streams and while audio was silent. The sequencer now passes
+  over the group it was waiting on, resets the clock and delivers the keyframe marked `resync`, as it already did
+  with no gap in the way. Nothing to change in an application.
+- `caprid-relay` requires `aioquic>=1.7.1,<1.10`, in place of `>=1.3,<1.4` (#569). aioquic 1.9 needs
+  `cryptography` 48 or later; 1.7.1 to 1.8.0 take 43. A project that pins aioquic below 1.7.1 has to lift that pin.
+  A `QuicConfiguration` passed to `connect_quic` must be built with keyword arguments, which aioquic 1.8.0 requires.
+  What changes with the newer aioquic:
+  - aioquic 1.7.1 sends a FIN that did not fit in the packet being built, so the adapter's retry for a dropped FIN
+    is gone.
+  - aioquic 1.7.0 no longer keeps the ID of every finished stream, so a long-lived publisher's connection no longer
+    grows by about 28 bytes for each group it has sent.
+  - aioquic now returns stream credit only as the peer's streams finish, and starts at 128 with no option. The
+    connection grants the relay 1000 unidirectional streams at once instead, as `@caprid/relay-quic` does, so a
+    subscriber whose uplink stalls for a moment does not stall a track that takes a stream per object.
+  - A peer that selects no application protocol, or one that was not offered, still fails the dial with
+    `TRANSPORT_ERROR`. aioquic now refuses that handshake itself, so the message reads
+    `QUIC connection terminated: No common ALPN protocols (code 0x178)`.
+  - aioquic encrypts and decrypts packets through `cryptography` instead of its own C extension. Receiving costs
+    about a fifth more CPU for each MB: roughly 30 MB/s on an idle core, where aioquic 1.3 reached roughly 40. Media
+    bitrates are far below both.
+
+  Nothing to change in an application that leaves aioquic to the package.
+- `caprid-relay`: a subscription callback that raises no longer ends or damages the subscription (#510). An
+  exception from `on_object` or `on_subgroup_end` used to be reported as `on_subgroup_reset`, carrying the
+  application's own error, and the rest of that subgroup was dropped. An exception from a handler such as
+  `on_publisher_done`, `on_goaway` or `on_subscribed` used to cancel the subscription on the wire with nothing
+  logged: no later callback ran and `ended` never settled. A handler that raised `MoqtProtocolError` closed the
+  connection. The SDK now logs the exception with its traceback on the `caprid_relay` logger, at error level, and
+  keeps delivering to every handler. This covers `subscribe`, `subscribe_switchable` and a supervised subscriber's
+  `want`. Handlers given to `subscriber.track_source.subscribe` are not covered. Nothing to change in an
+  application.
+- `caprid-moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
+  every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
+  message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
+  peer's tracks, so a publisher on an older SDK would lose its connection there. A malformed SUBSCRIBE_TRACKS is
+  still a protocol violation. Nothing to change in an application.
+
+## 0.6.0
+
+- `caprid_relay.diagnostics`, a new module: client diagnostics, as in the TypeScript SDK's `@caprid/relay/diagnostics`
+  (#435). `create_diagnostics()` records events, each with a sequence number, holding the last 10 minutes, and stats
+  sections read at each snapshot. It records a `start` event first (the SDK's version, `app` and `build` from
+  `create_diagnostics(app=DiagnosticsApp(name, build))`, and the interpreter: `python`, `implementation`, `platform`)
+  and holds it for its life. `publish_diagnostics(diagnostics, publisher)` publishes them on `diag.events` and
+  `diag.stats` of a publication of the client's own, by convention `<account>/diag/<app>/<group>/<client>`, sending
+  nothing while nobody subscribes and replaying what it holds each time the relay subscribes.
+  `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(...))` reads them, each event once. Both tracks
+  have a publisher priority behind media (224 and 240, `events_priority` and `stats_priority`), and a snapshot that
+  cannot go out within two stats intervals is dropped. The wire is the TypeScript SDK's, field for field, so one
+  collector reads both; `spec/vectors/diagnostics.json` holds the cases both suites check. Durations are in seconds
+  (`keep`, `stats_interval`). There is no `watch_page` (no browser) or `watch_audio_input` (no audio player input).
+  Nothing to change in an application.
+- `caprid-relay`: a `diagnostics` option on `connect_supervised_publisher`, `connect_supervised_subscriber`,
+  `connect_supervised_relay`, `FrameWriter` and `FrameReader` reports into a recorder, as in the TypeScript SDK (#435):
+  connection status with the carrier and the relay's host, a `dial` event per connection attempt (carrier, relay host,
+  milliseconds, and `ok`, `timeout`, `refused` or `error`), generations, a `publication` event per root, every want's
+  subscribe (namespace and track), first object, publisher done, restart (with `behindMs` for a catch-up), move (with
+  `firstObjectMs`) and error, and the `link` and `wants` sections. A frame writer reports a `send` section (objects,
+  bytes, groups, backlog, outcomes, slow writes, keyframe requests, input gaps) and `input-gap` events; a frame reader a
+  `receive` section (objects, bytes, arrival gaps, reordering, the delay spread, the sequencer's counters) and
+  `arrival-gap` events. While a connection is live, a `transport` section carries what the aioquic transport's new
+  `get_stats()` gives: `rttMs`, `rttVarMs`, `minRttMs`, `sentBytes`, `receivedBytes`, `sentPackets`, `lostPackets`,
+  `lostBytes` and `sendRateKbps` (aioquic's pacing rate). Without the option nothing changes.
+- `caprid_relay.diagnostics`: `publish_cmcd(diagnostics, publisher, ...)` publishes CMCD v2 (CTA-5004-B) records on a
+  third track, `diag.cmcd`, as the TypeScript SDK's `publishCmcd` does, byte for byte (#435): one record per remote
+  media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each group an MSF
+  Event Timeline array, nothing sent without demand. It derives `sta`, `br`, `mtp`, `dfa`, `bs`, `bsa`, `bsd`,
+  `bsda`, `ec` and `msd` from what the recorder holds; `bl`, `tbl`, audio starvation and `bg` follow only an `audio` or
+  `page` section the application records, since Python has no audio player or page. The application adds keys per
+  track with `keys`. Durations are in seconds (`interval`, `batch_interval`). `follow_diagnostics` takes
+  `FollowDiagnosticsHandlers(on_cmcd=...)`, and `DIAGNOSTICS_TRACKS.cmcd` names the track.
+  `spec/vectors/cmcd.json` holds cases both suites check. Nothing to change in an application.
+- `caprid-relay`: a want's `on_subscribed` also gets the track the subscription was made on, as a third argument, when
+  the callback takes one; a two-argument callback is called as before. A frame reader on a want names what it reads in
+  its `receive` section (`namespace`, `track`) and how long since its latest object (`sinceObjectMs`). A `link` or
+  `want` event with an error carries its `code`. Nothing to change in an application.
+
+## 0.5.0
+
 - `caprid-relay`: `connect_supervised_relay(url, ...)` supervises one connection that publishes and subscribes, as in
   the TypeScript SDK (#529). It takes `connect_relay`'s options plus `reconnect`, `rotate_before`, `on_generation` and
   `on_status`, and returns a `SupervisedRelay`. A `SupervisedRelay` has the supervised subscriber's `want`, `unwant`,

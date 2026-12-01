@@ -642,13 +642,23 @@ describe('write slot: groups', () => {
     await expect(group.write(bytes(), { status: 'later' as never })).rejects.toThrow(RangeError);
     await expect(group.write(bytes(), { status: 'later' as never })).rejects.toThrow('Unknown object status');
     await expect(group.write(bytes(), { status: 7 as never })).rejects.toThrow(TypeError);
+    // Only an object with status normal can have properties (draft-22 §11.1.2).
+    for (const status of ['end-of-group', 'end-of-track'] as const) {
+      const refused = { properties: [{ type: 2, value: 7 }], status };
+      await expect(group.write(bytes(), refused)).rejects.toThrow(RangeError);
+      await expect(group.write(bytes(), refused)).rejects.toThrow('non-normal status cannot carry properties');
+      await expect(group.writeText('', refused)).rejects.toThrow(RangeError);
+    }
+    expect(group.objectCount).toBe(0);
+    expect(opened[0]?.objects).toEqual([]);
     await group.write(bytes(1));
-    await group.write(bytes(2), { properties: [{ type: 2, value: 7 }] });
-    await group.write(bytes(), { status: 'end-of-group' });
+    // Allowed: the core writes a status only with an empty payload, so it sends this object as normal.
+    await group.write(bytes(2), { properties: [{ type: 2, value: 7 }], status: 'end-of-group' });
+    await group.write(bytes(), { properties: [], status: 'end-of-group' });
     expect(group.objectCount).toBe(3);
     expect(opened[0]?.objects.map((object) => [object.objectId, object.status])).toEqual([
       [0, 'normal'],
-      [1, 'normal'],
+      [1, 'end-of-group'],
       [2, 'end-of-group'],
     ]);
     await group.close();

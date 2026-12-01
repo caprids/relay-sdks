@@ -202,6 +202,10 @@ async def read_subgroup_objects(reader: StreamReader, header: SubgroupHeader) ->
         properties = await _read_object_properties(reader) if header.has_properties else []
         payload_length = _check_payload_length(await reader.read_varint())
         status: ObjectStatus = _read_object_status(await reader.read_varint()) if payload_length == 0 else "normal"
+        # Only an Object with status Normal can have properties (§11.1.2).
+        if status != "normal" and properties:
+            raise MoqtProtocolError("object with non-Normal status carries properties")
+
         payload = await reader.read_bytes(payload_length) if payload_length > 0 else b""
 
         yield MoqtObject(

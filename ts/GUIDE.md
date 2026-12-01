@@ -1,7 +1,14 @@
 # Relay JavaScript SDK
 
-Publish and subscribe to arbitrary track objects through Relay without Video.js, a media catalog,
-or a player. `@caprid/relay` runs in a browser page, and its default transport is **browser
+> **Note:** The published task-oriented Relay and media guides now live in [`../docs/guides/`](../docs/guides/connecting.md) and at [caprid.com/docs](https://www.caprid.com/docs/). This file is retained for local reference and repo-checkout walkthroughs.
+
+Publish and subscribe to arbitrary track objects through Relay from a browser page or Node, or to
+live video and audio with WebCodecs and the headless players in `@caprid/moq-media`. A track of data
+needs no Video.js, media catalog, or player. For media, go to [publishing media](#publishing-media)
+and [subscribing to media](#subscribing-to-media), which covers [playing audio](#playing-audio) and
+[playing video](#playing-video).
+
+`@caprid/relay` runs in a browser page, and its default transport is **browser
 WebTransport in a secure context** (HTTPS or localhost). In Node 24 or later, import from
 `@caprid/relay/node`, which connects over native QUIC through the optional `@caprid/relay-quic`
 package (see the [README's Node section](README.md#node)). Other runtimes must supply a compatible
@@ -526,6 +533,9 @@ WebTransport handshake has not completed within `webSocketDelayMs` (default 250 
 Eyeballs), the WebSocket dial starts alongside it, and whichever is ready first carries the
 connection; the other is closed. A WebTransport handshake that fails sooner starts the WebSocket at
 once, and where the runtime has no usable WebTransport the fallback dials WebSocket straight away.
+`onFallback(report)` gets a `WebSocketFallbackReport`, the same one the connection's `fallback`
+holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket was ready first) or `'failed'`, and
+`error` holds what the WebTransport dial failed with.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the
@@ -1812,6 +1822,186 @@ The publisher and the viewer set different things, under similar names:
 | `staleAfterMs` on `want` | viewer | Resubscribes a track that has been silent that long. The want restarts with reason `'stale'`. Use it only for tracks that are never silent while live. |
 | `mediaTrackProperties(kind, { targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
+
+## Client diagnostics
+
+Every client can record what it saw (links coming and going, dial attempts, subscriptions
+restarting, audio running dry, the tab going to the background) and publish it, for a collector or
+an operator to read while it happens. It is TypeScript only, in `@caprid/relay/diagnostics`.
+Nothing is sent while nobody subscribes.
+
+A client publishes its diagnostics on a publication of its own, separate from its media, at
+`<account>/diag/<app>/<group>/<client>`. Your server mints the client's token, so your server fixes
+the path: `group` is the id you already group clients by (a room, an event), and `client` is the id
+you give this client, random per session and never a person's name. One token and one connection
+carry both, the token granting the media and that one diag path:
+
+```json
+{ "root": "huddle", "get": ["rooms/<room>"], "put": ["rooms/<room>/p/<pid>", "diag/huddle/<room>/<pid>"] }
+```
+
+A collector's key then reads diagnostics and never media: `{ "root": "<account>", "get": ["diag"] }`.
+
+```ts
+import { createDiagnostics, publishDiagnostics, watchPage } from '@caprid/relay/diagnostics';
+
+// Name the app and its build: they go in the recorder's start event, with the SDK's version and the browser.
+const diagnostics = createDiagnostics({ app: { name: 'huddle', build: BUILD_SHA } });
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+const media = relay.publish(['rooms', room, 'p', pid]);
+const publication = publishDiagnostics(diagnostics, relay.publish(['diag', 'huddle', room, pid]));
+
+// Your own events and counters, alongside the SDK's. Ids and counters only: they leave the client.
+diagnostics.event('app.joined', { participant: pid });
+diagnostics.section('app.video', () => ({ layer, freezes }));
+```
+
+A client that only plays reports the same way. It wants its media and publishes nothing but its
+diagnostics:
+
+```ts
+const diagnostics = createDiagnostics({ app: { name: 'player', build: BUILD_SHA } });
+// The token grants { get: ["events/<id>"], put: ["diag/player/<id>/<viewer>"] }.
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+relay.want('video', { namespace: ['events', id], track: 'video', generations: true }, { onObject });
+relay.want('audio', { namespace: ['events', id], track: 'audio', generations: true }, { onObject });
+const unwatch = watchPage(diagnostics);
+publishDiagnostics(diagnostics, relay.publish(['diag', 'player', id, viewer]));
+```
+
+Each published root's tracks move to each new connection with it, so the diag tracks follow
+reconnects and rotations. A supervised publisher can also carry them on its media broadcast,
+`publishDiagnostics(diagnostics, publisher)`, but then whoever reads them can read the media too.
+
+The SDK reports into the recorder when you give it one: the supervised connections (their status,
+the transport and relay host they ended up on, generations, and every want's subscribe, first object,
+restart, move and error, with how long a move waited for its first object and how far behind a
+catch-up was), frame writers (what became of each frame, bytes sent, keyframe requests, and gaps in
+the timestamps the encoder hands over), frame readers (bytes, arrival gaps, objects that arrived out
+of order, the spread of arrival delays, and the sequencer's counters) and, through
+`watchAudioInput`, audio player inputs (their counters, and each stretch of concealed audio). The
+supervised connections also report each dial attempt (carrier, relay host, how long, and whether it
+came up, timed out or was refused), why a `withWebSocketFallback` transport fell back to WebSocket,
+each root they publish, and, while live, the transport's RTT and send rate where the browser's
+WebTransport `getStats()` gives them. `watchPage(diagnostics)` adds the page: visibility, freezes,
+the back/forward cache, going offline, and network changes. A supervised publisher reports under the scope `publisher`, a supervised subscriber under
+`subscriber`, and a supervised relay, which carries the links and wants of both, under `relay`. Give
+each writer and reader a scope of its own, and a second subscriber too:
+
+```ts
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+publishDiagnostics(diagnostics, relay.publish(root));
+// Or, on separate connections:
+const subscriber = await connectSupervisedSubscriber({ getToken, diagnostics });
+const roster = await connectSupervisedSubscriber({ getToken, diagnostics: diagnostics.scope('roster') });
+const audio = createFrameWriter(track, { grouping: 'frame', diagnostics: diagnostics.scope('audio') });
+const reader = createFrameReader(sequencer, { onFrame: input.push, diagnostics: diagnostics.scope(`${peer}/audio`) });
+watchAudioInput(diagnostics.scope(`${peer}/audio`), input);
+```
+
+The recorder holds the last 10 minutes of events. `diag.events` carries them, and `diag.stats`
+carries a snapshot of every section once a second. When the relay subscribes to `diag.events`, the
+client first sends everything it holds, so a collector that starts following after a complaint
+still sees what led up to it. Another follower that joins while one already reads gets live events
+only; give its subscription a location filter to ask the relay for the groups it still holds.
+
+Counters run from the start, so a collector takes rates from the change between two snapshots: bits
+per second from `bytes`, for instance. spec/behavior.md, "Client diagnostics", lists every field.
+
+Both tracks go behind media on a congested uplink: their publisher priorities are 224 for events and
+240 for stats, where audio has 16 and video 96 (`eventsPriority` and `statsPriority` change them). A
+snapshot that cannot go out within two stats intervals is dropped, since the next one replaces it.
+Events are never dropped that way.
+
+```ts
+import { followDiagnostics } from '@caprid/relay/diagnostics';
+
+const unfollow = followDiagnostics(subscriber, { namespace: clientRoot, generations: true }, {
+  onEvents: (events, { instance }) => events.forEach((event) => log(instance, event)),
+  onStats: (snapshot) => store(snapshot),
+});
+```
+
+A collector follows a client's diag path, here one participant's, each generation as it appears:
+
+```ts
+const unfollow = followDiagnostics(collector, { namespace: ['diag', 'huddle', room, pid], generations: true }, handlers);
+```
+
+Diagnostics published on a client's media broadcast instead can be read only with read access to
+that broadcast, media included. A central collector whose credential reads every client's broadcast
+is for debugging, and should be off before anyone else's clients are on the relay.
+
+### CMCD
+
+`publishCmcd` adds a third track, `diag.cmcd`, for tools that speak CMCD v2 (CTA-5004-B): Event mode
+records, one per remote media track, derived from the same recorder. A remote media track is a frame
+reader on a want, so give each one a scope, and watch each audio input under the same scope as its
+reader. Each record's `cid` is the track's broadcast path and name. The records are in the shape
+draft-wilaw-moq-cmcd-event-timeline-00 gives them, each object an MSF Event Timeline array, but no MSF
+catalog asks for the track yet: you call `publishCmcd` with the configuration yourself.
+
+```ts
+import { publishCmcd } from '@caprid/relay/diagnostics';
+
+const diag = relay.publish(['diag', 'huddle', room, pid]);
+publishDiagnostics(diagnostics, diag);
+const cmcd = publishCmcd(diagnostics, diag, {
+  // A record every 10 s, and at each play state change, error and trip to the background.
+  events: ['t', 'ps', 'e', 'b'],
+  intervalMs: 10_000,
+  enabledKeys: ['sid', 'cid', 'sta', 'br', 'mtp', 'bl', 'bs', 'bsa', 'bsd', 'dfa', 'ec', 'msd', 'com.mux-freezes'],
+  // Keys only the app knows: here, the video freezes Huddle counts, as a custom key, and its own dropped frames.
+  keys: ({ cid, type }) =>
+    type === 'v' ? { 'com.mux-freezes': String(freezes(cid)), dfa: videoPlayer(cid).stats.dropped } : undefined,
+});
+```
+
+A collector reads the records with `onCmcd`:
+
+```ts
+followDiagnostics(collector, { namespace: ['diag', 'huddle', room, pid], generations: true }, {
+  onCmcd: (records) => records.forEach(({ T, data }) => send(T, data)),
+});
+```
+
+`intervalMs` below 5000 counts as 5000. `batchCount` and `batchIntervalMs` gather records into fewer
+groups. Values follow CTA-5004-B's types: numbers, `true`, strings, and lists as their Structured
+Field text, such as `"br": "(1200;v)"`. The SDK leaves out what it cannot know honestly, such as
+`ltc` and `pt`. spec/behavior.md, "CMCD", has every key and how it is estimated.
+
+### When the first connection fails
+
+A client that never connects publishes nothing, and that is the client you most want to hear from.
+The recorder holds its `start` event and every `dial` attempt (with the carrier, the relay host, the
+outcome and, behind a WebSocket fallback, why it fell back) whether or not a connection came up.
+Send what it holds to your own server when the first connection fails. `connectSupervisedRelay`
+rejects at once only when the relay refuses the token or an argument is wrong; a timeout or a lost
+network is retried with backoff until the connection comes up or `signal` aborts. So report on a
+rejection, and on a first connection that is not up in the time you will wait:
+
+```ts
+const diagnostics = createDiagnostics({ app: { name: 'huddle', build: BUILD_SHA } });
+// `sendBeacon` survives the page closing; keep the body under its 64 KiB limit.
+const report = () => {
+  // The start event, then the latest 200.
+  const [start, ...rest] = diagnostics.events();
+  const body = { instance: diagnostics.instance, events: [start, ...rest.slice(-200)], stats: diagnostics.snapshot() };
+  navigator.sendBeacon(`/api/rooms/${room}/diagnostics/${pid}`, JSON.stringify(body));
+};
+const notUp = setTimeout(report, 15_000);
+try {
+  relay = await connectSupervisedRelay({ getToken, diagnostics, signal });
+} catch (error) {
+  report();
+  throw error;
+} finally {
+  clearTimeout(notUp);
+}
+```
+
+`events()` returns the `start` event first, then the rest, oldest first. The SDK sends diagnostics
+nowhere but the relay.
 
 ## Errors and recovery
 

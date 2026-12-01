@@ -57,13 +57,13 @@ without a row here is a bug.
 | Options only a subscriber connection takes | `ConnectRelaySubscriberOptions`: the shared options plus `requestTimeoutMs` | `connect_relay_subscriber`'s shared keyword arguments plus `request_timeout` |
 | Options only a publisher connection takes | `ConnectRelayPublisherOptions`: the shared options plus `namespace`; no request deadline | `connect_relay_publisher`'s shared keyword arguments plus `namespace`; no request deadline |
 | Connect from Node over native QUIC, and the trust options that takes | `@caprid/relay/node`: the same exports, its connect functions taking `RelayNodeOptions<T>`: `RelayNodeTrustOptions` (`ca`, `serverCertificateHashes`, each hash a `RelayCertificateHash`) or `createTransport`, not both | not applicable: the Python SDK has its own QUIC stack |
-| Supply the transport | `createTransport(url, protocols)` returns `{ transport, ready, framing? }` (`RelayTransportFactory`); browser WebTransport by default | `create_transport(url, protocols)` returns `ConnectingTransport(transport, ready, framing="webtransport")` (`RelayTransportFactory`); `caprid_relay.quic.connect_quic`, the aioquic native QUIC factory, by default |
+| Supply the transport | `createTransport(url, protocols)` returns `{ transport, ready, framing?, fallback? }` (`RelayTransportFactory`; `framing` a `TransportFraming`, `fallback` a `TransportFallback { from, to, reason, error? }` for client diagnostics); browser WebTransport by default | `create_transport(url, protocols)` returns `ConnectingTransport(transport, ready, framing="webtransport")` (`RelayTransportFactory`); `caprid_relay.quic.connect_quic`, the aioquic native QUIC factory, by default |
 | The default transport factory, to wrap: the runtime's WebTransport, `framing: 'webtransport'`, `TRANSPORT_UNAVAILABLE` where there is none or it cannot negotiate protocols | `webTransport()` returns `RelayTransportFactory` | `caprid_relay.quic.connect_quic` is the default and is already public; the Python SDK dials no WebTransport |
 | A transport factory that speaks native QUIC: MOQT on QUIC, ALPN `moqt-22` then `moqt-20`, PATH and AUTHORITY in SETUP | `nativeQuicTransport(options)` from `@caprid/relay-quic` (`NativeQuicTransportOptions`: `ca`, `serverCertificateHashes`, each hash a `CertificateHash`) returns `NativeQuicTransportFactory`; each call returns `NativeQuicConnection` (`transport`, a `NativeQuicMoqtTransport` with the selected `protocol`; `ready`; `framing: 'native-quic'`) | `caprid_relay.quic.connect_quic(url, protocols, configuration=...)`, the default `create_transport` |
-| How many unidirectional streams the relay may keep open to a native QUIC connection at once (the MAX_STREAMS credit granted) | `nativeQuicTransport({ anticipatedConcurrentIncomingUnidirectionalStreams })` from `@caprid/relay-quic`: 1000 by default, an integer from 1 to 65535 | not applicable: aioquic raises the limit itself as streams are used (128, doubled whenever more than half is used) |
+| How many unidirectional streams the relay may keep open to a native QUIC connection at once (the MAX_STREAMS credit granted) | `nativeQuicTransport({ anticipatedConcurrentIncomingUnidirectionalStreams })` from `@caprid/relay-quic`: 1000 by default, an integer from 1 to 65535 | no option: `caprid_relay.quic` grants 1000, in place of aioquic's 128 |
 | Write a qlog trace per native QUIC connection | `nativeQuicTransport({ qlogDir })` from `@caprid/relay-quic`, or `RELAY_QUIC_QLOG_DIR` | not yet (TypeScript only) |
 | A transport factory that speaks QMux over WebSocket: subprotocols `qmux-01.moqt-22` then `qmux-01.moqt-20`, path and token in the upgrade URL, `framing: 'websocket'` | `createWebSocketTransport()` from `@caprid/relay-websocket` returns `WebSocketTransportFactory`; each call returns `WebSocketConnection` (`transport`, a `WebSocketMoqtTransport` with the selected `protocol`; `ready`; `framing: 'websocket'`) | not applicable: the Python SDK ships no WebSocket adapter (#321) |
-| WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`); returns `FallbackTransportFactory`, each call returning `FallbackConnection` (`transport`, a `FallbackTransport`; `ready`; `framing`, a `FallbackCarrier`: `'webtransport'` until WebSocket wins) | not applicable |
+| WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`, called with the `WebSocketFallbackReport`); returns `FallbackTransportFactory`, each call returning `FallbackConnection` (`transport`, a `FallbackTransport`; `ready`; `framing`, a `FallbackCarrier`: `'webtransport'` until WebSocket wins; `fallback`, a `WebSocketFallbackReport` once the WebSocket dial started) | not applicable |
 | Consume one subscription as an async iterator | `subscriber.subscribeEvents(options, buffer?)` (`buffer`: `SubscriptionEventOptions`) returns `SubscriptionEvents` | `subscriber.subscribe_events(namespace, track, ...)` returns `SubscriptionEvents` |
 | One event from the events iterator | `SubscriptionEvent`, discriminated by `type` | `SubscriptionEvent`, the union of `SubscribedEvent`, `ObjectEvent`, `PublisherDoneEvent`, `SubgroupEndEvent`, `SubgroupResetEvent`, `StateNotifyEvent`, `GoawayEvent` and `UpdateOkEvent`, each also carrying `type` |
 | Protocol types borrowed from the core | `Goaway`, `KeyValuePair`, `LocationFilter`, `MessageParameters`, `MoqTrackSource`, `MoqtObject`, `MoqtTransport`, `PublishDone`, `RequestError`, `SubscribeOk`, `Subscription`, `SubscriptionHandlers`, re-exported as types | the same names re-exported from `moq_core`, plus `Closed`; every other core name is imported from `moq_core` |
@@ -80,7 +80,7 @@ without a row here is a bug.
 | A publishing-roots view loaded, or roots were added or removed | `onChanged(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `onError(error)` | `on_changed(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `on_error(error)` |
 | Resubscribe a track that went silent | `staleAfterMs` | `stale_after` (seconds) |
 | Replace a want's subscription at the live edge because it delivers too late | `subscriber.catchUp(key)`; `onRestarted` reason `'catch-up'` | `subscriber.catch_up(key)`; `on_restarted` reason `"catch-up"` |
-| A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace })` | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)` |
+| A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace, track })` (a `WantTarget`) | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)`, or `on_subscribed(info, namespace, track)` for a callback that takes a third argument |
 | A want moved make-before-break (a newer generation, or another track or parameters) | `until` and `drainMs` on `WantOptions`; `onSwitched(info)` with `WantSwitchedInfo` (`from`, `to`, each a `WantTarget` of `namespace` and `track`; `subscribed`) | `until=` and `drain=` (seconds) on `want`; `on_switched(info)` with `WantSwitchedInfo` (`from_namespace`, `from_track`, `to_namespace`, `to_track`, `subscribed`) |
 | Replace a supervisor's connection make-before-break before its credential expires | `rotateBeforeMs` (default 60 000); `publisher.rotate()`, `subscriber.rotate()` | `rotate_before` (seconds, default 60); `publisher.rotate()`, `subscriber.rotate()` |
 | Backoff bounds between attempts | `SupervisionBackoff` (`initialDelayMs`, `maxDelayMs`), given as `reconnect` or `retry` | `SupervisionBackoff` (`initial_delay`, `max_delay`, seconds), as `reconnect=` or `retry=` |
@@ -495,7 +495,9 @@ wish).
 Python's `want` takes the namespace and track as arguments, as `subscribe` does, and its handlers
 receive the namespace as a second argument (`on_subscribed(info, namespace)`,
 `on_restarted(reason, namespace)`), as `on_status(status, error)` does, rather than through a record
-type of their own.
+type of their own. `on_subscribed` also gets the track, as TypeScript's `WantTarget` carries it, but
+only when the callback takes a third positional argument: adding a required argument would break
+every two-argument callback, and a record type would break every one.
 
 **Rotation** names replacing a supervisor's connection before its credential expires, with the old
 one serving until the new one has taken over. It is not a reconnect (nothing was lost) and not a
@@ -1097,3 +1099,40 @@ returns); `roster` (the application's list, which may hold more than the relay k
 sequence number, a sender time or the heartbeat interval (the transport orders a member's
 documents already, and the fields would be wire rules every port must keep); `generation` on
 `PresenceMember` (it changes on every rotation, which reports nothing).
+
+
+## Client diagnostics: `createDiagnostics`, `publishDiagnostics`, `followDiagnostics`
+
+What a client saw, recorded and published on a diag path of its own for a collector or an operator
+([issue #435](https://github.com/muxinc/relay-sdks/issues/435)); the contract is spec/behavior.md,
+"Client diagnostics". In the `@caprid/relay/diagnostics` subpath and the `caprid_relay.diagnostics`
+module, which neither root exports. Python takes seconds where TypeScript takes milliseconds, as
+everywhere; the wire is milliseconds in both.
+
+| Concept | TypeScript | Python |
+| --- | --- | --- |
+| The recorder | `createDiagnostics({ keepMs?, keepEvents?, app? })` → `Diagnostics { instance, event, events, listen, section, snapshot, scope }`; `app: DiagnosticsApp { name, build? }` goes in its `start` event | `create_diagnostics(keep=seconds, keep_events=..., app=DiagnosticsApp(name, build))` → `Diagnostics` (`instance`, `event(kind, fields)`, `events(seq)`, `listen`, `section`, `snapshot`, `scope`) |
+| The same recorder under a name, for one link, reader or writer | `diagnostics.scope('roster')`: events carry `source`, sections are named `roster.<name>` | `diagnostics.scope("roster")`, the same |
+| One recorded event | `DiagnosticEvent { t, seq, kind, source?, ...fields }` | `DiagnosticEvent`, a `dict` with the same keys |
+| The track names | `DIAGNOSTICS_TRACKS` (`{ events: 'diag.events', stats: 'diag.stats', cmcd: 'diag.cmcd' }`) | `DIAGNOSTICS_TRACKS` (`.events`, `.stats`, `.cmcd`) |
+| Publish a recorder | `publishDiagnostics(diagnostics, publisher, { statsIntervalMs?, eventsPriority?, statsPriority? })` → `DiagnosticsPublication { close }` | `publish_diagnostics(diagnostics, publisher, stats_interval=seconds, events_priority=..., stats_priority=...)` → `DiagnosticsPublication` (`await close()`); `publisher` is a `DiagnosticsPublisher` |
+| What the tracks carry | `DiagnosticsEventsObject { instance, backlog?, events }`, `DiagnosticsStatsObject { instance, t, stats }` | `DiagnosticsEventsObject`, `DiagnosticsStatsObject` (`TypedDict`s of the same keys) |
+| Publish CMCD v2 records derived from a recorder | `publishCmcd(diagnostics, publisher, { events?, intervalMs?, enabledKeys?, sid?, batchCount?, batchIntervalMs?, priority?, keys? })` → `DiagnosticsPublication`; `CmcdEventType` (`t`, `ps`, `e`, `b`) | `publish_cmcd(diagnostics, publisher, events=..., interval=seconds, enabled_keys=..., sid=..., batch_count=..., batch_interval=seconds, priority=..., keys=...)` → `DiagnosticsPublication`; `CmcdEventType` |
+| What `diag.cmcd` carries | an array of `CmcdRecord { T, data }`, `data` a record of `CmcdValue`s; `keys` sees each remote track as a `CmcdTrack { cid, namespace, track, type, scope, event }` | a list of `CmcdRecord` (a `TypedDict` of `T` and `data`), `data` a `dict` of `CmcdValue`s; `keys` gets a frozen `CmcdTrack` with the same fields and returns a mapping, `None` to leave a key out |
+| Read a client's diagnostics | `followDiagnostics(subscriber, { namespace, generations?, key?, eventsParameters? }, { onEvents, onStats, onCmcd, onError })` | `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(on_events=..., on_stats=..., on_cmcd=..., on_error=...), generations=..., key=..., events_parameters=...)`; `on_events(events, instance, backlog)` |
+| Have the SDK report into it | `diagnostics` on `connectSupervisedPublisher` (scope `publisher`), `connectSupervisedSubscriber` (`subscriber`), `connectSupervisedRelay` (`relay`), `createFrameWriter` and `createFrameReader` | `diagnostics=` on `connect_supervised_publisher` (scope `publisher`), `connect_supervised_subscriber` (`subscriber`), `connect_supervised_relay` (`relay`), `FrameWriter` and `FrameReader`; the aioquic transport's `get_stats()` feeds the `transport` section |
+| Watch an audio player input | `watchAudioInput(diagnostics, input)` (`WatchedAudioInput`), returning the function that stops | — (`moq_media` has no audio player input) |
+| Watch the page, in a browser | `watchPage(diagnostics)`, returning the function that stops | — (no browser) |
+
+"Diagnostics" over "telemetry" (which suggests a vendor pipeline and sampling) and "debug" (which
+suggests logging). `instance`, not `session`, since a session is a connection here and one recorder
+outlives several. `section`, not `metric`: a section is an object of counters read at snapshot time,
+not one number. `dial`, not `connect`: one attempt, which `link` events summarize across. Field names
+carry their unit (`rttMs`, `sentBytes`, `sendRateKbps`); qlog's names (`smoothed_rtt`) were not
+taken, since the events are not qlog. CMCD's own names (`br`, `bsd`, `cid`) are kept on `diag.cmcd`, since that track is CMCD, and its
+options follow the draft's `cmcdConfig` (`events`, `enabledKeys`, `sid`, `batchCount`) with the unit
+added where a name has none (`intervalMs`, `batchIntervalMs` for `interval`, `batchInterval`).
+Python keeps the draft's own `interval` and `batch_interval`, in seconds as every Python duration is.
+`publishCmcd`, not a `cmcd` option of `publishDiagnostics`: its configuration is a target's, which a
+catalog's `publishTracks` will hand over one track at a time, and a client can publish it without the
+other two.

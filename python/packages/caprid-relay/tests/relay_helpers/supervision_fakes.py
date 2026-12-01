@@ -121,7 +121,11 @@ class _FakeWriter:
     ) -> FakeGroup:
         if self._track.closed:
             raise RelayError("Published track is closed", code="CLOSED", phase="waiting-for-demand")
-        return FakeGroup(self._track)
+        group = FakeGroup(self._track)
+        if payload is not None:
+            # The first object goes with the open, as on the real track writer.
+            group.objects.append(bytes(payload))
+        return group
 
     def close(self) -> None:
         self._track.end()

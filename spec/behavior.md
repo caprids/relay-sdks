@@ -30,12 +30,23 @@ against that file.
   to disk. Tooling redacts the supplied token from browser diagnostics it forwards. The browser
   itself is outside that guarantee: Chromium can log the full authenticated WebTransport URL on
   handshake failure. Applications must sanitize captured diagnostics before storing or forwarding
-  them. See `ts/GUIDE.md`, "Browser token exposure".
+  them. See [browser token exposure](../docs/guides/connecting.md#browser-token-exposure).
 - Connecting has one deadline that covers token resolution and both handshakes, transport and
   MOQT setup.
+- A session's control stream stays open for the session's lifetime (draft-22 §6.3). When the peer
+  stops or resets the control stream a publish session opened, the session fails at once in both
+  SDKs: it closes the transport with session termination code `INTERNAL_ERROR` (0x1), and the
+  connection reports `TRANSPORT_ERROR` in phase `connection` with the stream's error as its cause.
+  A control stream that fails because the session ended is not such a stop: the connection reports
+  how the session ended, with the peer's close code when it sent one. A relay's `UNAUTHORIZED`
+  close at [credential expiry](#credential-lifetime) is reported that way, apart from the Chromium
+  publisher exception described there
+  ([#279](https://github.com/muxinc/relay-sdks/issues/279)). The TypeScript subscribe session fails
+  the same way when its control stream is stopped. The Python subscribe session does not watch its
+  control stream yet ([#577](https://github.com/muxinc/relay-sdks/issues/577)).
 - The browser transport may end a silent connection after about 5 s while data is outstanding.
   The SDK reports it as `TRANSPORT_ERROR` in phase `connection` and cannot tell it apart from other
-  losses. See [browser transport limits](../ts/GUIDE.md#browser-transport-limits).
+  losses. See [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits).
 
 ### Transport fallback
 
@@ -51,7 +62,11 @@ against that file.
 - `withWebSocketFallback()` dials WebTransport first. If that handshake has not completed within
   `webSocketDelayMs` (default 250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it
   dials QMux over WebSocket alongside it, and a WebTransport handshake that fails sooner starts the
-  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. The
+  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. A
+  connection that ends up on WebSocket reports why, as one value on the connection and to the
+  `onFallback` callback: `unavailable` (no usable WebTransport, or the runtime refused the dial),
+  `slow` (WebSocket was ready before the WebTransport handshake completed) or `failed` (the
+  handshake failed, including after the WebSocket dial had started as `slow`). The
   connection fails only once both dials have failed, with the WebSocket dial's failure. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
   afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
@@ -119,7 +134,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `SUBSCRIPTION_CHANGED` | Upstream demand ended or changed during an operation; choose fresh data or a new random-access point. It can be group-level: the relay may stop one group's stream while its subscription continues, so check `hasDemand` / `has_demand` rather than assume demand ended. |
 | `RECONNECTING` | A [supervised publisher](#supervised-publisher) had no live generation for the operation, or the connection under it ended (phase `connection`). Nothing is replayed: write the next object once the publisher is live again. |
 | `GOAWAY` | The relay requested migration; open a replacement connection. |
-| `TRANSPORT_ERROR` | Inspect the original cause and connection state before deciding whether to reconnect or publish again. In TypeScript, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake, so a retry policy should treat it like `CONNECTION_TIMEOUT` (see [browser transport limits](../ts/GUIDE.md#browser-transport-limits)). |
+| `TRANSPORT_ERROR` | Inspect the original cause and connection state before deciding whether to reconnect or publish again. In TypeScript, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake, so a retry policy should treat it like `CONNECTION_TIMEOUT` (see [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits)). |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without a WebTransport that can negotiate protocols; in Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed (TypeScript). |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. In phase `connection`, the relay ended a live session because its credential expired or its grant was revoked ([credential lifetime](#credential-lifetime)); connect again with a fresh token. TypeScript reports it in browsers and over native QUIC (`@caprid/relay/node`); against relays before moq-relay 0.17.0 a browser does not see the close, so there it arrives as `TRANSPORT_ERROR`. |
 
@@ -203,7 +218,7 @@ connection state, because it depends on the connection's registry.
 | Track registration | A track name not yet registered on this publisher connection, including after its writer closed. Checked after the track name, properties and deadline, and after connection state. | | a name already registered | `registerTrack` / `register_track` |
 | Media track timing | A media kind, `'audio'` or `'video'`; every duration a positive integer number of microseconds (a safe integer in TypeScript, an `int` other than a boolean in Python) of at most 2147483647000, the deadline bound in whole milliseconds. Video needs a keyframe interval, and a target latency is at least the keyframe interval. A publisher priority, when given, is an integer from 0 to 255. | a kind that is not a string; video without a keyframe interval; a duration or publisher priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a target latency below the keyframe interval; a duration that is zero, negative or above the bound, and in TypeScript also fractional, NaN or infinite; a publisher priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaTrackProperties` / `media_track_properties` |
 | Media subscribe parameters | A media kind, `'audio'` or `'video'`; overrides that are message parameters (an object in TypeScript, `MessageParameters` in Python); a subscriber priority in them, when given, is an integer from 0 to 255. | a kind that is not a string; overrides that are not an object (TypeScript) or not `MessageParameters` (Python); a subscriber priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a subscriber priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaSubscribeParameters` / `media_subscribe_parameters` |
-| Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. | not a string | any other string | `write`, `writeText`, `writeJSON` on a group writer |
+| Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. The status is sent only with an empty payload, where it marks the end of the group or track; an object with a payload is sent as `normal`. An object sent with another status carries no properties ([draft-22 protocol boundaries](#draft-22-protocol-boundaries)). | not a string | any other string; `end-of-group` or `end-of-track` with an empty payload and a non-empty property list | `write`, `writeText`, `writeJSON` on a group writer |
 | Event capacity | A positive integer (a safe integer in TypeScript); defaults to 64. | not a number, including a boolean | zero, negative, fractional, NaN, or infinite | `subscribeEvents` / `subscribe_events`, `namespaceEvents` / `namespace_events` |
 | Payload | A byte sequence: any `ArrayBufferView` in TypeScript; any object supporting the buffer protocol in Python (`bytes`, `bytearray`, `memoryview`, ...). Copied once. At most `limits.maxObjectPayloadBytes`. | a string, an `ArrayBuffer`, a list of integers, anything else | longer than the object payload limit | `write`, `writeText`, `writeJSON` on a track or group writer |
 
@@ -544,10 +559,22 @@ exception. Other custom awaitables are diagnosed and discarded without running t
 `TypeError` to `console.error` once per handler per subscription and observes every returned
 promise's rejection. JS promises cannot be cancelled, so already-started work may continue.
 Delivery never awaits these results, and such callbacks are unsupported. Ordinary synchronous
-return values remain ignored, and ordinary synchronous callback exceptions retain the existing
-callback error behavior. Use the iterator for awaited work. If starting independent work
-deliberately, use a synchronous callback that returns nothing and arrange its task lifetime and
-error handling explicitly.
+return values remain ignored.
+
+A callback that throws or raises synchronously does not end the subscription. Both SDKs contain the
+exception, report it, and keep delivering to that handler and to the others. This covers the
+callbacks of `subscribe`, `subscribeSwitchable` and a supervised `want` in TypeScript, and of
+`subscribe`, `subscribe_switchable` and a supervised `want` in Python. TypeScript reports to
+`console.error`, with the thrown value as the error's cause. Python logs the exception and its
+traceback at error level on the `caprid_relay` logger. Python contains `Exception` only, so a
+cancellation still propagates. Handlers given to the generic core or to
+`subscriber.trackSource.subscribe` (`subscriber.track_source.subscribe` in Python) are not
+contained: there the core reports a raising object callback as a reset of the subgroup and drops
+the rest of it, and a raising control-message callback cancels the subscription without ending it
+([issue #575](https://github.com/muxinc/relay-sdks/issues/575)).
+
+Use the iterator for awaited work. If starting independent work deliberately, use a synchronous
+callback that returns nothing and arrange its task lifetime and error handling explicitly.
 
 Handlers are validated and snapshotted when `subscribe` is called. Set them all before subscribing.
 Later assignments to the original handler object do not change an existing subscription. Request
@@ -2094,7 +2121,10 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   next frame has not arrived, or the next group's object 0), later frames wait only while a newer
   group's keyframe is waiting, and only until the position passes the last delivered frame's
   timestamp plus the target latency (at once if nothing was delivered yet), and while the clock is
-  idle until the group ends or is reset. The group is then passed over. A group whose stream ended with
+  idle until the group ends or is reset. The group is then passed over. The wait does not hold when
+  the waiting keyframe (the one of the lowest newer group that has its keyframe) is more than the
+  target latency ahead of the position: the sequencer then resyncs forward on that keyframe at once,
+  as described under Resync forward below (#511). A group whose stream ended with
   a hole, or was reset, is passed over at once. A group that ended after its last object was
   delivered is followed by the next group with no discontinuity. Any other group that ends or is
   reset without its keyframe is discarded, since it can never be delivered, and the end or reset of
@@ -2160,6 +2190,14 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   backlog, as after a resync during a long stall. The sequencer resets the clock and marks that
   frame `resync`, so the backlog does not become lasting latency. It does so in a poll of its own:
   frames before it in the same poll are returned first, with a wait of 0.
+  A wait for a missing frame does not put this off (#511). When the sequencer is waiting on a gap
+  inside the group being delivered, or on a next group that started without its keyframe, and the
+  waiting keyframe is more than the target latency ahead of the position, it passes over the group
+  it was waiting on and every group below the keyframe's (each started without its keyframe, and
+  each counted once in `skippedGroups` / `skipped_groups`), resets the clock, and delivers the
+  keyframe marked `resync` with `resyncs` counted. Waiting out the gap deadline first would
+  deliver the keyframe marked `gap` on a clock that was never reset, and the backlog would stay as
+  latency for the rest of the stream.
   A lasting increase in delay therefore costs one target latency, not a black or silent player.
 - Timestamp playout (TypeScript only, frame grouping only, off by default): `timestampPlayout`
   holds a frame that arrives ahead of its timestamp, for a talker that sends faster than real time
@@ -2252,6 +2290,370 @@ is a subscription's or a want's handlers that deliver only values newer than the
 - An exception from `onValue`, `late` or `onCatchUp` is logged, and the reader carries on. A `late`
   predicate that raises counts as false, so the value is delivered.
 - Counters: delivered, superseded, late, catch-ups.
+
+## Client diagnostics
+
+Both SDKs: TypeScript in `@caprid/relay/diagnostics`, Python in `caprid_relay.diagnostics`, neither
+exported from the package root. It is for every client, whether it publishes media or only plays it
+([issue #435](https://github.com/muxinc/relay-sdks/issues/435)). A client records what it saw and
+publishes it on two tracks of a publication of its own, separate from its media, sent only while
+something subscribes, so a client nobody watches sends nothing. The wire is one contract: both SDKs
+write and read the same track names, object shapes and field names (camelCase, units in the names,
+milliseconds on the wire whatever the language's own durations are), and
+[`vectors/diagnostics.json`](vectors/diagnostics.json) holds the cases both test suites check. The
+recorder, `publishDiagnostics` / `publish_diagnostics` and `followDiagnostics` / `follow_diagnostics`
+are in both, and so are what the SDK reports into a `diagnostics` option (below), each item saying
+where the two differ, and [CMCD](#cmcd) on a third track (`vectors/cmcd.json`). Python has no `watchPage`, since it runs in no browser, no `watchAudioInput`,
+since `moq_media` has no audio player input, and no `fallback` event, since it has no WebSocket
+fallback factory.
+
+- Where: by convention `<account>/diag/<app>/<group>/<client>`. The application's server mints the
+  client's token, so the server fixes the path: `group` is the id the application already groups
+  clients by (a room, an event) and `client` the id it gives this client, random per session and
+  never a name. One token and one connection carry the media and the diagnostics, the token granting
+  that one diag path besides its media, for example
+  `{ root: "huddle", get: ["rooms/<room>"], put: ["rooms/<room>/p/<pid>", "diag/huddle/<room>/<pid>"] }`
+  for a participant and `{ root: "pulse", get: ["events/<id>"], put: ["diag/player/<id>/<viewer>"] }`
+  for a viewer that only plays. A collector's key then reads diagnostics and never media:
+  `{ root: "<account>", get: ["diag"] }`. (moq-relay 0.17.17 checks no token itself: it admits each
+  session through its auth server (`--auth-url`; Switchboard on Caprid's fleet), which matches a `put`
+  or `get` prefix on segment boundaries as its whole subtree and takes several prefixes per role.
+  Tested on a local Switchboard and three 0.17.17 relays, muxinc/relay-stats#2; not yet on the fleet.)
+
+- A recorder (`createDiagnostics`, Python `create_diagnostics`) holds events and stats sections. It has a random `instance` id,
+  twelve base-36 characters. An event is a JSON object with `t` (wall clock, milliseconds since the
+  epoch), `seq` (the recorder's sequence number, from 0) and `kind`, plus its own fields; the
+  recorder sets the first three and ignores them in the fields given. Events are held for 10 minutes
+  and at most 5,000 by default, oldest dropped first (`keepMs` and `keepEvents`; Python `keep`, in
+  seconds, and `keep_events`). Kinds the SDK records are plain words; an
+  application's start with `app.`. Fields carry ids and counters, never names, labels or media.
+- The recorder records a `start` event when it is created, with sequence number 0, and holds it for
+  its life, outside the 10 minutes and the count, so a follower that arrives late still learns what
+  the client runs: `sdk` (the SDK's version), `app` and `build` when `createDiagnostics` is given
+  `app: { name, build? }` (Python: `create_diagnostics(app=DiagnosticsApp(name, build))`), and the
+  runtime. In TypeScript: `brands`, `platform` and `mobile` from `navigator.userAgentData` where it
+  has them, each brand as its name and version, GREASE brands left out; else `userAgent`,
+  `navigator.userAgent`; `node`, Node's version, in Node; and `webTransport`, whether the runtime has
+  a `WebTransport`. In Python: `python` (the interpreter's version), `implementation` (such as
+  `CPython`) and `platform` (`platform.platform(terse=True)`, such as `Linux-6.8.0`), and no
+  `webTransport`, since the Python SDK has no WebTransport client
+  ([ADR 0004](../docs/adr/0004-python-dialing-end-speaks-native-quic.md)). `events()` returns it first.
+- What the recorder holds is the application's to read (`events()`, `snapshot()`) before any
+  connection: a client whose first connection fails publishes nothing, so the application can send
+  what it holds to its own server instead. The SDK sends it nowhere else.
+- A stats section is a name and a function read at each snapshot. A snapshot is every section's
+  value by name; a section whose function throws reads `{ "error": message }`.
+- A scope (`scope(name)`) is the same recorder under a name: its events carry `source`, the name
+  (a scope of a scope joins the names with `/`), and its section names are prefixed with the name
+  and a dot. The SDK pieces that take a `diagnostics` option report into the recorder or scope they
+  are given.
+- `publishDiagnostics` registers `diag.events` and `diag.stats` on the publication it is given (a
+  publisher, a supervised publisher, or a root published on a
+  [supervised relay](#supervised-relay), such as the client's diag path) and writes them through a frame writer under frame
+  grouping, so a write without relay demand is skipped. Each object is one group, sent as a
+  keyframe, and its payload is UTF-8 JSON:
+  - `diag.events`: `{ "instance", "backlog"?: true, "events": [event, ...] }`. Each time the relay
+    subscribes to the track (its first subscription and every replacement), everything the
+    recorder holds goes first, marked `backlog`, in objects of 200 events (more each when it holds
+    over 6,400, so a replay is at most 32 objects); after that each event goes in an object of its
+    own as it is recorded, while the track has demand. An event recorded before the replay is sent
+    rides in the replay. Right after a replacement subscription a few live events can still arrive
+    ahead of its replay, so a follower that needs order sorts by `seq`.
+  - `diag.stats`: `{ "instance", "t", "stats": snapshot }`, once a second while the track has
+    demand (`statsIntervalMs`; Python `stats_interval`, in seconds).
+  - Both tracks declare a Default Publisher Priority (`0x0E`) behind every media default, so they
+    never hold media up on the publisher's congested uplink ([send order](#send-order)): 224 for
+    `diag.events` and 240 for `diag.stats` by default, inside the 128 to 240 that
+    draft-jennings-moq-metrics-03 gives metrics. Each is an option, an integer from 0 to 255.
+    moq-relay 0.17 orders what it sends a follower by the follower's subscriber priority alone.
+  - `diag.stats` declares an OBJECT_DELIVERY_TIMEOUT (`0x02`) of two stats intervals, and only
+    the newest snapshot waits behind the one being written, so a snapshot that cannot go out in two
+    intervals is dropped instead of queued: the next one supersedes it. `diag.events` declares
+    none, because an event is not superseded and a lost one is gone until the next replay.
+  - An event or a section value JSON cannot encode (a BigInt, a cycle; in Python also any value of no
+    JSON type, such as a set or bytes) is sent as `{ "error": "not encodable as JSON" }` in its place,
+    an event keeping `t`, `seq`, `kind` and `source`; the rest of the object is sent as it is. A
+    float that is not finite is sent as `null`, as `JSON.stringify` writes it, in both SDKs.
+- Demand is the relay's own subscription, shared by every follower, so a follower that subscribes
+  while another already does gets live events but no replay from the client; a location filter on
+  its subscription asks the relay for the groups it still holds.
+- `followDiagnostics` wants both tracks on a supervised subscriber or a supervised relay
+  (following generations when asked), delivers each recorder's events once (a replay repeats
+  sequence numbers already delivered), and skips objects that are not valid JSON of these shapes.
+- Reading the tracks takes read access to where the client publishes them. On a diag path of its own
+  that is the `diag` subtree alone; a client that publishes them on its media broadcast instead
+  exposes its media to anyone who reads them, and a central collector with a credential that reads
+  every client's broadcast is for debugging only.
+- What the SDK reports into a `diagnostics` option, in both SDKs unless an item says otherwise. An
+  error in an event is a RelayError's code and phase, or an error's name (Python: its class name), then its message, with `jwt=` values and JWT-shaped strings redacted,
+  at most 300 characters. Where an event has `code` beside it, that is the RelayError's code, or
+  the error's name, with nothing but letters, digits, `_`, `.` and `-`, at most 64 characters: what
+  CMCD's `ec` carries.
+  - A supervised publisher, under its scope `publisher`, a supervised subscriber, under
+    `subscriber`, and a supervised relay, under `relay`: a `link` event on each status change
+    (`status`; `carrier`, the transport's framing, and `relay`, the endpoint's host and port, when it
+    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `carrier`,
+    `relay`, `connects`, and the `generation` of a publisher or relay). `relay` is never the path or
+    the query, which can carry the token; it joins a client's lines with that relay's logs. The publisher and the relay add a `generation` event for each generation
+    they serve, a reconnect's or a rotation's; a subscriber's connections serve no namespace, so it
+    reports none.
+  - Each of them also reports a `dial` event for every connection attempt, its first and each
+    reconnect's or rotation's, as it ends: `attempt` (from 1), `carrier` (the transport's framing:
+    the one that came up, or on a failure the last one dialed), `relay` (the host and port, as
+    above), `ms` (from the attempt's start, the token's fetch included, to its outcome) and
+    `outcome`: `ok`, `timeout` (`CONNECTION_TIMEOUT`), `refused` (`UNAUTHORIZED`) or `error`, each but
+    `ok` with `error` as above. An attempt the client's own `close()` cut short is not reported. A
+    field the attempt never reached is absent: no `relay` when the token never came, no `carrier`
+    before a transport was made. When the transport factory fell back to a second carrier
+    (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`; TypeScript only,
+    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the carriers), and `reason`: `unavailable` (no
+    usable `WebTransport`, or the runtime refused the dial, with `error`), `slow` (its handshake had
+    not completed within the WebSocket delay, 250 ms by default) or `failed` (with `error`). It is
+    reported whichever dial then won, and whether the attempt succeeded: a WebSocket dial stuck
+    behind a proxy reads as a `fallback` then a `dial` that timed out on `websocket`. A factory
+    tells the supervisor through a `fallback` field beside its `framing`, read when the attempt
+    ends; the SDK does not import the WebSocket package. Python's connection attempt fills in what
+    it reached for the supervisor through an internal context variable, so the public connect
+    functions take no extra argument.
+  - A `publication` event when the publisher or relay publishes a root (`what: 'published'`) and
+    when its publication closes (`closed`), with the root as `namespace`, so a client's diagnostics
+    name what it publishes; each generation adds its field, as the `generation` events say. A
+    `want` event's `subscribed` names what the client reads, with `namespace` and `track`.
+  - While a connection is live, a `transport` section from the transport's `getStats()` (Python
+    `get_stats()`, which may also answer synchronously), where it has one, read about once a second
+    and cached, so a snapshot never waits for it. Each field is
+    present only when the runtime gives it, units in the names: `rttMs`, `rttVarMs` and `minRttMs`
+    (WebTransport's `smoothedRtt`, `rttVariation` and `minRtt`, to a tenth), `sentBytes`,
+    `receivedBytes`, `sentPackets`, `receivedPackets`, `lostPackets`, `lostBytes`, `sendRateKbps`
+    (`estimatedSendRate`, bits per second, over 1000) and `atSendCapacity`. Chromium gives the three
+    RTTs and the send rate, none of the counters (its WebTransportConnectionStats has only those and
+    the datagram counters). The WebSocket transport and the native QUIC transport
+    (`@caprid/relay-quic`) give none: QMux hides the WebSocket's `bufferedAmount`, and the native
+    addon exposes no connection stats, so no section. Python's aioquic transport
+    (`caprid_relay.quic`) gives the three RTTs once a first RTT sample has arrived (aioquic's
+    smoothed RTT, RTT variance and minimum RTT), `sentBytes` (UDP payload bytes sent),
+    `receivedBytes` (UDP payload bytes received, which the SDK counts because aioquic stops counting
+    once a path is validated), `sentPackets` (packets built, ACK-only ones included), `lostPackets`
+    and `lostBytes` (what aioquic's loss detection declared lost, which the SDK counts by wrapping
+    its loss hook), and `sendRateKbps`, aioquic's pacing rate: its congestion window over the
+    smoothed RTT. It has no `receivedPackets` (the SDK sees datagrams, not packets) and no
+    `atSendCapacity`. All of these are aioquic internals, pinned by the SDK's tests. There is no section until a read gives at
+    least one of the fields, and none while a read gives none (an empty section would read as a
+    transport that measured nothing). The section leaves when the connection ends.
+    The three RTTs are what qlog's `quic:recovery_metrics_updated` calls `smoothed_rtt`,
+    `rtt_variance` and `min_rtt` (draft-ietf-quic-qlog-quic-events); a `dial` is qlog's
+    `quic:connection_state_updated` from `attempted` to `handshake_complete` or `closed`.
+    draft-pardue-moq-qlog-moq-events (-03) has no event for a connection, its endpoint or its
+    transport, so the names here are the SDK's own; the format is not qlog's.
+  - The supervised subscriber and the supervised relay also report a `want` event at each turn of
+    a want's life: `what` is `subscribed` (with the `namespace`), `first-object` (`firstObjectMs`,
+    once per want: from the `want` call to its first object), `publisher-done` (`statusCode`),
+    `restarted` (`reason`), `switched` (`from`, `to`, and `firstObjectMs`: from the replacement's
+    SUBSCRIBE to the object that cut over, the wait a layer move spends on a keyframe) or `error`
+    (with `code`). A want's `onSubscribed` is told where the subscription was made, `namespace`
+    and `track` (Python: `on_subscribed(info, namespace, track)` for a callback that takes a third
+    positional argument, `on_subscribed(info, namespace)` for one that does not).
+    A `restarted` for `catch-up` adds `behindMs` when the want's objects carry a LOC Timestamp: the
+    latest object's arrival delay (arrival time less media time) over the least since the
+    subscription was accepted, which is how much later than its best the want was receiving, so no
+    clock sync is needed. Their `wants` section has each want's `track`, whether it is
+    `subscribed`, the `objects` delivered, its `restarts` and the last restart's reason,
+    `firstObjectMs` once there is one, `groupResets` (subgroup streams reset before their end) and
+    `deliveryTimeouts` (of those, the ones reset with DELIVERY_TIMEOUT, `0x2`, read from the stream
+    error's `streamErrorCode`, Python `stream_error_code`, [TA-22](transport-adapter.md#error-shape)). A want that is unwanted
+    or fails for good leaves the section, and every want leaves it when the subscriber or relay
+    closes.
+  - What a client cannot see of a give-up: a group the relay never opens a stream for (it dropped
+    it for a slow subscriber, or the publisher's stream was reset before the relay forwarded any of
+    it) reaches the client only as a group ID it never gets, which the frame reader's sequencer
+    counts in `skippedGroups` once it passes over it, not as a reset. Whether moq-relay passes the
+    publisher's DELIVERY_TIMEOUT code on to subscribers, rather than its own, is not measured, so
+    `deliveryTimeouts` counts the code the subscriber received, not who timed out.
+  - A frame writer, under the scope it is given: a `send` section with the track's `demand`, the
+    writer's `objects`, their payload `bytes`, `groups` and `backlog`, how many frames ended each way
+    (`outcomes`), `slowWrites`, writes that took over 100 ms from the call to the outcome,
+    `keyframeRequests`, the times it came to need a keyframe after its start (each call of
+    `onKeyframeNeeded`, Python `on_keyframe_needed`), and `inputGaps` and `longestInputGapMs`, gaps in the media timestamps of the
+    frames handed to it, judged by the arrival-gap rule below: frames lost before the writer, at the
+    encoder, while everything after it looks healthy. Each is an `input-gap` event (`ms`). A frame's
+    media time is its `timestampUs` (Python: a `timestamp_us` attribute), else the LOC Timestamp (`0x10`) among its properties in the
+    Timescale (`0x08`) beside it, microseconds without one; a frame with neither is skipped. An interval
+    is measured from the latest media time so far, so frames in decode order (B-frames) are no gap; a
+    timestamp at or behind it is not one either, and one over a second behind it starts a new timeline,
+    measured from there. Removed when the writer closes.
+  - A frame reader, under the scope it is given: a `receive` section with what it reads, once a
+    want says (`namespace`, joined with `/`, and `track`, from its `onSubscribed` and each move's
+    `onSwitched`; a reader on a plain subscription has neither), the `objects` read and
+    their payload `bytes`, `sinceObjectMs` (how long since the latest object, across restarts, once
+    there is one), the `arrivalGaps` and `longestGapMs`, `reordered` (objects that arrived
+    after a later group or object of the same subscription) and `longestReorderWaitMs` (the longest
+    one arrived after the first object that overtook it), `delaySpreadMs` (below), and the
+    sequencer's `stats` when it has them, as `sequencer` (Python's `FrameSequencerStats` under the
+    TypeScript names, `skipped_groups` as `skippedGroups`; it has no `early`); an
+    `arrival-gap` event (`ms`) when the silence before an object is longer than 250 ms and than eight
+    times the moving average of the ordinary intervals. That average starts from the median of the
+    first four intervals, before which no gap is judged, so a slow cadence is learned rather than
+    reported. The silence around a Restart or Move is not a gap, and a Restart or Move starts the
+    reorder count's order and the delay spread over. `delaySpreadMs` is `{ p50, p95, max }`, by
+    nearest rank, over the objects of the last five seconds that carry a LOC Timestamp: each one's
+    arrival time less its media time (in the Timescale the object or the track declares,
+    microseconds without one), less the least of them in the window, so the two clocks need no
+    sync. It is absent with no such object in the window. Removed when the reader closes.
+  - Counters are cumulative from the piece's start. [CMCD](#cmcd) is derived from them.
+  - `watchPage(diagnostics)`, in a browser, TypeScript only: a `page` event on each change, with `what`: `visible` or
+    `hidden` (`visibilitychange`), `freeze` or `resume`, `pagehide` or `pageshow` (with `persisted`,
+    whether the page goes into or comes back from the back/forward cache), `online` or `offline`,
+    and `connection` (`effectiveType`, `rttMs`, `downlinkMbps`) when `navigator.connection` changes,
+    where the browser has it; and a `page` section: `visibility`, `hiddenMs` (cumulative, the
+    current stretch included), `freezes`, `online` and the connection's fields. A background tab's
+    timers are slowed, which looks like network trouble, and a frozen or cached page looks like a
+    client that left. Where there is no `document` it records nothing. It returns the function that
+    stops.
+  - `watchAudioInput(diagnostics, input)`, for an audio player input, TypeScript only (`moq_media`
+    has no audio player input): an `audio` section with the
+    input's stats, and, from a look every 100 ms, one event per episode of filled audio (concealed
+    or synthesized instead of received) once 300 ms pass with none: `audio-dropout` for 250 ms or
+    more of filled audio, `audio-conceal` for 60 ms or more, with the episode's `ms`,
+    `concealedMs`, `synthesizedMs`, `underruns` and `late`.
+
+### CMCD
+
+Both SDKs. `publishCmcd(diagnostics, publication, options?)` (Python
+`publish_cmcd(diagnostics, publisher, **options)`) publishes a third track, `diag.cmcd`, on the same
+publication as `diag.events` and `diag.stats`: CMCD v2 (CTA-5004-B) Event
+mode records, one per remote media track at each trigger, derived from what the recorder already
+holds. The records are in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them, so they are
+**record-compatible, not conformant**: the draft has a broadcaster's MSF catalog ask for the track
+in `publishTracks` (its namespace and name, packaging `eventtimeline`, eventType
+`urn:cta:cmcd:2026`, a `cmcdConfig`), and the SDK reads no catalog yet. The application calls
+`publishCmcd` with the configuration itself, and the track goes on the client's diag path.
+Catalog-driven `publishTracks` (CMCD, and later `moqlog` and `moqmetrics` tracks) is the route to
+conformance. CMCD has no keys for send-side, link, transport or call signals (RTT, loss, dial
+attempts, fallbacks, input gaps); those stay in `diag.events` and `diag.stats`. Both SDKs derive the
+records by the same rules from the same sections and events, and write the same bytes:
+`spec/vectors/cmcd.json` holds cases both test suites check (a framed record, a batched group, a
+record with application keys), the track's properties, the banned keys and objects a follower skips.
+
+- Framing. Each group is one object, sent as a keyframe, whose payload is UTF-8 JSON: an MSF Event
+  Timeline array (draft-ietf-moq-msf-02 §8) of records `{ "T", "data" }`, each with the `T` index
+  alone, the wall clock in milliseconds since the epoch when the record was triggered. `T` is CMCD's
+  `ts`, which `data` never carries. A group holds one record unless batching is on. Group IDs start at
+  0 and go up by one per group written; a group that fails is not reused, as on any track.
+- Values. The draft says every `data` value is a string holding the CMCD value, but its own example
+  carries numbers (`"bl": 4068`, `"bsd": 321`). The SDK follows CTA-5004-B's types instead: an
+  Integer or Decimal is a JSON number, a Boolean is `true`, a String or Token is a JSON string of the
+  bare value (no Structured Field quotes), and an Inner List is a JSON string holding the list's
+  Structured Field text, as the draft's `"br": "(5000;v 320;a)"`. So `bl` reads `"(200;a)"`, where
+  the draft's example has a number. Keys go in alphabetical order (CTA-5004-B §4.1, item 10). `v` is
+  2 and `e` the trigger, in every record: the draft requires `v`, and CTA-5004-B §2.2 requires the
+  event key on every Event mode report.
+- Demand, as for the other two tracks: nothing is sent while the relay has no subscription to
+  `diag.cmcd`, a trigger without demand makes no record, and nothing is replayed. A batch still
+  gathering when demand goes is dropped.
+- Priority. `diag.cmcd` declares a Default Publisher Priority of 232 by default (option `priority`),
+  between `diag.events` (224) and `diag.stats` (240). A record is small and comes at most every few
+  seconds, and it carries starvation durations and error codes that are reported once, so losing one
+  loses them, unlike a snapshot the next supersedes; it still goes behind the events it summarizes. It
+  declares no delivery timeout, for the same reason.
+- Configuration, after the draft's `cmcdConfig`. Python spells each option in snake case, takes its
+  durations in seconds, and raises a ValueError where TypeScript throws a RangeError:
+  - `events`: the triggers, a non-empty array of `t`, `ps`, `e` and `b`, all four by default. The
+    draft's other events (ads, mute, player size, content and bitrate changes, custom) are a
+    RangeError: the SDK cannot see them.
+  - `intervalMs` (Python `interval`, seconds): how often a `t` record goes, 30000 by default. Below
+    5000 counts as 5000, as the draft's §6 asks a client to coerce a low interval.
+  - `enabledKeys` (Python `enabled_keys`): the keys a record may carry. Default every key the SDK derives (the table below).
+    `v` and `e` go in every record whatever it says, and so does a key CTA-5004-B requires beside an
+    event: `sta` with `ps`, `ec` with `e`. A key the draft bans (`ab`, `cmsdd`, `cmsds`, `d`, `dl`,
+    `h`, `lab`, `nor`, `nr`, `ot`, `rc`, `rtp`, `sf`, `smrt`, `su`, `tab`, `ttfb`, `ttfbb`, `ttlb`,
+    `url`, and `ts`) is a RangeError, and none is ever sent.
+  - `sid`: the session ID, 1 to 64 characters; by default the recorder's `instance`.
+  - `batchCount` and `batchIntervalMs` (Python `batch_count`, and `batch_interval` in seconds): records gather in a group until there are `batchCount` of
+    them, or `batchIntervalMs` has passed since the group's first record, whichever comes first.
+    Records left over when `batchCount` writes a group start a group of their own, timed from then.
+- Remote tracks. A remote media track is a frame reader whose `receive` section names what it reads,
+  which a want's reader does. Its `cid` is that namespace and track joined with `/`: the namespace the
+  current subscription was made on, the generation's when following one, so it is the broadcast path
+  the relay serves and joins with the relay's own logs, and it changes when the publisher's
+  generation does. Longer than CTA-5004-B's 128 characters, its last 128 are kept. Its type token is
+  `a` when an `audio` section (`watchAudioInput`) sits under the same scope, and `v` otherwise. A
+  Python reader learns what it reads from its want's `on_subscribed`, which passes the track as a
+  third argument to a callback that takes one, as the frame reader's does.
+- Triggers. A `t` every interval and a `b` (the page went to the background or came back, from the
+  `page` events `hidden` and `visible`) make one record per remote track. A `ps` makes one for the
+  track whose `sta` changed; the tracks are looked at once a second while `diag.cmcd` has demand,
+  and the first look learns each state without a record (a track that appears later makes one with
+  its first state). Every other trigger looks too, and a change its look saw first makes its `ps`
+  records right after its own. An `e` is made at once when a want fails
+  for good, for its track, or when a `link` event carries an error, for every track. With no remote
+  track, a trigger makes one record without `cid`. An error whose `e` is not among the events, or
+  that comes without demand, is held: a want's for its track's next record, the connection's for
+  each track's next record, kept across a move (and, while there is no track, for the tracks the
+  next look finds, or else the next record without a track). A want that fails after its reader
+  has closed still gets its record, with its `cid`, `ec` and `sta` `f`.
+- The keys, each sent only when known:
+
+  | Key | Type and unit | From |
+  | --- | --- | --- |
+  | `v` | Integer | 2 |
+  | `e` | Token | the trigger: `t`, `ps`, `e` or `b` |
+  | `sid` | String | the `sid` option, else the recorder's `instance` |
+  | `sn` | Integer | from 0, one per record of this publication |
+  | `st` | Token | `ll`, low-latency live |
+  | `cid` | String | the track's namespace and name |
+  | `sta` | Token | audio: `p` while the input's `playing`, else `r` once it has played (`playStarts`), else `s`. Video: `s` before its first object, `r` once the reader's `sinceObjectMs` is over a second, else `p`. `f` once its want failed for good, until a want subscribes or moves to it again |
+  | `br` | Inner list, integer kbps | the track's payload bytes over the looks of the last 10 seconds (spanning at least one), times 8 over 1000; absent when none arrived. Looks stop without demand, so after a stretch without it the rate starts again |
+  | `mtp` | Inner list, kbps to the nearest 100 | every remote track's `br` rate summed by type, `(1700;v 0;a)` |
+  | `bl` | Inner list, ms to the nearest 100 | audio: the input's `bufferedUs` |
+  | `tbl` | Inner list, ms to the nearest 100 | audio: the input's `jitterTargetUs` |
+  | `dfa` | Integer | video: the sequencer's `late` plus `behind` |
+  | `bs` | Boolean | a starvation since the track's last record, or `sta` is `r`; only when true |
+  | `bsa` | Inner list, integer | the track's starvations since the session's start |
+  | `bsd` | Inner list, integer ms | each starvation since the track's last record, its duration, reported once |
+  | `bsda` | Inner list, integer ms | the starvations' durations summed since the session's start |
+  | `bg` | Boolean | a `page` section reads `hidden`; only when true |
+  | `ec` | Inner list of strings | the `code` of each error since the track's last record: its want's, and the connection's, each reported once per track |
+  | `msd` | Integer ms | the session's first `first-object` event's `firstObjectMs`, once per `sid` |
+
+  How each estimate is made. `br` is CTA-5004-B's encoded bitrate of the current representation,
+  which a player would read from a manifest; with no catalog, the SDK takes the rate at which the
+  track's payload arrives, which is its encoded bitrate while delivery keeps up, reads low while the
+  track starves or restarts, and counts no framing. `mtp` sums the same rates over every track, so it
+  is what arrived, a lower bound on what the link could carry. A starvation is CTA's change to
+  rebuffering: for audio an `audio-dropout` event (250 ms or more of concealed or synthesized audio:
+  the player conceals shorter gaps, so a reader's own arrival gaps are not starvation), for video an
+  `arrival-gap` event (over 250 ms and eight usual intervals with no object, which stops the
+  picture). A publisher that stops sending on purpose, a muted microphone or a camera turned off,
+  reads as starvation and `r` too; an application that knows better overrides the keys. `sta` for
+  audio follows the jitter buffer: one that ran dry refills to its target before it plays again,
+  which is CTA's rebuffering. `msd` runs to the first object, not to the first rendered frame, and
+  `dfa` counts the frames the sequencer dropped before the decoder, not the video player's own drops.
+  Starvations and errors count from the events the recorder still holds when `publishCmcd` starts.
+- In Python, the SDK records no `audio` or `page` section and no `audio-dropout` or `page` event:
+  `moq_media` has no audio player, and there is no page. So a Python client's tracks are `v`, as a
+  Node client's are, and it derives no `bl`, `tbl`, audio `sta` or audio starvation (`bs`, `bsa`,
+  `bsd`, `bsda` for an `a` track), no `bg`, and makes no `b` record, unless the application records
+  those sections and events itself in TypeScript's shapes (they then follow by the same rules), or
+  sets the keys with `keys`. Everything else in the table comes from what the Python SDK records.
+- Left out, because the SDK cannot know them honestly: `ltc` (needs the publisher's and the client's
+  clocks in sync), `pt` (the SDK renders nothing, so it has no playhead), `pb`, `tb`, `lb` and `tpb`
+  (no catalog, so no ladder), `pr` (the player's rate is the application's), `cs` and `cen`; and the
+  `sta` tokens `k`, `a`, `e`, `q` and `d` (seeking, paused, ended, quit, preloading), which only the
+  application sees.
+- Application keys. `keys(track)` is called for each track's record with its `cid`, `namespace`,
+  `track`, `type`, `scope` and the trigger (Python: a frozen `CmcdTrack`), and returns keys to add or
+  override, `undefined` (Python `None`) to leave one out, such as Huddle's video freeze count. A
+  callback that throws is logged, and the record goes without its keys. `v`, `e`, `sn` and `sid` stay
+  the SDK's. An
+  application's `sta` on a `ps` record and `ec` on an `e` record stand; left out, the SDK's go back
+  in, since CTA-5004-B requires them there. A returned
+  key goes in only when `enabledKeys` lists it and it is one the draft allows, or a custom key (with a
+  `-`, a string of at most 64 characters, as CTA-5004-B §4.1 asks); a value that is not a number,
+  string or boolean is left out.
+- `followDiagnostics` given `onCmcd` (Python `on_cmcd` in `FollowDiagnosticsHandlers`) also wants
+  `diag.cmcd` and delivers each object's records, and skips an object that is not an array of records
+  with a numeric `T` and `v` 2. Without it, it does not want the track, which a client publishes only
+  with `publishCmcd`.
 
 ## Package boundaries
 
@@ -2350,6 +2752,28 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   The `UNKNOWN_OBJECT_STATUS` stream-reset code has a different meaning: a FETCH publisher cannot
   determine whether an object exists ([Section 12.5](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-12.5)).
   Ordinary subgroup transport resets remain per-stream delivery events.
+- Only an Object with status Normal can have properties
+  ([Section 11.1.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.2),
+  [#514](https://github.com/muxinc/relay-sdks/issues/514)).
+  - On receipt, a subgroup object whose status is not Normal and whose Properties block is not empty
+    terminates the session with `PROTOCOL_VIOLATION`. The object is not delivered, and the
+    subscription sees the session close, not a subgroup reset. An empty Properties block on such an
+    object is accepted, because a subgroup stream with the PROPERTIES bit writes one on every object.
+  - A publisher never sends one. A group writer's `write`, `writeText` and `writeJSON` refuse an
+    end-of-group or end-of-track status together with an empty payload and a non-empty property
+    list. They raise `RangeError` (TypeScript) or `ValueError` (Python) with the other argument
+    checks, before the group's state is read and before anything is written, and the group stays
+    usable ([Arguments](#arguments)). The core subgroup writer refuses the same object with a
+    protocol error as a second barrier, for a caller that writes through `@caprid/moq-core` or
+    `caprid-moq-core` directly. It sends nothing of the refused object and does not close the session.
+  - The status is on the wire only when the payload is empty
+    ([Section 11.1.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.1)),
+    so an object with a payload is Normal whatever status the caller named, and it keeps its
+    properties.
+  - Nothing else can carry the combination. A track writer's `write`, `openGroup` with a first
+    object, and the media frame writer send only Normal objects. An object in a FETCH response has
+    no status field, and its end-of-range markers have no Properties block. Datagrams are not
+    read ([Not yet specified](#not-yet-specified)).
 - A publisher retains no objects of a written track, so it serves no fills for one
   ([Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4)).
   A [stored track](#stored-tracks) serves its fills and FETCHes from the application's reader; the
@@ -2369,6 +2793,7 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   unknown, PUBLISH_NAMESPACE, SUBSCRIBE_TRACKS) with `NOT_SUPPORTED`: a non-relay endpoint may
   implement a subset and should answer the rest that way
   ([Section 1.6](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-1.6)).
+  A subscriber connection answers SUBSCRIBE_TRACKS with `NOT_SUPPORTED` too.
 - TRACK_STATUS_OK from either SDK publisher carries LARGEST_OBJECT once the track has written an object, as
   [Section 9.20.17](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.20.17)
   requires ("If Objects have been published on this Track the Publisher MUST include this

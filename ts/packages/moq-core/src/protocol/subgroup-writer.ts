@@ -140,6 +140,13 @@ function encodeObject(
     );
   }
 
+  // Only an Object with status Normal can have properties (§11.1.2). The status is written only for an empty payload,
+  // so an object with a payload is Normal on the wire whatever `status` says.
+  const effectiveStatus = object.payload.length === 0 ? (object.status ?? 'normal') : 'normal';
+  if (effectiveStatus !== 'normal' && (object.properties?.length ?? 0) > 0) {
+    throw new MoqtProtocolError('object with non-Normal status carries properties');
+  }
+
   const writer = new ByteWriter(object.payload.length + 64);
 
   // First object carries its absolute ID; the rest are `delta + 1` (§11.3.1).

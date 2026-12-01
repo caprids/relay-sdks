@@ -36,6 +36,7 @@ from moq_core.control_messages import (
     Setup,
     Subscribe,
     SubscribeOk,
+    SubscribeTracks,
     decode_control_message,
     decode_key_value_pairs,
     decode_location_filter,
@@ -56,6 +57,7 @@ from moq_core.control_messages import (
     encode_setup,
     encode_subscribe,
     encode_subscribe_ok,
+    encode_subscribe_tracks,
     is_retryable_publish_done_status,
     is_retryable_request_error_code,
 )
@@ -268,6 +270,25 @@ class TestEncodePublishNamespace:
         request = PublishNamespace(request_id=1, track_namespace=["anon"], parameters=MessageParameters(forward=1))
 
         assert decode_all(encode_publish_namespace(request)) == [request]
+
+
+class TestEncodeSubscribeTracks:
+    def test_round_trips_through_the_decoder_as_a_subscribe_tracks_kind(self) -> None:
+        request = SubscribeTracks(
+            request_id=1, track_namespace_prefix=["live"], parameters=MessageParameters(forward=1)
+        )
+
+        assert decode_all(encode_subscribe_tracks(request)) == [request]
+
+    def test_round_trips_with_no_parameters_and_a_zero_field_prefix(self) -> None:
+        request = SubscribeTracks(request_id=5, track_namespace_prefix=[])
+
+        assert decode_all(encode_subscribe_tracks(request)) == [request]
+
+    def test_encodes_0x51_on_the_wire_byte_for_byte(self) -> None:
+        # type 0x51 (varint), 16-bit length, request id 1, prefix count 0, parameter count 0.
+        request = SubscribeTracks(request_id=1, track_namespace_prefix=[])
+        assert list(encode_subscribe_tracks(request)) == [0x51, 0x00, 0x03, 0x01, 0x00, 0x00]
 
 
 class TestDecodeControlMessage:
@@ -707,6 +728,7 @@ class TestEncodeControlMessage:
             RequestOk,
             RequestUpdate,
             SubscribeNamespace,
+            SubscribeTracks,
             TrackStatus,
         )
 
@@ -717,6 +739,7 @@ class TestEncodeControlMessage:
             TrackStatus(request_id=2, track_namespace=["a"], track_name="b"),
             Fetch(request_id=4, track_namespace=["a"], track_name="b"),
             SubscribeNamespace(request_id=1, track_namespace_prefix=["a"]),
+            SubscribeTracks(request_id=3, track_namespace_prefix=["a"]),
             SubscribeOk(track_alias=3, track_properties=[KeyValuePair(0x08, 90_000)]),
             RequestOk(parameters=MessageParameters(expires=1)),
             RequestError(

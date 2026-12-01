@@ -182,7 +182,12 @@ async function runInBrowser(name, transport, { namespace, reportPhase }) {
             transport === 'websocket'
               ? createWebSocketTransport()
               : withWebSocketFallback({
-                  onFallback: (reason) => void report({ phase: 'fallback', reason: String(reason) }),
+                  onFallback: ({ reason, error }) =>
+                    void report({
+                      phase: 'fallback',
+                      reason,
+                      ...(error === undefined ? {} : { error: String(error) }),
+                    }),
                 });
           return runRelayScenario({ endpoint, subEndpoint, token, namespace, createTransport, report });
         }
