@@ -7,6 +7,11 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
+  every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
+  message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
+  peer's tracks, so a publisher on an older SDK would lose its connection there. A malformed SUBSCRIBE_TRACKS is
+  still a protocol violation. Nothing to change in an application.
 - **Breaking**, `@caprid/relay-websocket`: `withWebSocketFallback`'s `onFallback` is called with the
   `WebSocketFallbackReport` the connection's `fallback` holds, not with `undefined` or an error (#383). Branch on
   `report.reason`: `'unavailable'` (the runtime has no usable WebTransport, or refused the dial), `'slow'` (the
