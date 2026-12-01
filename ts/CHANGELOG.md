@@ -7,6 +7,19 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-core` and `@caprid/relay`: an object whose status is not normal can no longer carry properties, in
+  either direction (#514). MOQT draft-22 §11.1.2 allows properties only on an object with status Normal, and requires
+  an endpoint that receives them on any other object to close the session.
+  - Receiving: a subgroup object with an end-of-group or end-of-track status and a non-empty Properties block now
+    closes the session with `PROTOCOL_VIOLATION`. The SDK used to deliver it to `onObject` with the properties
+    attached. A conforming peer never sends one, and moq-relay does not.
+  - Sending: a group writer's `write`, `writeText` and `writeJSON` throw a `RangeError` when called with an empty
+    payload, a `status` of `end-of-group` or `end-of-track`, and a non-empty `properties` list. This is a behaviour
+    change: the call used to succeed and send an object that a conforming receiver answers by closing the session.
+    Nothing is written and the group stays open, so drop `properties` from the marker and write again. A status
+    passed with a payload was never sent and still is not, so that object keeps its properties.
+  - The core subgroup writer's `writeObject` rejects the same object with a `MoqtProtocolError`, for a caller that
+    writes through `@caprid/moq-core` directly.
 - `@caprid/moq-media`: the frame sequencer resyncs forward through a wait for a missing video frame (#511). When a
   gap inside a group, or a next group that started without its keyframe, coincided with a clock anchored on a
   backlog, the sequencer used to wait out the gap deadline even though a newer keyframe was more than the target

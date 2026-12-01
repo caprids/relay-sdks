@@ -10,6 +10,7 @@ from moq_core.object_stream import (
     MAX_OBJECT_PAYLOAD_LENGTH,
     MAX_OBJECT_PROPERTIES_LENGTH,
     MoqtObject,
+    ObjectStatus,
     SubgroupHeader,
     read_subgroup_header,
     read_subgroup_objects,
@@ -180,6 +181,37 @@ class TestCreateSubgroupWriter:
 
         with pytest.raises(MoqtProtocolError):
             await writer.write_object(object_id=4, properties=[KeyValuePair(TIMESTAMP, 1)], payload=bytes([2]))
+
+    @pytest.mark.parametrize("status", ["end-of-group", "end-of-track"])
+    async def test_rejects_an_end_marker_carrying_properties(self, status: ObjectStatus) -> None:
+        sink = CollectingStream()
+        writer = create_subgroup_writer(sink, track_alias=1, group_id=0)
+
+        with pytest.raises(MoqtProtocolError, match="non-Normal status carries properties"):
+            await writer.write_object(object_id=0, properties=[KeyValuePair(TIMESTAMP, 1)], payload=b"", status=status)
+
+        # The refused object wrote nothing and did not take its object ID.
+        await writer.write_object(object_id=0, properties=[], payload=b"", status=status)
+        await writer.fin()
+
+        _, objects = await parse_subgroup(sink.chunks)
+
+        assert [(obj.object_id, obj.status, obj.properties) for obj in objects] == [(0, status, [])]
+
+    async def test_still_accepts_a_payload_bearing_object_whose_input_status_is_non_normal(self) -> None:
+        sink = CollectingStream()
+        writer = create_subgroup_writer(sink, track_alias=1, group_id=0)
+
+        # The status is written only for an empty payload, so this object is Normal on the wire.
+        await writer.write_object(
+            object_id=0, properties=[KeyValuePair(TIMESTAMP, 1)], payload=bytes([0xAA]), status="end-of-group"
+        )
+        await writer.fin()
+
+        _, objects = await parse_subgroup(sink.chunks)
+
+        assert (objects[0].status, objects[0].payload) == ("normal", bytes([0xAA]))
+        assert [(p.type, p.value) for p in objects[0].properties] == [(TIMESTAMP, 1)]
 
     async def test_rejects_writes_after_fin(self) -> None:
         sink = CollectingStream()

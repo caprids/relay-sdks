@@ -565,6 +565,10 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
           if (typeof status !== 'string') throw new TypeError('Object status must be a string');
           if (!['normal', 'end-of-group', 'end-of-track'].includes(status))
             throw new RangeError('Unknown object status');
+          // Only an object with status normal can have properties (draft-22 §11.1.2). The status is sent only with
+          // an empty payload.
+          if (status !== 'normal' && bytes.length === 0 && properties.length > 0)
+            throw new RangeError('An object with a non-normal status cannot carry properties');
           assertGroup();
           pending = true;
           try {
