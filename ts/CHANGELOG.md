@@ -7,6 +7,14 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay-websocket`: `withWebSocketFallback`'s `onFallback` is called with the
+  `WebSocketFallbackReport` the connection's `fallback` holds, not with `undefined` or an error (#383). Branch on
+  `report.reason`: `'unavailable'` (the runtime has no usable WebTransport, or refused the dial), `'slow'` (the
+  WebSocket was ready before the WebTransport handshake completed) or `'failed'` (the handshake failed);
+  `report.error` holds what failed or refused it. A callback that read its argument as an error reads `report.error`
+  instead; one that checked for `undefined` checks `report.reason === 'unavailable'`; one that matched
+  `err.name === 'WebTransportOutpaced'` checks `report.reason === 'slow'`, and that error is gone. A callback that
+  ignores its argument needs no change.
 - `@caprid/relay`: supervised connections (`connectSupervisedPublisher`, `connectSupervisedSubscriber`,
   `connectSupervisedRelay`) now treat a relay's GOAWAY as a request to rotate. The connection keeps serving, and the
   supervisor moves to a new one make-before-break, through the same rotation that replaces a connection before its

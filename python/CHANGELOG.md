@@ -23,6 +23,9 @@ is in [docs/releasing.md](../docs/releasing.md).
 - `caprid-moq-core`: `MoqtPublishSessionConfig` takes `serves_after_goaway`. With it, a namespace whose announce
   carrier ends after a GOAWAY is reported through `on_announce_ended`, for an application that keeps the session
   serving after the GOAWAY. Without it, nothing changes.
+
+## 0.6.0
+
 - `caprid_relay.diagnostics`, a new module: client diagnostics, as in the TypeScript SDK's `@caprid/relay/diagnostics`
   (#435). `create_diagnostics()` records events, each with a sequence number, holding the last 10 minutes, and stats
   sections read at each snapshot. It records a `start` event first (the SDK's version, `app` and `build` from
