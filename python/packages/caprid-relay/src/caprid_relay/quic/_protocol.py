@@ -1,8 +1,8 @@
 """The QUIC half of an aioquic connection protocol: the workarounds every connection needs, whatever it carries.
 
 Everything here is QUIC-level or socket-level: the batched receive (#162), resets served first (#160), the
-settling of writes and close drains after every transmit, the dropped-FIN retry (#47), the PING keepalive
-(#158), the ICMP refusal reporting during the handshake (#163), and the release of the UDP socket.
+settling of writes and close drains after every transmit, the PING keepalive (#158), the ICMP refusal
+reporting during the handshake (#163), and the release of the UDP socket.
 :class:`~._client.NativeQuicProtocol` puts MOQT straight on the streams; the test suite's WebTransport
 accepting end puts HTTP/3 on top.
 """
@@ -20,8 +20,7 @@ from aioquic.quic.packet import QuicErrorCode
 
 from moq_core._tasks import observe
 
-from ._aioquic import live_stream, packets_sent, serve_resets_first
-from ._fin_retry import DroppedFinRetry
+from ._aioquic import count_losses, live_stream, packets_sent, serve_resets_first
 from ._udp import drain_errors, report_refusals
 
 if TYPE_CHECKING:
@@ -82,8 +81,6 @@ class QuicProtocol(QuicConnectionProtocol):
         """Whether the UDP transport is this connection's own (a client) or a listener's shared socket (a server)."""
         self.transport_closed: asyncio.Event = asyncio.Event()
         """Set once the connection is over and its UDP socket is released (or was never ours to release)."""
-        self.fin_retry = DroppedFinRetry(self._loop, quic, self.transmit)
-        """The aioquic dropped-FIN workaround (#47); the session hands it every stream whose FIN it queues."""
         self._settling: dict[int, QuicStreamSession[Any]] = {}
         """Streams whose owner waits on a transmission or acknowledgement (a write, a FIN, a reset)."""
         self._draining: list[QuicStreamSession[Any]] = []
@@ -99,6 +96,10 @@ class QuicProtocol(QuicConnectionProtocol):
         """The OS reported the peer's port unreachable before the handshake completed (a client only)."""
         self._reporting_refusals = owns_transport
         """The client socket reports ICMP errors (see ``_udp``) until the handshake ends, however it ends."""
+        self.bytes_received = 0
+        """UDP payload bytes received, for client diagnostics: aioquic stops counting once a path is validated."""
+        self.losses = count_losses(quic)
+        """Packets aioquic declared lost, and their bytes, for client diagnostics."""
 
     async def wait_connected(self) -> None:
         if self.refused is not None:
@@ -127,6 +128,7 @@ class QuicProtocol(QuicConnectionProtocol):
         reads one datagram per loop turn, so deferring the transmit to a later turn would not batch
         anything; the batch comes from reading the socket dry here (up to ``_RECEIVE_BATCH``
         datagrams). ACKs still leave in this turn, and the settling that follows every transmit still runs.
+        aioquic 1.9.2 still walks every stream. It has no upstream issue yet: #569 holds the report to file.
         """
         self._receive(data, addr)
         sock = self._receive_socket
@@ -150,11 +152,12 @@ class QuicProtocol(QuicConnectionProtocol):
         self.transmit()
 
     def _receive(self, data: bytes | str, addr: Any) -> None:
+        self.bytes_received += len(data)
         self._quic.receive_datagram(cast(bytes, data), addr, now=self._loop.time())
         self._process_events()
 
     def transmit(self) -> None:
-        # aioquic 1.3 sends one packet per transmit while a reset or STOP_SENDING waits behind streams
+        # aioquic sends one packet per transmit while a reset or STOP_SENDING waits behind streams
         # with data (see `serve_resets_first`); every transmit comes through here, so reorder first.
         serve_resets_first(self._quic)
         super().transmit()
@@ -225,7 +228,6 @@ class QuicProtocol(QuicConnectionProtocol):
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._reporting_refusals = False
-        self.fin_retry.stop()
         self._stop_keepalive()
         self.transport_closed.set()
 
@@ -251,7 +253,6 @@ class QuicProtocol(QuicConnectionProtocol):
             self.terminated_event.set()
             self._settling.clear()
             self._draining.clear()
-            self.fin_retry.stop()
             self._stop_keepalive()
             self._stop_reporting_refusals()
             self._on_terminated(event)

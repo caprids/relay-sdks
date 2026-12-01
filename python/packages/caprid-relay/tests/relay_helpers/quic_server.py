@@ -26,7 +26,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from caprid_relay.quic._aioquic import finish_receiving_half
 from caprid_relay.quic._client import NativeQuicProtocol
 from caprid_relay.quic._errors import _from_native_wire_code, _to_h3_error_code
 from caprid_relay.quic._protocol import QuicProtocol
@@ -144,7 +143,6 @@ class QuicServerSession(QuicStreamSession["QuicServerProtocol"]):
         protocol = self._require_live()
         stream_id = protocol._quic.get_next_available_stream_id(is_unidirectional=True)
         protocol._quic.send_stream_data(stream_id, b"", False)
-        finish_receiving_half(protocol._quic, stream_id)
         send = self._add_send(protocol, stream_id)
         protocol.transmit()
         return send

@@ -14,6 +14,8 @@ without a row here is a bug.
 | --- | --- | --- |
 | Open a connection that can only subscribe | `connectRelaySubscriber(options)` returns `RelaySubscriber` | `connect_relay_subscriber(url, ...)` returns `RelaySubscriber` |
 | Open a connection that can only publish one namespace | `connectRelayPublisher(options)` returns `RelayPublisher` | `connect_relay_publisher(url, namespace=...)` returns `RelayPublisher` |
+| Open one connection that publishes and subscribes | `connectRelay(options)` (`ConnectRelaySessionOptions`) returns `RelaySession`, a `RelaySubscriber` with `publish()` | `connect_relay(url, ...)` returns `RelaySession`, with every `RelaySubscriber` method, `publish()`, and an awaitable `close()` |
+| Announce a namespace on that connection and serve its tracks | `session.publish(namespace)` returns `RelayPublication` (`namespace`, `registerTrack()`, `announced`, `closed`, `close()`) | `session.publish(namespace)` returns `RelayPublication` (`namespace`, `register_track()`, `announced`, `closed`, `close()`) |
 | Ask the relay for a track's objects | `subscriber.subscribe(options, handlers)` returns `RelaySubscription` | `subscriber.subscribe(namespace, track, handlers, parameters=...)` returns `RelaySubscription` |
 | Await the relay's answer to a subscription | `subscription.subscribed` resolves `SubscribeOk` | `await subscription.subscribed` returns `SubscribeOk` |
 | Learn that a subscription ended, and how | `subscription.ended` resolves `SubscriptionEnd` | `await subscription.ended` returns `SubscriptionEnd` |
@@ -51,18 +53,20 @@ without a row here is a bug.
 | Options only a subscriber connection takes | `ConnectRelaySubscriberOptions`: the shared options plus `requestTimeoutMs` | `connect_relay_subscriber`'s shared keyword arguments plus `request_timeout` |
 | Options only a publisher connection takes | `ConnectRelayPublisherOptions`: the shared options plus `namespace`; no request deadline | `connect_relay_publisher`'s shared keyword arguments plus `namespace`; no request deadline |
 | Connect from Node over native QUIC, and the trust options that takes | `@caprid/relay/node`: the same exports, its connect functions taking `RelayNodeOptions<T>`: `RelayNodeTrustOptions` (`ca`, `serverCertificateHashes`, each hash a `RelayCertificateHash`) or `createTransport`, not both | not applicable: the Python SDK has its own QUIC stack |
-| Supply the transport | `createTransport(url, protocols)` returns `{ transport, ready, framing? }` (`RelayTransportFactory`); browser WebTransport by default | `create_transport(url, protocols)` returns `ConnectingTransport(transport, ready, framing="webtransport")` (`RelayTransportFactory`); `caprid_relay.quic.connect_quic`, the aioquic native QUIC factory, by default |
+| Supply the transport | `createTransport(url, protocols)` returns `{ transport, ready, framing?, fallback? }` (`RelayTransportFactory`; `framing` a `TransportFraming`, `fallback` a `TransportFallback { from, to, reason, error? }` for client diagnostics); browser WebTransport by default | `create_transport(url, protocols)` returns `ConnectingTransport(transport, ready, framing="webtransport")` (`RelayTransportFactory`); `caprid_relay.quic.connect_quic`, the aioquic native QUIC factory, by default |
 | The default transport factory, to wrap: the runtime's WebTransport, `framing: 'webtransport'`, `TRANSPORT_UNAVAILABLE` where there is none or it cannot negotiate protocols | `webTransport()` returns `RelayTransportFactory` | `caprid_relay.quic.connect_quic` is the default and is already public; the Python SDK dials no WebTransport |
 | A transport factory that speaks native QUIC: MOQT on QUIC, ALPN `moqt-22` then `moqt-20`, PATH and AUTHORITY in SETUP | `nativeQuicTransport(options)` from `@caprid/relay-quic` (`NativeQuicTransportOptions`: `ca`, `serverCertificateHashes`, each hash a `CertificateHash`) returns `NativeQuicTransportFactory`; each call returns `NativeQuicConnection` (`transport`, a `NativeQuicMoqtTransport` with the selected `protocol`; `ready`; `framing: 'native-quic'`) | `caprid_relay.quic.connect_quic(url, protocols, configuration=...)`, the default `create_transport` |
-| How many unidirectional streams the relay may keep open to a native QUIC connection at once (the MAX_STREAMS credit granted) | `nativeQuicTransport({ anticipatedConcurrentIncomingUnidirectionalStreams })` from `@caprid/relay-quic`: 1000 by default, an integer from 1 to 65535 | not applicable: aioquic raises the limit itself as streams are used (128, doubled whenever more than half is used) |
+| How many unidirectional streams the relay may keep open to a native QUIC connection at once (the MAX_STREAMS credit granted) | `nativeQuicTransport({ anticipatedConcurrentIncomingUnidirectionalStreams })` from `@caprid/relay-quic`: 1000 by default, an integer from 1 to 65535 | no option: `caprid_relay.quic` grants 1000, in place of aioquic's 128 |
 | Write a qlog trace per native QUIC connection | `nativeQuicTransport({ qlogDir })` from `@caprid/relay-quic`, or `RELAY_QUIC_QLOG_DIR` | not yet (TypeScript only) |
 | A transport factory that speaks QMux over WebSocket: subprotocols `qmux-01.moqt-22` then `qmux-01.moqt-20`, path and token in the upgrade URL, `framing: 'websocket'` | `createWebSocketTransport()` from `@caprid/relay-websocket` returns `WebSocketTransportFactory`; each call returns `WebSocketConnection` (`transport`, a `WebSocketMoqtTransport` with the selected `protocol`; `ready`; `framing: 'websocket'`) | not applicable: the Python SDK ships no WebSocket adapter (#321) |
-| WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`); returns `FallbackTransportFactory`, each call returning `FallbackConnection` (`transport`, a `FallbackTransport`; `ready`; `framing`, a `FallbackCarrier`: `'webtransport'` until WebSocket wins) | not applicable |
+| WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`, called with the `WebSocketFallbackReport`); returns `FallbackTransportFactory`, each call returning `FallbackConnection` (`transport`, a `FallbackTransport`; `ready`; `framing`, a `FallbackCarrier`: `'webtransport'` until WebSocket wins; `fallback`, a `WebSocketFallbackReport` once the WebSocket dial started) | not applicable |
 | Consume one subscription as an async iterator | `subscriber.subscribeEvents(options, buffer?)` (`buffer`: `SubscriptionEventOptions`) returns `SubscriptionEvents` | `subscriber.subscribe_events(namespace, track, ...)` returns `SubscriptionEvents` |
 | One event from the events iterator | `SubscriptionEvent`, discriminated by `type` | `SubscriptionEvent`, the union of `SubscribedEvent`, `ObjectEvent`, `PublisherDoneEvent`, `SubgroupEndEvent`, `SubgroupResetEvent`, `StateNotifyEvent`, `GoawayEvent` and `UpdateOkEvent`, each also carrying `type` |
 | Protocol types borrowed from the core | `Goaway`, `KeyValuePair`, `LocationFilter`, `MessageParameters`, `MoqTrackSource`, `MoqtObject`, `MoqtTransport`, `PublishDone`, `RequestError`, `SubscribeOk`, `Subscription`, `SubscriptionHandlers`, re-exported as types | the same names re-exported from `moq_core`, plus `Closed`; every other core name is imported from `moq_core` |
 | Open a publisher that reconnects, one generation per connection | `connectSupervisedPublisher(options)` (`ConnectSupervisedPublisherOptions`) returns `SupervisedPublisher` | `connect_supervised_publisher(url, namespace=...)` returns `SupervisedPublisher` |
 | Open a subscriber that reconnects and keeps tracks subscribed | `connectSupervisedSubscriber(options)` (`ConnectSupervisedSubscriberOptions`) returns `SupervisedSubscriber` | `connect_supervised_subscriber(url, ...)` returns `SupervisedSubscriber` |
+| Open one connection that publishes, subscribes and reconnects, one generation per connection | `connectSupervisedRelay(options)` (`ConnectSupervisedRelayOptions`) returns `SupervisedRelay`: the supervised subscriber's wants and views, `publish()`, `generation`, `onGeneration({ generation })` | `connect_supervised_relay(url, ...)` returns `SupervisedRelay`, with the supervised subscriber's wants and views, `publish()`, `generation` and an awaitable `close()`. `on_generation(generation)` receives the field itself |
+| Publish a root on every connection of a supervised relay | `relay.publish(root)` returns `SupervisedPublication` (`root`, `namespace`, `registerTrack()`, `close()`) | `relay.publish(root)` returns `SupervisedPublication` (`root`, `namespace`, `register_track()`, `close()`) |
 | One supervised publisher connection and the namespace it serves | `publisher.generation` is a `PublisherGeneration` (`generation`, `namespace`); `onGeneration(info)` | `publisher.generation` is a `PublisherGeneration` (`generation`, `namespace`); `on_generation(info)` |
 | Where a supervisor stands | `SupervisedStatus`: `'connecting' \| 'live' \| 'reconnecting' \| 'closed'`, reported to `onStatus(status, error)` | `SupervisedStatus`, the same strings, to `on_status(status, error)` |
 | Keep a track subscribed until told otherwise | `subscriber.want(key, WantOptions, WantHandlers)`, `subscriber.unwant(key)` | `subscriber.want(key, namespace, track, WantHandlers, ...)`, `subscriber.unwant(key)` |
@@ -72,7 +76,7 @@ without a row here is a bug.
 | A publishing-roots view loaded, or roots were added or removed | `onChanged(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `onError(error)` | `on_changed(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `on_error(error)` |
 | Resubscribe a track that went silent | `staleAfterMs` | `stale_after` (seconds) |
 | Replace a want's subscription at the live edge because it delivers too late | `subscriber.catchUp(key)`; `onRestarted` reason `'catch-up'` | `subscriber.catch_up(key)`; `on_restarted` reason `"catch-up"` |
-| A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace })` | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)` |
+| A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace, track })` (a `WantTarget`) | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)`, or `on_subscribed(info, namespace, track)` for a callback that takes a third argument |
 | A want moved make-before-break (a newer generation, or another track or parameters) | `until` and `drainMs` on `WantOptions`; `onSwitched(info)` with `WantSwitchedInfo` (`from`, `to`, each a `WantTarget` of `namespace` and `track`; `subscribed`) | `until=` and `drain=` (seconds) on `want`; `on_switched(info)` with `WantSwitchedInfo` (`from_namespace`, `from_track`, `to_namespace`, `to_track`, `subscribed`) |
 | Replace a supervisor's connection make-before-break before its credential expires | `rotateBeforeMs` (default 60 000); `publisher.rotate()`, `subscriber.rotate()` | `rotate_before` (seconds, default 60); `publisher.rotate()`, `subscriber.rotate()` |
 | Backoff bounds between attempts | `SupervisionBackoff` (`initialDelayMs`, `maxDelayMs`), given as `reconnect` or `retry` | `SupervisionBackoff` (`initial_delay`, `max_delay`, seconds), as `reconnect=` or `retry=` |
@@ -85,22 +89,39 @@ returns an async iterator (`demandChanges()`); everything that sends a request o
 standing request reports through synchronous handlers instead, as `subscribe`, `want` and
 `publishingRoots` do.
 
-## Connection roles: `connectRelaySubscriber`, `connectRelayPublisher`
+## Connections: `connectRelay`, `connectRelaySubscriber`, `connectRelayPublisher`
 
-A Relay connection has one role. A subscriber connection can subscribe, fetch, and query track
-status; it cannot publish. A publisher connection announces one namespace and serves tracks in it;
-it cannot subscribe. Each uses its own transport and its own token, and the application owns both
-connections' shutdown.
+A Relay connection does one of three things, and its entry point says which. A subscriber
+connection can subscribe, fetch, query track status and discover namespaces; it cannot publish. A
+publisher connection announces one namespace and serves tracks in it; it cannot subscribe. A
+connection from `connectRelay` does both: it is a `RelaySubscriber` with `publish()`, which
+announces any number of namespaces. The application owns every connection's shutdown.
 
-`connectRelay` was the subscriber entry point. Next to `connectRelayPublisher` it read as the
-general or bidirectional way in, and its result type `RelayConnection` said nothing about what the
-connection could do. The names now carry the role: `connectRelaySubscriber` returns a
-`RelaySubscriber`, `connectRelayPublisher` returns a `RelayPublisher`, and a reader who sees either
-knows which token it needs and which operations it has.
+`connectRelay` names the connection that does both because it is the general way in: one
+connection, one token, everything MOQT lets a session do. The name had a different meaning before
+2026-11. It was the subscriber entry point, and next to `connectRelayPublisher` it read as the
+general or bidirectional way in, which that connection was not, while its result type
+`RelayConnection` said nothing about what the connection could do. It was renamed
+`connectRelaySubscriber`. In 2026-11 the SDK gained a connection that publishes and subscribes
+(MOQT gives a session no role, and moq-relay serves both directions on one session; see
+behavior.md, "One connection that publishes and subscribes"), and the bare name now means what it
+always seemed to. The role-named entry points stay: `connectRelaySubscriber` and
+`connectRelayPublisher` say which token a connection needs and which operations it has.
 
-Not adopted: keeping `connectRelay` as the short, default entry point (subscribing is not more
-fundamental than publishing, and the asymmetry is what caused the confusion); `RelayConnection` as a
-shared base type (the two roles share a lifetime implementation, not an API).
+`RelaySession` is the result type: one MOQT session, both directions. It extends `RelaySubscriber`,
+so anything that takes a subscriber (a supervised subscriber's connection, a player's track source)
+takes it unchanged. In Python the two share every subscriber method and property, but neither
+subclasses the other. A session's `close()` is a coroutine, because it waits for its publications'
+groups as `RelayPublisher.close()` does. `RelaySubscriber.close()` returns at once, and a type
+checker refuses a coroutine that overrides a plain method. `RelayPublication` is one namespace the
+connection announces, with the tracks it serves. It is not a "publisher", which in this vocabulary
+is a connection, nor an "announcement", because it also serves the tracks and owns their writers. Its options type is
+`ConnectRelaySessionOptions`, because `ConnectRelayOptions` already names what every connection
+takes.
+
+Not adopted: `connectRelaySession` (longer, for no gain once the bare name was free of its old
+meaning); `RelayConnection` again as the result type (the objection to it stands);
+`connectRelayPeer` / `RelayPeer` ("peer" says nothing about publishing or subscribing).
 
 The connection options follow the same split. `ConnectRelayOptions` is what both
 roles take: endpoint, token provider, lifetime signal, connection deadline, and transport. Each
@@ -235,7 +256,8 @@ alias would have kept the misleading name in autocomplete next to the one that r
 Consumers inside the repository (examples, live smoke tests, the Video.js streaming example) moved
 in the same change. The packages have been published since 0.1.0. Before 1.0, a minor version can
 break the API, and the changelogs ([TypeScript](../ts/CHANGELOG.md), [Python](../python/CHANGELOG.md))
-say what each rename changed and what to do about it.
+say what each rename changed and what to do about it. `connectRelay` is the one name that came back, with a new
+meaning; [Connections](#connections-connectrelay-connectrelaysubscriber-connectrelaypublisher) says why.
 
 ## One error identity: `RelayError`, `code`, `phase`
 
@@ -403,7 +425,13 @@ They live in `@caprid/relay` and `caprid_relay` themselves, not in a separate pa
 
 **Generation** names one supervised publisher connection and the namespace field it serves. Each
 reconnect is a new publisher to the relay, and the word says so: it is not a session, an epoch, or a
-reconnect count.
+reconnect count. On a supervised relay a generation is still one connection, and every root it
+publishes carries the same field.
+
+`connectSupervisedRelay` is `connectRelay` supervised, as the other two are their primitives
+supervised; its result is a `SupervisedRelay`, not a `SupervisedSession`, because "session" is the
+core's word for the MOQT session underneath. Each root it serves is a `SupervisedPublication`, the
+supervised counterpart of `RelayPublication`.
 
 `want(key, ...)` is declarative: it states which track the application wants, keyed by a name the
 application chooses, and the supervisor owns how that stays true. `unwant` undoes it. Not adopted:
@@ -414,7 +442,9 @@ wish).
 Python's `want` takes the namespace and track as arguments, as `subscribe` does, and its handlers
 receive the namespace as a second argument (`on_subscribed(info, namespace)`,
 `on_restarted(reason, namespace)`), as `on_status(status, error)` does, rather than through a record
-type of their own.
+type of their own. `on_subscribed` also gets the track, as TypeScript's `WantTarget` carries it, but
+only when the callback takes a third positional argument: adding a required argument would break
+every two-argument callback, and a record type would break every one.
 
 **Rotation** names replacing a supervisor's connection before its credential expires, with the old
 one serving until the new one has taken over. It is not a reconnect (nothing was lost) and not a
@@ -1005,3 +1035,40 @@ returns); `roster` (the application's list, which may hold more than the relay k
 sequence number, a sender time or the heartbeat interval (the transport orders a member's
 documents already, and the fields would be wire rules every port must keep); `generation` on
 `PresenceMember` (it changes on every rotation, which reports nothing).
+
+
+## Client diagnostics: `createDiagnostics`, `publishDiagnostics`, `followDiagnostics`
+
+What a client saw, recorded and published on a diag path of its own for a collector or an operator
+([issue #435](https://github.com/muxinc/relay-sdks/issues/435)); the contract is spec/behavior.md,
+"Client diagnostics". In the `@caprid/relay/diagnostics` subpath and the `caprid_relay.diagnostics`
+module, which neither root exports. Python takes seconds where TypeScript takes milliseconds, as
+everywhere; the wire is milliseconds in both.
+
+| Concept | TypeScript | Python |
+| --- | --- | --- |
+| The recorder | `createDiagnostics({ keepMs?, keepEvents?, app? })` → `Diagnostics { instance, event, events, listen, section, snapshot, scope }`; `app: DiagnosticsApp { name, build? }` goes in its `start` event | `create_diagnostics(keep=seconds, keep_events=..., app=DiagnosticsApp(name, build))` → `Diagnostics` (`instance`, `event(kind, fields)`, `events(seq)`, `listen`, `section`, `snapshot`, `scope`) |
+| The same recorder under a name, for one link, reader or writer | `diagnostics.scope('roster')`: events carry `source`, sections are named `roster.<name>` | `diagnostics.scope("roster")`, the same |
+| One recorded event | `DiagnosticEvent { t, seq, kind, source?, ...fields }` | `DiagnosticEvent`, a `dict` with the same keys |
+| The track names | `DIAGNOSTICS_TRACKS` (`{ events: 'diag.events', stats: 'diag.stats', cmcd: 'diag.cmcd' }`) | `DIAGNOSTICS_TRACKS` (`.events`, `.stats`, `.cmcd`) |
+| Publish a recorder | `publishDiagnostics(diagnostics, publisher, { statsIntervalMs?, eventsPriority?, statsPriority? })` → `DiagnosticsPublication { close }` | `publish_diagnostics(diagnostics, publisher, stats_interval=seconds, events_priority=..., stats_priority=...)` → `DiagnosticsPublication` (`await close()`); `publisher` is a `DiagnosticsPublisher` |
+| What the tracks carry | `DiagnosticsEventsObject { instance, backlog?, events }`, `DiagnosticsStatsObject { instance, t, stats }` | `DiagnosticsEventsObject`, `DiagnosticsStatsObject` (`TypedDict`s of the same keys) |
+| Publish CMCD v2 records derived from a recorder | `publishCmcd(diagnostics, publisher, { events?, intervalMs?, enabledKeys?, sid?, batchCount?, batchIntervalMs?, priority?, keys? })` → `DiagnosticsPublication`; `CmcdEventType` (`t`, `ps`, `e`, `b`) | `publish_cmcd(diagnostics, publisher, events=..., interval=seconds, enabled_keys=..., sid=..., batch_count=..., batch_interval=seconds, priority=..., keys=...)` → `DiagnosticsPublication`; `CmcdEventType` |
+| What `diag.cmcd` carries | an array of `CmcdRecord { T, data }`, `data` a record of `CmcdValue`s; `keys` sees each remote track as a `CmcdTrack { cid, namespace, track, type, scope, event }` | a list of `CmcdRecord` (a `TypedDict` of `T` and `data`), `data` a `dict` of `CmcdValue`s; `keys` gets a frozen `CmcdTrack` with the same fields and returns a mapping, `None` to leave a key out |
+| Read a client's diagnostics | `followDiagnostics(subscriber, { namespace, generations?, key?, eventsParameters? }, { onEvents, onStats, onCmcd, onError })` | `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(on_events=..., on_stats=..., on_cmcd=..., on_error=...), generations=..., key=..., events_parameters=...)`; `on_events(events, instance, backlog)` |
+| Have the SDK report into it | `diagnostics` on `connectSupervisedPublisher` (scope `publisher`), `connectSupervisedSubscriber` (`subscriber`), `connectSupervisedRelay` (`relay`), `createFrameWriter` and `createFrameReader` | `diagnostics=` on `connect_supervised_publisher` (scope `publisher`), `connect_supervised_subscriber` (`subscriber`), `connect_supervised_relay` (`relay`), `FrameWriter` and `FrameReader`; the aioquic transport's `get_stats()` feeds the `transport` section |
+| Watch an audio player input | `watchAudioInput(diagnostics, input)` (`WatchedAudioInput`), returning the function that stops | — (`moq_media` has no audio player input) |
+| Watch the page, in a browser | `watchPage(diagnostics)`, returning the function that stops | — (no browser) |
+
+"Diagnostics" over "telemetry" (which suggests a vendor pipeline and sampling) and "debug" (which
+suggests logging). `instance`, not `session`, since a session is a connection here and one recorder
+outlives several. `section`, not `metric`: a section is an object of counters read at snapshot time,
+not one number. `dial`, not `connect`: one attempt, which `link` events summarize across. Field names
+carry their unit (`rttMs`, `sentBytes`, `sendRateKbps`); qlog's names (`smoothed_rtt`) were not
+taken, since the events are not qlog. CMCD's own names (`br`, `bsd`, `cid`) are kept on `diag.cmcd`, since that track is CMCD, and its
+options follow the draft's `cmcdConfig` (`events`, `enabledKeys`, `sid`, `batchCount`) with the unit
+added where a name has none (`intervalMs`, `batchIntervalMs` for `interval`, `batchInterval`).
+Python keeps the draft's own `interval` and `batch_interval`, in seconds as every Python duration is.
+`publishCmcd`, not a `cmcd` option of `publishDiagnostics`: its configuration is a target's, which a
+catalog's `publishTracks` will hand over one track at a time, and a client can publish it without the
+other two.

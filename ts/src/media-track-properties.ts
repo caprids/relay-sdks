@@ -53,8 +53,9 @@ const MAX_TIMEOUT_US = MAX_TIMEOUT_MS * 1000;
  * Priority (0x0E) that puts audio ahead of video: 16 for audio, 96 for video. moq-relay 0.17 passes it on to viewers
  * in SUBSCRIBE_OK but orders delivery by subscriber priority alone, so on that relay it changes nothing yet. No object
  * timeout is set:
- * through a frame writer it would never fire, because a group's wait for settling room is not counted and, once its
- * stream is open, a browser's transport takes each object at once even during a stall.
+ * through a frame writer it would count only a group's wait for settling room, because the writer opens each group
+ * with its first frame and, once the stream is open, a browser's transport takes each object at once even during a
+ * stall. Whether the defaults should add one is undecided.
  */
 export function mediaTrackProperties(kind: MediaKind, options: MediaTrackPropertiesOptions = {}): PublishProperty[] {
   if (typeof kind !== 'string') throw new TypeError("kind must be 'audio' or 'video'");

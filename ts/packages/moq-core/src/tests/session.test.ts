@@ -21,6 +21,7 @@ import {
   encodeSetup,
   encodeSubscribe,
   encodeSubscribeOk,
+  encodeSubscribeTracks,
   type KeyValuePair,
   type LocationFilter,
   type MessageParameters,
@@ -1235,6 +1236,27 @@ describe('createMoqtSession', () => {
     harness.session.destroy();
   });
 
+  it('rejects incoming SUBSCRIBE_TRACKS with NOT_SUPPORTED and keeps the session open', async () => {
+    const harness = createSessionHarness();
+
+    harness.sendServerSetup();
+
+    // A draft-22 §9.18 SUBSCRIBE_TRACKS request this SDK does not serve: it
+    // must be answered with REQUEST_ERROR NOT_SUPPORTED, not by tearing down
+    // the session (spec/behavior.md, draft-22 §1.6).
+    const { responses } = harness.openIncomingBidi(
+      encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'] })
+    );
+    const chunks = await responses;
+    const deframer = new ControlMessageDeframer();
+    const messages = chunks.flatMap((chunk) => deframer.push(chunk)).map((frame) => decodeControlMessage(frame));
+
+    expect(messages[0]).toMatchObject({ kind: 'request-error', errorCode: REQUEST_ERROR_CODE.NOT_SUPPORTED });
+    expect(harness.getCloseInfo()).toBeUndefined();
+
+    harness.session.destroy();
+  });
+
   describe('subscribeNamespace', () => {
     it('sends SUBSCRIBE_NAMESPACE and reports REQUEST_OK, then NAMESPACE and NAMESPACE_DONE suffixes', async () => {
       const harness = createSessionHarness();
@@ -1510,6 +1532,7 @@ describe('createMoqtSession', () => {
     const publish = (requestId: number) =>
       encodePublish({ requestId, trackNamespace: ['live'], trackName: 'offered', trackAlias: 9 });
     const publishNamespace = (requestId: number) => encodePublishNamespace({ requestId, trackNamespace: ['anon'] });
+    const subscribeTracks = (requestId: number) => encodeSubscribeTracks({ requestId, trackNamespacePrefix: ['live'] });
 
     async function expectInvalidRequestId(harness: ReturnType<typeof createSessionHarness>, reason: string) {
       await vi.waitFor(() => expect(harness.getCloseInfo()).toBeDefined());
@@ -1553,6 +1576,25 @@ describe('createMoqtSession', () => {
 
       harness.sendServerSetup();
       await harness.openIncomingBidi(publishNamespace(1)).responses;
+      harness.openIncomingBidi(publish(1));
+
+      await expectInvalidRequestId(harness, 'peer reused request id 1');
+    });
+
+    it('closes with INVALID_REQUEST_ID on an even SUBSCRIBE_TRACKS id, before answering it', async () => {
+      const harness = createSessionHarness();
+
+      harness.sendServerSetup();
+      harness.openIncomingBidi(subscribeTracks(4));
+
+      await expectInvalidRequestId(harness, 'peer sent even request id 4');
+    });
+
+    it('counts a rejected SUBSCRIBE_TRACKS as consuming its id', async () => {
+      const harness = createSessionHarness();
+
+      harness.sendServerSetup();
+      await harness.openIncomingBidi(subscribeTracks(1)).responses;
       harness.openIncomingBidi(publish(1));
 
       await expectInvalidRequestId(harness, 'peer reused request id 1');

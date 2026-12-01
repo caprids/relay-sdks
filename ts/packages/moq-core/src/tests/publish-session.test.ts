@@ -12,6 +12,7 @@ import {
   encodeSubscribe,
   encodeSubscribeNamespace,
   encodeSubscribeOk,
+  encodeSubscribeTracks,
   encodeTrackStatus,
   MOQT_PROTOCOL_IDS,
   type MoqtProtocolId,
@@ -152,6 +153,50 @@ describe('createMoqtPublishSession', () => {
     await expect(session.ready).resolves.toBeUndefined();
     await expect(subscriber.ready).resolves.toBeUndefined();
     session.destroy();
+    subscriber.destroy();
+  });
+
+  it('rejects incoming SUBSCRIBE_TRACKS with NOT_SUPPORTED and keeps the session open', async () => {
+    const { pair, session, subscriber } = makePublishHarness();
+
+    await session.ready;
+
+    // A draft-22 §9.18 SUBSCRIBE_TRACKS request this publish-only endpoint does not serve:
+    // it must be answered with REQUEST_ERROR NOT_SUPPORTED, not closed (spec/behavior.md).
+    const request = await openRawRequest(
+      pair.server,
+      encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'] })
+    );
+
+    await vi.waitFor(() => {
+      expect(request.received.map((m) => m.kind)).toEqual(['request-error']);
+      expect(request.ended()).toBe(true);
+    });
+    expect(request.received[0]).toMatchObject({ errorCode: REQUEST_ERROR_CODE.NOT_SUPPORTED });
+
+    session.destroy();
+    subscriber.destroy();
+  });
+
+  it('counts a rejected SUBSCRIBE_TRACKS as consuming its request id', async () => {
+    const closes: unknown[] = [];
+    const { pair, session, subscriber } = makePublishHarness({
+      onClosed: (info) => closes.push(info),
+    });
+
+    await session.ready;
+
+    await openRawRequest(pair.server, encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'] }));
+    // A second request reusing the id is session-fatal even though the first was refused.
+    await openRawRequest(pair.server, encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'] }));
+
+    await vi.waitFor(() => {
+      expect(closes).toHaveLength(1);
+    });
+    await expect(pair.client.closed).resolves.toEqual({
+      closeCode: SESSION_ERROR.INVALID_REQUEST_ID,
+      reason: 'peer reused request id 1',
+    });
     subscriber.destroy();
   });
 
@@ -425,7 +470,7 @@ describe('createMoqtPublishSession', () => {
       // Duplicate on moq-lite-rs.
       expect(video.aliases).toEqual([videoRequestId]);
       expect(subscribes.map((s) => s.trackName)).toEqual(['video']);
-      expect(bindings).toEqual([{ trackName: 'video', trackAlias: videoRequestId }]);
+      expect(bindings).toEqual([{ trackNamespace: NAMESPACE, trackName: 'video', trackAlias: videoRequestId }]);
     });
 
     // The ack lands as the driver's update completion (`onUpdateOk` sits
@@ -2172,7 +2217,7 @@ describe('TRACK_STATUS on the publish session', () => {
     await vi.waitFor(() => {
       expect(subscribe.received).toHaveLength(1);
     });
-    expect(bindings).toEqual([{ trackName: 'video', trackAlias: 91 }]);
+    expect(bindings).toEqual([{ trackNamespace: NAMESPACE, trackName: 'video', trackAlias: 91 }]);
 
     track.objectPublished({ group: 5, object: 2 });
     const status = await rawTrackStatus(pair.server, 'video', 93, protocol);
@@ -2186,7 +2231,7 @@ describe('TRACK_STATUS on the publish session', () => {
       parameters: { largestObject: { group: 5, object: 2 } },
     });
 
-    expect(bindings).toEqual([{ trackName: 'video', trackAlias: 91 }]);
+    expect(bindings).toEqual([{ trackNamespace: NAMESPACE, trackName: 'video', trackAlias: 91 }]);
     expect(ends).toEqual([]);
     expect(subscribe.ended()).toBe(false);
     await expect(session.openUniStream(91)).resolves.toBeDefined();

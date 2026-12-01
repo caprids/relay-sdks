@@ -35,8 +35,10 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
   handshake has not completed within `webSocketDelayMs` (default 250, as Happy Eyeballs), it dials WebSocket alongside
   it; a WebTransport handshake that fails sooner starts the WebSocket at once. The first ready carries the session and
   the other dial is closed. Where the runtime has no usable `WebTransport`, as in Node or a Safari without it, it dials
-  WebSocket at once. The adapter calls `onFallback(reason)` each time a connection ends up on WebSocket, and every
-  connection decides afresh. After `ready`, the factory's `framing` and the transport's `carrier` say which transport
+  WebSocket at once. The adapter calls `onFallback(report)` each time a connection ends up on WebSocket, and every
+  connection decides afresh. `report.reason` says why: `'unavailable'` (no usable `WebTransport`, or the runtime
+  refused the dial), `'slow'` (the WebSocket was ready first) or `'failed'` (the WebTransport handshake failed), with
+  what failed in `report.error`. It is the same `WebSocketFallbackReport` the connection's `fallback` holds. After `ready`, the factory's `framing` and the transport's `carrier` say which transport
   won.
 
 ## What differs from WebTransport

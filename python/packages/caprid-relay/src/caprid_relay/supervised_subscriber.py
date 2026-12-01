@@ -12,20 +12,22 @@ replacement opens while the current subscription keeps delivering, and ``on_swit
 cutover. Before the connection's credential expires, the supervisor rotates to a new connection the
 same way (issue #261): every want's subscription moves to it make-before-break, and a want that
 keeps its target sees no break and no repeat. Publishing-roots views (:mod:`caprid_relay.publishing_roots`)
-follow the roots publishing under a prefix from the same per-connection discovery. See ``spec/behavior.md``, "Supervised
-connections". The counterpart of ``ts/src/supervised-subscriber.ts``.
+follow the roots publishing under a prefix from the same per-connection discovery. It is a view over
+the one supervision loop (``_supervisor.py``) whose connections each subscribe. See
+``spec/behavior.md``, "Supervised connections". The counterpart of ``ts/src/supervised-subscriber.ts``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from types import TracebackType
-from typing import Literal, Self, TypeAlias
+from typing import TYPE_CHECKING, Literal, Self, TypeAlias
 
 from moq_core import (
     PUBLISH_DONE_STATUS,
@@ -40,8 +42,8 @@ from moq_core import (
 )
 
 from ._awaitable import RelayAwaitable
+from ._diagnostics_report import WantReport, diagnostics_option, js_round, monotonic_ms
 from ._discovery import (
-    DISCOVERY_CAPACITY,
     DISCOVERY_LINGER,
     DiscoveryIndex,
     DiscoveryWatchHandlers,
@@ -60,7 +62,6 @@ from ._subscription import (
 from ._supervision import (
     RECONNECT_BACKOFF,
     RESUBSCRIBE_BACKOFF,
-    ROTATION_OVERLAP,
     SupervisedStatus,
     SupervisionBackoff,
     _Backoff,
@@ -68,14 +69,11 @@ from ._supervision import (
     backoff_options,
     is_fresh_namespace_rejection,
     is_permanent_request_error,
-    is_setup_failure,
     on_cancel,
     rotate_before_option,
-    rotation_deadline,
-    rotation_due,
-    supervisor_closed,
     wait_any,
 )
+from ._supervisor import SupervisedConnection, Supervisor, _Connection
 from ._validation import namespace_fields, track_name
 from ._write_slot import _observe
 from .cancellation import CancellationToken
@@ -103,6 +101,9 @@ with REQUEST_ERROR after accepting it. ``catch-up``: the application called ``ca
 subscription delivered too late to use.
 """
 
+if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
+
 
 @dataclass(frozen=True, slots=True)
 class WantSwitchedInfo:
@@ -124,10 +125,13 @@ class WantSwitchedInfo:
 class WantHandlers:
     """The callbacks a want delivers to. Like :class:`RelaySubscriptionHandlers`, they must be synchronous."""
 
-    on_subscribed: Callable[[SubscribeOk, tuple[str, ...]], None] | None = None
+    on_subscribed: (
+        Callable[[SubscribeOk, tuple[str, ...]], None] | Callable[[SubscribeOk, tuple[str, ...], str], None] | None
+    ) = None
     """A subscription was accepted. The second argument is the namespace it was made on: the
-    generation's, when following one. A move's replacement reports its acceptance in
-    ``on_switched`` instead."""
+    generation's, when following one. A callback that takes a third positional argument also gets
+    the track it was made on. A move's replacement reports its acceptance in ``on_switched``
+    instead."""
     on_object: Callable[[MoqtObject], None] | None = None
     """One object, from whichever subscription is current."""
     on_subgroup_end: Callable[[SubgroupEnd], None] | None = None
@@ -153,43 +157,6 @@ class WantHandlers:
     """A failure the want does not retry, after which it stops and is removed: a REQUEST_ERROR no
     wait fixes (credentials, an unsupported or malformed request) as a
     :class:`SubscriptionRequestError`, or discovery refusing the root."""
-
-
-@dataclass(slots=True, eq=False)
-class _Connection:
-    """One live subscriber connection and the discovery every want on it shares."""
-
-    subscriber: RelaySubscriber
-    ended: CancellationToken
-    """Cancelled when this connection ends."""
-    discovery: DiscoveryIndex
-    retiring: CancellationToken = field(default_factory=CancellationToken)
-    """Cancelled when a rotation replaced this connection: its wants move to the new one."""
-    wakes: dict[tuple[str, ...], _NamespaceWake] = field(default_factory=dict)
-    """One watch per fixed namespace a want waits on to be announced again, shared by every want on it."""
-    holds: int = 0
-    """Wants with a subscription and publishing-roots views with a discovery still on this connection; a
-    rotation closes it once none are left."""
-    idle: asyncio.Future[None] | None = None
-    """Set by a rotation; resolved whenever ``holds`` drops to zero."""
-    rotate_at: float | None = None
-    """When it is due to rotate, on the loop's clock; ``None`` for an unknown expiry."""
-
-    def hold(self) -> Callable[[], None]:
-        """Count a use of this connection until the returned release runs."""
-        self.holds += 1
-        released = False
-
-        def release() -> None:
-            nonlocal released
-            if released:
-                return
-            released = True
-            self.holds -= 1
-            if self.holds == 0 and self.idle is not None and not self.idle.done():
-                self.idle.set_result(None)
-
-        return release
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +199,8 @@ class _Want:
     """The watch's count of changes when the latest attempt started: only an announcement after it wakes a wait."""
     catch_up: Callable[[], None] | None = None
     """Ends the running attempt for a catch-up; set while an attempt runs."""
+    switch_ms: int | None = None
+    """How long the move that cut over last took, from its replacement's SUBSCRIBE to the object that cut over."""
 
     def call(self, name: str, *args: object) -> None:
         """Deliver to one handler; nothing reaches a want after it was cancelled, except its own ``on_error``."""
@@ -247,7 +216,8 @@ class _Want:
 
 
 def _guarded(handlers: WantHandlers | PublishingRootsHandlers) -> dict[str, Callable[..., None]]:
-    """The primitive's guard on every handler: a declared-async callback is refused, a returned awaitable observed."""
+    """The primitive's guard on every handler: a declared-async callback is refused, a returned awaitable observed.
+    ``on_subscribed`` is called with the track too, which goes on only to a callback that takes it."""
     guarded: dict[str, Callable[..., None]] = {}
     for handler_field in fields(handlers):
         callback = getattr(handlers, handler_field.name)
@@ -255,48 +225,196 @@ def _guarded(handlers: WantHandlers | PublishingRootsHandlers) -> dict[str, Call
             continue
         if not callable(callback):
             raise TypeError(f"{handler_field.name} must be callable")
-        guarded[handler_field.name] = synchronous_callback(handler_field.name, callback)
+        safe = synchronous_callback(handler_field.name, callback)
+        guarded[handler_field.name] = _with_track(callback, safe) if handler_field.name == "on_subscribed" else safe
     return guarded
 
 
-@dataclass(slots=True, eq=False)
-class _State:
-    wants: dict[str, _Want] = field(default_factory=dict)
-    views: set[PublishingRoots] = field(default_factory=set)
-    status: SupervisedStatus = "connecting"
-    stopped: bool = False
-    current: _Connection | None = None
-    retiring: _Connection | None = None
-    """The connection a rotation is replacing, while its wants move off it."""
-    rotate_requested: bool = False
-    """Set by ``rotate()`` while a connection is up, and consumed by the rotation that answers it: the next one
-    to start, or one whose replacement is still connecting or being discarded."""
-    wake: asyncio.Future[None] | None = None
-    """Wakes a serve loop waiting for its rotation; replaced for each wait."""
-    waiters: list[asyncio.Future[None]] = field(default_factory=list)
+def _takes_track(callback: Callable[..., object]) -> bool:
+    """Whether an ``on_subscribed`` callback takes a third positional argument, the track."""
+    try:
+        inspect.signature(callback).bind(None, None, None)
+    except (TypeError, ValueError):
+        return False
+    return True
 
-    def wake_waiters(self) -> None:
-        waiters, self.waiters = self.waiters, []
-        for waiter in waiters:
-            if not waiter.done():
-                waiter.set_result(None)
+
+def _with_track(
+    callback: Callable[..., object], call: Callable[..., None] | None = None
+) -> Callable[[SubscribeOk, tuple[str, ...], str], None]:
+    """``on_subscribed`` as a want calls it, with the track: ``call`` (by default ``callback`` itself) gets the track
+    when ``callback`` takes a third positional argument, and only the info and namespace otherwise."""
+    target: Callable[..., object] = callback if call is None else call
+    takes_track = _takes_track(callback)
+
+    def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str) -> None:
+        if takes_track:
+            target(info, namespace, track)
+        else:
+            target(info, namespace)
+
+    return subscribed
+
+
+class _WantSurface:
+    """The wants and publishing-roots views a supervisor's connections carry.
+
+    Each moves with a rotation and comes back on the next connection. The supervisor's stop cancels them all.
+    """
+
+    __slots__ = ("_report", "_supervisor", "_views", "_wants")
+
+    def __init__(self, supervisor: Supervisor) -> None:
+        self._supervisor = supervisor
+        self._wants: dict[str, _Want] = {}
+        self._views: set[PublishingRoots] = set()
+        # Each want's life reported into the supervisor's diagnostics scope, when it has one.
+        self._report = None if supervisor.diagnostics is None else WantReport(supervisor.diagnostics)
+        supervisor.on_stop(self._cancel_all)
+
+    def want(
+        self,
+        key: str,
+        namespace: Sequence[str],
+        track: str,
+        handlers: WantHandlers | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None:
+        if not isinstance(key, str):
+            raise TypeError("want key must be a string")
+        if handlers is None:
+            handlers = WantHandlers()
+        if not isinstance(handlers, WantHandlers):
+            raise TypeError("want handlers must be WantHandlers")
+        safe_handlers = _guarded(handlers)
+        fields_ = namespace_fields(namespace)
+        if not isinstance(generations, bool):
+            raise TypeError("generations must be a bool")
+        if generations:
+            namespace_fields((*fields_, "x"))
+        name = track_name(track)
+        if parameters is not None and not isinstance(parameters, MessageParameters):
+            raise TypeError("parameters must be MessageParameters")
+        if stale_after is not None:
+            validate_timeout("stale_after", stale_after)
+        retry_backoff = backoff_options("retry", retry, RESUBSCRIBE_BACKOFF)
+        predicate = _until_predicate(until)
+        _check_drain(drain)
+        supervisor = self._supervisor
+        if supervisor.stopped:
+            raise supervisor.closed_error()
+
+        # A snapshot, so the caller's later changes to the parameters neither reach the wire nor the identity.
+        options = _WantOptions(fields_, name, generations, stale_after, deepcopy(parameters))
+        existing = self._wants.get(key)
+        if existing is not None and (existing.options.namespace, existing.options.generations) == (
+            fields_,
+            generations,
+        ):
+            existing.handlers = self._observe(key, name, safe_handlers, existing)
+            existing.retry = retry_backoff
+            existing.until = predicate
+            existing.drain = float(drain)
+            if existing.options == options:
+                return
+            existing.options = replace(
+                existing.options, track=name, parameters=options.parameters, stale_after=stale_after
+            )
+            existing.changed()
+            return
+        if existing is not None:
+            self._forget(key, existing)
+        want = _Want(options, safe_handlers, retry_backoff, predicate, float(drain))
+        want.handlers = self._observe(key, name, safe_handlers, want)
+        self._wants[key] = want
+        task = asyncio.ensure_future(
+            _run_want(want, supervisor.live_connection, lambda: supervisor.current, lambda: self._forget(key, want))
+        )
+        _observe(task)
+
+    def unwant(self, key: str) -> None:
+        want = self._wants.get(key)
+        if want is not None:
+            self._forget(key, want)
+
+    def catch_up(self, key: str) -> None:
+        if not isinstance(key, str):
+            raise TypeError("want key must be a string")
+        want = self._wants.get(key)
+        if want is not None and want.catch_up is not None:
+            want.catch_up()
+
+    def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
+        if not isinstance(handlers, PublishingRootsHandlers):
+            raise TypeError("publishing_roots handlers must be PublishingRootsHandlers")
+        guarded = _guarded(handlers)
+        on_changed = guarded.get("on_changed")
+        if on_changed is None:
+            raise TypeError("on_changed must be callable")
+        fields_ = namespace_fields(prefix)
+        namespace_fields((*fields_, "x", "x"))
+        supervisor = self._supervisor
+        if supervisor.stopped:
+            raise supervisor.closed_error()
+        view = PublishingRoots(
+            fields_,
+            on_changed,
+            guarded.get("on_error"),
+            live_connection=supervisor.live_connection,
+            current=lambda: supervisor.current,
+            on_closed=lambda: self._views.discard(view),
+            hides=supervisor.owns_namespace,
+        )
+        self._views.add(view)
+        return view
+
+    def _observe(
+        self, key: str, track: str, handlers: dict[str, Callable[..., None]], want: _Want
+    ) -> dict[str, Callable[..., None]]:
+        report = self._report
+        if report is None:
+            return handlers
+        return report.observe(key, track, handlers, lambda: want.switch_ms)
+
+    def _forget(self, key: str, want: _Want) -> None:
+        want.controller.cancel()
+        if self._wants.get(key) is want:
+            del self._wants[key]
+            if self._report is not None:
+                self._report.forget(key)
+
+    def _cancel_all(self) -> None:
+        wants = list(self._wants.values())
+        self._wants.clear()
+        if self._report is not None:
+            self._report.forget_all()
+        for want in wants:
+            want.controller.cancel()
+        for view in list(self._views):
+            view.close()
 
 
 class SupervisedSubscriber:
     """A subscriber that reconnects and keeps wanted tracks subscribed. Create one with
     :func:`connect_supervised_subscriber`."""
 
-    __slots__ = ("_close", "_closed", "_state")
+    __slots__ = ("_closed", "_supervisor", "_wants")
 
-    def __init__(self, state: _State, closed: asyncio.Future[Closed], close: Callable[[], None]) -> None:
-        self._state = state
-        self._closed = RelayAwaitable(closed)
-        self._close = close
+    def __init__(self, supervisor: Supervisor) -> None:
+        self._supervisor = supervisor
+        self._wants = _WantSurface(supervisor)
+        self._closed = RelayAwaitable(supervisor.closed)
 
     @property
     def status(self) -> SupervisedStatus:
         """Where the supervisor stands; see :data:`SupervisedStatus`."""
-        return self._state.status
+        return self._supervisor.status
 
     @property
     def closed(self) -> RelayAwaitable[Closed]:
@@ -339,62 +457,22 @@ class SupervisedSubscriber:
         track or parameters moves the subscription. Another namespace or ``generations`` replaces the
         want. Arguments are checked at once.
         """
-        if not isinstance(key, str):
-            raise TypeError("want key must be a string")
-        if handlers is None:
-            handlers = WantHandlers()
-        if not isinstance(handlers, WantHandlers):
-            raise TypeError("want handlers must be WantHandlers")
-        safe_handlers = _guarded(handlers)
-        fields_ = namespace_fields(namespace)
-        if not isinstance(generations, bool):
-            raise TypeError("generations must be a bool")
-        if generations:
-            namespace_fields((*fields_, "x"))
-        name = track_name(track)
-        if parameters is not None and not isinstance(parameters, MessageParameters):
-            raise TypeError("parameters must be MessageParameters")
-        if stale_after is not None:
-            validate_timeout("stale_after", stale_after)
-        retry_backoff = backoff_options("retry", retry, RESUBSCRIBE_BACKOFF)
-        predicate = _until_predicate(until)
-        _check_drain(drain)
-        state = self._state
-        if state.stopped:
-            raise supervisor_closed("subscriber")
-
-        # A snapshot, so the caller's later changes to the parameters neither reach the wire nor the identity.
-        options = _WantOptions(fields_, name, generations, stale_after, deepcopy(parameters))
-        existing = state.wants.get(key)
-        if existing is not None and (existing.options.namespace, existing.options.generations) == (
-            fields_,
-            generations,
-        ):
-            existing.handlers = safe_handlers
-            existing.retry = retry_backoff
-            existing.until = predicate
-            existing.drain = float(drain)
-            if existing.options == options:
-                return
-            existing.options = replace(
-                existing.options, track=name, parameters=options.parameters, stale_after=stale_after
-            )
-            existing.changed()
-            return
-        if existing is not None:
-            self._forget(key, existing)
-        want = _Want(options, safe_handlers, retry_backoff, predicate, float(drain))
-        state.wants[key] = want
-        task = asyncio.ensure_future(
-            _run_want(want, self._live_connection, lambda: state.current, lambda: self._forget(key, want))
+        self._wants.want(
+            key,
+            namespace,
+            track,
+            handlers,
+            parameters=parameters,
+            generations=generations,
+            stale_after=stale_after,
+            retry=retry,
+            until=until,
+            drain=drain,
         )
-        _observe(task)
 
     def unwant(self, key: str) -> None:
         """Cancel a want's subscription and forget it. Unknown keys are ignored."""
-        want = self._state.wants.get(key)
-        if want is not None:
-            self._forget(key, want)
+        self._wants.unwant(key)
 
     def catch_up(self, key: str) -> None:
         """Replace a want's accepted subscription at once, break-before-make, because it delivers too late to use.
@@ -406,11 +484,7 @@ class SupervisedSubscriber:
         want's ``retry`` backoff, so a link too slow for the track cannot make it spin. Ignored for an unknown key and
         while no subscription is accepted.
         """
-        if not isinstance(key, str):
-            raise TypeError("want key must be a string")
-        want = self._state.wants.get(key)
-        if want is not None and want.catch_up is not None:
-            want.catch_up()
+        self._wants.catch_up(key)
 
     def rotate(self) -> None:
         """Replace the connection make-before-break, as happens on its own ``rotate_before`` before the
@@ -418,16 +492,11 @@ class SupervisedSubscriber:
 
         A new connection opens, with a fresh token, and every want moves its subscription to it as a
         move would, keeping the old one delivering until the cutover. A want whose target is unchanged
-        cuts over on the first object the old one did not deliver, with no callback: nothing is lost
-        or repeated. The old connection closes once every want has moved, after 10 seconds at most. A
-        no-op while no connection is up.
+        cuts over on the replacement's first object, with no callback, and an object the old one
+        delivered is not delivered again: nothing is lost or repeated. The old connection closes once
+        every want has moved, after 10 seconds at most. A no-op while no connection is up.
         """
-        state = self._state
-        if state.stopped or state.current is None:
-            return
-        state.rotate_requested = True
-        if state.wake is not None and not state.wake.done():
-            state.wake.set_result(None)
+        self._supervisor.rotate()
 
     def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
         """Follow the roots that are publishing now under ``prefix``, across reconnects and rotations, with no
@@ -441,34 +510,15 @@ class SupervisedSubscriber:
         root, and anything deeper is ignored. The prefix follows the namespace rules with room for the two
         fields under it (1 to 30 fields), and the subscriber's token must allow discovering it. Shares the
         connection's discovery with every want and view under the same prefix tree. Arguments are checked
-        at once; handlers run from a later turn on. See ``spec/behavior.md``, "Publishing roots".
+        at once; handlers run from a later turn on. Raises :class:`RelayError` with code ``CLOSED`` when the
+        subscriber is already closed. See ``spec/behavior.md``, "Publishing roots".
         """
-        if not isinstance(handlers, PublishingRootsHandlers):
-            raise TypeError("publishing_roots handlers must be PublishingRootsHandlers")
-        guarded = _guarded(handlers)
-        on_changed = guarded.get("on_changed")
-        if on_changed is None:
-            raise TypeError("on_changed must be callable")
-        fields_ = namespace_fields(prefix)
-        namespace_fields((*fields_, "x", "x"))
-        state = self._state
-        if state.stopped:
-            raise supervisor_closed("subscriber")
-        view = PublishingRoots(
-            fields_,
-            on_changed,
-            guarded.get("on_error"),
-            live_connection=self._live_connection,
-            current=lambda: state.current,
-            on_closed=lambda: state.views.discard(view),
-        )
-        state.views.add(view)
-        return view
+        return self._wants.publishing_roots(prefix, handlers)
 
     def close(self) -> None:
         """Stop reconnecting, cancel every want, close every publishing-roots view without calling its handlers,
         and close the connection. Idempotent."""
-        self._close()
+        self._supervisor.stop()
 
     async def __aenter__(self) -> Self:
         return self
@@ -477,26 +527,6 @@ class SupervisedSubscriber:
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None:
         self.close()
-
-    def _forget(self, key: str, want: _Want) -> None:
-        want.controller.cancel()
-        if self._state.wants.get(key) is want:
-            del self._state.wants[key]
-
-    async def _live_connection(self, scope: CancellationToken) -> _Connection | None:
-        """The live connection, waiting for one while reconnecting; ``None`` once ``scope`` is cancelled."""
-        state = self._state
-        while not scope.cancelled and not state.stopped:
-            if state.current is not None and not state.current.ended.cancelled:
-                return state.current
-            waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-            state.waiters.append(waiter)
-            try:
-                await wait_any([scope], settles=[waiter])
-            finally:
-                if waiter in state.waiters:
-                    state.waiters.remove(waiter)
-        return None
 
 
 async def connect_supervised_subscriber(
@@ -510,6 +540,7 @@ async def connect_supervised_subscriber(
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedSubscriber:
     """Open a subscriber that reconnects and keeps every wanted track subscribed across connections,
     publisher restarts and generations.
@@ -524,6 +555,11 @@ async def connect_supervised_subscriber(
     left. With no ``url``, every connection dials the endpoint the first one rooted at its token's
     root. See ``spec/behavior.md``, "Supervised connections"; :func:`connect_relay_subscriber` never
     reconnects or resubscribes.
+    ``diagnostics`` is a recorder, or a scope of one, from :mod:`caprid_relay.diagnostics`. The connections
+    report into its scope ``subscriber`` (spec/behavior.md, "Client diagnostics"): a ``link`` event on each
+    status change and a ``link`` section, a ``dial`` event per connection attempt, and while a connection is
+    live a ``transport`` section with what its transport's ``get_stats()`` gives. Each want reports a ``want``
+    event at each turn of its life and a row of the ``wants`` section.
     """
 
     async def connect(attempt: CancellationToken) -> RelaySubscriber:
@@ -541,7 +577,12 @@ async def connect_supervised_subscriber(
         return subscriber
 
     return await _supervise_relay_subscriber(
-        connect, cancellation=cancellation, reconnect=reconnect, rotate_before=rotate_before, on_status=on_status
+        connect,
+        cancellation=cancellation,
+        reconnect=reconnect,
+        rotate_before=rotate_before,
+        on_status=on_status,
+        diagnostics=diagnostics,
     )
 
 
@@ -556,294 +597,33 @@ async def _supervise_relay_subscriber(
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedSubscriber:
     """Open a supervised subscriber with ``connect``; the tests drive it with scripted connections."""
+    reporting = diagnostics_option(diagnostics)
     backoff = backoff_options("reconnect", reconnect, RECONNECT_BACKOFF)
     rotate_margin = rotate_before_option(rotate_before)
     if cancellation is not None:
         cancellation.throw_if_cancelled()
 
-    loop = asyncio.get_running_loop()
-    state = _State()
-    closed: asyncio.Future[Closed] = loop.create_future()
-    lifetime = CancellationToken()
-    # The connection attempt in progress only: a live connection is closed cleanly on close().
-    attempt_in_progress: CancellationToken | None = None
-    first: asyncio.Future[None] | None = loop.create_future()
-
-    def set_status(status: SupervisedStatus, error: BaseException | None = None) -> None:
-        if state.status == status and error is None:
-            return
-        state.status = status
-        if on_status is not None:
-            on_status(status, error)
-
-    def stop(error: BaseException | None) -> None:
-        nonlocal first
-        if state.stopped:
-            return
-        state.stopped = True
-        reason = error if error is not None else supervisor_closed("subscriber")
-        lifetime.cancel(reason)
-        if attempt_in_progress is not None:
-            attempt_in_progress.cancel(reason)
-        # A stop while the first connection is still being made fails the call that is waiting for it.
-        if first is not None and not first.done():
-            first.set_exception(reason)
-        first = None
-        wants = list(state.wants.values())
-        state.wants.clear()
-        for want in wants:
-            want.controller.cancel()
-        for view in list(state.views):
-            view.close()
-        if state.current is not None:
-            state.current.subscriber.close()
-        state.current = None
-        if state.retiring is not None:
-            state.retiring.subscriber.close()
-        state.retiring = None
-        state.wake_waiters()
-        try:
-            set_status("closed")
-        finally:
-            if not closed.done():
-                closed.set_result(Closed(error))
-
-    def on_cancelled(reason: BaseException) -> None:
-        stop(reason)
-
-    if cancellation is not None:
-        cancellation.add_callback(on_cancelled)
-
-    async def connect_once() -> _Connection | None:
-        """Open one connection, or ``None`` if the supervisor stopped first. Raises the attempt's failure."""
-        nonlocal attempt_in_progress
-        attempt_in_progress = CancellationToken()
-        try:
-            subscriber = await connect(attempt_in_progress)
-        finally:
-            attempt_in_progress = None
-        if state.stopped:
-            subscriber.close()
-            return None
-        live = _Connection(
-            subscriber,
-            CancellationToken(),
-            DiscoveryIndex(lambda prefix: subscriber.namespace_events(prefix, capacity=DISCOVERY_CAPACITY)),
-            rotate_at=rotation_deadline(subscriber.expires_at, rotate_margin),
+    async def connect_once(attempt: CancellationToken, _generation: str) -> SupervisedConnection:
+        subscriber = await connect(attempt)
+        return SupervisedConnection(
+            closed=subscriber.closed, expires_at=subscriber.expires_at, close=subscriber.close, subscriber=subscriber
         )
-        # Cancelled the moment the connection ends, so a rotation in progress sees it and falls back to reconnecting.
-        subscriber.closed.add_done_callback(lambda _: live.ended.cancel())
-        return live
 
-    def settle_ended(live: _Connection) -> None:
-        """The connection ended: release what it ran and stop anything still waiting on it."""
-        live.ended.cancel()
-        live.discovery.close()
-
-    async def rotate_from(old: _Connection, manual: Callable[[], bool]) -> _Connection | None:
-        """Open the connection that replaces ``old``, move every want to it, and close ``old`` once they moved.
-
-        ``None`` when ``old`` ended or the supervisor stopped before a replacement was up, or when an
-        automatic rotation found no fresher credential.
-        """
-        failures = 0
-        nxt: _Connection | None = None
-
-        # The live connection ending while its replacement is still connecting is a reconnect: report it at once.
-        def on_old_closed(done: asyncio.Future[Closed]) -> None:
-            if state.stopped or state.current is not old:
-                return
-            state.current = None
-            try:
-                set_status("reconnecting", done.result().error)
-            except Exception as thrown:
-                with contextlib.suppress(Exception):
-                    # A raising on_status while reporting `closed`: `closed` is settled either way.
-                    stop(thrown)
-
-        old.subscriber.closed.add_done_callback(on_old_closed)
-        # Checked on the future itself too: the callback that cancels `ended` runs a turn later, and a connect that
-        # fails without suspending would never let it.
-        while not state.stopped and not old.ended.cancelled and not old.subscriber.closed.done():
-            try:
-                nxt = await connect_once()
-                break
-            except Exception:
-                if state.stopped:
-                    return None
-                # The live connection keeps serving; try again after the backoff unless it ends first.
-                await wait_any([lifetime], settles=[old.subscriber.closed], limit=backoff_delay(failures, backoff))
-                failures += 1
-        if nxt is None:
-            return None
-        # close() may have run while the helper's result was on its way here: it could not see this connection.
-        if state.stopped:
-            nxt.subscriber.close()
-            return None
-        # Consulted whatever happened to the old connection: a queued rotate() is answered by this replacement.
-        asked = manual()
-        if not old.ended.cancelled and not old.subscriber.closed.done() and not asked:
-            # A credential that expires no later than the live one replaces nothing: the relay would end both together.
-            was, now = old.subscriber.expires_at, nxt.subscriber.expires_at
-            if was is not None and (now is None or now <= was):
-                nxt.subscriber.close()
-                return None
-        state.current = nxt
-        state.retiring = old
-        set_status("live")
-        state.wake_waiters()
-        old.idle = loop.create_future()
-        # Every want on the old connection ends its attempt there and subscribes on the new one.
-        old.retiring.cancel()
-        # A want's rotation runs in the turn `retiring` is cancelled and may already have released the last hold.
-        if old.holds == 0 and not old.idle.done():
-            old.idle.set_result(None)
-        # The replacement ending cuts the overlap short too: the wants on it need the next connection now. So
-        # does its own rotation falling due, for a credential shorter than the overlap.
-        next_due = asyncio.ensure_future(rotation_due(nxt.rotate_at, loop.create_future()))
-        _observe(next_due)
-        try:
-            await wait_any(
-                [lifetime, old.ended, nxt.ended],
-                settles=[old.idle, old.subscriber.closed, next_due],
-                limit=ROTATION_OVERLAP,
-            )
-        finally:
-            next_due.cancel()
-        if state.retiring is old:
-            state.retiring = None
-        old.subscriber.close()
-        settle_ended(old)
-        return nxt
-
-    async def serve(live: _Connection) -> Closed | _Connection:
-        """Serve ``live`` until it ends (its ``Closed``), or until a rotation replaced it (the new connection)."""
-        # Cleared once an automatic rotation found no fresher credential: only rotate() tries again.
-        automatic = True
-        while True:
-            wake: asyncio.Future[None] = loop.create_future()
-            state.wake = wake
-            if state.rotate_requested:
-                wake.set_result(None)
-            due = asyncio.ensure_future(rotation_due(live.rotate_at if automatic else None, wake))
-            _observe(due)
-            try:
-                await wait_any([lifetime], settles=[live.subscriber.closed, due])
-                if live.subscriber.closed.done() or state.stopped:
-                    return await live.subscriber.closed
-                # A rotate() before the replacement is current makes this rotation a manual one: it takes the
-                # replacement.
-                manual = False
-
-                def is_manual() -> bool:
-                    nonlocal manual
-                    if state.rotate_requested:
-                        state.rotate_requested = False
-                        manual = True
-                    return manual
-
-                is_manual()
-                nxt = await rotate_from(live, is_manual)
-                if nxt is not None:
-                    return nxt
-                if live.ended.cancelled or state.stopped:
-                    return await live.subscriber.closed
-                if not manual:
-                    automatic = False
-            finally:
-                due.cancel()
-                if state.wake is wake:
-                    state.wake = None
-
-    async def run() -> None:
-        nonlocal first
-        attempt = 0
-        # A connection a rotation already opened and moved the wants to.
-        nxt: _Connection | None = None
-        while not state.stopped:
-            live, nxt = nxt, None
-            if live is None:
-                try:
-                    live = await connect_once()
-                except Exception as error:
-                    if state.stopped:
-                        return
-                    if first is not None and is_setup_failure(error):
-                        first.set_exception(error)
-                        first = None
-                        stop(error)
-                        return
-                    set_status("reconnecting", error)
-                    await wait_any([lifetime], limit=backoff_delay(attempt, backoff))
-                    attempt += 1
-                    continue
-                if live is None:
-                    return
-                # close() may have run while the helper's result was on its way here: it could not see this connection.
-                if state.stopped:
-                    live.subscriber.close()
-                    return
-                state.current = live
-                set_status("live")
-                if first is not None:
-                    first.set_result(None)
-                    first = None
-                state.wake_waiters()
-            up_at = loop.time()
-
-            outcome = await serve(live)
-            if isinstance(outcome, _Connection):
-                if state.stopped:
-                    return
-                nxt = outcome
-                attempt = 0
-                continue
-            settle_ended(live)
-            if state.stopped:
-                return
-            state.current = None
-            # Already reported if the connection ended while a rotation's replacement was connecting.
-            if state.status != "reconnecting":
-                set_status("reconnecting", outcome.error)
-            if loop.time() - up_at > backoff.max_delay:
-                attempt = 0
-            await wait_any([lifetime], limit=backoff_delay(attempt, backoff))
-            attempt += 1
-
-    async def supervise() -> None:
-        try:
-            await run()
-        except Exception as error:
-            # An application callback (on_status, on_generation) raised: stop rather than leave the
-            # supervisor neither reconnecting nor closed, and fail a caller still waiting to connect.
-            stop(error)
-
-    runner = asyncio.ensure_future(supervise())
-    _observe(runner)
-    started = first
-    assert started is not None
-    # A caller that stops waiting detaches from the shield, which then no longer observes the result.
-    _observe(started)
-    try:
-        await asyncio.shield(started)
-    except asyncio.CancelledError:
-        if cancellation is not None:
-            cancellation.remove_callback(on_cancelled)
-        stop(None)
-        raise
-    except BaseException:
-        if cancellation is not None:
-            cancellation.remove_callback(on_cancelled)
-        raise
-
-    def close() -> None:
-        if cancellation is not None:
-            cancellation.remove_callback(on_cancelled)
-        stop(None)
-
-    return SupervisedSubscriber(state, closed, close)
+    supervisor = Supervisor(
+        connect_once,
+        name="subscriber",
+        backoff=backoff,
+        rotate_before=rotate_margin,
+        cancellation=cancellation,
+        on_status=on_status,
+        diagnostics=None if reporting is None else reporting.scope("subscriber"),
+    )
+    subscriber = SupervisedSubscriber(supervisor)
+    await supervisor.start()
+    return subscriber
 
 
 @dataclass(frozen=True, slots=True)
@@ -1131,6 +911,10 @@ def _any_cancelled(tokens: Sequence[CancellationToken]) -> CancellationToken:
     return token
 
 
+_REMEMBERED_ENDS = 256
+"""How many subgroup ends a slot remembers reporting: far more than a replacement repeats from the latest group."""
+
+
 @dataclass(slots=True, eq=False)
 class _Slot:
     """One subscription an attempt holds: the active one, a move's pending replacement, or an old one draining."""
@@ -1149,8 +933,12 @@ class _Slot:
     latest: tuple[int, int] | None = None
     """The latest object it delivered, by location: a rotation's replacement skips what is at or before it."""
     skip_through: tuple[int, int] | None = None
-    """After a rotation's silent cutover, the latest object its predecessor delivered: an earlier object
-    arriving late on another stream was delivered already, and is skipped."""
+    """After a rotation's silent cutover, the latest object its predecessors delivered: the replacement repeats
+    the latest group from its start, and an earlier object arriving late on another stream was delivered
+    already. Both are skipped."""
+    ends: dict[tuple[int, int], None] = field(default_factory=dict)
+    """The subgroup ends it reported, as (group, subgroup), newest last. A rotation's replacement takes them
+    over and does not report them again."""
     progressed: bool = False
     """Whether it delivered an object from a later group than its first."""
     drain_through: int | None = None
@@ -1160,6 +948,8 @@ class _Slot:
     """Why the active subscription ended while a move was pending; the move carries on without it."""
     held: list[_HeldEvent] = field(default_factory=list)
     """While pending: its events held until the cutover, as a switchable holds them."""
+    opened_at: float = field(default_factory=lambda: monotonic_ms())
+    """When its SUBSCRIBE was made, in milliseconds, for how long a move waited for the object that cut over."""
 
     def made_with(self, namespace: tuple[str, ...], track: str, parameters: MessageParameters | None) -> bool:
         return (self.namespace, self.track, self.parameters) == (namespace, track, parameters)
@@ -1175,6 +965,16 @@ class _Slot:
         """Record ``obj`` as the latest this slot delivered, if it is later than what it had."""
         if not _at_or_before(obj, self.latest):
             self.latest = (obj.group_id, obj.object_id)
+
+    def reports_end(self, info: SubgroupEnd) -> bool:
+        """Whether to report this subgroup end: not one already reported. Records it."""
+        key = (info.group_id, info.subgroup_id)
+        if key in self.ends:
+            return False
+        self.ends[key] = None
+        if len(self.ends) > _REMEMBERED_ENDS:
+            del self.ends[next(iter(self.ends))]
+        return True
 
 
 def _is_progress(obj: MoqtObject, first_group: int | None) -> bool:
@@ -1221,8 +1021,9 @@ async def _follow(
     A move (a newer generation, or a re-want with another track or parameters) is made before the
     break: the replacement opens pending while the active subscription keeps delivering, and takes
     over once one of its objects passes ``until``. A rotation is a move to the next connection: with
-    the target unchanged, the replacement takes over at the first object the active one had not
-    delivered, and no callback marks it.
+    the target unchanged, the replacement takes over at its first object, or at its acceptance when the
+    active one has delivered nothing. It delivers only what the active one had not, and no callback
+    marks it.
     """
     loop = asyncio.get_running_loop()
     # The followed root's discovery on the active subscription's connection.
@@ -1389,7 +1190,10 @@ async def _follow(
         if on.ended.cancelled:
             closed()
 
-    def cutover(slot: _Slot, obj: MoqtObject) -> None:
+    def cutover(slot: _Slot, obj: MoqtObject | None = None, repeated: bool = False) -> None:
+        """``slot`` takes over at ``obj``, which is delivered unless the old subscription delivered it
+        (``repeated``). A rotation's replacement for a track that has delivered nothing takes over at its
+        acceptance, with no object."""
         nonlocal active, pending, move_failures, last_object_at, watch, release_watch, rotation_to, unwatch
         nonlocal unwatch_next
         previous = active
@@ -1398,6 +1202,7 @@ async def _follow(
         # Same stream, same numbering: what the old subscription delivered stays delivered, even arriving late here.
         if silent and not target_ended(slot) and previous.ended != "publisher-done":
             slot.skip_through = _later(previous.latest, previous.skip_through)
+            slot.ends = previous.ends
         ended_targets.clear()
         pending = None
         clear_retry()
@@ -1423,10 +1228,13 @@ async def _follow(
         else:
             previous.cancel()
         release_unused()
-        slot.first_group = obj.group_id
-        slot.largest_group = obj.group_id
+        if obj is not None:
+            slot.first_group = obj.group_id
+            # A replacement that starts behind the old subscription still drains through what that one delivered.
+            slot.largest_group = max(obj.group_id, slot.skip_through[0] if slot.skip_through else obj.group_id)
         last_object_at = loop.time()
         if not silent:
+            want.switch_ms = js_round(monotonic_ms() - slot.opened_at)
             # A subscription that delivered an object was accepted.
             assert slot.accepted is not None
             info = WantSwitchedInfo(previous.namespace, previous.track, slot.namespace, slot.track, slot.accepted)
@@ -1437,7 +1245,7 @@ async def _follow(
                 _log.exception("on_switched raised; the want delivers regardless")
         # Later groups that reached the replacement early, out of order, follow the object that cut over.
         # Each delivery is isolated, so one raising callback loses neither the rest nor the held events.
-        replay = _held_after(slot.held, obj)
+        replay = _held_after(slot.held, obj) if obj is not None else slot.held
         slot.held = []
 
         def deliver(name: str, value: object) -> None:
@@ -1447,20 +1255,22 @@ async def _follow(
                 _log.exception("%s raised at a cutover; the want delivers regardless", name)
 
         # A handler may have moved the want again or cancelled it; the object still belongs to this cutover.
-        slot.delivered(obj)
-        if not over() and active is slot:
-            deliver("on_object", obj)
+        if obj is not None and not repeated:
+            slot.delivered(obj)
+            if not over() and active is slot:
+                deliver("on_object", obj)
         for held in replay:
             if over() or active is not slot:
                 break
             if isinstance(held, ObjectEvent):
                 slot.delivered(held.value)
-                if _is_progress(held.value, obj.group_id):
+                if _is_progress(held.value, slot.first_group):
                     slot.progressed = True
                 slot.largest_group = max(slot.largest_group or held.value.group_id, held.value.group_id)
                 deliver("on_object", held.value)
             elif isinstance(held, SubgroupEndEvent):
-                deliver("on_subgroup_end", held.value)
+                if slot.reports_end(held.value):
+                    deliver("on_subgroup_end", held.value)
             else:
                 deliver("on_subgroup_reset", held.value)
 
@@ -1482,7 +1292,8 @@ async def _follow(
             want.call("on_object", obj)
             return
         if slot in draining:
-            if slot.drain_through is not None and obj.group_id <= slot.drain_through:
+            through = slot.drain_through
+            if through is not None and obj.group_id <= through and not _at_or_before(obj, slot.skip_through):
                 want.call("on_object", obj)
             return
         if slot is not pending:
@@ -1493,17 +1304,20 @@ async def _follow(
             on_ended(active, active.subscription.ended.result())
             if over() or pending is not slot:
                 return
-        # A rotation's replacement starts at the latest group, which the active subscription may have delivered:
-        # skip it. Not once the publisher ended or the subscription was ended by it: a restarted publisher
-        # numbers from 0 again.
+        # A rotation's replacement starts at the latest group, which the active subscription may have delivered.
+        # Its first object shows the same stream flowing on the new connection, so it cuts over there, and a
+        # repeated object is not delivered again. Waiting for a new object instead would hold the old connection
+        # for as long as it delivers each one first. Not once the publisher ended or the subscription was ended
+        # by it: a restarted publisher numbers from 0 again.
         rotation = rotating(slot)
         # Only PUBLISH_DONE says the publisher may number from 0 again; a stale, terminated or disconnected
         # subscription does not.
         continues = not target_ended(slot) and active.ended != "publisher-done"
-        if rotation and continues and _at_or_before(obj, active.latest):
+        if rotation and continues and _at_or_before(obj, _later(active.latest, active.skip_through)):
+            cutover(slot, obj, repeated=True)
             return
         # With the active subscription gone there is nothing left to compare with: the next object cuts over. A
-        # rotation's replacement continues the same stream, so its first new object does too.
+        # rotation's replacement continues the same stream, so its first object does too.
         passed = True
         if active.ended is None and not rotation:
             try:
@@ -1521,18 +1335,27 @@ async def _follow(
         if over():
             return
         slot.accepted = info
+        # A rotation's replacement for a track that has delivered nothing has no first object to wait for, and
+        # waiting would hold the old connection for the whole overlap. It takes over once accepted: the relay
+        # sends the track's first object on both subscriptions (measured on ord, #524).
+        if slot is pending and rotating(slot) and active.latest is None and active.skip_through is None:
+            cutover(slot)
+            return
         if slot is not active:
             return
         # Accepted: the watch that waited for the namespace to be announced again is done with.
         _release_wake(want)
         last_object_at = loop.time()
-        want.call("on_subscribed", info, slot.namespace)
+        want.call("on_subscribed", info, slot.namespace, slot.track)
 
     def on_subgroup_event(slot: _Slot, event: SubgroupEndEvent | SubgroupResetEvent) -> None:
         if slot is pending and not over():
             _hold(slot.held, event)
         elif reaches(slot, event.value.group_id):
-            want.call("on_subgroup_end" if isinstance(event, SubgroupEndEvent) else "on_subgroup_reset", event.value)
+            if isinstance(event, SubgroupResetEvent):
+                want.call("on_subgroup_reset", event.value)
+            elif slot.reports_end(event.value):
+                want.call("on_subgroup_end", event.value)
 
     def on_publisher_done(slot: _Slot, info: PublishDone) -> None:
         if over():

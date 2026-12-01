@@ -20,6 +20,8 @@ export type {
   RelaySubscriptionHandlers,
   RelayTrackOptions,
   RelayTransportFactory,
+  TransportFallback,
+  TransportFraming,
 } from './connect.js';
 export { connectRelaySubscriber, webTransport } from './connect.js';
 export { RelayError, type RelayErrorCode, type RelayErrorPhase } from './errors.js';
@@ -36,6 +38,7 @@ export type {
   PublishProperty,
   RegisterTrackOptions,
   RelayGroupWriter,
+  RelayPublication,
   RelayPublisher,
   RelayTrackWriter,
 } from './publish.js';
@@ -47,6 +50,8 @@ export type {
   PublishingRootsHandlers,
   PublishingRootsOptions,
 } from './publishing-roots.js';
+export type { ConnectRelaySessionOptions, RelaySession } from './relay-session.js';
+export { connectRelay } from './relay-session.js';
 export { DEFAULT_ENDPOINT, roomEndpoint } from './room-endpoint.js';
 export type { RelaySubscription, SubscriptionEnd, SubscriptionEndKind } from './subscription.js';
 export type { SubscriptionEvent, SubscriptionEventOptions, SubscriptionEvents } from './subscription-events.js';
@@ -61,6 +66,12 @@ export type {
   SupervisedPublisher,
 } from './supervised-publisher.js';
 export { connectSupervisedPublisher } from './supervised-publisher.js';
+export type {
+  ConnectSupervisedRelayOptions,
+  SupervisedPublication,
+  SupervisedRelay,
+} from './supervised-relay.js';
+export { connectSupervisedRelay } from './supervised-relay.js';
 export type {
   ConnectSupervisedSubscriberOptions,
   RestartReason,

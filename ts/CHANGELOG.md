@@ -7,15 +7,149 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: the frame sequencer resyncs forward through a wait for a missing video frame (#511). When a
+  gap inside a group, or a next group that started without its keyframe, coincided with a clock anchored on a
+  backlog, the sequencer used to wait out the gap deadline even though a newer keyframe was more than the target
+  latency ahead of the position. The keyframe then went out marked `gap`, `stats.resyncs` did not count it, the
+  clock was not reset, and the backlog stayed as added latency for the rest of the stream. An audio track on the
+  same clock hid this, so it showed on video-only streams and while audio was silent. The sequencer now passes
+  over the group it was waiting on, resets the clock and delivers the keyframe marked `resync`, as it already did
+  with no gap in the way. Nothing to change in an application.
+- `@caprid/moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
+  every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
+  message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
+  peer's tracks, so a publisher on an older SDK would lose its connection there. A malformed SUBSCRIBE_TRACKS is
+  still a protocol violation. Nothing to change in an application.
+- `@caprid/relay`: a subscription callback that throws no longer ends the subscription (#509). A synchronous throw
+  from a handler such as `onPublisherDone`, `onGoaway` or `onSubscribed` used to cancel the subscription on the wire
+  with nothing logged, and no later callback for the request stream ran. A throw from `onObject` was reported as a reset of the subgroup, and
+  the rest of that subgroup was dropped. The SDK now logs the throw with `console.error`, with the thrown value as
+  the error's `cause`, and keeps delivering to every handler. This covers `subscribe`, `subscribeSwitchable` and a
+  supervised subscriber's `want`. Handlers given to `subscriber.trackSource.subscribe` are not covered. Nothing to
+  change in an application.
+- **Breaking**, `@caprid/relay-websocket`: `withWebSocketFallback`'s `onFallback` is called with the
+  `WebSocketFallbackReport` the connection's `fallback` holds, not with `undefined` or an error (#383). Branch on
+  `report.reason`: `'unavailable'` (the runtime has no usable WebTransport, or refused the dial), `'slow'` (the
+  WebSocket was ready before the WebTransport handshake completed) or `'failed'` (the handshake failed);
+  `report.error` holds what failed or refused it. A callback that read its argument as an error reads `report.error`
+  instead; one that checked for `undefined` checks `report.reason === 'unavailable'`; one that matched
+  `err.name === 'WebTransportOutpaced'` checks `report.reason === 'slow'`, and that error is gone. A callback that
+  ignores its argument needs no change.
+- `@caprid/relay/diagnostics`: `publishCmcd(diagnostics, publication, options)` publishes CMCD v2 (CTA-5004-B) records
+  on a third track, `diag.cmcd`, in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them (#435): one record
+  per remote media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each
+  group an MSF Event Timeline array. It derives `br`, `mtp`, `bl`, `tbl`, `dfa`, `bs`, `bsa`, `bsd`, `bsda`, `sta`,
+  `bg`, `ec` and `msd` from what the recorder holds, and the application adds its own keys per track with `keys`.
+  Nothing is sent without demand. `followDiagnostics` takes `onCmcd`. Nothing to change in an application.
+- `@caprid/relay`: a want's `onSubscribed` context carries the `track` beside the `namespace` (a `WantTarget`), and a
+  frame reader on a want names what it reads in its `receive` section (`namespace`, `track`), and how long since its
+  latest object (`sinceObjectMs`). A `link` or `want` event with an error carries its `code`. A test that calls
+  `onSubscribed` by hand with `{ namespace }` alone needs the track too.
+
+## 0.6.0
+
+- `@caprid/relay-websocket`: `@moq/qmux` 0.3.3 to 0.3.5, which fixes a connection flow-control leak. In 0.3.3, a
+  receive stream cancelled with data still in flight was forgotten at once, so the data that arrived after the
+  cancel, and the gap up to a RESET_STREAM's final size, were never credited back to the connection's window
+  (MAX_DATA). Each mid-group unsubscribe leaked its in-flight bytes, and once about one window had leaked, the
+  relay could send nothing more on that WebSocket connection, with the session still open and no error. 0.3.5 keeps
+  a cancelled stream registered until FIN or RESET and credits both. It is the same bug moq-relay 0.17.17 fixed on
+  the relay's side (qmux 0.5.4). Nothing to change in an application.
+- `@caprid/relay/diagnostics`, a new subpath: client diagnostics (#435). `createDiagnostics()` records events, each
+  with a sequence number, holding the last 10 minutes, and stats sections read at each snapshot.
+  `publishDiagnostics(diagnostics, publisher)` publishes them on `diag.events` and `diag.stats` of a publication of
+  its own, sending nothing while nobody subscribes and replaying what it holds each time the relay subscribes;
+  `followDiagnostics(subscriber, { namespace }, handlers)` reads them, each event once. TypeScript only. Both tracks have a publisher priority behind media (224 and 240, options `eventsPriority` and
+  `statsPriority`), and a snapshot that cannot go out within two stats intervals is dropped. Nothing to change in an
+  application.
+- `@caprid/relay`: a `diagnostics` option on `connectSupervisedPublisher`, `connectSupervisedSubscriber`,
+  `connectSupervisedRelay`, `createFrameWriter` and `createFrameReader` reports into a recorder (#435): connection
+  status with the transport's framing and generations, every want's subscribe, publisher done, restart, move and
+  error, each frame writer's outcomes, and each frame reader's arrival gaps and its sequencer's counters.
+  `watchAudioInput` in `@caprid/relay/diagnostics` reports an audio player input's counters and each episode of
+  concealed audio. Without the option nothing changes.
+- `@caprid/relay`: more in a `diagnostics` option (#435). A frame writer counts payload `bytes`, `keyframeRequests`,
+  and gaps in the media timestamps it is handed (`inputGaps`, `longestInputGapMs`, an `input-gap` event). A frame
+  reader counts payload `bytes`, objects that arrived after a later one (`reordered`, `longestReorderWaitMs`), and
+  reports the spread of arrival delays over the last five seconds (`delaySpreadMs`). A want reports how long it took
+  to its first object, how long a move took to the object that cut over, how far behind it was at a catch-up
+  (`behindMs`), and its reset groups and delivery timeouts. A `link` event that goes live names the relay's host.
+  `Frame` takes an optional `timestampUs`, which `LocFrame` already has. Without the option nothing changes.
+- Client diagnostics are for every client now, not only those that publish media (#435). A client publishes them on a
+  publication of its own, by convention `<account>/diag/<app>/<group>/<client>`, which its token grants beside its
+  media, so a collector's key can read diagnostics without reading media. GUIDE.md has a playback-only client and a
+  recipe for sending what the recorder holds to your own server when the first connection fails.
+- `@caprid/relay/diagnostics`: `createDiagnostics({ app: { name, build } })`. Every recorder records a `start` event
+  when it is created (the SDK's version, the app and build, the browser's client hints or user agent, Node's version,
+  whether `WebTransport` exists) and holds it for its life. `watchPage(diagnostics)` records the page's visibility,
+  freezes, the back/forward cache, going offline and network changes, with a `page` section. `events()` now returns
+  the `start` event first, so sequence numbers of an application's own events start at 1.
+- `@caprid/relay`: more in a `diagnostics` option (#435). Each supervised connection reports a `dial` event per
+  connection attempt (carrier, relay host, milliseconds, and `ok`, `timeout`, `refused` or `error`), a `fallback`
+  event when the transport fell back to WebSocket and why, a `publication` event per root it publishes, and the
+  track in a want's `subscribed` event. While a connection is live, a `transport` section carries what the
+  transport's `getStats()` gives (`rttMs`, `rttVarMs`, `minRttMs`, `sendRateKbps` in Chromium), read about once a
+  second. A transport factory may return a `fallback` beside its `framing` (`TransportFallback`).
+- `@caprid/relay-websocket`: `FallbackConnection.fallback` and `FallbackTransport.fallback` say why the WebSocket dial
+  started (`unavailable`, `slow` or `failed`, with the error), and `FallbackTransport.getStats` is the WebTransport
+  winner's, present only once WebTransport won. The SDK's supervisors read the first for diagnostics.
+
+## 0.5.0
+
+- `@caprid/moq-core`: after a session's `onClosed`, none of its callbacks run (#527). A subscribe session that has ended
+  starts no request, and at its end it stops every request stream and data stream it was reading, so a fetch reports
+  no entry and a namespace subscription no end after `onClosed`. A publish session that is closing refuses SUBSCRIBE,
+  TRACK_STATUS and SUBSCRIBE_NAMESPACE with `GOING_AWAY`, and from `close()` to `onClosed` reports only ends
+  (`onSubscribeEnd`, an `onTrackBinding` with no alias); a track ended with `end({ after })` is served until that end.
+  On a duplex session, `subscriber.close()` and `subscriber.destroy()` now end the session in order, as `destroy()`
+  does: the publisher drains before the transport closes, with the code and reason `close()` was given.
+- `@caprid/relay`: `connectSupervisedRelay(options)` supervises one connection that publishes and
+  subscribes. It returns a `SupervisedRelay`: the supervised subscriber's `want`, `unwant`, `catchUp`
+  and `publishingRoots`, plus `publish(root)`, which returns a `SupervisedPublication` whose track
+  writers outlive the connections. Each connection is one generation, and every root is served as the
+  root followed by its field, so a reconnect or rotation moves every root, track and want together.
+  A root the relay stops soliciting replaces the whole connection. `@caprid/relay/node` exports it over
+  native QUIC. The supervised publisher and subscriber now run on the same supervision loop, with no
+  change in behaviour.
+- `@caprid/relay`: `connectRelay(options)` opens one connection that publishes and subscribes. It returns a
+  `RelaySession`: everything a `RelaySubscriber` does, plus `publish(namespace)`, which announces a namespace and returns
+  a `RelayPublication` (`registerTrack`, `announced`, `closed`, `close`). A connection announces any number of
+  namespaces with one token. A namespace the relay stops soliciting ends only its publication, with `NAMESPACE_ENDED`.
+  The relay does not route a connection's own announcements back to it: its discovery leaves them out, and a
+  subscribe to its own track is refused. `@caprid/relay/node` exports it over native QUIC. `connectRelay` was the
+  subscriber's name before it became `connectRelaySubscriber`; it now means a connection that does both (see
+  spec/vocabulary.md, "Connections"). `connectRelayPublisher` behaves as before. The connection does not declare MoQ
+  Active Count, so its `namespaceEvents` loads by the timing rules, as against every deployed moq-relay.
+- `@caprid/moq-core`: `createMoqtDuplexSession(transport, config)` runs the subscribe and publish drivers on one
+  transport. `MoqtPublishSession` announces several namespaces: `announce()` now adds a namespace instead of replacing
+  the one announced, `withdraw(namespace)` sends NAMESPACE_DONE, and `isSolicited(namespace)` reports coverage for one
+  namespace. Each namespace announces once a track in it is registered. `onAnnounced` runs once per namespace,
+  `onAnnounceEnded` gets the `namespace` it lost, and `onTrackBinding` and `onSubscribeFailed` carry `trackNamespace`.
+  Code that called `announce()` twice to move to another namespace must `withdraw()` the first.
+- `@caprid/moq-core`, `@caprid/relay`: a subscriber connection ends at once when the relay stops its control stream
+  (§6.3: the control stream lives as long as the session), as a publisher connection already did, instead of carrying
+  on until the transport's own close.
+- `@caprid/relay`: a supervised subscriber's rotation no longer holds the old connection open for the 10 s overlap
+  when a want's track has delivered nothing, such as an interrupt or transcript track before its first object (#524).
+  Such a want now moves when the replacement's SUBSCRIBE is accepted. On ord the old connection closed 10.1 s after
+  `rotate()` before, in 12 of 12 rotations, and 0.13 to 0.15 s after (median 0.14 s, 12 rotations). A first object
+  written during the rotation was delivered once in 82 of 82 trials. Nothing to change in an application.
+- `@caprid/relay`: a supervised subscriber's rotation no longer holds the old connection open for the 10 s overlap
+  when the old connection delivers every object first (#430). A want whose target is unchanged now cuts over at the
+  replacement's first object, not at the first object the old subscription had not delivered. Both connections
+  receive each object within a fraction of a millisecond, so the old rule could wait out the whole overlap, and did whenever the track sent nothing new during it. Objects are still delivered once each, and a subgroup
+  end the old subscription reported is not reported again. On ord, with one want on a track written every 100 ms,
+  the old connection closed 0.2 to 2.3 s after `rotate()` before (median 0.36 s, over 1 s in 6 of 23 rotations) and
+  0.18 to 0.28 s after (median 0.19 s, 72 rotations). Nothing to change in an application.
 - `@caprid/relay`: `SupervisedSubscriber.publishingRoots({ prefix }, { onChanged, onError })` reports the roots that
   are publishing now under a prefix, across reconnects and the subscriber's own rotations (#422). Publishing means
   announced, not necessarily sending objects. Each namespace one field below the prefix is a root, and one a field
   below a root is read as that root's generation, so a supervised publisher's rotations and reconnects report nothing. The
   first `onChanged` is the load (`initial: true`, every root publishing in `added`, possibly none), and
   `PublishingRoots.loaded` tells "no root here" from "not loaded yet". After a reconnect or rotation the view reports
-  only the roots added or removed meanwhile, in one call. A root whose removal was already pending, or that the old
-  connection still showed, is removed in a later call once the new discovery has shown it nothing for 100 ms. An
-  application can build a room roster with no roster server.
+  only the roots added or removed meanwhile. New roots come in one call at the load. A root the new discovery misses
+  is removed in a later call, once the new discovery has shown it nothing for 100 ms, so a snapshot taken inside a
+  publisher rotation's gap reports nothing (#427). An application can build a room roster with no roster server.
 - `@caprid/relay/media`: presence, a live room roster with no roster server (#422). Each participant calls
   `publishPresence(publisher, document)` on its supervised publisher: the document (JSON) goes out on every relay
   subscription and every change, and again every `PRESENCE_HEARTBEAT_MS` (2 s). Everyone calls
@@ -100,7 +234,7 @@ each section says what changed and what to do about it. How to cut a release is 
   when the 10 s overlap ran out. The open group still finishes on the old generation, so its viewers lose nothing.
 - `@caprid/relay`: `webTransport()` returns the transport factory the connect functions use when `createTransport` is
   left out (#445). Wrap it to watch or close the transports a connection opens, for example to test recovery
-  ([Test recovery by dropping the transport](GUIDE.md#test-recovery-by-dropping-the-transport)), instead of
+  ([Test recovery by dropping the transport](../docs/guides/errors-and-recovery.md#test-recovery-by-dropping-the-transport)), instead of
   re-implementing it. The wrapper keeps the default's `TRANSPORT_UNAVAILABLE` checks and needs no casts.
 - `@caprid/moq-media`: the frame sequencer counts a frame dropped for arriving behind what was already delivered or
   passed over in the new `stats.behind`, no longer in `stats.late` (#431). `late` keeps the frames too late against the
@@ -122,7 +256,7 @@ each section says what changed and what to do about it. How to cut a release is 
     re-subscribed about three times a second, receiving the track's last object again each time.
   - A plain subscription is unchanged: it reports the done (`onPublisherDone`) and never subscribes again.
 - Docs only, no code change:
-  - [GUIDE.md](GUIDE.md#content-security-policy) lists the Content Security Policy a page needs (#385): `connect-src`
+  - [Connecting & authentication](../docs/guides/connecting.md#content-security-policy) lists the Content Security Policy a page needs (#385): `connect-src`
     for each relay's `https:` and `wss:` origins, and `blob:` and `'wasm-unsafe-eval'` in `script-src`. Without
     `'wasm-unsafe-eval'` the audio player loses Opus loss concealment with no error; only
     `player.joinPhases.opusLoadedUs === null` shows it.
