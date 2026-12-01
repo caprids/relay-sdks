@@ -47,7 +47,7 @@ from caprid_relay._diagnostics_report import (
 )
 from caprid_relay.connect import connect_relay_subscriber
 from caprid_relay.diagnostics import DiagnosticEvent, Diagnostics, create_diagnostics
-from caprid_relay.media import FrameReader, FrameWriter
+from caprid_relay.media import FrameReader, FrameWriter, Grouping
 from caprid_relay.supervised_publisher import _supervise_relay_publisher
 from caprid_relay.supervised_relay import _supervise_relay
 from caprid_relay.supervised_subscriber import WantSwitchedInfo, _supervise_relay_subscriber
@@ -660,6 +660,42 @@ async def test_the_frame_writer_measures_input_gaps_from_the_latest_media_time_s
         await at(ms)
     await at(2_120)
     assert brief(recorded(diagnostics), "ms") == [(None, "input-gap", 3_000), (None, "input-gap", 2_000)]
+    await writer.close()
+
+
+@pytest.mark.parametrize("grouping", ["frame", "keyframe"])
+async def test_the_frame_writer_counts_no_input_gap_across_a_time_without_demand(grouping: Grouping) -> None:
+    diagnostics = create_diagnostics()
+    track = FakeTrackWriter()
+    writer = FrameWriter(track, grouping=grouping, diagnostics=diagnostics.scope("video-hi"))
+
+    async def at(ms: int) -> None:
+        await writer.write(Frame(b"\x01", timestamp_us=ms * 1000))
+
+    for ms in range(0, 401, 40):
+        await at(ms)
+    # Nobody wants the layer, so the encoder idles it; minutes later a viewer wants it again, before its next frame.
+    track.bind(False)
+    await asyncio.sleep(0.01)
+    track.bind(True)
+    await asyncio.sleep(0.01)
+    for ms in range(729_316, 729_717, 40):
+        await at(ms)
+    # Frames handed over while nobody wants the track are not measured either, nor the jump to the next wanted one.
+    track.bind(False)
+    await asyncio.sleep(0.01)
+    await at(731_000)
+    await at(735_000)
+    track.bind(True)
+    await asyncio.sleep(0.01)
+    await at(800_000)
+    await at(800_040)
+    assert recorded(diagnostics) == []
+    # A jump while the track is wanted is still frames lost before the writer.
+    await at(802_040)
+    assert brief(recorded(diagnostics), "ms") == [("video-hi", "input-gap", 2_000)]
+    send = diagnostics.snapshot()["video-hi.send"]
+    assert (send["inputGaps"], send["longestInputGapMs"]) == (1, 2_000)
     await writer.close()
 
 

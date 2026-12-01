@@ -519,6 +519,10 @@ class InputGaps:
         self.longest_ms = max(self.longest_ms, interval)
         return interval
 
+    def forget(self) -> None:
+        """Forget the latest media time, so the next frame starts afresh: the track was not wanted meanwhile."""
+        self._latest_ms = None
+
 
 # How far back the delay spread looks, and the most samples it keeps.
 _SPREAD_WINDOW_MS = 5_000

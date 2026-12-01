@@ -591,6 +591,41 @@ describe('a supervised relay with diagnostics', () => {
     expect(of(recorded(diagnostics), 'link').at(-1)?.['status']).toBe('closed');
   });
 
+  it('reports no dial for an attempt that comes up after close(), and leaves the link alone', async () => {
+    const diagnostics = createDiagnostics();
+    let attempts = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const relay = await superviseRelay(
+      async (options) => {
+        attempts++;
+        const endpoint = `https://relay${attempts}.example:4443/`;
+        const hooks = options as {
+          [reportEndpoint]?: (endpoint: string, framing: string) => void;
+          [reportDial]?: (report: DialReport) => void;
+        };
+        hooks[reportDial]?.({ endpoint, framing: 'native-quic' });
+        hooks[reportEndpoint]?.(endpoint, 'native-quic');
+        // The second attempt comes back only after close() cut it.
+        if (attempts > 1) await gate;
+        return fakeSession() as unknown as RelaySession;
+      },
+      { url, reconnect: fast, diagnostics },
+    );
+    cleanup.push(() => relay.close());
+    relay.rotate();
+    await until(() => attempts === 2, 'the second attempt');
+    const closing = relay.close();
+    release();
+    await closing;
+    // One dial, the first: the attempt close() cut is no dial, whatever it brought back.
+    expect(of(recorded(diagnostics), 'dial').map((event) => event['outcome'])).toEqual(['ok']);
+    expect(recorded(diagnostics).filter((event) => event['relay'] === 'relay2.example:4443')).toEqual([]);
+    expect(diagnostics.snapshot()['relay.link']).toMatchObject({ relay: 'relay1.example:4443' });
+  });
+
   it('refuses a diagnostics option that is not a recorder', async () => {
     await expect(
       superviseRelay(async () => fakeSession() as unknown as RelaySession, { url, diagnostics: {} as never }),
@@ -685,6 +720,38 @@ describe('a frame writer with diagnostics', () => {
     ]);
     await writer.close();
   });
+
+  it.each(['frame', 'keyframe'] as const)(
+    'counts no input gap across a time without demand, under %s grouping',
+    async (grouping) => {
+      const diagnostics = createDiagnostics();
+      const track = slotTrack();
+      const writer = createFrameWriter(track.writer, { grouping, diagnostics: diagnostics.scope('video-hi') });
+      const at = (ms: number) => writer.write({ payload: Uint8Array.of(1), key: true, timestampUs: ms * 1000 });
+      for (let ms = 0; ms <= 400; ms += 40) await at(ms);
+      // Nobody wants the layer, so the encoder idles it; minutes later a viewer wants it again, before its next frame.
+      track.demand(false);
+      await settle();
+      track.demand(true);
+      await settle();
+      for (let ms = 729_316; ms <= 729_716; ms += 40) await at(ms);
+      // Frames handed over while nobody wants the track are not measured either, nor the jump to the next wanted one.
+      track.demand(false);
+      await settle();
+      await at(731_000);
+      await at(735_000);
+      track.demand(true);
+      await settle();
+      await at(800_000);
+      await at(800_040);
+      expect(recorded(diagnostics)).toEqual([]);
+      // A jump while the track is wanted is still frames lost before the writer.
+      await at(802_040);
+      expect(brief(recorded(diagnostics), 'ms')).toEqual([['video-hi', 'input-gap', 2_000]]);
+      expect(diagnostics.snapshot()['video-hi.send']).toMatchObject({ inputGaps: 1, longestInputGapMs: 2_000 });
+      await writer.close();
+    },
+  );
 
   it('counts each time it asks for a keyframe after its start', async () => {
     const diagnostics = createDiagnostics();
