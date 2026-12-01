@@ -39,7 +39,8 @@ and stays only as a test accepting end, which the TypeScript suite's Chromium ta
   socket-level and stay, now shared by both framings: the dropped-FIN retry (#47), resets and
   stop-sendings served first (#160), the PING keepalive (#158), the ICMP refusal reports during the
   handshake (#163), and the drain before close, since a CONNECTION_CLOSE drops unacknowledged data
-  just as the capsule did (#209). What goes is the HTTP/3 and WebTransport layer: the extended
+  just as the capsule did (#209). (The dropped-FIN retry went later, once the package required
+  aioquic 1.7.1, which fixed the bug, #569.) What goes is the HTTP/3 and WebTransport layer: the extended
   CONNECT, capsules, the control-stream FIN grace, the HTTP/3 error-code mapping and the
   `H3Connection` private members, roughly a third of the adapter.
 - `ConnectingTransport` gains `framing`, as TA-1 has it, and the connection sends PATH and AUTHORITY

@@ -89,6 +89,5 @@ See the runnable examples in the repository:
 
 `caprid-relay` uses pure-Python `aioquic` on the asyncio event loop:
 
-- **Receive ceiling**: an idle core receives roughly **40 MB/s** of large objects (~25 ms CPU per MB). Media bitrates sit far below this ceiling, but heavy CPU work on the same event loop reduces throughput—offload encoding, decoding, and ML inference to worker threads or processes.
-- **Long-lived publisher memory**: `aioquic` retains every finished stream ID in `QuicConnection._streams_finished` for the lifetime of a connection (~28 bytes per sent group, or ~2.4 MB/day at 1 group/s). Supervised connections rotate on token expiry, which naturally resets connection state.
+- **Receive ceiling**: an idle core receives roughly **30 MB/s** of large objects (~33 ms CPU per MB). Media bitrates sit far below this ceiling, but heavy CPU work on the same event loop reduces throughput—offload encoding, decoding, and ML inference to worker threads or processes.
 - **Feature parity**: `OpusEncoder` does not expose an in-band FEC toggle yet, and the Python `FrameSequencer` does not yet support `lateDropUs`, `reorderWindowUs`, or `catchUpAfterUs` (though `subscriber.catch_up(key)` is available to call directly).
