@@ -130,7 +130,7 @@ function fakeRoom() {
       return {
         want,
         subscribed(generation = G1) {
-          handlers.onSubscribed?.(OK, { namespace: at(generation) });
+          handlers.onSubscribed?.(OK, { namespace: at(generation), track: want.options.track });
         },
         switched(from: string, to: string) {
           handlers.onSwitched?.({

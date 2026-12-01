@@ -17,6 +17,8 @@ from relay_helpers.quic_pair import QuicPair
 
 from caprid_relay.quic._aioquic import (
     acknowledged,
+    connection_stats,
+    count_losses,
     fin_unsent,
     finish_receiving_half,
     fins_in_flight,
@@ -128,6 +130,17 @@ class TestAioquicInternals:
         # creates check before opening a stream aioquic would otherwise hold blocked (TA-21).
         assert connection._remote_max_streams_uni == 0
         assert connection._remote_max_streams_bidi == 0
+
+        # QuicConnection._loss's RTT estimate, congestion window and loss hook, and each network path's bytes_sent:
+        # what client diagnostics report as the transport section (`connection_stats`, `count_losses`).
+        loss = connection._loss
+        assert loss._rtt_initialized is False
+        assert (loss._rtt_smoothed, loss._rtt_variance, loss._rtt_min) == (0.0, 0.0, float("inf"))
+        assert isinstance(loss.congestion_window, int) and loss.congestion_window > 0
+        assert callable(loss._on_packets_lost)
+        assert isinstance(connection._network_paths, list)
+        assert pair.client._network_paths[0].bytes_sent > 0
+        assert all(isinstance(packet.sent_bytes, int) for packet in packets)
 
         # QuicConnectionProtocol: the asyncio glue the adapter drives transmits through.
         protocol = QuicConnectionProtocol(connection)
@@ -323,6 +336,38 @@ class TestAioquicFunctions:
         before = packets_sent(quic)
         assert quic.datagrams_to_send(now=0.0) == []
         assert packets_sent(quic) == before  # nothing built, nothing counted
+
+    def test_connection_stats_reads_the_rtts_bytes_packets_and_send_rate_under_webtransport_names(self) -> None:
+        unmeasured = QuicConnection(configuration=QuicConfiguration(is_client=True))
+        # Before any RTT sample: no RTT and no rate, only counters.
+        assert connection_stats(unmeasured) == {"bytesSent": 0, "packetsSent": 0}
+
+        pair = QuicPair()
+        loss = pair.client._loss
+        stats = connection_stats(pair.client)
+        assert loss._rtt_initialized is True
+        assert stats["smoothedRtt"] == loss._rtt_smoothed * 1000 > 0
+        assert stats["rttVariation"] == loss._rtt_variance * 1000
+        assert stats["minRtt"] == loss._rtt_min * 1000 > 0
+        assert stats["estimatedSendRate"] == loss.congestion_window * 8 / loss._rtt_smoothed
+        assert stats["bytesSent"] == sum(path.bytes_sent for path in pair.client._network_paths) > 1200
+        assert stats["packetsSent"] == pair.client._packet_number > 0
+
+    def test_count_losses_counts_the_packets_aioquic_declares_lost_and_their_bytes(self) -> None:
+        pair = QuicPair()
+        lost = count_losses(pair.client)
+        assert (lost.packets, lost.bytes) == (0, 0)
+        # A flight that never arrives, then later packets that do: their acknowledgement declares the first lost
+        # (RFC 9002's packet threshold of 3).
+        pair.open_streams(4, 1000)
+        pair.client._loss._pacer.packet_time = None  # one flight, unpaced
+        dropped = pair.client.datagrams_to_send(pair.now)
+        assert len(dropped) >= 4
+        for _ in range(6):
+            pair.open_streams(1, 1000)
+            pair.deliver()
+        assert lost.packets == len(dropped)
+        assert lost.bytes == sum(len(datagram) for datagram, _address in dropped)
 
     def test_stream_credit_left_follows_the_peer_max_streams(self) -> None:
         pair = QuicPair()

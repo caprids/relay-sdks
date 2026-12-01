@@ -31,7 +31,7 @@ from caprid_relay import (
     SupervisionBackoff,
     WantHandlers,
     WantSwitchedInfo,
-    supervised_publisher,
+    _supervised_track,
 )
 from caprid_relay._supervision import RESUBSCRIBE_BACKOFF, _Backoff, backoff_delay, new_generation, wait_any
 from caprid_relay.media import FrameWriter
@@ -149,14 +149,14 @@ async def test_times_an_object_from_the_supervised_call_so_checking_its_argument
     writer = publisher.register_track("video")
     loop = asyncio.get_running_loop()
     checked_at: list[float] = []
-    check = supervised_publisher.object_property_pairs
+    check = _supervised_track.object_property_pairs
 
     def slow_check(properties: object) -> list[KeyValuePair]:
         time.sleep(0.02)  # a large property list takes this long to check
         checked_at.append(loop.time())
         return check(properties)
 
-    monkeypatch.setattr(supervised_publisher, "object_property_pairs", slow_check)
+    monkeypatch.setattr(_supervised_track, "object_property_pairs", slow_check)
     await writer.write(b"\x01")
     await writer.open_group(b"\x02")
     started = p.connections[0].tracks["video"].started
@@ -417,6 +417,36 @@ class Recorder:
     def _error(self, error: BaseException) -> None:
         self.errors.append(error)
         self.seen.append(f"error {cast(RelayError, error).code}")
+
+
+async def test_on_subscribed_gets_the_track_when_it_takes_a_third_argument(cleanup: list[Callable[[], object]]) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    seen: list[tuple[object, ...]] = []
+
+    def with_default(_info: object, namespace: tuple[str, ...], track: str = "") -> None:
+        seen.append(("default", namespace, track))
+
+    subscriber.want("two", ["room"], "video", WantHandlers(on_subscribed=lambda _info, ns: seen.append(("two", ns))))
+    subscriber.want(
+        "three",
+        ["room"],
+        "audio",
+        WantHandlers(on_subscribed=lambda _info, ns, track: seen.append(("three", ns, track))),
+    )
+    subscriber.want(
+        "star", ["room"], "screen", WantHandlers(on_subscribed=lambda *args: seen.append(("star", *args[1:])))
+    )
+    subscriber.want("default", ["room"], "chat", WantHandlers(on_subscribed=with_default))
+    await until(lambda: len(s.first.subscriptions) == 4, "four subscribes")
+    for subscription in s.first.subscriptions:
+        subscription.accept()
+    await until(lambda: len(seen) == 4, "four acceptances")
+    assert sorted(seen) == [
+        ("default", ("room",), "chat"),
+        ("star", ("room",), "screen"),
+        ("three", ("room",), "audio"),
+        ("two", ("room",)),
+    ]
 
 
 async def test_retries_the_announce_race_silently(cleanup: list[Callable[[], object]]) -> None:
@@ -1798,7 +1828,7 @@ async def test_rotation_asks_a_frame_writer_for_a_keyframe_and_finishes_the_open
     # The old generation's viewers keep their GOP until the keyframe comes.
     assert (await writer.write(_Frame(b"\x02"))).kind == "sent"
     assert (await writer.write(_Frame(b"\x03", key=True))).kind == "sent"
-    assert [group.objects for group in old.groups] == [[b"\x02"]]
+    assert [group.objects for group in old.groups] == [[b"\x01", b"\x02"]]
     assert len(following.groups) == 1
     assert not writer.keyframe_needed
     await until(lambda: p.connections[0].close_calls == 1, "old generation closed once its group finished")
@@ -2002,12 +2032,12 @@ async def test_rotation_moves_a_want_to_the_new_connection_with_no_callback_and_
     old.send_object(2)
     assert not old.cancelled
     assert len(s.first.subscriptions) == 1
-    # The replacement starts at the latest group, which the old subscription already delivered: not repeated.
+    # The replacement starts at the latest group, which the old subscription already delivered: it takes over
+    # there, and the group is not repeated.
     replacement.send_object(2)
-    assert not old.cancelled
+    assert old.cancelled
     replacement.send_object(3)
     old.send_object(4)
-    await until(lambda: old.cancelled, "old subscription cancelled")
     assert seen == ["subscribed", "object 1", "object 2", "object 3"]
     assert s.statuses == ["live"]
     # The old connection closes once every want moved; nothing reconnects after it.
@@ -2015,6 +2045,63 @@ async def test_rotation_moves_a_want_to_the_new_connection_with_no_callback_and_
     await asyncio.sleep(0.02)
     assert len(s.connections) == 2
     assert subscriber.status == "live"
+
+
+async def _rotated_silent_want(
+    cleanup: list[Callable[[], object]],
+) -> tuple[ExpiringSubscribers, list[str], FakeSubscription, FakeSubscription]:
+    """A want whose track has delivered nothing (#524), rotated: the replacement is not accepted yet."""
+    subscriber, s = await start_rotating_subscriber(cleanup)
+    seen: list[str] = []
+    subscriber.want(
+        "silent",
+        ["room"],
+        "silent",
+        WantHandlers(
+            on_subscribed=lambda _info, _namespace: seen.append("subscribed"),
+            on_object=lambda obj: seen.append(f"object {obj.group_id}"),
+            on_restarted=lambda reason, _namespace: seen.append(f"restarted {reason}"),
+            on_switched=lambda _info: seen.append("switched"),
+        ),
+        retry=FAST,
+    )
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribe")
+    old = s.first.subscriptions[0]
+    old.accept()
+    subscriber.rotate()
+    await until(lambda: len(s.connections) == 2 and len(s.connections[1].subscriptions) == 1, "resubscribe")
+    return s, seen, old, s.connections[1].subscriptions[0]
+
+
+async def test_rotation_closes_the_old_connection_at_the_acceptance_of_a_want_whose_track_delivered_nothing(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, old, replacement = await _rotated_silent_want(cleanup)
+    assert not old.cancelled
+    replacement.accept()
+    assert old.cancelled
+    await until(lambda: s.first.closed.done(), "old connection closed well within the 10 s overlap", timeout=1)
+    # The relay sends the track's first object on both subscriptions.
+    old.send_object(0)
+    replacement.send_object(0)
+    replacement.send_object(1)
+    assert seen == ["subscribed", "object 0", "object 1"]
+    assert s.statuses == ["live"]
+    assert len(s.connections) == 2
+
+
+async def test_rotation_waits_for_the_first_object_when_the_old_subscription_delivered_one_before_the_acceptance(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _s, seen, old, replacement = await _rotated_silent_want(cleanup)
+    old.send_object(0)
+    replacement.accept()
+    assert not old.cancelled
+    old.send_object(1)
+    replacement.send_object(1)
+    assert old.cancelled
+    replacement.send_object(2)
+    assert seen == ["subscribed", "object 0", "object 1", "object 2"]
 
 
 async def test_rotation_carries_on_to_the_replacement_when_the_old_connection_ends_before_it_delivered(
@@ -2044,6 +2131,153 @@ async def test_rotation_carries_on_to_the_replacement_when_the_old_connection_en
     s.connections[1].subscriptions[0].send_object(4)  # already delivered
     s.connections[1].subscriptions[0].send_object(5)
     assert seen == ["subscribed", "object 4", "object 5"]
+
+
+def _send_end(subscription: FakeSubscription, group_id: int) -> None:
+    assert subscription.handlers.on_subgroup_end is not None
+    subscription.handlers.on_subgroup_end(SubgroupEnd(group_id=group_id, subgroup_id=0, end_of_group=True))
+
+
+def _send_group(subscription: FakeSubscription, group_id: int) -> None:
+    subscription.send_object(group_id)
+    _send_end(subscription, group_id)
+
+
+async def _rotated_want(
+    cleanup: list[Callable[[], object]],
+) -> tuple[ExpiringSubscribers, list[str], FakeSubscription, FakeSubscription]:
+    """A want rotated to a second connection (#430): what it reported, the old subscription and the replacement."""
+    s, seen, old, replacement, _move = await _rotated_movable_want(cleanup)
+    return s, seen, old, replacement
+
+
+async def _rotated_movable_want(
+    cleanup: list[Callable[[], object]],
+) -> tuple[ExpiringSubscribers, list[str], FakeSubscription, FakeSubscription, Callable[[], Awaitable[None]]]:
+    """As :func:`_rotated_want`, with a call that moves the want to another track, draining the old one, and
+    cuts over at the new track's first object."""
+    subscriber, s = await start_rotating_subscriber(cleanup)
+    seen: list[str] = []
+    handlers = WantHandlers(
+        on_subscribed=lambda _info, _namespace: seen.append("subscribed"),
+        on_object=lambda obj: seen.append(f"object {obj.group_id}.{obj.object_id}"),
+        on_subgroup_end=lambda info: seen.append(f"end {info.group_id}"),
+        on_restarted=lambda reason, _namespace: seen.append(f"restarted {reason}"),
+        on_switched=lambda _info: seen.append("switched"),
+    )
+    subscriber.want("video", ["room"], "video", handlers, retry=FAST)
+
+    async def move_to_another_track() -> None:
+        subscriber.want("video", ["room"], "other", handlers, retry=FAST, drain=0.2)
+        await until(lambda: len(s.connections[1].subscriptions) == 2, "subscribe to the other track")
+        s.connections[1].subscriptions[1].accept()
+        s.connections[1].subscriptions[1].send_object(0)
+
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribe")
+    old = s.first.subscriptions[0]
+    old.accept()
+    _send_group(old, 1)
+    subscriber.rotate()
+    await until(lambda: len(s.connections) == 2 and len(s.connections[1].subscriptions) == 1, "resubscribe")
+    replacement = s.connections[1].subscriptions[0]
+    replacement.accept()
+    return s, seen, old, replacement, move_to_another_track
+
+
+async def test_rotation_closes_the_old_connection_well_before_the_overlap_when_it_delivers_every_group_first(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, old, replacement = await _rotated_want(cleanup)
+    for group_id in (2, 3, 4):
+        _send_group(old, group_id)
+        _send_group(replacement, group_id)
+    await until(lambda: s.first.closed.done(), "old connection closed well within the 10 s overlap", timeout=1)
+    _send_group(replacement, 5)
+    assert seen == ["subscribed", *(event for g in range(1, 6) for event in (f"object {g}.0", f"end {g}"))]
+    assert s.statuses == ["live"]
+    assert len(s.connections) == 2
+
+
+async def test_rotation_closes_the_old_connection_at_the_cached_group_of_a_track_that_sends_nothing_new(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, _old, replacement = await _rotated_want(cleanup)
+    _send_group(replacement, 1)
+    await until(lambda: s.first.closed.done(), "old connection closed at the cached group", timeout=1)
+    _send_group(replacement, 2)
+    assert seen == ["subscribed", "object 1.0", "end 1", "object 2.0", "end 2"]
+
+
+async def test_rotation_reports_a_subgroup_end_the_old_connection_had_not_of_a_group_before_its_latest(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _s, seen, old, replacement = await _rotated_want(cleanup)
+    old.send_object(2)
+    _send_group(old, 3)
+    replacement.send_object(3)
+    _send_end(replacement, 2)
+    _send_end(replacement, 3)
+    assert seen == ["subscribed", "object 1.0", "end 1", "object 2.0", "object 3.0", "end 3", "end 2"]
+
+
+async def test_rotation_repeats_nothing_while_the_replacement_drains_after_a_move_to_another_track(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _s, seen, old, replacement, move_to_another_track = await _rotated_movable_want(cleanup)
+    old.send_object(4)
+    old.send_object(4, 1)
+    replacement.send_object(4)
+    await move_to_another_track()
+    replacement.send_object(4, 1)
+    assert seen == ["subscribed", "object 1.0", "end 1", "object 4.0", "object 4.1", "switched", "object 0.0"]
+
+
+async def test_rotation_drains_a_replacement_that_started_behind_through_what_the_old_connection_delivered(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _s, seen, old, replacement, move_to_another_track = await _rotated_movable_want(cleanup)
+    old.send_object(4)
+    replacement.send_object(2)
+    await move_to_another_track()
+    replacement.send_object(4, 1)
+    _send_end(replacement, 4)
+    assert seen == [
+        "subscribed",
+        "object 1.0",
+        "end 1",
+        "object 4.0",
+        "switched",
+        "object 0.0",
+        "object 4.1",
+        "end 4",
+    ]
+
+
+async def test_rotation_skips_what_the_old_connection_delivered_when_the_replacement_is_groups_behind_it(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, old, replacement = await _rotated_want(cleanup)
+    _send_group(old, 2)
+    _send_group(old, 3)
+    old.send_object(4)
+    _send_group(replacement, 2)
+    await until(lambda: s.first.closed.done(), "old connection closed at the first object", timeout=1)
+    _send_group(replacement, 3)
+    replacement.send_object(4)
+    replacement.send_object(4, 1)
+    _send_end(replacement, 4)
+    assert seen == [
+        "subscribed",
+        "object 1.0",
+        "end 1",
+        "object 2.0",
+        "end 2",
+        "object 3.0",
+        "end 3",
+        "object 4.0",
+        "object 4.1",
+        "end 4",
+    ]
 
 
 async def test_subscriber_rotates_on_its_own_before_the_credential_expires(
@@ -2429,7 +2663,7 @@ async def test_takes_up_a_rotate_made_during_the_overlap_once_the_overlap_ends(
     s.first.subscriptions[0].accept()
     subscriber.rotate()
     await until(lambda: len(s.connections) == 2 and len(s.connections[1].subscriptions) == 1, "resubscribe")
-    subscriber.rotate()  # during the overlap: the silent old subscription still holds it open
+    subscriber.rotate()  # during the overlap: the unaccepted replacement still holds it open
     await asyncio.sleep(0.02)
     assert len(s.connections) == 2
     s.first.end()

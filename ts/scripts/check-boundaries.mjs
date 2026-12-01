@@ -30,7 +30,7 @@ assert.deepEqual(quic.dependencies, { [core.name]: 'workspace:*' }, 'The native 
 // wrapped to the transport adapter contract. The SDK never imports it; the application passes its factory.
 assert.deepEqual(
   websocket.dependencies,
-  { '@moq/qmux': '0.3.3', [core.name]: 'workspace:*' },
+  { '@moq/qmux': '0.3.5', [core.name]: 'workspace:*' },
   'The WebSocket adapter depends on the core and an exact @moq/qmux only',
 );
 // `@caprid/relay/node` loads the adapter when it is installed (#196): an optional peer, never a dependency.
@@ -75,6 +75,12 @@ const published = [sdk, core, media, adapter, quic, websocket];
 for (const suffix of platformDirs) {
   published.push(JSON.parse(await readFile(resolve(quicRoot, 'npm', suffix, 'package.json'), 'utf8')));
 }
+// Client diagnostics' start event reports the SDK's version from source (src/version.ts), which release.mjs writes.
+assert.match(
+  await readFile(resolve(root, 'src/version.ts'), 'utf8'),
+  new RegExp(`SDK_VERSION = '${sdk.version.replace(/[.+]/g, '\\$&')}'`),
+  `src/version.ts names ${sdk.version}, as package.json does`,
+);
 for (const manifest of published) {
   assert.equal(manifest.version, sdk.version, `${manifest.name} moves in lockstep with ${sdk.name}`);
   assert.equal(manifest.license, 'Apache-2.0', `${manifest.name} is Apache-2.0`);
@@ -135,9 +141,11 @@ assert.deepEqual(Object.keys(sdkExports).sort(), [
   'SubscriptionConnectionClosedError',
   'SubscriptionOverflowError',
   'SubscriptionRequestError',
+  'connectRelay',
   'connectRelayPublisher',
   'connectRelaySubscriber',
   'connectSupervisedPublisher',
+  'connectSupervisedRelay',
   'connectSupervisedSubscriber',
   'readJSON',
   'readText',

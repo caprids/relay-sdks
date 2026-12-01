@@ -20,7 +20,7 @@ from aioquic.quic.packet import QuicErrorCode
 
 from moq_core._tasks import observe
 
-from ._aioquic import live_stream, packets_sent, serve_resets_first
+from ._aioquic import count_losses, live_stream, packets_sent, serve_resets_first
 from ._fin_retry import DroppedFinRetry
 from ._udp import drain_errors, report_refusals
 
@@ -99,6 +99,10 @@ class QuicProtocol(QuicConnectionProtocol):
         """The OS reported the peer's port unreachable before the handshake completed (a client only)."""
         self._reporting_refusals = owns_transport
         """The client socket reports ICMP errors (see ``_udp``) until the handshake ends, however it ends."""
+        self.bytes_received = 0
+        """UDP payload bytes received, for client diagnostics: aioquic stops counting once a path is validated."""
+        self.losses = count_losses(quic)
+        """Packets aioquic declared lost, and their bytes, for client diagnostics."""
 
     async def wait_connected(self) -> None:
         if self.refused is not None:
@@ -150,6 +154,7 @@ class QuicProtocol(QuicConnectionProtocol):
         self.transmit()
 
     def _receive(self, data: bytes | str, addr: Any) -> None:
+        self.bytes_received += len(data)
         self._quic.receive_datagram(cast(bytes, data), addr, now=self._loop.time())
         self._process_events()
 

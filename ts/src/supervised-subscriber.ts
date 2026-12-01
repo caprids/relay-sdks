@@ -18,17 +18,11 @@ import {
   type PublishDone,
   type SubscribeOk,
 } from '@caprid/moq-core';
+import type { Diagnostics } from './client-diagnostics.js';
 import { type ConnectRelaySubscriberOptions, connectRelaySubscriber, type RelaySubscriber } from './connect.js';
-import { assertTimeoutMs, type RelaySessionHooks, reportEndpoint } from './connect-session.js';
-import {
-  createDiscoveryIndex,
-  DISCOVERY_CAPACITY,
-  DISCOVERY_LINGER_MS,
-  type DiscoveryIndex,
-  discoveryEnding,
-  refusedForGood,
-} from './discovery.js';
-import { RelayError } from './errors.js';
+import { assertTimeoutMs, type RelaySessionHooks } from './connect-session.js';
+import { diagnosticsOption, wantDiagnostics } from './diagnostics-report.js';
+import { DISCOVERY_LINGER_MS, type DiscoveryIndex, discoveryEnding, refusedForGood } from './discovery.js';
 import {
   openPublishingRoots,
   type PublishingRoots,
@@ -42,18 +36,15 @@ import {
   backoffOptions,
   isFreshNamespaceRejection,
   isPermanentRequestError,
-  isSetupFailure,
   RECONNECT_BACKOFF,
   RESUBSCRIBE_BACKOFF,
-  ROTATION_OVERLAP_MS,
   rotateBeforeOption,
-  rotationDeadline,
-  rotationDue,
   type SupervisedStatus,
   type SupervisionBackoff,
   sleep,
   whenAborted,
 } from './supervision.js';
+import { createSupervisor, type Supervisor } from './supervisor.js';
 import {
   assertDrainMs,
   type HeldEvent,
@@ -79,6 +70,12 @@ export interface ConnectSupervisedSubscriberOptions extends ConnectRelaySubscrib
    * with it. A throw reporting `closed` is rethrown from the `close()` that caused it; `closed` resolves either way.
    */
   onStatus?(status: SupervisedStatus, error?: unknown): void;
+  /**
+   * A recorder, or a scope of one, from `@caprid/relay/diagnostics` (spec/behavior.md, "Client diagnostics"): the
+   * supervisor reports under its scope `subscriber` a `link` event on each status change, a `want` event at each turn
+   * of a want's life, and the `link` and `wants` sections. Give two subscribers their own scopes.
+   */
+  diagnostics?: Diagnostics;
 }
 
 /** What a want asks for. */
@@ -156,10 +153,10 @@ export interface WantSwitchedInfo {
 /** The callbacks a want delivers to. Like `RelaySubscriptionHandlers`, they must be synchronous. */
 export interface WantHandlers {
   /**
-   * A subscription was accepted; `namespace` is the one it was made on, the generation's when following one. A move's
-   * replacement reports its acceptance in `onSwitched` instead.
+   * A subscription was accepted; `namespace` is the one it was made on, the generation's when following one, and
+   * `track` its track. A move's replacement reports its acceptance in `onSwitched` instead.
    */
-  onSubscribed?(info: SubscribeOk, context: { namespace: string[] }): void;
+  onSubscribed?(info: SubscribeOk, context: WantTarget): void;
   /** One object, from whichever subscription is current. */
   onObject?(object: MoqtObject): void;
   /** A subgroup stream ended cleanly. */
@@ -222,9 +219,9 @@ export interface SupervisedSubscriber {
   /**
    * Replace the connection make-before-break, as happens on its own `rotateBeforeMs` before the credential expires: a
    * new connection opens, with a fresh token, and every want moves its subscription to it as a move would, keeping the
-   * old one delivering until the cutover. A want whose target is unchanged cuts over on the first object the old one did
-   * not deliver, with no callback: nothing is lost or repeated. The old connection closes once every want has moved,
-   * after 10 seconds at most. A no-op while no connection is up.
+   * old one delivering until the cutover. A want whose target is unchanged cuts over on the replacement's first object,
+   * with no callback, and an object the old one delivered is not delivered again: nothing is lost or repeated. The old
+   * connection closes once every want has moved, after 10 seconds at most. A no-op while no connection is up.
    */
   rotate(): void;
   /**
@@ -235,7 +232,8 @@ export interface SupervisedSubscriber {
    * contract: a namespace one field below a root, two below the prefix, is read as that root's generation, so a
    * supervised publisher's generations count as one root, and anything deeper is ignored.
    * Shares the connection's discovery with every want and view under the same prefix tree. Arguments are checked at
-   * once; handlers run from the next turn on.
+   * once; handlers run from the next turn on. Throws a `RelayError` with code `CLOSED` when the subscriber is already
+   * closed.
    */
   publishingRoots(options: PublishingRootsOptions, handlers?: PublishingRootsHandlers): PublishingRoots;
   /** Stop reconnecting, cancel every want, close every publishing-roots view and close the connection. Idempotent. */
@@ -258,7 +256,7 @@ export type ConnectSubscriber = (
   options: ConnectRelaySubscriberOptions & RelaySessionHooks,
 ) => Promise<RelaySubscriber>;
 
-interface Connection {
+export interface Connection {
   subscriber: RelaySubscriber;
   /** Aborts when this connection ends. */
   signal: AbortSignal;
@@ -324,6 +322,8 @@ interface Want {
   catchUp?: (() => void) | undefined;
   /** The PUBLISH_DONE status that ended the running attempt's subscription, if one did. */
   doneStatus?: number | undefined;
+  /** For diagnostics: the latest move's time from its replacement's SUBSCRIBE to the object that cut over, in ms. */
+  switchMs?: number | undefined;
   /**
    * A fixed namespace's watch the want holds from its first wait until a subscription is accepted, so an announcement
    * between two attempts is heard (spec/behavior.md, "Supervised connections").
@@ -345,331 +345,72 @@ export async function superviseRelaySubscriber(
   if (typeof options !== 'object' || options === null) {
     throw new TypeError('connectSupervisedSubscriber takes an options object');
   }
-  const { reconnect, rotateBeforeMs: rotateBefore, onStatus, signal, ...connection } = options;
+  const { reconnect, rotateBeforeMs: rotateBefore, onStatus, signal, diagnostics, ...connection } = options;
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
+  const reporting = diagnosticsOption(diagnostics)?.scope('subscriber');
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
   signal?.throwIfAborted();
 
+  const supervisor = createSupervisor<ConnectRelaySubscriberOptions>(
+    async (attempt) => {
+      const subscriber = await connect(attempt);
+      return {
+        subscriber,
+        closed: subscriber.closed,
+        get expiresAt() {
+          return subscriber.expiresAt;
+        },
+        close: () => subscriber.close(),
+      };
+    },
+    { what: 'Supervised subscriber', connection, signal, backoff, rotateBeforeMs, onStatus, diagnostics: reporting },
+  );
+  const wants = createWantSurface(supervisor, reporting);
+  await supervisor.start();
+
+  return {
+    get status() {
+      return supervisor.status;
+    },
+    closed: supervisor.closed,
+    ...wants,
+    rotate() {
+      supervisor.rotate();
+    },
+    close() {
+      void supervisor.stop({});
+    },
+  };
+}
+
+/** The wants and publishing-roots views a supervisor's connections carry. */
+export type WantSurface = Pick<SupervisedSubscriber, 'want' | 'unwant' | 'catchUp' | 'publishingRoots'>;
+
+/**
+ * Keep wants and publishing-roots views on `supervisor`'s connections: each moves with a rotation and comes back on
+ * the next connection. Everything is cancelled when the supervisor stops. Given `reporting`, a diagnostics scope, each
+ * want's life is reported into it (`want` events and the `wants` section).
+ */
+export function createWantSurface(
+  supervisor: Pick<Supervisor, 'liveConnection' | 'current' | 'stopped' | 'closedError' | 'onStop' | 'ownsNamespace'>,
+  reporting?: Diagnostics,
+): WantSurface {
   const wants = new Map<string, Want>();
   const views = new Set<PublishingRoots>();
-  let status: SupervisedStatus = 'connecting';
-  let stopped = false;
-  let current: Connection | undefined;
-  const connectionWaiters: (() => void)[] = [];
-  let resolveClosed: (value: { error?: unknown }) => void = () => {};
-  const closed = new Promise<{ error?: unknown }>((resolve) => {
-    resolveClosed = resolve;
-  });
-  const lifetime = new AbortController();
-  /** Aborts the connection attempt in progress only: a live connection is closed cleanly on `close()`. */
-  let attemptInProgress: AbortController | undefined;
-  /** The connection a rotation is replacing, while its wants move off it. */
-  let retiring: Connection | undefined;
-  /**
-   * Set by `rotate()` while a connection is up, and consumed by the rotation that answers it: the next one to start, or
-   * one whose replacement is still connecting or being discarded.
-   */
-  let rotateRequested = false;
-  /** Wakes a serve loop waiting for its rotation; replaced for each wait. */
-  let wakeRotation: () => void = () => {};
-  const requestRotation = () => {
-    if (stopped || !current) return;
-    rotateRequested = true;
-    wakeRotation();
-  };
-
-  const setStatus = (next: SupervisedStatus, error?: unknown) => {
-    if (status === next && error === undefined) return;
-    status = next;
-    onStatus?.(next, error);
-  };
-  let first: { resolve(): void; reject(error: unknown): void } | undefined;
-  const started = new Promise<void>((resolve, reject) => {
-    first = { resolve, reject };
-  });
-
-  const stop = (result: { error?: unknown }) => {
-    if (stopped) return;
-    stopped = true;
-    const reason = result.error ?? new RelayError('CLOSED', 'Supervised subscriber is closed', 'connection');
-    lifetime.abort(reason);
-    attemptInProgress?.abort(reason);
-    // An abort while the first connection is still being made rejects the call that is waiting for it.
-    first?.reject(reason);
-    first = undefined;
+  const wantReport = reporting && wantDiagnostics(reporting);
+  const liveConnection = (scope: AbortSignal) => supervisor.liveConnection(scope);
+  supervisor.onStop(() => {
     for (const want of wants.values()) want.controller.abort();
     wants.clear();
+    wantReport?.forgetAll();
     for (const view of [...views]) view.close();
-    current?.subscriber.close();
-    current = undefined;
-    retiring?.subscriber.close();
-    retiring = undefined;
-    for (const wake of connectionWaiters.splice(0)) wake();
-    try {
-      setStatus('closed');
-    } finally {
-      resolveClosed(result);
-    }
-  };
-  const onAbort = () => {
-    try {
-      stop({ error: signal?.reason });
-    } catch {
-      // A throwing onStatus while reporting `closed`: `closed` is settled, and an abort listener has no caller to tell.
-    }
-  };
-  signal?.addEventListener('abort', onAbort, { once: true });
-
-  /** The live connection, waiting for one while reconnecting; `undefined` once `scope` aborts. */
-  const liveConnection = async (scope: AbortSignal): Promise<Connection | undefined> => {
-    while (!scope.aborted && !stopped) {
-      if (current && !current.signal.aborted) return current;
-      const woken = new Promise<void>((resolve) => connectionWaiters.push(resolve));
-      await Promise.race([woken, whenAborted(scope)]);
-    }
-    return undefined;
-  };
-
-  /** Open one connection, or `undefined` if the supervisor stopped first. Throws the attempt's failure. */
-  const connectOnce = async (): Promise<
-    { live: Connection; ended: AbortController; retire: AbortController } | undefined
-  > => {
-    let subscriber: RelaySubscriber;
-    try {
-      attemptInProgress = new AbortController();
-      subscriber = await connect({
-        ...connection,
-        signal: signal ? AbortSignal.any([signal, attemptInProgress.signal]) : attemptInProgress.signal,
-        [reportEndpoint]: (endpoint) => {
-          connection.url ??= endpoint;
-        },
-      });
-    } finally {
-      attemptInProgress = undefined;
-    }
-    if (stopped) {
-      subscriber.close();
-      return undefined;
-    }
-    const ended = new AbortController();
-    // Aborted the moment the connection ends, so a rotation in progress sees it and falls back to reconnecting.
-    void subscriber.closed.then(() => ended.abort());
-    const retire = new AbortController();
-    const live: Connection = {
-      subscriber,
-      signal: ended.signal,
-      retiring: retire.signal,
-      discovery: createDiscoveryIndex((prefix) => subscriber.namespaceEvents({ prefix, capacity: DISCOVERY_CAPACITY })),
-      wakes: new Map(),
-      holds: 0,
-      rotateAt: rotationDeadline(subscriber.expiresAt, rotateBeforeMs),
-    };
-    return { live, ended, retire };
-  };
-
-  type Opened = NonNullable<Awaited<ReturnType<typeof connectOnce>>>;
-
-  /** The connection ended: release what it ran and stop anything still waiting on it. */
-  const settleEnded = (opened: Opened) => {
-    opened.ended.abort();
-    opened.live.discovery.close();
-  };
-
-  /**
-   * Open the connection that replaces `opened`, move every want to it, and close the old one once they have moved.
-   * Returns the new connection, or `undefined` when the old one ended or the supervisor stopped before a replacement
-   * was up, or when an automatic rotation found no fresher credential.
-   */
-  const rotateFrom = async (opened: Opened, manual: () => boolean): Promise<Opened | undefined> => {
-    const old = opened.live;
-    let failures = 0;
-    let next: Opened | undefined;
-    // The live connection ending while its replacement is still connecting is a reconnect: report it at once.
-    void old.subscriber.closed.then(({ error }) => {
-      if (stopped || current !== old) return;
-      current = undefined;
-      try {
-        setStatus('reconnecting', error);
-      } catch (thrown) {
-        try {
-          stop({ error: thrown });
-        } catch {
-          // A throwing onStatus while reporting `closed`: `closed` is settled either way.
-        }
-      }
-    });
-    while (!stopped && !old.signal.aborted) {
-      try {
-        next = await connectOnce();
-        break;
-      } catch {
-        if (stopped) return undefined;
-        // The live connection keeps serving; try again after the backoff unless it ends first.
-        await Promise.race([
-          sleep(backoffDelay(failures++, backoff), lifetime.signal).catch(() => {}),
-          whenAborted(old.signal),
-        ]);
-      }
-    }
-    if (!next) return undefined;
-    // `close()` may have run while the helper's result was on its way here: it could not see this connection.
-    if (stopped) {
-      next.live.subscriber.close();
-      return undefined;
-    }
-    // Consulted whatever happened to the old connection: a queued `rotate()` is answered by this replacement.
-    const asked = manual();
-    if (!old.signal.aborted && !asked) {
-      // A credential that expires no later than the live one replaces nothing: the relay would end both together.
-      const was = old.subscriber.expiresAt?.getTime();
-      const now = next.live.subscriber.expiresAt?.getTime();
-      if (was !== undefined && (now === undefined || now <= was)) {
-        next.live.subscriber.close();
-        return undefined;
-      }
-    }
-    current = next.live;
-    retiring = old;
-    setStatus('live');
-    for (const wake of connectionWaiters.splice(0)) wake();
-    const idle = new Promise<void>((resolve) => {
-      old.onIdle = resolve;
-    });
-    // Every want on the old connection ends its attempt there and subscribes on the new one.
-    opened.retire.abort();
-    if (old.holds === 0) old.onIdle?.();
-    // The replacement ending cuts the overlap short too: the wants on it need the next connection now. So does its own
-    // rotation falling due, for a credential shorter than the overlap.
-    const overlap = new AbortController();
-    await Promise.race([
-      idle,
-      sleep(ROTATION_OVERLAP_MS, lifetime.signal).catch(() => {}),
-      whenAborted(old.signal),
-      whenAborted(next.live.signal),
-      rotationDue(next.live.rotateAt, new Promise<void>(() => {}), AbortSignal.any([lifetime.signal, overlap.signal])),
-    ]);
-    overlap.abort();
-    old.onIdle = undefined;
-    if (retiring === old) retiring = undefined;
-    old.subscriber.close();
-    settleEnded(opened);
-    return next;
-  };
-
-  /** Serve `opened` until it ends, or until a rotation replaced it with the connection returned. */
-  const serve = async (opened: Opened): Promise<{ error?: unknown } | { next: Opened }> => {
-    const { subscriber } = opened.live;
-    const scope = new AbortController();
-    /** Cleared once an automatic rotation found no fresher credential: only `rotate()` tries again. */
-    let automatic = true;
-    try {
-      for (;;) {
-        const asked = new Promise<void>((resolve) => {
-          wakeRotation = resolve;
-        });
-        if (rotateRequested) wakeRotation();
-        const due = rotationDue(
-          automatic ? opened.live.rotateAt : undefined,
-          asked,
-          AbortSignal.any([lifetime.signal, scope.signal]),
-        ).then(() => undefined);
-        const outcome = await Promise.race([subscriber.closed, due]);
-        if (outcome !== undefined || stopped) return outcome ?? {};
-        // A `rotate()` before the replacement is current makes this rotation a manual one: it takes the replacement.
-        let manual = false;
-        const isManual = () => {
-          if (rotateRequested) {
-            rotateRequested = false;
-            manual = true;
-          }
-          return manual;
-        };
-        isManual();
-        const next = await rotateFrom(opened, isManual);
-        if (next) return { next };
-        if (opened.live.signal.aborted || stopped) return await subscriber.closed;
-        if (!manual) automatic = false;
-      }
-    } finally {
-      scope.abort();
-      wakeRotation = () => {};
-    }
-  };
-
-  const run = async () => {
-    let attempt = 0;
-    /** A connection a rotation already opened and moved the wants to. */
-    let next: Opened | undefined;
-    while (!stopped) {
-      let opened = next;
-      next = undefined;
-      if (!opened) {
-        try {
-          opened = await connectOnce();
-        } catch (error) {
-          if (stopped) return;
-          if (first && isSetupFailure(error)) {
-            first.reject(error);
-            first = undefined;
-            stop({ error });
-            return;
-          }
-          setStatus('reconnecting', error);
-          await sleep(backoffDelay(attempt++, backoff), lifetime.signal).catch(() => {});
-          continue;
-        }
-        if (!opened) return;
-        // `close()` may have run while the helper's result was on its way here: it could not see this connection.
-        if (stopped) {
-          opened.live.subscriber.close();
-          return;
-        }
-        current = opened.live;
-        setStatus('live');
-        first?.resolve();
-        first = undefined;
-        for (const wake of connectionWaiters.splice(0)) wake();
-      }
-      const upAt = performance.now();
-
-      const outcome = await serve(opened);
-      if ('next' in outcome) {
-        if (stopped) return;
-        next = outcome.next;
-        attempt = 0;
-        continue;
-      }
-      settleEnded(opened);
-      if (stopped) return;
-      current = undefined;
-      // Already reported if the connection ended while a rotation's replacement was connecting.
-      if (status !== 'reconnecting') setStatus('reconnecting', outcome.error);
-      if (performance.now() - upAt > backoff.maxDelayMs) attempt = 0;
-      await sleep(backoffDelay(attempt++, backoff), lifetime.signal).catch(() => {});
-    }
-  };
-  const supervise = async () => {
-    try {
-      await run();
-    } catch (error) {
-      // An application callback (onStatus) threw: stop rather than leave the supervisor neither reconnecting nor
-      // closed, and fail a caller still waiting to connect.
-      stop({ error });
-    }
-  };
-  // A second throw, from onStatus reporting `closed`, has nowhere to go: `closed` is settled either way.
-  void supervise().catch(() => {});
-  try {
-    await started;
-  } catch (error) {
-    signal?.removeEventListener('abort', onAbort);
-    throw error;
-  }
-  if (stopped) throw signal?.reason ?? new RelayError('CLOSED', 'Supervised subscriber is closed', 'connection');
+  });
 
   const forget = (key: string, want: Want) => {
     want.controller.abort();
-    if (wants.get(key) === want) wants.delete(key);
+    if (wants.get(key) !== want) return;
+    wants.delete(key);
+    wantReport?.forget(key);
   };
   const guard = <H extends object>(handlers: H, what: string): H => {
     if (typeof handlers !== 'object' || handlers === null) throw new TypeError(`${what} handlers must be an object`);
@@ -683,10 +424,6 @@ export async function superviseRelaySubscriber(
   };
 
   return {
-    get status() {
-      return status;
-    },
-    closed,
     want(key, wantOptions, handlers = {}) {
       if (typeof key !== 'string') throw new TypeError('want key must be a string');
       if (typeof wantOptions !== 'object' || wantOptions === null) {
@@ -701,13 +438,15 @@ export async function superviseRelaySubscriber(
       const retryBackoff = backoffOptions('retry', retry, RESUBSCRIBE_BACKOFF);
       const predicate = untilPredicate(until);
       assertDrainMs(drainMs);
-      if (stopped) throw new RelayError('CLOSED', 'Supervised subscriber is closed', 'connection');
+      if (supervisor.stopped) throw supervisor.closedError();
 
       const source = JSON.stringify([namespace, generations]);
       const target = targetKey([], track, parameters);
       const existing = wants.get(key);
       if (existing && existing.source === source) {
-        existing.handlers = safeHandlers;
+        existing.handlers = wantReport
+          ? wantReport.observe(key, track, safeHandlers, () => existing.switchMs)
+          : safeHandlers;
         existing.retry = retryBackoff;
         existing.until = predicate;
         existing.drainMs = drainMs;
@@ -723,7 +462,7 @@ export async function superviseRelaySubscriber(
         options: { namespace, track, parameters, generations, staleAfterMs },
         source,
         target,
-        handlers: safeHandlers,
+        handlers: wantReport ? wantReport.observe(key, track, safeHandlers, () => want.switchMs) : safeHandlers,
         retry: retryBackoff,
         until: predicate,
         drainMs,
@@ -731,12 +470,7 @@ export async function superviseRelaySubscriber(
         controller: new AbortController(),
       };
       wants.set(key, want);
-      void runWant(
-        want,
-        liveConnection,
-        () => current,
-        () => forget(key, want),
-      );
+      void runWant(want, liveConnection, supervisor.current, () => forget(key, want));
     },
     unwant(key) {
       const want = wants.get(key);
@@ -753,21 +487,21 @@ export async function superviseRelaySubscriber(
       const safeHandlers = guard(handlers, 'publishingRoots');
       const prefix = namespaceFields(rootsOptions.prefix);
       namespaceFields([...prefix, 'x', 'x']);
-      if (stopped) throw new RelayError('CLOSED', 'Supervised subscriber is closed', 'connection');
+      if (supervisor.stopped) throw supervisor.closedError();
       const view: PublishingRoots = openPublishingRoots(
-        { liveConnection, current: () => current, hold, onClosed: () => views.delete(view) },
+        {
+          liveConnection,
+          current: supervisor.current,
+          hold,
+          onClosed: () => views.delete(view),
+          // The connection a rotation replaces sees the next one's announces, and the other way round: hide both.
+          hides: (namespace) => supervisor.ownsNamespace(namespace),
+        },
         prefix,
         safeHandlers,
       );
       views.add(view);
       return view;
-    },
-    rotate() {
-      requestRotation();
-    },
-    close() {
-      signal?.removeEventListener('abort', onAbort);
-      stop({});
     },
   };
 }
@@ -1061,12 +795,18 @@ interface Slot {
   firstGroup?: number;
   largestGroup?: number;
   /** The latest object it delivered, by location: a rotation's replacement skips what is at or before it. */
-  latest?: { groupId: number; objectId: number };
+  latest?: Location;
   /**
-   * After a rotation's silent cutover, the latest object its predecessor delivered: an earlier object arriving late on
-   * another stream was delivered already, and is skipped.
+   * After a rotation's silent cutover, the latest object its predecessors delivered: the replacement repeats the
+   * latest group from its start, and an earlier object arriving late on another stream was delivered already. Both
+   * are skipped.
    */
-  skipThrough?: { groupId: number; objectId: number } | undefined;
+  skipThrough?: Location | undefined;
+  /**
+   * The subgroup ends it reported, as `group:subgroup`, newest last. A rotation's replacement takes the set over and
+   * does not report them again.
+   */
+  ends: Set<string>;
   /** Whether it delivered an object from a later group than its first. */
   progressed: boolean;
   /** While draining after a cutover: the largest group it had delivered, through which its events still reach the handlers. */
@@ -1075,6 +815,8 @@ interface Slot {
   ended?: RestartReason;
   /** While pending: its events held until the cutover, as a switchable holds them. */
   held: HeldEvent[];
+  /** When its SUBSCRIBE was made, on `performance.now()`. */
+  openedAt: number;
 }
 
 /**
@@ -1086,12 +828,14 @@ function isProgress(object: MoqtObject, firstGroup: number | undefined): boolean
 }
 
 /** Whether `object` is at or before `latest`, by group and then object ID. */
-function atOrBefore(object: MoqtObject, latest: { groupId: number; objectId: number } | undefined): boolean {
+function atOrBefore(object: MoqtObject, latest: Location | undefined): boolean {
   if (latest === undefined) return false;
   return object.groupId < latest.groupId || (object.groupId === latest.groupId && object.objectId <= latest.objectId);
 }
 
 type Location = { groupId: number; objectId: number };
+/** How many subgroup ends a slot remembers reporting: far more than a replacement repeats from the latest group. */
+const REMEMBERED_ENDS = 256;
 
 /** The later of two locations, either of which may be unknown. */
 function later(a: Location | undefined, b: Location | undefined): Location | undefined {
@@ -1116,8 +860,9 @@ function targetKey(namespace: readonly string[], track: string, parameters: Mess
  * The want's subscriptions from the first SUBSCRIBE on `connection` to whatever ends the attempt. A move (a newer
  * generation, or a re-want with another track or parameters) is made before the break: the replacement opens pending
  * while the active subscription keeps delivering, and takes over once one of its objects passes `until`. A rotation is
- * a move to the next connection: with the target unchanged, the replacement takes over at the first object the active
- * one had not delivered, and no callback marks it.
+ * a move to the next connection: with the target unchanged, the replacement takes over at its first object, or at its
+ * acceptance when the active one has delivered nothing. It delivers only what the active one had not, and no callback
+ * marks it.
  */
 async function follow(
   want: Want,
@@ -1281,13 +1026,18 @@ async function follow(
     if (on.signal.aborted) closed();
   };
 
-  const cutover = (slot: Slot, object: MoqtObject) => {
+  /**
+   * `slot` takes over at `object`, which is delivered unless the old subscription delivered it (`repeated`). A
+   * rotation's replacement for a track that has delivered nothing takes over at its acceptance, with no object.
+   */
+  const cutover = (slot: Slot, object?: MoqtObject, repeated = false) => {
     const from = active;
     // A rotation that keeps the target continues the same stream: nothing to mark, and no drain to repeat objects.
     const silent = rotating(slot);
     // Same stream, same numbering: what the old subscription delivered stays delivered, even arriving late here.
     if (silent && !endedTargets.has(slot.key) && from.ended !== 'publisher-done') {
       slot.skipThrough = later(from.latest, from.skipThrough);
+      slot.ends = from.ends;
     }
     endedTargets.clear();
     pending = undefined;
@@ -1315,10 +1065,14 @@ async function follow(
       );
     } else from.subscription.cancel();
     releaseUnused();
-    slot.firstGroup = object.groupId;
-    slot.largestGroup = object.groupId;
+    if (object) {
+      slot.firstGroup = object.groupId;
+      // A replacement that starts behind the old subscription still drains through what that one delivered.
+      slot.largestGroup = Math.max(object.groupId, slot.skipThrough?.groupId ?? object.groupId);
+    }
     lastObjectAt = performance.now();
     if (!silent) {
+      want.switchMs = Math.round(lastObjectAt - slot.openedAt);
       try {
         handlers().onSwitched?.({
           from: { namespace: [...from.namespace], track: from.track },
@@ -1334,7 +1088,7 @@ async function follow(
     }
     // Later groups that reached the replacement early, out of order, follow the object that cut over. Each delivery
     // is isolated, so one throwing callback loses neither the rest nor the held events.
-    const replay = heldAfter(slot.held, object);
+    const replay = object ? heldAfter(slot.held, object) : slot.held;
     slot.held = [];
     const deliver = (call: () => void) => {
       try {
@@ -1345,8 +1099,10 @@ async function follow(
       }
     };
     // A handler may have moved the want again or cancelled it; the object still belongs to this cutover.
-    delivered(slot, object);
-    if (!over() && active === slot) deliver(() => handlers().onObject?.(object));
+    if (object && !repeated) {
+      delivered(slot, object);
+      if (!over() && active === slot) deliver(() => handlers().onObject?.(object));
+    }
     for (const event of replay) {
       if (over() || active !== slot) break;
       if (event.type === 'object') {
@@ -1354,9 +1110,18 @@ async function follow(
         if (isProgress(event.value, slot.firstGroup)) slot.progressed = true;
         if (event.value.groupId > (slot.largestGroup as number)) slot.largestGroup = event.value.groupId;
         deliver(() => handlers().onObject?.(event.value));
-      } else if (event.type === 'subgroupEnd') deliver(() => handlers().onSubgroupEnd?.(event.value));
+      } else if (event.type === 'subgroupEnd') deliver(() => onSubgroupEnd(slot, event.value));
       else deliver(() => handlers().onSubgroupReset?.(event.value));
     }
+  };
+
+  /** A subgroup end of the active subscription, or of one draining: once, across a rotation's cutover. */
+  const onSubgroupEnd = (slot: Slot, info: { groupId: number; subgroupId: number; endOfGroup: boolean }) => {
+    const key = `${info.groupId}:${info.subgroupId}`;
+    if (slot.ends.has(key)) return;
+    slot.ends.add(key);
+    if (slot.ends.size > REMEMBERED_ENDS) slot.ends.delete(slot.ends.values().next().value as string);
+    handlers().onSubgroupEnd?.(info);
   };
 
   const onObject = (slot: Slot | undefined, object: MoqtObject) => {
@@ -1373,7 +1138,9 @@ async function follow(
       return;
     }
     if (draining.has(slot)) {
-      if (object.groupId <= (slot.drainThrough as number)) handlers().onObject?.(object);
+      if (object.groupId <= (slot.drainThrough as number) && !atOrBefore(object, slot.skipThrough)) {
+        handlers().onObject?.(object);
+      }
       return;
     }
     if (slot !== pending) return;
@@ -1384,15 +1151,21 @@ async function follow(
       onEnded(active, activeEnd);
       if (over() || pending !== slot) return;
     }
-    // A rotation's replacement starts at the latest group, which the active subscription may have delivered: skip it.
-    // Not once the publisher ended or the subscription was ended by it: a restarted publisher numbers from 0 again.
+    // A rotation's replacement starts at the latest group, which the active subscription may have delivered. Its first
+    // object shows the same stream flowing on the new connection, so it cuts over there, and a repeated object is not
+    // delivered again. Waiting for a new object instead would hold the old connection for as long as it delivers each
+    // one first. Not once the publisher ended or the subscription was ended by it: a restarted publisher numbers from
+    // 0 again.
     const rotation = rotating(slot);
     // Only PUBLISH_DONE says the publisher may number from 0 again; a stale, terminated or disconnected subscription
     // does not.
     const continues = !endedTargets.has(slot.key) && active.ended !== 'publisher-done';
-    if (rotation && continues && atOrBefore(object, active.latest)) return;
+    if (rotation && continues && atOrBefore(object, later(active.latest, active.skipThrough))) {
+      cutover(slot, object, true);
+      return;
+    }
     // With the active subscription gone there is nothing left to compare with: the next object cuts over. A rotation's
-    // replacement continues the same stream, so its first new object does too.
+    // replacement continues the same stream, so its first object does too.
     let passed = true;
     if (!active.ended && !rotation) {
       try {
@@ -1442,16 +1215,23 @@ async function follow(
         onSubscribed: (info) => {
           if (!slot || over()) return;
           slot.accepted = info;
+          // A rotation's replacement for a track that has delivered nothing has no first object to wait for, and
+          // waiting would hold the old connection for the whole overlap. It takes over once accepted: the relay
+          // sends the track's first object on both subscriptions (measured on ord, #524).
+          if (slot === pending && rotating(slot) && !active.latest && !active.skipThrough) {
+            cutover(slot);
+            return;
+          }
           if (slot !== active) return;
           // Accepted: the watch that waited for the namespace to be announced again is done with.
           releaseWake(want);
           lastObjectAt = performance.now();
-          handlers().onSubscribed?.(info, { namespace: [...slot.namespace] });
+          handlers().onSubscribed?.(info, { namespace: [...slot.namespace], track });
         },
         onObject: (object) => onObject(slot, object),
         onSubgroupEnd: (info) => {
           if (slot && slot === pending && !over()) holdEvent(slot.held, { type: 'subgroupEnd', value: info });
-          else if (reaches(slot, info.groupId)) handlers().onSubgroupEnd?.(info);
+          else if (slot && reaches(slot, info.groupId)) onSubgroupEnd(slot, info);
         },
         onSubgroupReset: (info) => {
           if (slot && slot === pending && !over()) holdEvent(slot.held, { type: 'subgroupReset', value: info });
@@ -1479,7 +1259,9 @@ async function follow(
       connection: on,
       subscription,
       progressed: false,
+      ends: new Set(),
       held: [],
+      openedAt: performance.now(),
     };
     slot = opened;
     holdOn(on);
