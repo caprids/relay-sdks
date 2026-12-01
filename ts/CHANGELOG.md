@@ -9,7 +9,7 @@ each section says what changed and what to do about it. How to cut a release is 
 
 - `@caprid/relay`: a subscription callback that throws no longer ends the subscription (#509). A synchronous throw
   from a handler such as `onPublisherDone`, `onGoaway` or `onSubscribed` used to cancel the subscription on the wire
-  with nothing logged, and no later callback ran. A throw from `onObject` was reported as a reset of the subgroup, and
+  with nothing logged, and no later callback for the request stream ran. A throw from `onObject` was reported as a reset of the subgroup, and
   the rest of that subgroup was dropped. The SDK now logs the throw with `console.error`, with the thrown value as
   the error's `cause`, and keeps delivering to every handler. This covers `subscribe`, `subscribeSwitchable` and a
   supervised subscriber's `want`. Handlers given to `subscriber.trackSource.subscribe` are not covered. Nothing to
