@@ -33,6 +33,17 @@ against that file.
   them. See [browser token exposure](../docs/guides/connecting.md#browser-token-exposure).
 - Connecting has one deadline that covers token resolution and both handshakes, transport and
   MOQT setup.
+- A session's control stream stays open for the session's lifetime (draft-22 §6.3). When the peer
+  stops or resets the control stream a publish session opened, the session fails at once in both
+  SDKs: it closes the transport with session termination code `INTERNAL_ERROR` (0x1), and the
+  connection reports `TRANSPORT_ERROR` in phase `connection` with the stream's error as its cause.
+  A control stream that fails because the session ended is not such a stop: the connection reports
+  how the session ended, with the peer's close code when it sent one. A relay's `UNAUTHORIZED`
+  close at [credential expiry](#credential-lifetime) is reported that way, apart from the Chromium
+  publisher exception described there
+  ([#279](https://github.com/muxinc/relay-sdks/issues/279)). The TypeScript subscribe session fails
+  the same way when its control stream is stopped. The Python subscribe session does not watch its
+  control stream yet ([#577](https://github.com/muxinc/relay-sdks/issues/577)).
 - The browser transport may end a silent connection after about 5 s while data is outstanding.
   The SDK reports it as `TRANSPORT_ERROR` in phase `connection` and cannot tell it apart from other
   losses. See [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits).

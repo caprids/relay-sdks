@@ -555,12 +555,35 @@ class MoqtPublishSession:
         try:
             control = await self._transport.create_unidirectional_stream()
             self._control_writer = control
+            # A control stream MUST stay open for the session's lifetime (§6.3) — a peer stopping
+            # it has ended the session, so fail now rather than on the next control write (which
+            # never comes — the publisher writes only SETUP) or the transport's own closure. The
+            # gap is long enough for a busy publisher to keep churning streams against a dead
+            # session. On a transport that reports acknowledgement, ``wait_acknowledged`` settles
+            # with the peer's STOP_SENDING/RESET the moment the stream is stopped, even when it is
+            # idle (which the control stream always is after SETUP); on one that cannot, this is a
+            # benign no-op (``_fatal`` no-ops once closing or destroyed).
+            spawn(self._watch_control_stream(control))
             options = [
                 KeyValuePair(SETUP_OPTION.MOQT_IMPLEMENTATION, utf8_encode(self._config.implementation_name)),
                 *self._config.setup_options,
             ]
             await control.write(encode_setup(options))
         except Exception as error:  # any failure to open the control stream ends the session
+            self._fatal(error)
+
+    async def _watch_control_stream(self, control: SendStream) -> None:
+        try:
+            await wait_acknowledged(control)
+        except Exception as error:  # a stop/reset of the control stream has ended the session (§6.3)
+            # A session-end error (TA-23) or a stream failure from an already-ended transport is
+            # the closure's doing, not a peer reset of the control stream — `_watch_transport`
+            # reports it, and `_fatal` no-ops once closing/destroyed. Mirrors `_report_announce_loss`
+            # (is_session_error / transport_ended): without this, the native transport fails the
+            # stream ahead of `wait_closed` (UDP release), so `_fatal` wins the race and reports a
+            # clean peer close as INTERNAL_ERROR.
+            if is_session_error(error) or transport_ended(self._transport):
+                return
             self._fatal(error)
 
     async def _watch_transport(self) -> None:

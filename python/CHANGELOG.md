@@ -6,6 +6,16 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-core`: a publish session fails when the peer stops or resets the session's control stream (#508).
+  Draft-22 §6.3 keeps a control stream open for the session's lifetime, so a peer that stops it has ended the
+  session. `MoqtPublishSession` used to notice only when the whole transport closed. Until then the session stayed
+  live, a publisher kept opening streams and writing objects that went nowhere, and `on_closed` did not fire. When
+  the transport then closed cleanly, the session reported a clean close. The session now closes the transport with
+  `INTERNAL_ERROR` (0x1) and calls `on_closed` with the stream's error as soon as the stop arrives, as the
+  TypeScript publish session does. A `caprid-relay` publisher reports it as `TRANSPORT_ERROR` in phase
+  `connection`. A control stream that fails because the session itself ended is not a stop: the session still
+  reports the transport's own closure, so a relay's close code such as `UNAUTHORIZED` at credential expiry is
+  reported as before. Nothing to change in an application.
 - `caprid-moq-core` and `caprid-relay`: an object whose status is not normal can no longer carry properties, in
   either direction (#514). MOQT draft-22 §11.1.2 allows properties only on an object with status Normal, and requires
   an endpoint that receives them on any other object to close the session.
