@@ -35,6 +35,7 @@ from moq_core.control_messages import (
     Subscribe,
     SubscribeNamespace,
     SubscribeOk,
+    SubscribeTracks,
     TrackStatus,
     decode_control_message,
     encode_fetch_ok,
@@ -50,6 +51,7 @@ from moq_core.control_messages import (
     encode_setup,
     encode_subscribe,
     encode_subscribe_ok,
+    encode_subscribe_tracks,
 )
 from moq_core.errors import SESSION_ERROR
 from moq_core.object_stream import FetchObject, FetchStreamEntry, MoqtObject
@@ -134,6 +136,10 @@ def _publish(request_id: int) -> bytes:
 
 def _publish_namespace(request_id: int) -> bytes:
     return encode_publish_namespace(PublishNamespace(request_id=request_id, track_namespace=["anon"]))
+
+
+def _subscribe_tracks(request_id: int) -> bytes:
+    return encode_subscribe_tracks(SubscribeTracks(request_id=request_id, track_namespace_prefix=["live"]))
 
 
 async def _expect_invalid_request_id(fake: FakeTransport, reason: str) -> None:
@@ -941,6 +947,22 @@ class TestCreateMoqtSession:
 
         harness.session.destroy()
 
+    async def test_rejects_incoming_subscribe_tracks_with_not_supported_and_keeps_session_open(self) -> None:
+        harness = create_session_harness()
+        harness.fake.send_server_setup()
+
+        # A draft-22 §9.18 SUBSCRIBE_TRACKS request this SDK does not serve: it must be answered
+        # with REQUEST_ERROR NOT_SUPPORTED, not by tearing down the session (spec/behavior.md,
+        # draft-22 §1.6).
+        responses = harness.fake.open_incoming_bidi(_subscribe_tracks(1))
+        messages = decode_chunks(await responses)
+
+        assert isinstance(messages[0], RequestError)
+        assert messages[0].error_code == REQUEST_ERROR_CODE.NOT_SUPPORTED
+        assert harness.fake.close_info is None
+
+        harness.session.destroy()
+
     async def test_closes_with_invalid_request_id_on_an_even_publish_id_before_offering_it(self) -> None:
         seen: list[Any] = []
         harness = create_session_harness(MoqtSessionCallbacks(on_incoming_publish=lambda p, r: seen.append(p)))
@@ -980,6 +1002,23 @@ class TestCreateMoqtSession:
         harness.fake.send_server_setup()
 
         await harness.fake.open_incoming_bidi(_publish_namespace(1))
+        harness.fake.open_incoming_bidi(_publish(1))
+
+        await _expect_invalid_request_id(harness.fake, "peer reused request id 1")
+
+    async def test_closes_with_invalid_request_id_on_an_even_subscribe_tracks_id_before_answering_it(self) -> None:
+        harness = create_session_harness()
+        harness.fake.send_server_setup()
+
+        harness.fake.open_incoming_bidi(_subscribe_tracks(4))
+
+        await _expect_invalid_request_id(harness.fake, "peer sent even request id 4")
+
+    async def test_counts_a_rejected_subscribe_tracks_as_consuming_its_id(self) -> None:
+        harness = create_session_harness()
+        harness.fake.send_server_setup()
+
+        await harness.fake.open_incoming_bidi(_subscribe_tracks(1))
         harness.fake.open_incoming_bidi(_publish(1))
 
         await _expect_invalid_request_id(harness.fake, "peer reused request id 1")
@@ -1025,6 +1064,45 @@ class TestCreateMoqtSession:
         await wait_for(lambda: on_closed.called)
         assert harness.fake.close_info is not None
         assert harness.fake.close_info.close_code == 0x3
+
+    async def test_closes_the_session_when_a_non_normal_status_object_carries_properties(self) -> None:
+        on_closed = Recorder()
+        harness = create_session_harness(MoqtSessionCallbacks(on_closed=on_closed))
+        harness.fake.send_server_setup()
+
+        on_ok = Recorder()
+        on_object = Recorder()
+        on_subgroup_reset = Recorder()
+        harness.session.subscribe(
+            options(["live"], "video"),
+            SubscriptionHandlers(on_ok=on_ok, on_object=on_object, on_subgroup_reset=on_subgroup_reset),
+        )
+        request = await harness.fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(11))
+        await wait_for(lambda: on_ok.called)
+
+        # 0x39 = 0x38 | PROPERTIES: every object on the stream carries a Properties block.
+        writer = ByteWriter()
+        writer.write_varint(0x39)
+        writer.write_varint(11)  # track alias
+        writer.write_varint(7)  # group id
+        writer.write_varint(0)  # first object id
+        props = ByteWriter()
+        props.write_varint(0x06)  # one pair: type 6 with varint value 90000
+        props.write_varint(90_000)
+        writer.write_varint(props.length)
+        writer.write_bytes(props.to_bytes())
+        writer.write_varint(0)  # payload length 0
+        writer.write_varint(0x3)  # end of group: not Normal, so the properties above are not allowed
+        harness.fake.open_data_stream(writer.to_bytes())
+
+        await wait_for(lambda: on_closed.called)
+        assert harness.fake.close_info is not None
+        assert harness.fake.close_info.close_code == SESSION_ERROR.PROTOCOL_VIOLATION
+        # The violation ends the session: the object is not delivered and no subgroup reset is reported.
+        assert not on_object.called
+        assert not on_subgroup_reset.called
 
     async def test_surfaces_publish_state_notify_to_the_subscription_without_replying(self) -> None:
         harness = create_session_harness()

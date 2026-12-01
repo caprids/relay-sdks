@@ -111,6 +111,8 @@ export interface RelayGroupWriter {
    * delivery timeout can end it sooner with `DELIVERY_TIMEOUT`, which resets the whole group.
    * Properties are encoded as supplied; the relay may transform them before delivery. A `0x02` or
    * `0x06` property on object 0 sets the group's delivery timeouts; on a later object it is ignored.
+   * `status` is sent only with an empty payload, where it marks the end of the group or track. Such an
+   * object cannot carry properties (draft-22 §11.1.2): the call throws a `RangeError` and writes nothing.
    */
   write(
     payload: ArrayBufferView,

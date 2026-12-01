@@ -625,13 +625,22 @@ class TestGroups:
         not_a_status: Any = 7
         with pytest.raises(TypeError, match="Object status must be a string"):
             await group.write(b"", status=not_a_status)
+        # Only an object with status normal can have properties (draft-22 section 11.1.2).
+        for status in ("end-of-group", "end-of-track"):
+            with pytest.raises(ValueError, match="non-normal status cannot carry properties"):
+                await group.write(b"", properties=[KeyValuePair(2, 7)], status=status)
+            with pytest.raises(ValueError, match="non-normal status cannot carry properties"):
+                await group.write_text("", properties=[KeyValuePair(2, 7)], status=status)
+        assert group.object_count == 0
+        assert h.opened[0].objects == []
         await group.write(b"\x01")
-        await group.write(b"\x02", properties=[KeyValuePair(2, 7)])
-        await group.write(b"", status="end-of-group")
+        # Allowed: the core writes a status only with an empty payload, so it sends this object as normal.
+        await group.write(b"\x02", properties=[KeyValuePair(2, 7)], status="end-of-group")
+        await group.write(b"", properties=[], status="end-of-group")
         assert group.object_count == 3
         assert [(obj["object_id"], obj["status"]) for obj in h.opened[0].objects] == [
             (0, "normal"),
-            (1, "normal"),
+            (1, "end-of-group"),
             (2, "end-of-group"),
         ]
         await group.close()

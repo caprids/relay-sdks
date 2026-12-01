@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from types import TracebackType
-from typing import Literal, Self, TypeAlias
+from typing import TYPE_CHECKING, Literal, Self, TypeAlias
 
 from moq_core import (
     PUBLISH_DONE_STATUS,
@@ -41,6 +42,7 @@ from moq_core import (
 )
 
 from ._awaitable import RelayAwaitable
+from ._diagnostics_report import WantReport, diagnostics_option, js_round, monotonic_ms
 from ._discovery import (
     DISCOVERY_LINGER,
     DiscoveryIndex,
@@ -99,6 +101,9 @@ with REQUEST_ERROR after accepting it. ``catch-up``: the application called ``ca
 subscription delivered too late to use.
 """
 
+if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
+
 
 @dataclass(frozen=True, slots=True)
 class WantSwitchedInfo:
@@ -120,10 +125,13 @@ class WantSwitchedInfo:
 class WantHandlers:
     """The callbacks a want delivers to. Like :class:`RelaySubscriptionHandlers`, they must be synchronous."""
 
-    on_subscribed: Callable[[SubscribeOk, tuple[str, ...]], None] | None = None
+    on_subscribed: (
+        Callable[[SubscribeOk, tuple[str, ...]], None] | Callable[[SubscribeOk, tuple[str, ...], str], None] | None
+    ) = None
     """A subscription was accepted. The second argument is the namespace it was made on: the
-    generation's, when following one. A move's replacement reports its acceptance in
-    ``on_switched`` instead."""
+    generation's, when following one. A callback that takes a third positional argument also gets
+    the track it was made on. A move's replacement reports its acceptance in ``on_switched``
+    instead."""
     on_object: Callable[[MoqtObject], None] | None = None
     """One object, from whichever subscription is current."""
     on_subgroup_end: Callable[[SubgroupEnd], None] | None = None
@@ -191,6 +199,8 @@ class _Want:
     """The watch's count of changes when the latest attempt started: only an announcement after it wakes a wait."""
     catch_up: Callable[[], None] | None = None
     """Ends the running attempt for a catch-up; set while an attempt runs."""
+    switch_ms: int | None = None
+    """How long the move that cut over last took, from its replacement's SUBSCRIBE to the object that cut over."""
 
     def call(self, name: str, *args: object) -> None:
         """Deliver to one handler; nothing reaches a want after it was cancelled, except its own ``on_error``."""
@@ -206,7 +216,8 @@ class _Want:
 
 
 def _guarded(handlers: WantHandlers | PublishingRootsHandlers) -> dict[str, Callable[..., None]]:
-    """The primitive's guard on every handler: a declared-async callback is refused, a returned awaitable observed."""
+    """The primitive's guard on every handler: a declared-async callback is refused, a returned awaitable observed.
+    ``on_subscribed`` is called with the track too, which goes on only to a callback that takes it."""
     guarded: dict[str, Callable[..., None]] = {}
     for handler_field in fields(handlers):
         callback = getattr(handlers, handler_field.name)
@@ -214,8 +225,35 @@ def _guarded(handlers: WantHandlers | PublishingRootsHandlers) -> dict[str, Call
             continue
         if not callable(callback):
             raise TypeError(f"{handler_field.name} must be callable")
-        guarded[handler_field.name] = synchronous_callback(handler_field.name, callback)
+        safe = synchronous_callback(handler_field.name, callback)
+        guarded[handler_field.name] = _with_track(callback, safe) if handler_field.name == "on_subscribed" else safe
     return guarded
+
+
+def _takes_track(callback: Callable[..., object]) -> bool:
+    """Whether an ``on_subscribed`` callback takes a third positional argument, the track."""
+    try:
+        inspect.signature(callback).bind(None, None, None)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _with_track(
+    callback: Callable[..., object], call: Callable[..., None] | None = None
+) -> Callable[[SubscribeOk, tuple[str, ...], str], None]:
+    """``on_subscribed`` as a want calls it, with the track: ``call`` (by default ``callback`` itself) gets the track
+    when ``callback`` takes a third positional argument, and only the info and namespace otherwise."""
+    target: Callable[..., object] = callback if call is None else call
+    takes_track = _takes_track(callback)
+
+    def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str) -> None:
+        if takes_track:
+            target(info, namespace, track)
+        else:
+            target(info, namespace)
+
+    return subscribed
 
 
 class _WantSurface:
@@ -224,12 +262,14 @@ class _WantSurface:
     Each moves with a rotation and comes back on the next connection. The supervisor's stop cancels them all.
     """
 
-    __slots__ = ("_supervisor", "_views", "_wants")
+    __slots__ = ("_report", "_supervisor", "_views", "_wants")
 
     def __init__(self, supervisor: Supervisor) -> None:
         self._supervisor = supervisor
         self._wants: dict[str, _Want] = {}
         self._views: set[PublishingRoots] = set()
+        # Each want's life reported into the supervisor's diagnostics scope, when it has one.
+        self._report = None if supervisor.diagnostics is None else WantReport(supervisor.diagnostics)
         supervisor.on_stop(self._cancel_all)
 
     def want(
@@ -277,7 +317,7 @@ class _WantSurface:
             fields_,
             generations,
         ):
-            existing.handlers = safe_handlers
+            existing.handlers = self._observe(key, name, safe_handlers, existing)
             existing.retry = retry_backoff
             existing.until = predicate
             existing.drain = float(drain)
@@ -291,6 +331,7 @@ class _WantSurface:
         if existing is not None:
             self._forget(key, existing)
         want = _Want(options, safe_handlers, retry_backoff, predicate, float(drain))
+        want.handlers = self._observe(key, name, safe_handlers, want)
         self._wants[key] = want
         task = asyncio.ensure_future(
             _run_want(want, supervisor.live_connection, lambda: supervisor.current, lambda: self._forget(key, want))
@@ -333,14 +374,26 @@ class _WantSurface:
         self._views.add(view)
         return view
 
+    def _observe(
+        self, key: str, track: str, handlers: dict[str, Callable[..., None]], want: _Want
+    ) -> dict[str, Callable[..., None]]:
+        report = self._report
+        if report is None:
+            return handlers
+        return report.observe(key, track, handlers, lambda: want.switch_ms)
+
     def _forget(self, key: str, want: _Want) -> None:
         want.controller.cancel()
         if self._wants.get(key) is want:
             del self._wants[key]
+            if self._report is not None:
+                self._report.forget(key)
 
     def _cancel_all(self) -> None:
         wants = list(self._wants.values())
         self._wants.clear()
+        if self._report is not None:
+            self._report.forget_all()
         for want in wants:
             want.controller.cancel()
         for view in list(self._views):
@@ -487,6 +540,7 @@ async def connect_supervised_subscriber(
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedSubscriber:
     """Open a subscriber that reconnects and keeps every wanted track subscribed across connections,
     publisher restarts and generations.
@@ -501,6 +555,11 @@ async def connect_supervised_subscriber(
     left. With no ``url``, every connection dials the endpoint the first one rooted at its token's
     root. See ``spec/behavior.md``, "Supervised connections"; :func:`connect_relay_subscriber` never
     reconnects or resubscribes.
+    ``diagnostics`` is a recorder, or a scope of one, from :mod:`caprid_relay.diagnostics`. The connections
+    report into its scope ``subscriber`` (spec/behavior.md, "Client diagnostics"): a ``link`` event on each
+    status change and a ``link`` section, a ``dial`` event per connection attempt, and while a connection is
+    live a ``transport`` section with what its transport's ``get_stats()`` gives. Each want reports a ``want``
+    event at each turn of its life and a row of the ``wants`` section.
     """
 
     async def connect(attempt: CancellationToken) -> RelaySubscriber:
@@ -518,7 +577,12 @@ async def connect_supervised_subscriber(
         return subscriber
 
     return await _supervise_relay_subscriber(
-        connect, cancellation=cancellation, reconnect=reconnect, rotate_before=rotate_before, on_status=on_status
+        connect,
+        cancellation=cancellation,
+        reconnect=reconnect,
+        rotate_before=rotate_before,
+        on_status=on_status,
+        diagnostics=diagnostics,
     )
 
 
@@ -533,8 +597,10 @@ async def _supervise_relay_subscriber(
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> SupervisedSubscriber:
     """Open a supervised subscriber with ``connect``; the tests drive it with scripted connections."""
+    reporting = diagnostics_option(diagnostics)
     backoff = backoff_options("reconnect", reconnect, RECONNECT_BACKOFF)
     rotate_margin = rotate_before_option(rotate_before)
     if cancellation is not None:
@@ -553,6 +619,7 @@ async def _supervise_relay_subscriber(
         rotate_before=rotate_margin,
         cancellation=cancellation,
         on_status=on_status,
+        diagnostics=None if reporting is None else reporting.scope("subscriber"),
     )
     subscriber = SupervisedSubscriber(supervisor)
     await supervisor.start()
@@ -881,6 +948,8 @@ class _Slot:
     """Why the active subscription ended while a move was pending; the move carries on without it."""
     held: list[_HeldEvent] = field(default_factory=list)
     """While pending: its events held until the cutover, as a switchable holds them."""
+    opened_at: float = field(default_factory=lambda: monotonic_ms())
+    """When its SUBSCRIBE was made, in milliseconds, for how long a move waited for the object that cut over."""
 
     def made_with(self, namespace: tuple[str, ...], track: str, parameters: MessageParameters | None) -> bool:
         return (self.namespace, self.track, self.parameters) == (namespace, track, parameters)
@@ -1165,6 +1234,7 @@ async def _follow(
             slot.largest_group = max(obj.group_id, slot.skip_through[0] if slot.skip_through else obj.group_id)
         last_object_at = loop.time()
         if not silent:
+            want.switch_ms = js_round(monotonic_ms() - slot.opened_at)
             # A subscription that delivered an object was accepted.
             assert slot.accepted is not None
             info = WantSwitchedInfo(previous.namespace, previous.track, slot.namespace, slot.track, slot.accepted)
@@ -1276,7 +1346,7 @@ async def _follow(
         # Accepted: the watch that waited for the namespace to be announced again is done with.
         _release_wake(want)
         last_object_at = loop.time()
-        want.call("on_subscribed", info, slot.namespace)
+        want.call("on_subscribed", info, slot.namespace, slot.track)
 
     def on_subgroup_event(slot: _Slot, event: SubgroupEndEvent | SubgroupResetEvent) -> None:
         if slot is pending and not over():

@@ -483,6 +483,146 @@ async def test_a_close_waits_for_a_replacement_discarded_for_an_expiry_no_later(
     assert connections[1].closed.done()
 
 
+async def test_a_close_waits_for_a_replacement_whose_connection_was_on_its_way_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def stop_after(turns: int) -> None:
+        old, nxt = FakeSession(), FakeSession()
+        replacement: asyncio.Future[FakeSession] = asyncio.get_running_loop().create_future()
+        drain = asyncio.Event()
+        close = nxt.close
+
+        async def slow() -> None:
+            await drain.wait()
+            await close()
+
+        monkeypatch.setattr(nxt, "close", slow)
+        attempts = 0
+
+        async def connect(_attempt: CancellationToken) -> Any:
+            nonlocal attempts
+            attempts += 1
+            return old if attempts == 1 else await replacement
+
+        relay = await _supervise_relay(connect, reconnect=FAST)
+        relay.rotate()
+        await until(lambda: attempts == 2, "replacement attempted")
+        replacement.set_result(nxt)
+        for _ in range(turns):
+            await asyncio.sleep(0)
+        stopping = relay._supervisor.stop()
+        await asyncio.sleep(0.01)
+        try:
+            assert not stopping.done(), f"stopped after {turns} turns"
+        finally:
+            drain.set()
+            await stopping
+
+    # Stopped at each turn of the hand-back: the attempt settling, the rotation resuming, the replacement taken.
+    for turns in range(4):
+        await stop_after(turns)
+
+
+async def test_a_close_waits_for_a_discarded_replacement_whose_close_stops_the_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    soon = datetime.now(UTC) + timedelta(seconds=0.1)
+    drain = asyncio.Event()
+    connections: list[FakeSession] = []
+    stopping: list[asyncio.Future[None]] = []
+
+    async def connect(_attempt: CancellationToken) -> Any:
+        session = FakeSession(soon)
+        if connections:
+            close = session.close
+
+            async def slow() -> None:
+                await drain.wait()
+                await close()
+
+            def stop_then_drain() -> Awaitable[None]:
+                stopping.append(relay._supervisor.stop())
+                return slow()
+
+            monkeypatch.setattr(session, "close", stop_then_drain)
+        connections.append(session)
+        return session
+
+    relay = await _supervise_relay(connect, reconnect=FAST, rotate_before=60)
+    await until(lambda: bool(stopping), "replacement discarded")
+    await asyncio.sleep(0.02)
+    try:
+        assert not stopping[0].done()
+    finally:
+        drain.set()
+        await stopping[0]
+
+
+async def test_a_connection_that_ended_is_closed_once_also_when_its_close_stops_the_relay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = FakeSession()
+    closes = 0
+    end = old.end
+    stopping: list[asyncio.Future[None]] = []
+
+    def close() -> None:
+        nonlocal closes
+        closes += 1
+        if not stopping:
+            stopping.append(relay._supervisor.stop())
+        end()
+
+    monkeypatch.setattr(old, "close", close)
+
+    async def connect(_attempt: CancellationToken) -> Any:
+        return old
+
+    relay = await _supervise_relay(connect, reconnect=SupervisionBackoff(initial_delay=10, max_delay=10))
+    old.end(lost("GOAWAY", "going away"))
+    await until(lambda: bool(stopping), "closed")
+    await stopping[0]
+    assert closes == 1
+
+
+@pytest.mark.parametrize("path", ["reconnect", "rotation"])
+async def test_a_connection_whose_publish_stops_the_relay_is_closed(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    old, nxt = FakeSession(), FakeSession()
+    closes = 0
+    close, publish = nxt.close, nxt.publish
+    stopping: list[asyncio.Future[None]] = []
+
+    async def counted() -> None:
+        nonlocal closes
+        closes += 1
+        await close()
+
+    def stop_then_publish(namespace: Any) -> Any:
+        if not stopping:
+            stopping.append(relay._supervisor.stop())
+        return publish(namespace)
+
+    monkeypatch.setattr(nxt, "close", counted)
+    monkeypatch.setattr(nxt, "publish", stop_then_publish)
+    attempts = 0
+
+    async def connect(_attempt: CancellationToken) -> Any:
+        nonlocal attempts
+        attempts += 1
+        return old if attempts == 1 else nxt
+
+    relay = await _supervise_relay(connect, reconnect=FAST)
+    relay.publish(["alice"])
+    if path == "reconnect":
+        old.end(lost())
+    else:
+        relay.rotate()
+    await until(lambda: bool(stopping), "stopped from publish")
+    await asyncio.wait_for(stopping[0], 1)
+    assert closes == 1
+    assert relay.status == "closed"
+
+
 async def test_wants_leave_a_connection_given_up_for_a_lost_root_without_waiting_for_its_drain(
     monkeypatch: pytest.MonkeyPatch, cleanup: list[Callable[[], object]]
 ) -> None:
@@ -637,3 +777,50 @@ async def test_over_real_connections_a_close_after_a_goaway_waits_for_the_ended_
         assert servers[0].ended
     finally:
         await relay.close()
+
+
+@pytest.mark.parametrize("kind", ["publisher", "subscriber", "relay"])
+@pytest.mark.parametrize("lose_first", [False, True], ids=["serving", "reconnecting"])
+async def test_a_shared_cancellation_runs_every_callback_when_on_status_raises_reporting_closed(
+    kind: str, lose_first: bool
+) -> None:
+    """#512: a raising ``on_status("closed")`` stays inside the supervisor; it neither escapes ``cancel()`` nor
+    keeps later callbacks on the same token from running."""
+    shared = CancellationToken()
+    reason = RuntimeError("owner done")
+    failure = RuntimeError("status callback failed")
+    sessions: list[Any] = []
+
+    async def connect(*_args: Any) -> Any:
+        session = {"publisher": FakePublisher(["alice", "generation"]), "subscriber": FakeSubscriber()}.get(
+            kind, FakeSession()
+        )
+        sessions.append(session)
+        return session
+
+    def supervise(on_status: Callable[[str, BaseException | None], None]) -> Awaitable[Any]:
+        options: dict[str, Any] = {"reconnect": SLOW, "cancellation": shared, "on_status": on_status}
+        if kind == "publisher":
+            return _supervise_relay_publisher(connect, ["alice"], **options)
+        if kind == "subscriber":
+            return _supervise_relay_subscriber(connect, **options)
+        return _supervise_relay(connect, **options)
+
+    first = await supervise(raising_on_closed(failure))
+    second = await supervise(lambda _status, _error: None)
+    if lose_first:
+        sessions[0].end(lost())
+        await until(lambda: first.status == "reconnecting")
+    probe: list[BaseException] = []
+    shared.add_callback(probe.append)
+
+    shared.cancel(reason)
+
+    assert probe == [reason]
+    assert await first.closed == Closed(reason)
+    assert await second.closed == Closed(reason)
+    if kind != "subscriber":
+        # The failure is not lost: a close that can be awaited still raises it.
+        with pytest.raises(RuntimeError) as raised:
+            await first.close()
+        assert raised.value is failure

@@ -419,6 +419,36 @@ class Recorder:
         self.seen.append(f"error {cast(RelayError, error).code}")
 
 
+async def test_on_subscribed_gets_the_track_when_it_takes_a_third_argument(cleanup: list[Callable[[], object]]) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    seen: list[tuple[object, ...]] = []
+
+    def with_default(_info: object, namespace: tuple[str, ...], track: str = "") -> None:
+        seen.append(("default", namespace, track))
+
+    subscriber.want("two", ["room"], "video", WantHandlers(on_subscribed=lambda _info, ns: seen.append(("two", ns))))
+    subscriber.want(
+        "three",
+        ["room"],
+        "audio",
+        WantHandlers(on_subscribed=lambda _info, ns, track: seen.append(("three", ns, track))),
+    )
+    subscriber.want(
+        "star", ["room"], "screen", WantHandlers(on_subscribed=lambda *args: seen.append(("star", *args[1:])))
+    )
+    subscriber.want("default", ["room"], "chat", WantHandlers(on_subscribed=with_default))
+    await until(lambda: len(s.first.subscriptions) == 4, "four subscribes")
+    for subscription in s.first.subscriptions:
+        subscription.accept()
+    await until(lambda: len(seen) == 4, "four acceptances")
+    assert sorted(seen) == [
+        ("default", ("room",), "chat"),
+        ("star", ("room",), "screen"),
+        ("three", ("room",), "audio"),
+        ("two", ("room",)),
+    ]
+
+
 async def test_retries_the_announce_race_silently(cleanup: list[Callable[[], object]]) -> None:
     subscriber, s = await start_subscriber(cleanup)
     r = Recorder()
@@ -1798,7 +1828,7 @@ async def test_rotation_asks_a_frame_writer_for_a_keyframe_and_finishes_the_open
     # The old generation's viewers keep their GOP until the keyframe comes.
     assert (await writer.write(_Frame(b"\x02"))).kind == "sent"
     assert (await writer.write(_Frame(b"\x03", key=True))).kind == "sent"
-    assert [group.objects for group in old.groups] == [[b"\x02"]]
+    assert [group.objects for group in old.groups] == [[b"\x01", b"\x02"]]
     assert len(following.groups) == 1
     assert not writer.keyframe_needed
     await until(lambda: p.connections[0].close_calls == 1, "old generation closed once its group finished")

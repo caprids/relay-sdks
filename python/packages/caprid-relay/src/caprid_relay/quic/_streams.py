@@ -177,6 +177,11 @@ class _SendHalf:
         """A write or the FIN is waiting to be transmitted."""
         return self._transmitted is not None
 
+    @property
+    def resetting(self) -> bool:
+        """The stream's reset is accounted for: this end aborted it, or the peer's STOP_SENDING was heard."""
+        return self._aborted or self._stopped is not None
+
     # ------------------------------------------------------------------ SendStream
 
     def _check_writable(self) -> None:
