@@ -644,12 +644,6 @@ under one already being discovered throws `PREFIX_OVERLAP` until that iterator e
 ends the request, the iterator first reports every remaining namespace `unannounced`, then finishes.
 `announced` means the relay routes the namespace, not that its tracks have content.
 
-If you track who is present from these events, do not report a publisher gone on its `unannounced`.
-When a supervised publisher rotates to its next generation, the relay can deliver the old
-generation's `unannounced` just before the new generation's `announced`. When a publisher's last
-namespace goes, wait 100 ms. Report the publisher gone only if the relay announces none of its
-namespaces in that time. `publishingRoots()` applies this wait for you.
-
 Subscribing on the same connection once `announced` arrives avoids the announce race, so it needs no
 timed retry. On moq-relay 0.17.0 the relay never rejected such a subscribe as `unroutable` (0 of 160
 trials on 2026-10-06). A subscribe sent as soon as the publisher's `announced` settled was rejected 6
