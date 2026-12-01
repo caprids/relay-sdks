@@ -13,8 +13,9 @@ type Carrier = MoqtTransport & { readonly protocol: string; readonly ready: Prom
 export type FallbackCarrier = 'webtransport' | 'websocket';
 
 /**
- * Why a {@link FallbackTransport} dialed WebSocket: the shape of the SDK's `TransportFallback`, which its supervisors
- * read for client diagnostics.
+ * Why a {@link FallbackTransport} dialed WebSocket. {@link WebSocketFallbackOptions.onFallback} is called with it, and
+ * it is readable as the transport's and the connection's `fallback`. It has the shape of the SDK's
+ * `TransportFallback`, which its supervisors read for client diagnostics.
  */
 export interface WebSocketFallbackReport {
   /** The carrier it fell back from. */
@@ -40,11 +41,13 @@ export interface WebSocketFallbackOptions {
    */
   webSocketDelayMs?: number;
   /**
-   * Called once when a connection ends up on WebSocket, with why WebTransport was not used: its handshake failed, the
-   * WebSocket was ready first (both an error), or the runtime has no usable `WebTransport` (`undefined`). For logging;
-   * it cannot change the outcome.
+   * Called once when a connection ends up on WebSocket, with why WebTransport was not used. Branch on `report.reason`:
+   * `unavailable` where the runtime has no usable `WebTransport` or refused the dial, `slow` where the WebSocket was
+   * ready before the WebTransport handshake completed, `failed` where that handshake failed. `report.error` holds
+   * what failed or refused it. The report is the one the connection's `fallback` holds. Not called for a connection
+   * that stays on WebTransport, or one where both dials fail. For logging; it cannot change the outcome.
    */
-  onFallback?: (reason: unknown) => void;
+  onFallback?: (report: WebSocketFallbackReport) => void;
 }
 
 /** The runtime's WebTransport, when it can negotiate protocols; Deno 2.x has one that cannot. */
@@ -68,10 +71,6 @@ export function assertFallbackOptions(options: WebSocketFallbackOptions): number
   if (!Number.isFinite(value) || value < 0 || value > 2_147_483_647)
     throw new RangeError('webSocketDelayMs must be between 0 and 2147483647 milliseconds');
   return value;
-}
-
-class WebTransportOutpaced extends Error {
-  override readonly name = 'WebTransportOutpaced';
 }
 
 function closeQuietly(transport: Carrier, info?: { closeCode?: number; reason?: string }): void {
@@ -131,7 +130,8 @@ export class FallbackTransport implements MoqtTransport {
 
   /**
    * Why the WebSocket dial started, once it has: set whichever dial then wins, and updated to `failed` when a slow
-   * WebTransport handshake fails later. `undefined` while WebTransport alone is dialing, or once it won alone.
+   * WebTransport handshake fails while the WebSocket dial is still in progress. It does not change once a dial has
+   * won. `undefined` while WebTransport alone is dialing, or once it won alone.
    */
   get fallback(): WebSocketFallbackReport | undefined {
     return this.#fallback;
@@ -160,7 +160,7 @@ export class FallbackTransport implements MoqtTransport {
     url: string,
     protocols: readonly string[],
     delayMs: number,
-    onFallback: ((reason: unknown) => void) | undefined,
+    onFallback: ((report: WebSocketFallbackReport) => void) | undefined,
   ): Promise<Carrier> {
     return new Promise<Carrier>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -195,12 +195,10 @@ export class FallbackTransport implements MoqtTransport {
         }
         // Settled before the callback, so a close() from it closes the winner rather than cancelling a dial.
         resolve(winner);
-        if (carrier === 'websocket') {
-          const reason = webTransportPending
-            ? new WebTransportOutpaced('the WebSocket was ready before the WebTransport handshake completed')
-            : webTransportFailure;
+        // The WebSocket dial set the report when it started, and nothing changes it once the race has ended.
+        if (carrier === 'websocket' && this.#fallback) {
           try {
-            onFallback?.(reason);
+            onFallback?.(this.#fallback);
           } catch {}
         }
       };

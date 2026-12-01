@@ -86,6 +86,22 @@ describe('createFrameReader', () => {
     ]);
   });
 
+  it('resyncs forward through a mid-group hole when a newer keyframe is more than the target ahead', () => {
+    const { clock, frames, reader } = setup();
+    clock.due(0);
+    reader.onObject(object(0, 0, 0));
+    // A mid-group hole (object 1 of group 0 is missing) with a newer group's keyframe 3,000,000 µs ahead of the
+    // position — 1,000,000 µs beyond the default 2,000,000 µs target — resyncs forward; the keyframe is delivered
+    // in a poll of its own marked `resync`, so a stall coinciding with the hole does not become lasting latency.
+    // Group 5 is non-consecutive with group 0, so the keyframe interval is not reported to the clock and the
+    // target latency stays at its default.
+    reader.onObject(object(5, 0, 3_000_000));
+    expect(ids(frames)).toEqual([
+      [0, 0],
+      [5, 0, 'resync'],
+    ]);
+  });
+
   it("reads timestamps through the subscription's track properties", () => {
     const { frames, reader } = setup();
     reader.onSubscribed({

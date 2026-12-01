@@ -1661,6 +1661,7 @@ class MoqtSessionImpl implements MoqtSession {
         ? message.request.requestId
         : message.kind === 'subscribe' ||
             message.kind === 'subscribe-namespace' ||
+            message.kind === 'subscribe-tracks' ||
             message.kind === 'publish' ||
             message.kind === 'publish-namespace' ||
             message.kind === 'track-status'

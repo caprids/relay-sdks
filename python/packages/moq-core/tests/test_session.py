@@ -6,6 +6,12 @@ import weakref
 from typing import Any
 
 import pytest
+from core_helpers.control_stream import (
+    ControlStreamTransport,
+    EndingControlStreamTransport,
+    SessionEnded,
+    StreamStopped,
+)
 from core_helpers.fake_transport import FakeTransport, create_fake_transport, encode_subgroup
 from core_helpers.waiting import settle, wait_for
 
@@ -35,6 +41,7 @@ from moq_core.control_messages import (
     Subscribe,
     SubscribeNamespace,
     SubscribeOk,
+    SubscribeTracks,
     TrackStatus,
     decode_control_message,
     encode_fetch_ok,
@@ -50,6 +57,7 @@ from moq_core.control_messages import (
     encode_setup,
     encode_subscribe,
     encode_subscribe_ok,
+    encode_subscribe_tracks,
 )
 from moq_core.errors import SESSION_ERROR
 from moq_core.object_stream import FetchObject, FetchStreamEntry, MoqtObject
@@ -134,6 +142,10 @@ def _publish(request_id: int) -> bytes:
 
 def _publish_namespace(request_id: int) -> bytes:
     return encode_publish_namespace(PublishNamespace(request_id=request_id, track_namespace=["anon"]))
+
+
+def _subscribe_tracks(request_id: int) -> bytes:
+    return encode_subscribe_tracks(SubscribeTracks(request_id=request_id, track_namespace_prefix=["live"]))
 
 
 async def _expect_invalid_request_id(fake: FakeTransport, reason: str) -> None:
@@ -941,6 +953,22 @@ class TestCreateMoqtSession:
 
         harness.session.destroy()
 
+    async def test_rejects_incoming_subscribe_tracks_with_not_supported_and_keeps_session_open(self) -> None:
+        harness = create_session_harness()
+        harness.fake.send_server_setup()
+
+        # A draft-22 §9.18 SUBSCRIBE_TRACKS request this SDK does not serve: it must be answered
+        # with REQUEST_ERROR NOT_SUPPORTED, not by tearing down the session (spec/behavior.md,
+        # draft-22 §1.6).
+        responses = harness.fake.open_incoming_bidi(_subscribe_tracks(1))
+        messages = decode_chunks(await responses)
+
+        assert isinstance(messages[0], RequestError)
+        assert messages[0].error_code == REQUEST_ERROR_CODE.NOT_SUPPORTED
+        assert harness.fake.close_info is None
+
+        harness.session.destroy()
+
     async def test_closes_with_invalid_request_id_on_an_even_publish_id_before_offering_it(self) -> None:
         seen: list[Any] = []
         harness = create_session_harness(MoqtSessionCallbacks(on_incoming_publish=lambda p, r: seen.append(p)))
@@ -980,6 +1008,23 @@ class TestCreateMoqtSession:
         harness.fake.send_server_setup()
 
         await harness.fake.open_incoming_bidi(_publish_namespace(1))
+        harness.fake.open_incoming_bidi(_publish(1))
+
+        await _expect_invalid_request_id(harness.fake, "peer reused request id 1")
+
+    async def test_closes_with_invalid_request_id_on_an_even_subscribe_tracks_id_before_answering_it(self) -> None:
+        harness = create_session_harness()
+        harness.fake.send_server_setup()
+
+        harness.fake.open_incoming_bidi(_subscribe_tracks(4))
+
+        await _expect_invalid_request_id(harness.fake, "peer sent even request id 4")
+
+    async def test_counts_a_rejected_subscribe_tracks_as_consuming_its_id(self) -> None:
+        harness = create_session_harness()
+        harness.fake.send_server_setup()
+
+        await harness.fake.open_incoming_bidi(_subscribe_tracks(1))
         harness.fake.open_incoming_bidi(_publish(1))
 
         await _expect_invalid_request_id(harness.fake, "peer reused request id 1")
@@ -1025,6 +1070,45 @@ class TestCreateMoqtSession:
         await wait_for(lambda: on_closed.called)
         assert harness.fake.close_info is not None
         assert harness.fake.close_info.close_code == 0x3
+
+    async def test_closes_the_session_when_a_non_normal_status_object_carries_properties(self) -> None:
+        on_closed = Recorder()
+        harness = create_session_harness(MoqtSessionCallbacks(on_closed=on_closed))
+        harness.fake.send_server_setup()
+
+        on_ok = Recorder()
+        on_object = Recorder()
+        on_subgroup_reset = Recorder()
+        harness.session.subscribe(
+            options(["live"], "video"),
+            SubscriptionHandlers(on_ok=on_ok, on_object=on_object, on_subgroup_reset=on_subgroup_reset),
+        )
+        request = await harness.fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(11))
+        await wait_for(lambda: on_ok.called)
+
+        # 0x39 = 0x38 | PROPERTIES: every object on the stream carries a Properties block.
+        writer = ByteWriter()
+        writer.write_varint(0x39)
+        writer.write_varint(11)  # track alias
+        writer.write_varint(7)  # group id
+        writer.write_varint(0)  # first object id
+        props = ByteWriter()
+        props.write_varint(0x06)  # one pair: type 6 with varint value 90000
+        props.write_varint(90_000)
+        writer.write_varint(props.length)
+        writer.write_bytes(props.to_bytes())
+        writer.write_varint(0)  # payload length 0
+        writer.write_varint(0x3)  # end of group: not Normal, so the properties above are not allowed
+        harness.fake.open_data_stream(writer.to_bytes())
+
+        await wait_for(lambda: on_closed.called)
+        assert harness.fake.close_info is not None
+        assert harness.fake.close_info.close_code == SESSION_ERROR.PROTOCOL_VIOLATION
+        # The violation ends the session: the object is not delivered and no subgroup reset is reported.
+        assert not on_object.called
+        assert not on_subgroup_reset.called
 
     async def test_surfaces_publish_state_notify_to_the_subscription_without_replying(self) -> None:
         harness = create_session_harness()
@@ -1150,6 +1234,140 @@ class TestCreateMoqtSession:
         await wait_for(lambda: on_ok.called)
         assert on_ok.last == SubscribeOk(track_alias=3, parameters=MessageParameters(expires=5), track_properties=[])
         harness.session.destroy()
+
+
+class _CloseStopsControlTransport(ControlStreamTransport):
+    """A transport whose ``close`` fails the control stream with a stream error before it returns.
+
+    It reports no ``ended``, so neither half of the watcher's guard covers the failure.
+    """
+
+    def __init__(self, inner: FakeTransport) -> None:
+        super().__init__(inner)
+        self.closes: list[tuple[int, str]] = []
+
+    def close(self, close_code: int = 0, reason: str = "") -> None:
+        self.closes.append((close_code, reason))
+        assert self.control is not None
+        self.control.peer_stop(StreamStopped())
+        super().close(close_code, reason)
+
+
+class TestControlStreamWatcher:
+    """§6.3: a peer that stops the subscriber's control stream has ended the session."""
+
+    async def _harness(self) -> tuple[FakeTransport, ControlStreamTransport, MoqtSession, Recorder]:
+        on_closed = Recorder()
+        fake = create_fake_transport()
+        client = ControlStreamTransport(fake)
+        session = create_moqt_session(client, MoqtSessionConfig(callbacks=MoqtSessionCallbacks(on_closed=on_closed)))
+        fake.send_server_setup()
+        await session.ready
+        return fake, client, session, on_closed
+
+    async def test_fails_the_session_when_the_peer_stops_the_control_stream(self) -> None:
+        fake, client, session, on_closed = await self._harness()
+        on_error = Recorder()
+        session.subscribe(options(["live"], "video"), SubscriptionHandlers(on_error=on_error))
+        await (await fake.next_request_stream()).first_message
+
+        # The peer stops the control stream and leaves the transport open. The stream is idle after
+        # SETUP, so only the watcher can notice.
+        assert client.control is not None
+        stop = StreamStopped()
+        client.control.peer_stop(stop)
+
+        await wait_for(lambda: on_closed.called)
+        assert on_closed.last.error is stop
+        assert session._destroyed
+        assert fake.close_info is not None
+        assert fake.close_info.close_code == SESSION_ERROR.INTERNAL_ERROR
+        # A request still waiting for its answer hears of the failure.
+        assert on_error.called
+        assert len(on_closed.calls) == 1
+
+    async def test_the_watcher_is_silent_while_the_control_stream_is_healthy(self) -> None:
+        fake, _client, session, on_closed = await self._harness()
+        on_ok = Recorder()
+        session.subscribe(options(["live"], "video"), SubscriptionHandlers(on_ok=on_ok))
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(7))
+        await wait_for(lambda: on_ok.called)
+
+        await settle(0.05)
+
+        assert not on_closed.called
+        assert not session._destroyed
+        assert fake.close_info is None
+        session.destroy()
+
+    async def test_a_clean_local_close_is_not_reported_as_a_control_stream_failure(self) -> None:
+        # The worst case for a local close: the transport fails the control stream with a stream
+        # error inside close(), and does not say it has ended. close() marks the session destroyed
+        # before the watcher can run, so the watcher's failure changes nothing.
+        on_closed = Recorder()
+        fake = create_fake_transport()
+        client = _CloseStopsControlTransport(fake)
+        session = create_moqt_session(client, MoqtSessionConfig(callbacks=MoqtSessionCallbacks(on_closed=on_closed)))
+        fake.send_server_setup()
+        await session.ready
+
+        session.close()
+        await settle(0.05)
+
+        assert on_closed.calls == [(Closed(),)]
+        assert client.closes == [(SESSION_ERROR.NO_ERROR, "")]
+
+    async def _ended_harness(
+        self, *, end_aware: bool, closure: BaseException | None = None
+    ) -> tuple[EndingControlStreamTransport, MoqtSession, Recorder]:
+        on_closed = Recorder()
+        fake = create_fake_transport()
+        client = EndingControlStreamTransport(fake, end_aware=end_aware, closure=closure)
+        session = create_moqt_session(client, MoqtSessionConfig(callbacks=MoqtSessionCallbacks(on_closed=on_closed)))
+        fake.send_server_setup()
+        await session.ready
+        return client, session, on_closed
+
+    async def test_a_session_error_on_the_control_stream_leaves_the_closure_to_the_transport(self) -> None:
+        # The peer closed the session cleanly. The transport fails the control stream with a session
+        # error (TA-23) before wait_closed returns.
+        client, session, on_closed = await self._ended_harness(end_aware=False)
+
+        client.end(SessionEnded())
+        await settle(0.05)
+
+        # The watcher stood aside: nothing closed the transport with INTERNAL_ERROR, and nothing was
+        # reported while the transport's own closure was pending.
+        assert client.closes == []
+        assert not on_closed.called
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: on_closed.called)
+        assert on_closed.calls == [(Closed(),)]
+        assert client.closes == []
+
+    async def test_a_stream_failure_from_an_ended_transport_does_not_hide_the_close_code(self) -> None:
+        # The peer ended the session with an application close code, and its teardown also stopped
+        # the control stream. The stop is a stream error, so only the transport's `ended` tells the
+        # watcher that the closure caused it. The session must report the peer's close, not the stop.
+        peer_close = SessionEnded(close_code=SESSION_ERROR.UNAUTHORIZED)
+        client, session, on_closed = await self._ended_harness(end_aware=True, closure=peer_close)
+
+        client.end(StreamStopped())
+        await settle(0.05)
+
+        assert client.closes == []
+        assert not on_closed.called
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: on_closed.called)
+        assert len(on_closed.calls) == 1
+        assert on_closed.last.error is peer_close
+        assert client.closes == []
 
 
 def _room() -> MoqtSubscribeNamespaceOptions:

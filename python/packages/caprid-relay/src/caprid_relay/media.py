@@ -1461,9 +1461,10 @@ def media_track_properties(
     video, lower being more urgent; ``publisher_priority``, an integer from 0 to 255, replaces it.
     moq-relay 0.17 passes it on to viewers in SUBSCRIBE_OK but orders delivery by subscriber
     priority alone, so on that relay it changes nothing yet.
-    No object timeout is set, in either SDK: through a frame writer it would never fire in a browser,
-    because a group's wait for settling room is not counted and, once its stream is open, the
-    browser's transport takes each object at once even during a stall.
+    No object timeout is set, in either SDK: through a frame writer in a browser it would count
+    only a group's wait for settling room, because the writer opens each group with its first frame
+    and, once the stream is open, the browser's transport takes each object at once even during a
+    stall. Whether the defaults should add one is undecided.
     """
     if not isinstance(kind, str):
         raise TypeError("kind must be 'audio' or 'video'")

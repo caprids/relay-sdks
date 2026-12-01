@@ -13,6 +13,7 @@ from moq_core.object_stream import (
     FetchEndOfRange,
     FetchObject,
     FetchStreamEntry,
+    MoqtObject,
     is_subgroup_header_type,
     read_fetch_entries,
     read_fetch_header,
@@ -309,6 +310,92 @@ class TestReadSubgroupObjects:
         objects = await collect(read_subgroup_objects(reader, header))
 
         assert [(p.type, p.value) for p in objects[0].properties] == [(0x06, 90_000)]
+
+    @staticmethod
+    def two_key_value_pairs() -> bytes:
+        """Two pairs, a varint value and a byte value, as a hostile peer would encode them."""
+        props = ByteWriter()
+        # Pair types are delta-encoded from the previous pair (§8.4): the second writes 7 - 6 = 1.
+        props.write_varint(0x06)  # type 6, varint value 90000
+        props.write_varint(90_000)
+        props.write_varint(0x01)  # type 7, 3-byte value "xyz"
+        props.write_varint(3)
+        props.write_bytes(utf8_encode("xyz"))
+        return props.to_bytes()
+
+    @pytest.mark.parametrize("status", [0x3, 0x4], ids=["end-of-group", "end-of-track"])
+    async def test_rejects_an_end_marker_carrying_a_non_empty_properties_block(self, status: int) -> None:
+        data = encode_subgroup_stream(
+            stream_type=0x39,  # 0x38 | PROPERTIES
+            track_alias=1,
+            group_id=7,
+            objects=[{"object_id_delta": 0, "status": status, "properties": self.two_key_value_pairs()}],
+        )
+        reader = stream_of(data)
+
+        await reader.read_varint()
+        header = await read_subgroup_header(reader, 0x39)
+
+        with pytest.raises(MoqtProtocolError, match="non-Normal status carries properties"):
+            await collect(read_subgroup_objects(reader, header))
+
+    async def test_still_accepts_a_non_normal_status_when_the_properties_block_is_empty(self) -> None:
+        data = encode_subgroup_stream(
+            stream_type=0x39,  # PROPERTIES bit set, but the object writes a zero-length block.
+            track_alias=1,
+            group_id=7,
+            objects=[{"object_id_delta": 0, "status": 0x3, "properties": b""}],
+        )
+        reader = stream_of(data)
+
+        await reader.read_varint()
+        header = await read_subgroup_header(reader, 0x39)
+        objects = await collect(read_subgroup_objects(reader, header))
+
+        assert (objects[0].status, objects[0].properties, objects[0].payload) == ("end-of-group", [], b"")
+
+    async def test_still_accepts_a_normal_status_object_carrying_non_empty_properties(self) -> None:
+        data = encode_subgroup_stream(
+            stream_type=0x39,
+            track_alias=1,
+            group_id=7,
+            objects=[
+                {"object_id_delta": 0, "payload": utf8_encode("a"), "properties": self.two_key_value_pairs()},
+                {"object_id_delta": 0, "status": 0x3, "properties": b""},  # clean end marker
+            ],
+        )
+        reader = stream_of(data)
+
+        await reader.read_varint()
+        header = await read_subgroup_header(reader, 0x39)
+        objects = await collect(read_subgroup_objects(reader, header))
+
+        assert len(objects) == 2
+        assert objects[0].status == "normal"
+        assert [(p.type, p.value) for p in objects[0].properties] == [(0x06, 90_000), (0x07, utf8_encode("xyz"))]
+        assert (objects[1].status, objects[1].properties) == ("end-of-group", [])
+
+    async def test_rejects_a_non_normal_status_with_properties_after_objects_that_parsed_cleanly(self) -> None:
+        data = encode_subgroup_stream(
+            stream_type=0x39,
+            track_alias=1,
+            group_id=7,
+            objects=[
+                {"object_id_delta": 0, "payload": utf8_encode("a"), "properties": self.two_key_value_pairs()},
+                {"object_id_delta": 0, "status": 0x3, "properties": self.two_key_value_pairs()},
+            ],
+        )
+        reader = stream_of(data)
+
+        await reader.read_varint()
+        header = await read_subgroup_header(reader, 0x39)
+        objects: list[MoqtObject] = []
+
+        with pytest.raises(MoqtProtocolError):
+            async for obj in read_subgroup_objects(reader, header):
+                objects.append(obj)
+
+        assert [obj.status for obj in objects] == ["normal"]
 
     async def test_surfaces_a_reset_mid_object_as_the_transport_error(self) -> None:
         pipe = Pipe()
