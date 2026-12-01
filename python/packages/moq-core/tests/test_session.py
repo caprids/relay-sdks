@@ -1065,6 +1065,45 @@ class TestCreateMoqtSession:
         assert harness.fake.close_info is not None
         assert harness.fake.close_info.close_code == 0x3
 
+    async def test_closes_the_session_when_a_non_normal_status_object_carries_properties(self) -> None:
+        on_closed = Recorder()
+        harness = create_session_harness(MoqtSessionCallbacks(on_closed=on_closed))
+        harness.fake.send_server_setup()
+
+        on_ok = Recorder()
+        on_object = Recorder()
+        on_subgroup_reset = Recorder()
+        harness.session.subscribe(
+            options(["live"], "video"),
+            SubscriptionHandlers(on_ok=on_ok, on_object=on_object, on_subgroup_reset=on_subgroup_reset),
+        )
+        request = await harness.fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(11))
+        await wait_for(lambda: on_ok.called)
+
+        # 0x39 = 0x38 | PROPERTIES: every object on the stream carries a Properties block.
+        writer = ByteWriter()
+        writer.write_varint(0x39)
+        writer.write_varint(11)  # track alias
+        writer.write_varint(7)  # group id
+        writer.write_varint(0)  # first object id
+        props = ByteWriter()
+        props.write_varint(0x06)  # one pair: type 6 with varint value 90000
+        props.write_varint(90_000)
+        writer.write_varint(props.length)
+        writer.write_bytes(props.to_bytes())
+        writer.write_varint(0)  # payload length 0
+        writer.write_varint(0x3)  # end of group: not Normal, so the properties above are not allowed
+        harness.fake.open_data_stream(writer.to_bytes())
+
+        await wait_for(lambda: on_closed.called)
+        assert harness.fake.close_info is not None
+        assert harness.fake.close_info.close_code == SESSION_ERROR.PROTOCOL_VIOLATION
+        # The violation ends the session: the object is not delivered and no subgroup reset is reported.
+        assert not on_object.called
+        assert not on_subgroup_reset.called
+
     async def test_surfaces_publish_state_notify_to_the_subscription_without_replying(self) -> None:
         harness = create_session_harness()
         harness.fake.send_server_setup()

@@ -218,7 +218,7 @@ connection state, because it depends on the connection's registry.
 | Track registration | A track name not yet registered on this publisher connection, including after its writer closed. Checked after the track name, properties and deadline, and after connection state. | | a name already registered | `registerTrack` / `register_track` |
 | Media track timing | A media kind, `'audio'` or `'video'`; every duration a positive integer number of microseconds (a safe integer in TypeScript, an `int` other than a boolean in Python) of at most 2147483647000, the deadline bound in whole milliseconds. Video needs a keyframe interval, and a target latency is at least the keyframe interval. A publisher priority, when given, is an integer from 0 to 255. | a kind that is not a string; video without a keyframe interval; a duration or publisher priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a target latency below the keyframe interval; a duration that is zero, negative or above the bound, and in TypeScript also fractional, NaN or infinite; a publisher priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaTrackProperties` / `media_track_properties` |
 | Media subscribe parameters | A media kind, `'audio'` or `'video'`; overrides that are message parameters (an object in TypeScript, `MessageParameters` in Python); a subscriber priority in them, when given, is an integer from 0 to 255. | a kind that is not a string; overrides that are not an object (TypeScript) or not `MessageParameters` (Python); a subscriber priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a subscriber priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaSubscribeParameters` / `media_subscribe_parameters` |
-| Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. | not a string | any other string | `write`, `writeText`, `writeJSON` on a group writer |
+| Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. The status is sent only with an empty payload, where it marks the end of the group or track; an object with a payload is sent as `normal`. An object sent with another status carries no properties ([draft-22 protocol boundaries](#draft-22-protocol-boundaries)). | not a string | any other string; `end-of-group` or `end-of-track` with an empty payload and a non-empty property list | `write`, `writeText`, `writeJSON` on a group writer |
 | Event capacity | A positive integer (a safe integer in TypeScript); defaults to 64. | not a number, including a boolean | zero, negative, fractional, NaN, or infinite | `subscribeEvents` / `subscribe_events`, `namespaceEvents` / `namespace_events` |
 | Payload | A byte sequence: any `ArrayBufferView` in TypeScript; any object supporting the buffer protocol in Python (`bytes`, `bytearray`, `memoryview`, ...). Copied once. At most `limits.maxObjectPayloadBytes`. | a string, an `ArrayBuffer`, a list of integers, anything else | longer than the object payload limit | `write`, `writeText`, `writeJSON` on a track or group writer |
 
@@ -2597,6 +2597,28 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   The `UNKNOWN_OBJECT_STATUS` stream-reset code has a different meaning: a FETCH publisher cannot
   determine whether an object exists ([Section 12.5](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-12.5)).
   Ordinary subgroup transport resets remain per-stream delivery events.
+- Only an Object with status Normal can have properties
+  ([Section 11.1.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.2),
+  [#514](https://github.com/muxinc/relay-sdks/issues/514)).
+  - On receipt, a subgroup object whose status is not Normal and whose Properties block is not empty
+    terminates the session with `PROTOCOL_VIOLATION`. The object is not delivered, and the
+    subscription sees the session close, not a subgroup reset. An empty Properties block on such an
+    object is accepted, because a subgroup stream with the PROPERTIES bit writes one on every object.
+  - A publisher never sends one. A group writer's `write`, `writeText` and `writeJSON` refuse an
+    end-of-group or end-of-track status together with an empty payload and a non-empty property
+    list. They raise `RangeError` (TypeScript) or `ValueError` (Python) with the other argument
+    checks, before the group's state is read and before anything is written, and the group stays
+    usable ([Arguments](#arguments)). The core subgroup writer refuses the same object with a
+    protocol error as a second barrier, for a caller that writes through `@caprid/moq-core` or
+    `caprid-moq-core` directly. It sends nothing of the refused object and does not close the session.
+  - The status is on the wire only when the payload is empty
+    ([Section 11.1.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.1)),
+    so an object with a payload is Normal whatever status the caller named, and it keeps its
+    properties.
+  - Nothing else can carry the combination. A track writer's `write`, `openGroup` with a first
+    object, and the media frame writer send only Normal objects. An object in a FETCH response has
+    no status field, and its end-of-range markers have no Properties block. Datagrams are not
+    read ([Not yet specified](#not-yet-specified)).
 - A publisher retains no objects, so it serves no fills
   ([Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4)).
   A SUBSCRIBE or REQUEST_UPDATE with `FILL_PARAMETERS` is answered as if the parameter were absent
