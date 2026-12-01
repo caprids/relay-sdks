@@ -12,6 +12,13 @@ each section says what changed and what to do about it. How to cut a release is 
   message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
   peer's tracks, so a publisher on an older SDK would lose its connection there. A malformed SUBSCRIBE_TRACKS is
   still a protocol violation. Nothing to change in an application.
+- `@caprid/relay`: a subscription callback that throws no longer ends the subscription (#509). A synchronous throw
+  from a handler such as `onPublisherDone`, `onGoaway` or `onSubscribed` used to cancel the subscription on the wire
+  with nothing logged, and no later callback for the request stream ran. A throw from `onObject` was reported as a reset of the subgroup, and
+  the rest of that subgroup was dropped. The SDK now logs the throw with `console.error`, with the thrown value as
+  the error's `cause`, and keeps delivering to every handler. This covers `subscribe`, `subscribeSwitchable` and a
+  supervised subscriber's `want`. Handlers given to `subscriber.trackSource.subscribe` are not covered. Nothing to
+  change in an application.
 - **Breaking**, `@caprid/relay-websocket`: `withWebSocketFallback`'s `onFallback` is called with the
   `WebSocketFallbackReport` the connection's `fallback` holds, not with `undefined` or an error (#383). Branch on
   `report.reason`: `'unavailable'` (the runtime has no usable WebTransport, or refused the dial), `'slow'` (the
