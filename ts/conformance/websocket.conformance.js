@@ -39,14 +39,15 @@ it('rejects a URL that is not https', () => {
 describe('withWebSocketFallback', () => {
   it('dials WebSocket at once where the runtime has no WebTransport, and says so', async () => {
     await peer.call('prepare');
-    const reasons = [];
-    const factory = withWebSocketFallback({ onFallback: (reason) => reasons.push(reason) });
+    const reports = [];
+    const factory = withWebSocketFallback({ onFallback: (report) => reports.push(report) });
     const connection = factory(`https://localhost:${peer.port}/fallback?jwt=t`, ['moqt-22']);
     connection.transport.closed.catch(() => {});
     await connection.ready;
     expect(connection.framing).toBe('websocket');
     expect(connection.transport.protocol).toBe('moqt-22');
-    expect(reasons).toEqual([undefined]);
+    expect(reports).toEqual([{ from: 'webtransport', to: 'websocket', reason: 'unavailable' }]);
+    expect(reports[0]).toBe(connection.fallback);
     expect(await peer.call('observedDial')).toMatchObject({ path: '/fallback?jwt=t' });
 
     // The winner's streams, both ways.

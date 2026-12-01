@@ -533,6 +533,9 @@ WebTransport handshake has not completed within `webSocketDelayMs` (default 250 
 Eyeballs), the WebSocket dial starts alongside it, and whichever is ready first carries the
 connection; the other is closed. A WebTransport handshake that fails sooner starts the WebSocket at
 once, and where the runtime has no usable WebTransport the fallback dials WebSocket straight away.
+`onFallback(report)` gets a `WebSocketFallbackReport`, the same one the connection's `fallback`
+holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket was ready first) or `'failed'`, and
+`error` holds what the WebTransport dial failed with.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the
