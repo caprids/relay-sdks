@@ -1,0 +1,104 @@
+{
+  "source": "ts/src/cmcd.ts and python/packages/caprid-relay/src/caprid_relay/_cmcd.py",
+  "note": "Read by ts/tests/cmcd.test.ts and python/packages/caprid-relay/tests/test_cmcd.py. Each case starts a CMCD publication with demand at time 0 (wall clock and monotonic clock both 0), adds the frame readers (each under its scope, reading a want of that namespace and track, with those sequencer counters), records the events, lets advanceMs pass, and expects exactly these group payloads, byte for byte. Options use TypeScript's names; in keys, null leaves a key out (undefined in TypeScript, None in Python), and the callback returns the same keys for every track.",
+  "track": "diag.cmcd",
+  "trackProperties": [{ "type": 14, "value": 232 }],
+  "bannedKeys": [
+    "ab",
+    "cmsdd",
+    "cmsds",
+    "d",
+    "dl",
+    "h",
+    "lab",
+    "nor",
+    "nr",
+    "ot",
+    "rc",
+    "rtp",
+    "sf",
+    "smrt",
+    "su",
+    "tab",
+    "ts",
+    "ttfb",
+    "ttfbb",
+    "ttlb",
+    "url"
+  ],
+  "cases": [
+    {
+      "name": "framed",
+      "options": { "events": ["t"], "sid": "session-1" },
+      "readers": [
+        {
+          "scope": "p2/video",
+          "namespace": ["rooms", "r1", "p", "p2"],
+          "track": "video",
+          "sequencer": { "late": 4, "behind": 3 }
+        }
+      ],
+      "advanceMs": 30000,
+      "groups": [
+        "[{\"T\":30000,\"data\":{\"cid\":\"rooms/r1/p/p2/video\",\"dfa\":7,\"e\":\"t\",\"mtp\":\"(0;v)\",\"sid\":\"session-1\",\"sn\":0,\"st\":\"ll\",\"sta\":\"s\",\"v\":2}}]"
+      ]
+    },
+    {
+      "name": "batched",
+      "options": { "events": ["t"], "enabledKeys": ["cid", "sn"], "sid": "session-1", "batchCount": 2 },
+      "readers": [
+        { "scope": "p1", "namespace": ["rooms", "p1"], "track": "video" },
+        { "scope": "p2", "namespace": ["rooms", "p2"], "track": "video" },
+        { "scope": "p3", "namespace": ["rooms", "p3"], "track": "video" }
+      ],
+      "advanceMs": 60000,
+      "groups": [
+        "[{\"T\":30000,\"data\":{\"cid\":\"rooms/p1/video\",\"e\":\"t\",\"sn\":0,\"v\":2}},{\"T\":30000,\"data\":{\"cid\":\"rooms/p2/video\",\"e\":\"t\",\"sn\":1,\"v\":2}}]",
+        "[{\"T\":30000,\"data\":{\"cid\":\"rooms/p3/video\",\"e\":\"t\",\"sn\":2,\"v\":2}},{\"T\":60000,\"data\":{\"cid\":\"rooms/p1/video\",\"e\":\"t\",\"sn\":3,\"v\":2}}]",
+        "[{\"T\":60000,\"data\":{\"cid\":\"rooms/p2/video\",\"e\":\"t\",\"sn\":4,\"v\":2}},{\"T\":60000,\"data\":{\"cid\":\"rooms/p3/video\",\"e\":\"t\",\"sn\":5,\"v\":2}}]"
+      ]
+    },
+    {
+      "name": "overridden",
+      "options": {
+        "events": ["t"],
+        "enabledKeys": ["cid", "dfa", "bs", "bsa", "com.example-freezes", "pt"],
+        "sid": "session-1",
+        "keys": {
+          "dfa": 12,
+          "bs": null,
+          "com.example-freezes": "3",
+          "v": 9,
+          "e": "x",
+          "sn": 99,
+          "sid": "other",
+          "ot": "v",
+          "pt": [1],
+          "com.example-long": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "com.example-count": 3
+        }
+      },
+      "readers": [{ "scope": "p2/video", "namespace": ["rooms", "p2"], "track": "video" }],
+      "events": [{ "scope": "p2/video", "kind": "arrival-gap", "fields": { "ms": 600 } }],
+      "advanceMs": 30000,
+      "groups": [
+        "[{\"T\":30000,\"data\":{\"bsa\":\"(1;v)\",\"cid\":\"rooms/p2/video\",\"com.example-freezes\":\"3\",\"dfa\":12,\"e\":\"t\",\"v\":2}}]"
+      ]
+    }
+  ],
+  "malformed": [
+    "not json",
+    7,
+    null,
+    { "T": 1, "data": { "v": 2 } },
+    [],
+    [null],
+    [{ "T": 1 }],
+    [{ "T": "1", "data": { "v": 2 } }],
+    [{ "T": true, "data": { "v": 2 } }],
+    [{ "T": 1, "data": { "v": 1 } }],
+    [{ "T": 1, "data": { "v": "2" } }],
+    [{ "T": 1, "data": [] }],
+    [{ "T": 1, "data": { "v": 2 } }, { "T": 2, "data": { "v": 1 } }]
+  ]
+}

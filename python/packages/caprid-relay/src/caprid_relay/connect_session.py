@@ -25,6 +25,7 @@ from moq_core._tasks import call_later, observe, spawn
 from moq_core.control_messages import SETUP_OPTION, resolve_moqt_protocol
 from moq_core.transport import transport_ended
 
+from ._diagnostics_report import DIAL_REPORT
 from .cancellation import CancellationToken
 from .errors import RelayError, RelayErrorPhase, _peer_close, _refusal, _transport_error, _unauthorized
 from .room_endpoint import DEFAULT_ENDPOINT, _parse_endpoint, room_endpoint
@@ -400,6 +401,8 @@ async def open_relay_session(
     create_session: Callable[[MoqtTransport, LifetimeCallbacks, Sequence[KeyValuePair]], T],
 ) -> RelaySessionLifetime[T]:
     """Resolve the token, connect the transport, run SETUP, and bind the session to the lifetime."""
+    # A supervisor with client diagnostics hears what this attempt reached (spec/behavior.md, "Client diagnostics").
+    dial_report = DIAL_REPORT.get()
     url, has_jwt = (None, False) if options.url is None else _parse_endpoint(options.url)
     if url is None and options.get_token is None:
         raise TypeError(_no_root("there is no get_token"))
@@ -523,10 +526,14 @@ async def open_relay_session(
                 raise TypeError("get_token must return a string, a RelayCredential or None")
 
         target = _dial_target(url, issued)
+        if dial_report is not None:
+            dial_report.endpoint = target.endpoint
         connect_url = target.url
         assert_open()
         using_transport = True
         created = (options.create_transport or _default_transport)(connect_url, list(MOQT_PROTOCOL_IDS))
+        if dial_report is not None:
+            dial_report.framing = created.framing
         transport = created.transport
         state.transport = transport
         ready = asyncio.ensure_future(created.ready)
@@ -594,6 +601,8 @@ async def open_relay_session(
     established = True
     assert state.transport is not None
     assert target is not None
+    if dial_report is not None:
+        dial_report.transport = state.transport
 
     return RelaySessionLifetime(
         connected,
