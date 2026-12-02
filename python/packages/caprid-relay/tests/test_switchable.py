@@ -536,6 +536,10 @@ class TestSwitchable:
             harness.switchable.switch_to("video-lo", drain=-1)
         with pytest.raises(ValueError):
             harness.switchable.switch_to("video-lo", drain=2_147_483.648)
+        # NaN, infinity and an int too large for a float are out of range, not an OverflowError.
+        for drain in (float("nan"), float("inf"), 10**400, -(10**400)):
+            with pytest.raises(ValueError):
+                harness.switchable.switch_to("video-lo", drain=drain)
         with pytest.raises(TypeError):
             harness.switchable.switch_to("video-lo", drain=cast(Any, "5"))
         with pytest.raises(TypeError):

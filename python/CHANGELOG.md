@@ -13,6 +13,14 @@ is in [docs/releasing.md](../docs/releasing.md).
 - `caprid-relay`: `FrameWriter` raises `TypeError` when `stale` is given and is not callable, as the TypeScript SDK
   does (#498). It used to accept it and fail at the first frame it checked. `ReplaceableTrack` raises `TypeError` for
   any `writer_options` that are not a mapping. A falsy one, such as `""`, used to be taken as no options.
+- `caprid-relay` and `caprid-moq-media`: a number check that is given an `int` too large for a float, such as `10**400`,
+  raises `ValueError` as the out-of-range number it is, not `OverflowError` (#583). This covers `drain` on
+  `SwitchableSubscription.switch_to` and on a supervised `want`; `initial_delay` and `max_delay` of a
+  `SupervisionBackoff`, given as `reconnect` or `retry`; `keep` on `create_diagnostics`; `interval` and
+  `batch_interval` on `publish_cmcd`; the times and durations that `BroadcastClock`, `SourceTimeline` and
+  `PlayoutClock` take; and `position_us` on `Transcript.cut`. `Diagnostics.events` compares such a `seq` with the
+  sequence numbers as it does any other, so `10**400` returns no events where it used to raise `OverflowError`. Nothing
+  else changes: each check refuses NaN and infinity as before.
 - `caprid-moq-core`: the core contains every application callback it calls, so one that raises ends nothing and is never
   mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `track_status` and
   `subscribe_namespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to
