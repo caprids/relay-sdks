@@ -212,7 +212,8 @@ class FrameWriter(Generic[F]):
     ``objects``, their payload ``bytes``, ``groups`` and ``backlog``, how many frames ended each way (``outcomes``),
     ``slowWrites`` (writes that took over 100 ms), ``keyframeRequests`` (the times it came to need a keyframe after
     its start), and ``inputGaps`` and ``longestInputGapMs``, gaps in the media timestamps of the frames handed to it,
-    each also an ``input-gap`` event. A frame's media time is its ``timestamp_us`` attribute when it has one, else the
+    each also an ``input-gap`` event, counted only while the relay wants the track (the first frame after demand
+    returns is measured from nothing). A frame's media time is its ``timestamp_us`` attribute when it has one, else the
     LOC Timestamp among its properties. The section is removed when the writer closes.
     """
 
@@ -324,9 +325,11 @@ class FrameWriter(Generic[F]):
         self._busy = False
         self._idle = asyncio.Event()
         self._idle.set()
-        # Only GOPs care about demand changes; an independent frame needs nothing reset.
+        # GOPs care about demand changes, and so do input gaps; an independent frame needs nothing reset.
         self._watch: asyncio.Task[None] | None = (
-            loop.create_task(self._watch_demand(track.demand_changes())) if grouping == "keyframe" else None
+            loop.create_task(self._watch_demand(track.demand_changes()))
+            if grouping == "keyframe" or reporting is not None
+            else None
         )
 
     @property
@@ -395,7 +398,16 @@ class FrameWriter(Generic[F]):
         }
 
     def _watch_input(self, frame: F) -> None:
-        """A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder."""
+        """A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder.
+
+        A gap counts only while the relay wants the track: an encoder may idle a track nobody subscribes to (a
+        simulcast layer), so the frame after demand returns starts afresh rather than counting the idle time as
+        frames lost.
+        """
+        if not self._track.has_demand:
+            self._input_gaps.forget()
+            return
+
         timestamp_us = getattr(frame, "timestamp_us", None)
 
         if isinstance(timestamp_us, int | float) and not isinstance(timestamp_us, bool) and math.isfinite(timestamp_us):
@@ -592,7 +604,14 @@ class FrameWriter(Generic[F]):
     async def _watch_demand(self, changes: AsyncIterator[bool]) -> None:
         first = True
 
-        async for _ in changes:
+        async for wanted in changes:
+            if not wanted:
+                # Demand ended: no frame is wanted until it returns, so a jump in media time across it is no input gap.
+                self._input_gaps.forget()
+
+            if self._grouping != "keyframe":
+                continue
+
             if first:
                 # The state the writer started in: it already needs a keyframe.
                 first = False

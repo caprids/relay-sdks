@@ -2332,7 +2332,11 @@ fallback factory.
     `keyframeRequests`, the times it came to need a keyframe after its start (each call of
     `onKeyframeNeeded`, Python `on_keyframe_needed`), and `inputGaps` and `longestInputGapMs`, gaps in the media timestamps of the
     frames handed to it, judged by the arrival-gap rule below: frames lost before the writer, at the
-    encoder, while everything after it looks healthy. Each is an `input-gap` event (`ms`). A frame's
+    encoder, while everything after it looks healthy. Each is an `input-gap` event (`ms`). A gap counts
+    only while the relay wants the track: a frame handed over without demand is not measured, and the
+    end of demand (a `false` from the track's demand changes) forgets the latest media time, so the
+    first frame after demand returns is measured from nothing. An encoder may idle a track nobody
+    subscribes to (a simulcast layer), and that idle time is not frames lost. A frame's
     media time is its `timestampUs` (Python: a `timestamp_us` attribute), else the LOC Timestamp (`0x10`) among its properties in the
     Timescale (`0x08`) beside it, microseconds without one; a frame with neither is skipped. An interval
     is measured from the latest media time so far, so frames in decode order (B-frames) are no gap; a
