@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Literal, NoReturn, TypeAlias, cast
+from urllib.parse import parse_qsl, urlsplit
 
-from moq_core import Closed, KeyValuePair
+from moq_core import Closed, Goaway, KeyValuePair
 
 from ._awaitable import RelayAwaitable
 from ._diagnostics_report import DIAL_REPORT, DialReport, LinkReport, monotonic_ms
@@ -28,6 +30,8 @@ from ._supervision import (
     SupervisedStatus,
     _Backoff,
     backoff_delay,
+    goaway_pacer,
+    goaway_spread_delay,
     is_setup_failure,
     new_generation,
     rotation_deadline,
@@ -39,9 +43,10 @@ from ._validation import track_name, track_property_pairs
 from ._write_slot import RelayTrackWriter, _observe
 from .cancellation import CancellationToken
 from .connect import _Subscribing
-from .connect_session import validate_timeout
+from .connect_session import _SESSION_HOOKS, Framing, RelayCredential, _SessionHooks, _with_token, validate_timeout
 from .errors import RelayError
 from .publish import DEFAULT_WRITE_TIMEOUT
+from .room_endpoint import _parse_endpoint
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
@@ -54,6 +59,8 @@ class SupervisedConnection:
 
     closed: RelayAwaitable[Closed]
     expires_at: datetime | None
+    framing: Framing
+    """Which transport carries the connection: the connection's own ``framing``."""
     close: Callable[[], Awaitable[None] | None]
     """Close the connection. It returns an awaitable when it drains its publications first."""
     subscriber: _Subscribing | None = None
@@ -74,6 +81,20 @@ class _NotSubscribing:
 
 
 _NO_SUBSCRIBER = cast(_Subscribing, _NotSubscribing())
+
+
+_Issued: TypeAlias = tuple[str | RelayCredential | None]
+"""What the token provider returned for one connection, in a tuple so that ``None`` can be reused too."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Dial:
+    """How one attempt dials when it differs from the configured options: a GOAWAY's rotation."""
+
+    url: str | None = None
+    """The New Session URI the relay named, in place of the endpoint."""
+    credential: _Issued | None = None
+    """The live connection's token, reused instead of calling the provider."""
 
 
 @dataclass(slots=True, eq=False)
@@ -111,6 +132,8 @@ class _Connection:
     """Settles once the connection ended, or once a publication was lost under it (its ``error``)."""
     transport: object | None = None
     """The transport under it, as the connection attempt reported it, for the diagnostics' transport stats."""
+    dialed: DialReport | None = None
+    """What the attempt reached, when the supervisor has diagnostics: the link takes it once this one serves."""
     end: Literal["session", "fault"] | None = None
     """What ended it: the session reporting its end, or a publication lost while the session stayed open."""
     closing: bool = False
@@ -128,6 +151,14 @@ class _Connection:
     rotation closes it once none are left."""
     idle: asyncio.Future[None] | None = None
     """Set by a rotation; resolved whenever ``holds`` drops to zero."""
+    endpoint: str | None = None
+    """The endpoint it dialed, before the provider's token was added."""
+    credential: _Issued | None = None
+    """What the token provider returned for it; ``None`` when the provider was not called."""
+    goaway: Goaway | None = None
+    """The relay's GOAWAY, once one arrived: the connection serves on until it is replaced or the relay ends it."""
+    goaway_due: bool = False
+    """Its GOAWAY's rotation is due and has not started: the serve loop starts it once this connection is current."""
 
     def hold(self) -> Callable[[], None]:
         """Count a use of this connection until the returned release runs."""
@@ -228,18 +259,24 @@ class Supervisor:
         cancellation: CancellationToken | None = None,
         on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
         on_generation: Callable[[str], None] | None = None,
+        allow_goaway_host_change: bool = False,
         diagnostics: Diagnostics | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
         self.name = name
         self.diagnostics = diagnostics
         """The scope the supervisor and its wants report into (spec/behavior.md, "Client diagnostics"): a ``link``
-        event on each status change, with the carrier once live, a ``dial`` event per connection attempt, a
+        event on each status change, with the framing once live, a ``dial`` event per connection attempt, a
         ``generation`` event for each generation a publishing connection serves, a ``publication`` event per root, the
         ``link`` section, and the ``transport`` section while a connection is live. Nothing is reported without it."""
         self._link = None if diagnostics is None else LinkReport(diagnostics)
         self._connect = connect
         self._backoff = backoff
+        self._allow_goaway_host_change = allow_goaway_host_change
+        self._endpoint: str | None = None
+        """The endpoint the last connection dialed without a New Session URI reported: where a GOAWAY's rotation
+        with none dials."""
+        self._pace_goaway = goaway_pacer(backoff)
         self._rotate_before = rotate_before
         self._cancellation = cancellation
         self._on_status = on_status
@@ -293,6 +330,13 @@ class Supervisor:
         """The live connection's generation field, or ``None`` between connections and after stopping."""
         current = self.current
         return None if current is None else current.generation
+
+    @property
+    def framing(self) -> Framing | None:
+        """The live connection's framing, or ``None`` between connections and after stopping. Changes with
+        ``generation``."""
+        current = self.current
+        return None if current is None else current.session.framing
 
     @property
     def stopped(self) -> bool:
@@ -415,6 +459,11 @@ class Supervisor:
         for waiter in waiters:
             if not waiter.done():
                 waiter.set_result(None)
+
+    def _serving(self, live: _Connection) -> None:
+        """The link diagnostics take what carries ``live``, about to serve, before its status is reported."""
+        if self._link is not None and live.dialed is not None:
+            self._link.serving(live.dialed.framing, live.dialed.endpoint)
 
     def _report(self, live: _Connection) -> None:
         link = self._link
@@ -577,9 +626,9 @@ class Supervisor:
                 # the next connection once that is up, as on a rotation (`_run`).
                 self._drain_live(live, lambda: self._settle_ended(live))
             else:
-                # A session can report its end before it drained. After a GOAWAY, a duplex session's publisher
-                # still waits for the relay to read its tracks' ends. Closing it waits for that, and stop() for the
-                # close.
+                # A session can report its end before it drained. After a GOAWAY that ended it, a duplex session's
+                # publisher still waits for the relay to read its tracks' ends. Closing it waits for that, and
+                # stop() for the close.
                 self._drain_live(live)
         for generation in live.publications.values():
             generation.ended = True
@@ -587,11 +636,67 @@ class Supervisor:
             for release in list(generation.group_holds):
                 release()
 
-    async def _connect_once(self) -> _Connection | None:
-        """Open one connection, or ``None`` if the loop stopped first. Raises the attempt's failure."""
+    def _on_goaway(self, live: _Connection, goaway: Goaway) -> None:
+        """The relay sent GOAWAY on ``live`` (draft-22 §6.6.1): it keeps serving, and a rotation replaces it
+        make-before-break, paced by :func:`goaway_pacer`.
+
+        A GOAWAY on a replacement that is not current yet rotates it once it is. Told once per connection,
+        however often the session repeats it.
+        """
+        # A connection a rotation already replaced is on its way out: its GOAWAY asks for nothing, and must not move
+        # the pacing streak of the connection that replaced it.
+        if live.goaway is not None or self.stopped or live.ended.cancelled or live.retiring.cancelled:
+            return
+        live.goaway = goaway
+
+        def rotate() -> None:
+            if self.stopped or live.ended.cancelled or live.retiring.cancelled:
+                return
+            live.goaway_due = True
+            if self.current is live:
+                wake = self._wake_rotation
+                if wake is not None and not wake.done():
+                    wake.set_result(None)
+
+        self._pace_goaway(live.up_at, rotate, self._lifetime)
+
+    async def _connect_once(self, dial: _Dial | None = None) -> _Connection | None:
+        """Open one connection, or ``None`` if the loop stopped first. Raises the attempt's failure.
+
+        ``dial`` changes where and how a GOAWAY's rotation connects.
+        """
+        dial = dial if dial is not None else _Dial()
         generation = new_generation()
+        endpoint: str | None = None
+        credential: _Issued | None = None
+        # The connection is up before it is held here: a GOAWAY in between is kept for it.
+        held: _Connection | None = None
+        early: Goaway | None = None
+
+        def on_goaway(goaway: Goaway) -> None:
+            nonlocal early
+            if held is not None:
+                self._on_goaway(held, goaway)
+            elif early is None:
+                early = goaway
+
+        def on_token(value: str | RelayCredential | None) -> None:
+            nonlocal credential
+            credential = (value,)
+
+        def on_endpoint(value: str) -> None:
+            nonlocal endpoint
+            endpoint = value
+            # Dialed with no New Session URI: the configured endpoint, as later connections dial it.
+            if dial.url is None:
+                self._endpoint = value
+
+        hooks = _SessionHooks(
+            on_goaway=on_goaway, url=dial.url, token=dial.credential, on_token=on_token, on_endpoint=on_endpoint
+        )
         self._attempt = attempt = CancellationToken()
         self._connecting = connecting = asyncio.get_running_loop().create_future()
+        marker = _SESSION_HOOKS.set(hooks)
         link = self._link
         # What the attempt reaches, which open_relay_session fills in, for the `dial` event.
         dialed = DialReport()
@@ -607,13 +712,13 @@ class Supervisor:
                 link.dial(started, dialed, error)
             raise
         finally:
+            _SESSION_HOOKS.reset(marker)
             self._attempt = None
             if reporting is not None:
                 DIAL_REPORT.reset(reporting)
         # An attempt stop() cut short is no dial, whatever it brought back, and its connection never goes live.
         if link is not None and not self.stopped:
             link.dial(started, dialed)
-            link.carrier(dialed.framing, dialed.endpoint)
         connecting.set_result(session)
         # stop() ran while the attempt was in progress: it closes what the attempt brought back.
         if self.stopped:
@@ -628,9 +733,15 @@ class Supervisor:
             up_at=loop.time(),
             rotate_at=rotation_deadline(session.expires_at, self._rotate_before),
             over=loop.create_future(),
+            endpoint=endpoint,
+            credential=credential,
             transport=dialed.transport,
+            dialed=None if link is None else dialed,
         )
         session.closed.add_done_callback(lambda done: self._end(live, "session", done.result()))
+        held = live
+        if early is not None:
+            self._on_goaway(live, early)
         return live
 
     def _attach(self, live: _Connection, publication: _Publication, *, hand_over: bool) -> list[asyncio.Future[None]]:
@@ -680,15 +791,43 @@ class Supervisor:
             for track in list(publication.tracks.values()):
                 track._unbind_generation(state)
 
-    async def _rotate_from(self, live: _Connection, manual: Callable[[], bool]) -> _Connection | None:
+    def _goaway_dial(self, live: _Connection, goaway: Goaway, manual: bool) -> _Dial:
+        """How a GOAWAY's rotation dials ``live``'s replacement.
+
+        A non-empty New Session URI is dialed in place of the endpoint when it names the same host, or any host
+        with ``allow_goaway_host_change`` (:func:`_session_uri`). On the same host, the live connection's token
+        is reused while more than the rotation's overlap is left of it, so a draining relay does not send every
+        client to its token provider at once; a ``rotate()`` asks for a fresh one, and so does another host.
+        """
+        url = _session_uri(goaway.new_session_uri, live.endpoint, self._allow_goaway_host_change)
+        credential = None
+        # The live token goes only to the host it was issued for: another host gets the provider's. Without a URI
+        # the replacement dials the configured endpoint, which is another host for a connection an earlier GOAWAY
+        # moved.
+        destination = url if url is not None else self._endpoint
+        if (
+            not manual
+            and live.credential is not None
+            and destination is not None
+            and _same_host(destination, live.endpoint)
+        ):
+            expires_at = live.session.expires_at
+            if expires_at is None or expires_at.timestamp() - time.time() > ROTATION_OVERLAP:
+                credential = live.credential
+        return _Dial(url, credential)
+
+    async def _rotate_from(
+        self, live: _Connection, manual: Callable[[], bool], goaway: Goaway | None = None
+    ) -> _Connection | None:
         """Bring up the connection that replaces ``live`` and move what it carries, make-before-break.
 
         ``None`` when ``live`` ended or the loop stopped before a replacement was up, or when an automatic
-        rotation found no fresher credential.
+        rotation found no fresher credential. ``goaway`` is the relay's GOAWAY when it started this rotation.
         """
         loop = asyncio.get_running_loop()
         failures = 0
         nxt: _Connection | None = None
+        dial = _Dial()
 
         # The live connection ending while its replacement is still connecting is a reconnect: report it at once.
         def on_over(done: asyncio.Future[Closed]) -> None:
@@ -701,15 +840,25 @@ class Supervisor:
                 self._stop_quietly(thrown)
 
         live.over.add_done_callback(on_over)
+        if goaway is not None:
+            # Spread over a moment, inside the GOAWAY's timeout: the old connection serves meanwhile.
+            spread = goaway_spread_delay(goaway.timeout)
+            if spread > 0:
+                await wait_any([self._lifetime, live.ended], settles=[live.session.closed], limit=spread)
+            dial = self._goaway_dial(live, goaway, manual())
         # Also checked on the session's future, because `ended` is cancelled in a callback a turn later, and a
         # connect that fails without suspending would never let it run.
         while not self.stopped and not live.ended.cancelled and not live.session.closed.done():
             try:
-                nxt = await self._connect_once()
+                nxt = await self._connect_once(dial)
                 break
             except Exception:
                 if self.stopped:
                     return None
+                # What a GOAWAY changed did not connect: the retries dial the configured endpoint, and the provider
+                # runs, as for any rotation. A New Session URI that never answers would otherwise be redialed until
+                # the drain ends.
+                dial = _Dial()
                 # The live connection keeps serving; try again after the backoff unless it ends first.
                 await wait_any(
                     [self._lifetime, live.ended],
@@ -720,9 +869,12 @@ class Supervisor:
         # stop() may have run while the helper's result was on its way here: it closed this connection.
         if nxt is None or self.stopped:
             return None
-        # Consulted whatever happened to the old connection: a queued rotate() is answered by this replacement.
-        asked = manual()
-        if not live.ended.cancelled and not live.session.closed.done() and not asked:
+        # Consulted whatever happened to the old connection: a queued rotate() is answered by this replacement. Not by
+        # one that reused the live token, though: a rotate() asks for a fresh one, so it stays queued, and the
+        # replacement rotates again once it is current.
+        asked = False if dial.credential is not None and self._rotate_requested else manual()
+        # A connection the relay is draining is replaced whatever the replacement's credential.
+        if not live.ended.cancelled and not live.session.closed.done() and not asked and live.goaway is None:
             # A credential that expires no later than the live one replaces nothing: the relay would end both together.
             was, now = live.session.expires_at, nxt.session.expires_at
             if was is not None and (now is None or now <= was):
@@ -743,6 +895,7 @@ class Supervisor:
         if self.stopped:
             return None
         self._connecting = None
+        self._serving(nxt)
         self._enter(_Serving(nxt, retiring=live))
         self._report(nxt)
         self._wake_waiters()
@@ -821,7 +974,8 @@ class Supervisor:
         while True:
             wake: asyncio.Future[None] = loop.create_future()
             self._wake_rotation = wake
-            if self._rotate_requested:
+            # A GOAWAY that came while this connection was still a rotation's replacement rotates it now.
+            if self._rotate_requested or live.goaway_due:
                 wake.set_result(None)
             due = asyncio.ensure_future(rotation_due(live.rotate_at if automatic else None, wake))
             _observe(due)
@@ -843,7 +997,11 @@ class Supervisor:
                     return manual
 
                 is_manual()
-                nxt = await self._rotate_from(live, is_manual)
+                # A rotation the relay's GOAWAY asked for always takes the replacement: the live connection is
+                # draining.
+                goaway = live.goaway if live.goaway_due else None
+                live.goaway_due = False
+                nxt = await self._rotate_from(live, is_manual, goaway)
                 if nxt is not None:
                     return nxt
                 if self.stopped:
@@ -893,6 +1051,7 @@ class Supervisor:
                 if self.stopped:
                     return
                 self._connecting = None
+                self._serving(live)
                 self._enter(_Serving(live))
                 first, self._first = self._first, None
                 if first is not None:
@@ -954,6 +1113,47 @@ class Supervisor:
         # A connection a rotation or a lost publication gave up still drains this publication's groups.
         ends += [drain for live, drain in self._draining.items() if publication in live.publications]
         await asyncio.gather(*ends)
+
+
+def _session_uri(uri: str, endpoint: str | None, any_host: bool) -> str | None:
+    """The New Session URI a GOAWAY's rotation dials, or ``None`` to dial the endpoint again.
+
+    An empty URI, which moq-relay sends, means the same address. A URI that is not a valid relay endpoint is
+    ignored, and so is one naming another host than ``endpoint`` unless ``any_host``. The endpoint's ``jwt`` is
+    carried over to a URI that has none only when the URI names the same host and path.
+    """
+    if not uri:
+        return None
+    try:
+        target, _ = _parse_endpoint(uri)
+    except (TypeError, ValueError):
+        return None
+    netloc = urlsplit(target).netloc
+    source = urlsplit(endpoint) if endpoint is not None else None
+    if not any_host and (source is None or _host(source.netloc) != _host(netloc)):
+        return None
+    # Spelled as a URL parser spells it, so the same host reads the same: the scheme is `https://`.
+    target = f"https://{_host(netloc)}{target[len('https://') + len(netloc) :]}"
+    jwt = None
+    # The endpoint's token was granted for its path on its host: it goes only to the same endpoint.
+    if source is not None and _host(source.netloc) == _host(netloc) and source.path == urlsplit(target).path:
+        jwt = next((value for key, value in parse_qsl(source.query, keep_blank_values=True) if key == "jwt"), None)
+    if jwt and not any(key == "jwt" for key, _ in parse_qsl(urlsplit(target).query, keep_blank_values=True)):
+        target = _with_token(target, jwt)
+    return target
+
+
+def _same_host(url: str, endpoint: str | None) -> bool:
+    """Whether ``url`` names the host and port ``endpoint`` does."""
+    if endpoint is None:
+        return False
+    return _host(urlsplit(url).netloc) == _host(urlsplit(endpoint).netloc)
+
+
+def _host(netloc: str) -> str:
+    """``netloc`` as a host and port to compare: lowercase, without userinfo, and without the default port."""
+    host = netloc.rpartition("@")[2].lower()
+    return host.removesuffix(":443")
 
 
 class SupervisedPublication:

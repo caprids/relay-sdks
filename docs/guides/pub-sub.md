@@ -152,7 +152,7 @@ Relay follows an announce-and-serve model:
 
 1. `registerTrack()` / `register_track()` registers the track locally. The first registered track triggers the namespace announcement.
 2. `write()` waits until the relay has an upstream subscription for the track (**demand**) before sending bytes. By default `writeTimeoutMs` / `write_timeout` is 10 s and covers both waiting for demand and the transport write.
-3. If no subscriber appears before the deadline, `write()` fails with `RelayError` code `WRITE_TIMEOUT` and `phase: 'waiting-for-demand'`, meaning **no bytes were sent**. If the relay's solicitations exclude your namespace, it fails with `NAMESPACE_NOT_SOLICITED`.
+3. If no subscriber appears before the deadline, `write()` fails with `RelayError` code `WRITE_TIMEOUT` and `phase: 'waiting-for-demand'`, meaning **no bytes were sent**. If the relay's solicitations exclude your namespace, it fails with `NAMESPACE_NOT_SOLICITED`. If the token grants no publishing at all (a `get` claim and no `put` claim, such as a viewer's token), the relay never solicits anything, so `write()` and `announced` fail with `NAMESPACE_NOT_SOLICITED` at once instead of waiting.
 
 Check `track.hasDemand` / `track.has_demand` or iterate `track.demandChanges()` / `track.demand_changes()` to send state only when the relay is subscribed (for example, re-sending a catalog or snapshot on each new relay subscription):
 

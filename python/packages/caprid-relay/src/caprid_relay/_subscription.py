@@ -464,14 +464,14 @@ class RelaySubscription(Subscription):
                         self._core.update(parameters)
             except Exception as error:
                 # Enqueue-time validation encoded each update with this request's id, so a raise here
-                # is a core fault. Letting it escape into the core's request reader would disable the
-                # subscription silently; end it loudly instead. Readiness settled first, so a caller
+                # is a core fault. Escaping into the core, it would only be logged and leave the update
+                # unsent; end the subscription loudly instead. Readiness settled first, so a caller
                 # awaiting it sees the acceptance and then this ending.
                 self._cancel_with(error)
                 return
-        # Each delivery is isolated. A raise that escaped would reach the core's readers: the request
-        # reader cancels the request stream and drops the error, and the subgroup reader reports the
-        # raise as a reset of the subgroup and drops the rest of it (issue #510).
+        # Each delivery is isolated, so one raising consumer keeps the event from none of the others.
+        # The core would contain an escaping raise too (issue #575), but the consumers after it would
+        # miss the event.
         for consumer in list(self._consumers):
             try:
                 consumer.event(event)

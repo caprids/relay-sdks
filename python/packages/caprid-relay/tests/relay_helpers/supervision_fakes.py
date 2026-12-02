@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Literal
 
 from caprid_relay import (
+    Framing,
     NamespaceEvent,
     RelayAwaitable,
     RelayError,
@@ -165,9 +166,12 @@ class FakeGroup:
 class FakePublisher:
     """A publisher connection the test ends at will."""
 
-    def __init__(self, namespace: Sequence[str], expires_at: datetime | None = None) -> None:
+    def __init__(
+        self, namespace: Sequence[str], expires_at: datetime | None = None, framing: Framing = "webtransport"
+    ) -> None:
         self.namespace = tuple(namespace)
         self.expires_at = expires_at
+        self.framing: Framing = framing
         self.tracks: dict[str, FakeTrack] = {}
         self.close_calls = 0
         self._ended = False
@@ -309,8 +313,9 @@ class FakeDiscovery:
 class _FakeSubscribing:
     """What a fake subscriber and a fake session share: the subscribing side of a connection the test ends at will."""
 
-    def __init__(self, expires_at: datetime | None = None) -> None:
+    def __init__(self, expires_at: datetime | None = None, framing: Framing = "webtransport") -> None:
         self.expires_at = expires_at
+        self.framing: Framing = framing
         self.max_age_supported = False
         self.subscriptions: list[FakeSubscription] = []
         self.discoveries: list[FakeDiscovery] = []
@@ -374,8 +379,8 @@ class FakeSubscriber(_FakeSubscribing):
 class FakeSession(_FakeSubscribing):
     """A connection that publishes and subscribes: a fake subscriber plus one fake publisher per published namespace."""
 
-    def __init__(self, expires_at: datetime | None = None) -> None:
-        super().__init__(expires_at)
+    def __init__(self, expires_at: datetime | None = None, framing: Framing = "webtransport") -> None:
+        super().__init__(expires_at, framing)
         self.publications: dict[str, FakePublisher] = {}
         """Each publication made on this connection, by its namespace joined with ``/``."""
 
@@ -383,7 +388,7 @@ class FakeSession(_FakeSubscribing):
         key = "/".join(namespace)
         if key in self.publications:
             raise ValueError("Namespace is already published on this connection")
-        publisher = FakePublisher(namespace, self.expires_at)
+        publisher = FakePublisher(namespace, self.expires_at, self.framing)
         self.publications[key] = publisher
         # The connection's end ends its publications.
         self.closed.add_done_callback(lambda done: publisher.end(done.result().error))

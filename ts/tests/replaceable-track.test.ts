@@ -93,9 +93,19 @@ describe('creation', () => {
     expect(bad({ demandWaitMs: -1 })).toThrow(RangeError);
     expect(bad({ demandWaitMs: Number.NaN })).toThrow(RangeError);
     expect(bad({ demandWaitMs: 2 ** 31 })).toThrow(RangeError);
-    expect(bad({ demandWaitMs: '1' })).toThrow(RangeError);
+    expect(bad({ demandWaitMs: Number.POSITIVE_INFINITY })).toThrow(RangeError);
+    expect(bad({ demandWaitMs: 2147483647.5 })).toThrow(RangeError);
+    expect(bad({ demandWaitMs: '1' })).toThrow(TypeError);
+    expect(bad({ demandWaitMs: true })).toThrow(TypeError);
+    expect(bad({ writer: 'frame' })).toThrow(TypeError);
+    expect(bad({ writer: 3 })).toThrow(TypeError);
     expect(() => createReplaceableTrack({ registerTrack } as never, undefined as never)).toThrow(TypeError);
     expect(registerTrack).not.toHaveBeenCalled();
+  });
+
+  it('takes a demand wait up to the deadline bound', () => {
+    const { create } = setup();
+    expect(create({ demandWaitMs: 2147483647 }).track).toBe('audio');
   });
 });
 

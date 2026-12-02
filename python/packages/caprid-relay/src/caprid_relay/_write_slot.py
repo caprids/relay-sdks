@@ -157,6 +157,20 @@ def _connection_reset_code(error: BaseException | None) -> int:
     return STREAM_RESET_CODE.SESSION_CLOSED
 
 
+def no_publish_grant_error(phase: RelayErrorPhase) -> RelayError:
+    """The failure for publishing on a connection whose token grants no publishing.
+
+    The token has a ``get`` claim and no ``put`` claim ("Publishing" in ``spec/behavior.md``). A session's
+    grant cannot change, so the relay will never solicit the namespace.
+    """
+    return RelayError(
+        "The connection's token grants no publishing (a get claim and no put claim), so the relay will not "
+        "solicit this namespace; connect with a token whose put claim covers it",
+        code="NAMESPACE_NOT_SOLICITED",
+        phase=phase,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class WriteSlotDependencies:
     """What a track's write slot borrows from the publisher connection and the core session."""
@@ -177,6 +191,12 @@ class WriteSlotDependencies:
     """The track's properties as registered: its 0x02 and 0x06 are the publisher's delivery timeouts."""
     clock: Callable[[], float] | None = None
     """Seconds on a monotonic clock, for an object's age; the event loop's clock when ``None``."""
+    no_publish_grant: bool = False
+    """Set when the connection's token grants no publishing.
+
+    A write that would wait for demand then fails at once with :func:`no_publish_grant_error`, since no
+    solicitation and so no demand can come.
+    """
 
 
 class _Operation:
@@ -866,6 +886,12 @@ class RelayTrackWriter:
     # ------------------------------------------------------------------ steps
 
     async def _await_demand(self, operation: _Operation) -> int:
+        # No solicitation can come on a token that grants no publishing, so no demand can either: fail now
+        # rather than at the write deadline.
+        if self._alias is None and self._deps.no_publish_grant:
+            operation.cancel(no_publish_grant_error(operation.phase), STREAM_RESET_CODE.CANCELLED)
+            operation.check()
+
         # Demand can disappear between its notification and this continuation.
         while self._alias is None:
             await operation.demand

@@ -6,6 +6,105 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+## 0.7.0
+
+- `caprid-relay`: supervised connections (`connect_supervised_publisher`, `connect_supervised_subscriber`,
+  `connect_supervised_relay`) now treat a relay's GOAWAY as a request to rotate, as in the TypeScript SDK. The
+  connection keeps serving, and the supervisor moves to a new one make-before-break, through the same rotation that
+  replaces a connection before its token expires, with no `reconnecting` status. Before, a GOAWAY ended the connection
+  and the supervisor reconnected after its 0.5-10 s backoff. The rotation always takes the replacement, whatever its
+  credential. It waits a random share of 1 s (or of a tenth of the GOAWAY's timeout) before dialing, reuses the live
+  token while more than 10 s of it is left instead of calling `get_token`, and dials a non-empty New Session URI that
+  has the live connection's host. The new keyword `allow_goaway_host_change` lets the URI name another host, which
+  gets a token from `get_token`; an endpoint's own `jwt` goes only to a URI with the same host and path. A namespace
+  the relay stops soliciting after the GOAWAY, while the connection still serves, is still a lost root.
+  Repeated GOAWAYs from replacements that landed on the draining relay again are paced with the reconnection backoff
+  from the third. The primitives still end with `GOAWAY`. In the same drain test as the TypeScript SDK's
+  (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-38 ms in 4 runs.
+  Nothing to change in an application.
+- `caprid-moq-core`: `MoqtPublishSessionConfig` takes `serves_after_goaway`. With it, a namespace whose announce
+  carrier ends after a GOAWAY is reported through `on_announce_ended`, for an application that keeps the session
+  serving after the GOAWAY. Without it, nothing changes.
+- **Breaking**, `caprid-relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
+  solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
+  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write
+  raised `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
+  `put` claim, `announced` raises `NAMESPACE_NOT_SOLICITED` at once, in phase `connection`, and a write or
+  `open_group` that would wait for demand raises `NAMESPACE_NOT_SOLICITED` at once, in phase `waiting-for-demand`. The
+  message names the token's missing publish grant. This covers `connect_relay_publisher`, publications on
+  `connect_relay`, and every generation of `connect_supervised_publisher` and `connect_supervised_relay`, each checked
+  with its own token. Connecting and `register_track` still succeed, the connection and its tracks stay open, and a
+  supervisor does not reconnect for such a generation; its next rotation, at the credential's expiry or on `rotate()`,
+  calls `get_token` again. A rotation on a relay's GOAWAY reuses the live token while more than 10 s of it is left, so
+  it does not. The SDK reads the `put` and `get` claims without verifying them, only for this check, and skips it for
+  anything else: a token with neither claim, a `put` of any kind other than an empty list (`""` grants everything
+  under the root), a token that is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that
+  grants another namespace still raises `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched
+  `WRITE_TIMEOUT` for this case now sees `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the
+  namespace.
+- **Breaking**, `caprid-relay`: `ReplaceableTrack` raises `ValueError` for a `demand_wait` above 2147483.647 seconds or
+  one that is infinite, such as `float("inf")` (#498). It used to accept both. This is the bound every SDK deadline
+  takes, and the TypeScript SDK's `demandWaitMs` has the same one. To wait as long as possible for a replacement's
+  first subscription, pass `2147483.647`, about 24.8 days; to not wait at all, pass `0`.
+- `caprid-relay`: `FrameWriter` raises `TypeError` when `stale` is given and is not callable, as the TypeScript SDK
+  does (#498). It used to accept it and fail at the first frame it checked. `ReplaceableTrack` raises `TypeError` for
+  any `writer_options` that are not a mapping. A falsy one, such as `""`, used to be taken as no options.
+- `caprid-relay` and `caprid-moq-media`: a number check that is given an `int` too large for a float, such as `10**400`,
+  raises `ValueError` as the out-of-range number it is, not `OverflowError` (#583). This covers `drain` on
+  `SwitchableSubscription.switch_to` and on a supervised `want`; `initial_delay` and `max_delay` of a
+  `SupervisionBackoff`, given as `reconnect` or `retry`; `keep` on `create_diagnostics`; `interval` and
+  `batch_interval` on `publish_cmcd`; the times and durations that `BroadcastClock`, `SourceTimeline` and
+  `PlayoutClock` take; and `position_us` on `Transcript.cut`. `Diagnostics.events` compares such a `seq` with the
+  sequence numbers as it does any other, so `10**400` returns no events where it used to raise `OverflowError`. Nothing
+  else changes: each check refuses NaN and infinity as before.
+- **Breaking**, `caprid-relay`: client diagnostics name the transport `framing`, not `carrier`, on the `link` and
+  `dial` events and in the `link` section, as in the TypeScript SDK (#382). A collector, dashboard or
+  `follow_diagnostics` reader that reads `carrier` from 0.6.0 clients has to read `framing` from this release on; while
+  both versions report, read `framing` and fall back to `carrier`. The `link` section now holds `framing` and `relay`
+  only while the status is `live`, and they are the connection serving then (#381). Before, it kept the last
+  connection's values while reconnecting and after closing.
+- `caprid-relay`: every connection says which transport it runs on, as a read-only `framing` typed `Framing`
+  (`"webtransport"`, `"native-quic"` or `"websocket"`), which `caprid_relay` now exports (#381). On `RelayPublisher`,
+  `RelaySubscriber` and `RelaySession` it is the transport factory's `framing` once the transport is ready, fixed for
+  the connection's life: `"native-quic"` with the default factory, and `"webtransport"` for a `ConnectingTransport`
+  that leaves it out. On `SupervisedPublisher`, `SupervisedSubscriber` and `SupervisedRelay` it is the current
+  connection's, `None` while none is up. It holds the new connection's value by the time `on_status("live")` runs,
+  and changes on a rotation, with `generation`, before `on_generation` runs. The first `on_status("live")` comes
+  before the connect call returns, so read the first value from the returned handle.
+- `caprid-moq-core`: the core contains every application callback it calls, so one that raises ends nothing and is never
+  mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `track_status` and
+  `subscribe_namespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to
+  `subscriber.track_source`, which reach the core unchanged. Before, an exception from `on_object` or `on_subgroup_end`
+  was reported as `on_subgroup_reset` carrying the application's own error, and the rest of that subgroup was dropped;
+  an exception from `on_entry` or `on_end` was reported as a fetch `on_reset` in the same way. An exception from a
+  control-message handler such as `on_ok`, `on_done` or `on_goaway` cancelled the request on the wire with nothing
+  logged, and no later callback for it ran. A raised `MoqtProtocolError` closed the session with `PROTOCOL_VIOLATION`.
+  An exception from a session or publish session callback could stop the work in progress: a raising `on_subscribe` left
+  a subscription accepted but never bound; a raising `on_ready` stopped the session reading its control stream, so a
+  later GOAWAY on it was lost; and a raising callback during teardown stopped the teardown before the rest of the
+  pending requests and `on_closed` heard of it. The core now logs the exception with its traceback on the `moq_core`
+  logger, at error level, and carries on delivering, to that callback and to the others. It contains `Exception` only,
+  so a cancellation still propagates. An exception that the subscription from `subscribe`, `subscribe_switchable` or a
+  supervised `want` contains (#510) never reaches the core, so it is still logged once, on the `caprid_relay` logger.
+  This is a behaviour change for an application that raised on purpose. To end a subscription or fetch from a handler,
+  call its `cancel()`. To close the session, call `close()` or `destroy()`. A `destroy()` whose `on_closed` raises no
+  longer raises itself.
+- `caprid-relay`: a frame writer's diagnostics count an input gap only while the relay wants the track, as in the
+  TypeScript SDK. A frame handed over without demand is not measured, and the end of demand forgets the latest media
+  time, so a simulcast layer the encoder idled while nobody subscribed no longer reports its idle minutes as an
+  `input-gap` when a viewer wants it again. With diagnostics, the writer watches demand under frame grouping too.
+  Nothing to change in an application.
+- `caprid-moq-core`: a subscribe session fails when the peer stops or resets the session's control stream (#577).
+  This is the subscribe-side twin of the #508 fix below. `MoqtSession` used to notice a stopped control stream only
+  when the whole transport closed. Until then the session stayed live, its subscriptions waited on a dead session,
+  and `on_closed` did not fire. When the transport then closed cleanly, the session reported a clean close. The
+  session now closes the transport with `INTERNAL_ERROR` (0x1) and calls `on_closed` with the stream's error as
+  soon as the stop arrives, as the TypeScript subscribe session does. A request still waiting for its first
+  response fails with the session. A `caprid-relay` subscriber reports it as `TRANSPORT_ERROR` in phase
+  `connection`, and so does a `connect_relay` session, whose one control stream the subscribe session owns. A
+  control stream that fails because the session itself ended is not a stop: the session still reports the
+  transport's own closure, so a relay's close code such as `UNAUTHORIZED` at credential expiry is reported as
+  before, and a local `close()` is still a clean close. Nothing to change in an application.
 - `caprid-moq-core`: a publish session fails when the peer stops or resets the session's control stream (#508).
   Draft-22 §6.3 keeps a control stream open for the session's lifetime, so a peer that stops it has ended the
   session. `MoqtPublishSession` used to notice only when the whole transport closed. Until then the session stayed
@@ -63,8 +162,8 @@ is in [docs/releasing.md](../docs/releasing.md).
   logged: no later callback ran and `ended` never settled. A handler that raised `MoqtProtocolError` closed the
   connection. The SDK now logs the exception with its traceback on the `caprid_relay` logger, at error level, and
   keeps delivering to every handler. This covers `subscribe`, `subscribe_switchable` and a supervised subscriber's
-  `want`. Handlers given to `subscriber.track_source.subscribe` are not covered. Nothing to change in an
-  application.
+  `want`. Handlers given to `subscriber.track_source.subscribe` are contained by the core instead (#575). Nothing
+  to change in an application.
 - `caprid-moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
   every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
   message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a

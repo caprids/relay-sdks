@@ -53,6 +53,7 @@ from moq_core.control_messages import (
     encode_setup,
     encode_subscribe_ok,
 )
+from moq_core.errors import MoqtProtocolError
 
 ENDPOINT = "https://relay.example.com/moq"
 
@@ -506,6 +507,55 @@ class TestConnectRelay:
             "A consumer raised during delivery; the subscription delivers regardless"
         ]
         assert fake.close_calls == 0
+
+    async def test_contains_handlers_given_to_track_source_subscribe_in_the_core_with_no_wrapper_of_its_own(
+        self, connections: list[RelaySubscriber], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # Issue #575. The track source hands the caller's handlers to the core unchanged; the core contains them.
+        fake, connection, _ = await connect_fake(connections)
+        payloads: list[bytes] = []
+        ends: list[SubgroupEnd] = []
+        resets: list[SubgroupReset] = []
+        done: list[PublishDone] = []
+        goaways: list[Goaway] = []
+
+        def on_object(value: MoqtObject) -> None:
+            payloads.append(value.payload)
+            if len(payloads) == 1:
+                raise RuntimeError("application on_object failed")
+
+        def on_done(value: PublishDone) -> None:
+            done.append(value)
+            raise MoqtProtocolError("application on_done failed")
+
+        connection.track_source.subscribe(
+            MoqtSubscribeOptions(track_namespace=["live"], track_name="raw"),
+            SubscriptionHandlers(
+                on_object=on_object,
+                on_subgroup_end=ends.append,
+                on_subgroup_reset=resets.append,
+                on_done=on_done,
+                on_goaway=goaways.append,
+            ),
+        )
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(11))
+        fake.open_data_stream(encode_subgroup(11, 0, bytes([1])))
+        await wait_for(lambda: len(ends) == 1)
+        await request.send(encode_publish_done(PUBLISH_DONE_STATUS.TRACK_ENDED, 1, "track ended"))
+        await wait_for(lambda: len(done) == 1)
+        await settle()
+        assert not request.client_end.done()
+        await request.send(encode_goaway(1000))
+        await wait_for(lambda: len(goaways) == 1)
+        fake.open_data_stream(encode_subgroup(11, 1, bytes([2])))
+        await wait_for(lambda: payloads == [bytes([1]), bytes([2])])
+        assert resets == []
+        assert fake.close_calls == 0
+        assert [
+            str(record.exc_info[1]) for record in caplog.records if record.levelno >= logging.ERROR and record.exc_info
+        ] == ["application on_object failed", "application on_done failed"]
 
     async def test_provides_a_borrowed_generic_track_interface_without_connection_shutdown(
         self, connections: list[RelaySubscriber]

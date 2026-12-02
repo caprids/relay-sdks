@@ -7,10 +7,7 @@ import { type CloseInfo, WebSocketSessionError } from './errors.js';
 import { WebSocketTransport } from './transport.js';
 
 /** The transport one dial runs on: the runtime's `WebTransport`, or the WebSocket adapter. */
-type Carrier = MoqtTransport & { readonly protocol: string; readonly ready: Promise<void> };
-
-/** Which transport a {@link FallbackTransport} runs on. */
-export type FallbackCarrier = 'webtransport' | 'websocket';
+type Dial = MoqtTransport & { readonly protocol: string; readonly ready: Promise<void> };
 
 /**
  * Why a {@link FallbackTransport} dialed WebSocket. {@link WebSocketFallbackOptions.onFallback} is called with it, and
@@ -18,9 +15,9 @@ export type FallbackCarrier = 'webtransport' | 'websocket';
  * `TransportFallback`, which its supervisors read for client diagnostics.
  */
 export interface WebSocketFallbackReport {
-  /** The carrier it fell back from. */
+  /** The framing it fell back from. */
   readonly from: 'webtransport';
-  /** The carrier it dialed instead; whichever is ready first carries the session. */
+  /** The framing it dialed instead; whichever is ready first carries the session. */
   readonly to: 'websocket';
   /**
    * `unavailable`: the runtime has no usable `WebTransport`, or refused the dial outright (`error`). `slow`: the
@@ -73,7 +70,7 @@ export function assertFallbackOptions(options: WebSocketFallbackOptions): number
   return value;
 }
 
-function closeQuietly(transport: Carrier, info?: { closeCode?: number; reason?: string }): void {
+function closeQuietly(transport: Dial, info?: { closeCode?: number; reason?: string }): void {
   try {
     transport.close(info);
   } catch {
@@ -97,19 +94,19 @@ export class FallbackTransport implements MoqtTransport {
   readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStreamLike>;
 
   /** The dials still in progress. */
-  readonly #dials = new Set<Carrier>();
+  readonly #dials = new Set<Dial>();
   /**
    * The WebTransport winner's `getStats()`, once it won and when it has one (a browser's `WebTransport`). Absent before
    * `ready` and on WebSocket, which keeps none, so a reader that looks for the method finds no stats to read.
    */
   getStats?: () => Promise<unknown>;
 
-  #winner: Carrier | undefined;
-  #carrier: FallbackCarrier | undefined;
+  #winner: Dial | undefined;
+  #framing: 'webtransport' | 'websocket' | undefined;
   #fallback: WebSocketFallbackReport | undefined;
   /** Ends the race without a winner; unset once it has ended. */
   #cancel: ((info?: { closeCode?: number; reason?: string }) => void) | undefined;
-  readonly #won: Promise<Carrier>;
+  readonly #won: Promise<Dial>;
 
   constructor(url: string, protocols: readonly string[], options: WebSocketFallbackOptions = {}) {
     const delayMs = assertFallbackOptions(options);
@@ -123,9 +120,12 @@ export class FallbackTransport implements MoqtTransport {
     this.incomingBidirectionalStreams = this.#incoming((winner) => winner.incomingBidirectionalStreams);
   }
 
-  /** The transport the session runs on; undefined until `ready`. */
-  get carrier(): FallbackCarrier | undefined {
-    return this.#carrier;
+  /**
+   * Which transport the session runs on: the winning dial's framing, `@caprid/relay`'s `TransportFraming` narrowed to
+   * the two this transport dials. `undefined` until `ready` resolves.
+   */
+  get framing(): 'webtransport' | 'websocket' | undefined {
+    return this.#framing;
   }
 
   /**
@@ -161,8 +161,8 @@ export class FallbackTransport implements MoqtTransport {
     protocols: readonly string[],
     delayMs: number,
     onFallback: ((report: WebSocketFallbackReport) => void) | undefined,
-  ): Promise<Carrier> {
-    return new Promise<Carrier>((resolve, reject) => {
+  ): Promise<Dial> {
+    return new Promise<Dial>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let webTransportPending = false;
       let webTransportFailure: unknown;
@@ -182,21 +182,21 @@ export class FallbackTransport implements MoqtTransport {
         end(info);
         reject(new WebSocketSessionError('the dial was cancelled'));
       };
-      const win = (winner: Carrier, carrier: FallbackCarrier) => {
+      const win = (winner: Dial, framing: 'webtransport' | 'websocket') => {
         // A dial ready after the race ended lost it, or was cancelled.
         if (!this.#cancel) return closeQuietly(winner);
         this.#dials.delete(winner);
         end();
         this.#winner = winner;
-        this.#carrier = carrier;
-        const stats = (winner as Carrier & { getStats?: unknown }).getStats;
-        if (carrier === 'webtransport' && typeof stats === 'function') {
+        this.#framing = framing;
+        const stats = (winner as Dial & { getStats?: unknown }).getStats;
+        if (framing === 'webtransport' && typeof stats === 'function') {
           this.getStats = () => (stats as () => Promise<unknown>).call(winner);
         }
         // Settled before the callback, so a close() from it closes the winner rather than cancelling a dial.
         resolve(winner);
         // The WebSocket dial set the report when it started, and nothing changes it once the race has ended.
-        if (carrier === 'websocket' && this.#fallback) {
+        if (framing === 'websocket' && this.#fallback) {
           try {
             onFallback?.(this.#fallback);
           } catch {}
@@ -241,10 +241,10 @@ export class FallbackTransport implements MoqtTransport {
       };
 
       const NativeWebTransport = usableWebTransport();
-      let webTransport: Carrier | undefined;
+      let webTransport: Dial | undefined;
       if (NativeWebTransport) {
         try {
-          webTransport = new NativeWebTransport(url, { protocols: [...protocols] }) as unknown as Carrier;
+          webTransport = new NativeWebTransport(url, { protocols: [...protocols] }) as unknown as Dial;
         } catch (error) {
           // A runtime that refuses the dial outright (a policy, a URL it will not take) falls back too.
           webTransportFailure = error;
@@ -277,7 +277,7 @@ export class FallbackTransport implements MoqtTransport {
   }
 
   /** The winner's incoming streams, one at a time; the readable ends with the winner's (TA-12). */
-  #incoming<S>(select: (winner: Carrier) => ReadableStream<S>): ReadableStream<S> {
+  #incoming<S>(select: (winner: Dial) => ReadableStream<S>): ReadableStream<S> {
     let reader: ReadableStreamDefaultReader<S> | undefined;
     let cancelled: { reason: unknown } | undefined;
     return new ReadableStream<S>(
