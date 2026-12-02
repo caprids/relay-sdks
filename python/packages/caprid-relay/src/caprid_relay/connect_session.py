@@ -248,6 +248,7 @@ class _Connecting(Generic[T]):
 
     transport: MoqtTransport | None = None
     session: T | None = None
+    framing: Framing = "webtransport"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -269,6 +270,7 @@ class RelaySessionLifetime(Generic[T]):
         "closed",
         "endpoint",
         "expires_at",
+        "framing",
         "session",
     )
 
@@ -282,10 +284,13 @@ class RelaySessionLifetime(Generic[T]):
         close: Callable[[], None],
         expires_at: datetime | None,
         endpoint: str,
+        framing: Framing,
     ) -> None:
         self.session = session
         self.expires_at = expires_at
         """When the relay ends the session for the credential's expiry, if known."""
+        self.framing: Framing = framing
+        """Which transport carries the connection: the factory's ``framing`` once the transport was ready."""
         self.endpoint = endpoint
         """The endpoint the connection dialed, before the provider's token was added.
 
@@ -551,7 +556,9 @@ async def open_relay_session(
 
         await ready
         assert_open()
-        setup_options = _endpoint_setup_options(created.framing, connect_url)
+        # Read once, so the connection reports the framing its SETUP was built for.
+        state.framing = created.framing
+        setup_options = _endpoint_setup_options(state.framing, connect_url)
 
         session = create_session(
             transport,
@@ -613,6 +620,7 @@ async def open_relay_session(
         lambda: finish(),
         target.expires_at,
         target.endpoint,
+        state.framing,
     )
 
 

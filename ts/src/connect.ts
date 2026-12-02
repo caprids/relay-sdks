@@ -13,7 +13,12 @@ import {
   type SubscribeOk,
   type SubscriptionHandlers,
 } from '@caprid/moq-core';
-import { assertTimeoutMs, type ConnectRelaySubscriberOptions, openRelaySession } from './connect-session.js';
+import {
+  assertTimeoutMs,
+  type ConnectRelaySubscriberOptions,
+  openRelaySession,
+  type TransportFraming,
+} from './connect-session.js';
 import { createNamespaceEvents, type NamespaceEventOptions, type NamespaceEvents } from './namespace-events.js';
 import {
   createSubscription,
@@ -177,6 +182,13 @@ export interface RelaySubscriber {
    */
   readonly expiresAt: Date | undefined;
   /**
+   * Which transport this connection runs on: `'webtransport'`, `'native-quic'` or `'websocket'`, as the transport
+   * factory named it once the transport was ready. A factory that names none is WebTransport, as the connection's
+   * SETUP takes it. With `withWebSocketFallback` (`@caprid/relay-websocket`) it says which dial won. Fixed for the
+   * connection's life.
+   */
+  readonly framing: TransportFraming;
+  /**
    * Whether the relay's SETUP declared subscriber max age (the MoQ Timestamp extension's MAX_AGE option, `0x915C4`), so
    * a `parameters.maxAge` on `subscribe`, `subscribeSwitchable`, `subscribeEvents`, `update()` or `trackSource.subscribe`
    * reaches it. While false the SDK leaves `maxAge` off every request, as the extension requires. moq-dev main declares
@@ -226,11 +238,12 @@ export interface SubscribingConnection {
   close(): void;
   protocol: MoqtProtocolId;
   expiresAt: Date | undefined;
+  framing: TransportFraming;
 }
 
 /** The {@link RelaySubscriber} surface of a connection whose subscribe driver is `connection.session`. */
 export function relaySubscriberOf(connection: SubscribingConnection): RelaySubscriber {
-  const { session: connected, closed, observeClosed, assertOpen, close, protocol, expiresAt } = connection;
+  const { session: connected, closed, observeClosed, assertOpen, close, protocol, expiresAt, framing } = connection;
 
   /** Prefixes with a namespace request open on this connection (namespace-events.ts, `claimPrefix`). */
   const prefixes = new Set<readonly string[]>();
@@ -275,6 +288,7 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
   return {
     closed,
     expiresAt: expiresAt === undefined ? undefined : new Date(expiresAt.getTime()),
+    framing,
     // The relay's SETUP arrived before the connection was returned, so this never changes.
     maxAgeSupported: connected.maxAgeSupported,
     trackSource,

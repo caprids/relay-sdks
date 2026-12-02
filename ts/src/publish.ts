@@ -7,7 +7,12 @@ import {
   type RegisteredTrack,
   type SubgroupWriter,
 } from '@caprid/moq-core';
-import { assertTimeoutMs, type ConnectRelayOptions, openRelaySession } from './connect-session.js';
+import {
+  assertTimeoutMs,
+  type ConnectRelayOptions,
+  openRelaySession,
+  type TransportFraming,
+} from './connect-session.js';
 import {
   type DeliveryTimeouts,
   NO_DELIVERY_TIMEOUTS,
@@ -230,6 +235,13 @@ export interface RelayPublisher {
    * with `UNAUTHORIZED` in phase `connection`; open a replacement before it. Supervised connections do.
    */
   readonly expiresAt: Date | undefined;
+  /**
+   * Which transport this connection runs on: `'webtransport'`, `'native-quic'` or `'websocket'`, as the transport
+   * factory named it once the transport was ready. A factory that names none is WebTransport, as the connection's
+   * SETUP takes it. With `withWebSocketFallback` (`@caprid/relay-websocket`) it says which dial won. Fixed for the
+   * connection's life.
+   */
+  readonly framing: TransportFraming;
   /**
    * End all tracks, retract the namespace, and wait for transport shutdown. First waits, for up to
    * the largest writeTimeoutMs among the tracks, for completed groups the relay has not yet
@@ -534,6 +546,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
     announced: publication.announced,
     closed,
     expiresAt: lifetime.expiresAt === undefined ? undefined : new Date(lifetime.expiresAt.getTime()),
+    framing: lifetime.framing,
     registerTrack: (options) => publication.registerTrack(options),
     close() {
       shutdown ??= (async () => {
