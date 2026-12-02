@@ -32,7 +32,7 @@ from ._supervision import SupervisedStatus, SupervisionBackoff
 from ._supervisor import SupervisedPublication
 from .cancellation import CancellationToken, Cancelled
 from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
-from .connect_session import ConnectingTransport, RelayCredential, RelayTransportFactory
+from .connect_session import ConnectingTransport, Framing, RelayCredential, RelayTransportFactory
 from .errors import RelayError, RelayErrorCode, RelayErrorPhase
 from .namespace_events import SNAPSHOT_LIMIT, SNAPSHOT_QUIET, NamespaceEvent, NamespaceEvents
 from .payload import read_json, read_text
@@ -74,6 +74,7 @@ __all__ = [
     "Cancelled",
     "Closed",
     "ConnectingTransport",
+    "Framing",
     "Goaway",
     "GoawayEvent",
     "KeyValuePair",

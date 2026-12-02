@@ -6,6 +6,12 @@ import weakref
 from typing import Any
 
 import pytest
+from core_helpers.control_stream import (
+    ControlStreamTransport,
+    EndingControlStreamTransport,
+    SessionEnded,
+    StreamStopped,
+)
 from core_helpers.fake_transport import FakeTransport, create_fake_transport, encode_subgroup
 from core_helpers.waiting import settle, wait_for
 
@@ -1228,6 +1234,140 @@ class TestCreateMoqtSession:
         await wait_for(lambda: on_ok.called)
         assert on_ok.last == SubscribeOk(track_alias=3, parameters=MessageParameters(expires=5), track_properties=[])
         harness.session.destroy()
+
+
+class _CloseStopsControlTransport(ControlStreamTransport):
+    """A transport whose ``close`` fails the control stream with a stream error before it returns.
+
+    It reports no ``ended``, so neither half of the watcher's guard covers the failure.
+    """
+
+    def __init__(self, inner: FakeTransport) -> None:
+        super().__init__(inner)
+        self.closes: list[tuple[int, str]] = []
+
+    def close(self, close_code: int = 0, reason: str = "") -> None:
+        self.closes.append((close_code, reason))
+        assert self.control is not None
+        self.control.peer_stop(StreamStopped())
+        super().close(close_code, reason)
+
+
+class TestControlStreamWatcher:
+    """§6.3: a peer that stops the subscriber's control stream has ended the session."""
+
+    async def _harness(self) -> tuple[FakeTransport, ControlStreamTransport, MoqtSession, Recorder]:
+        on_closed = Recorder()
+        fake = create_fake_transport()
+        client = ControlStreamTransport(fake)
+        session = create_moqt_session(client, MoqtSessionConfig(callbacks=MoqtSessionCallbacks(on_closed=on_closed)))
+        fake.send_server_setup()
+        await session.ready
+        return fake, client, session, on_closed
+
+    async def test_fails_the_session_when_the_peer_stops_the_control_stream(self) -> None:
+        fake, client, session, on_closed = await self._harness()
+        on_error = Recorder()
+        session.subscribe(options(["live"], "video"), SubscriptionHandlers(on_error=on_error))
+        await (await fake.next_request_stream()).first_message
+
+        # The peer stops the control stream and leaves the transport open. The stream is idle after
+        # SETUP, so only the watcher can notice.
+        assert client.control is not None
+        stop = StreamStopped()
+        client.control.peer_stop(stop)
+
+        await wait_for(lambda: on_closed.called)
+        assert on_closed.last.error is stop
+        assert session._destroyed
+        assert fake.close_info is not None
+        assert fake.close_info.close_code == SESSION_ERROR.INTERNAL_ERROR
+        # A request still waiting for its answer hears of the failure.
+        assert on_error.called
+        assert len(on_closed.calls) == 1
+
+    async def test_the_watcher_is_silent_while_the_control_stream_is_healthy(self) -> None:
+        fake, _client, session, on_closed = await self._harness()
+        on_ok = Recorder()
+        session.subscribe(options(["live"], "video"), SubscriptionHandlers(on_ok=on_ok))
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_subscribe_ok(7))
+        await wait_for(lambda: on_ok.called)
+
+        await settle(0.05)
+
+        assert not on_closed.called
+        assert not session._destroyed
+        assert fake.close_info is None
+        session.destroy()
+
+    async def test_a_clean_local_close_is_not_reported_as_a_control_stream_failure(self) -> None:
+        # The worst case for a local close: the transport fails the control stream with a stream
+        # error inside close(), and does not say it has ended. close() marks the session destroyed
+        # before the watcher can run, so the watcher's failure changes nothing.
+        on_closed = Recorder()
+        fake = create_fake_transport()
+        client = _CloseStopsControlTransport(fake)
+        session = create_moqt_session(client, MoqtSessionConfig(callbacks=MoqtSessionCallbacks(on_closed=on_closed)))
+        fake.send_server_setup()
+        await session.ready
+
+        session.close()
+        await settle(0.05)
+
+        assert on_closed.calls == [(Closed(),)]
+        assert client.closes == [(SESSION_ERROR.NO_ERROR, "")]
+
+    async def _ended_harness(
+        self, *, end_aware: bool, closure: BaseException | None = None
+    ) -> tuple[EndingControlStreamTransport, MoqtSession, Recorder]:
+        on_closed = Recorder()
+        fake = create_fake_transport()
+        client = EndingControlStreamTransport(fake, end_aware=end_aware, closure=closure)
+        session = create_moqt_session(client, MoqtSessionConfig(callbacks=MoqtSessionCallbacks(on_closed=on_closed)))
+        fake.send_server_setup()
+        await session.ready
+        return client, session, on_closed
+
+    async def test_a_session_error_on_the_control_stream_leaves_the_closure_to_the_transport(self) -> None:
+        # The peer closed the session cleanly. The transport fails the control stream with a session
+        # error (TA-23) before wait_closed returns.
+        client, session, on_closed = await self._ended_harness(end_aware=False)
+
+        client.end(SessionEnded())
+        await settle(0.05)
+
+        # The watcher stood aside: nothing closed the transport with INTERNAL_ERROR, and nothing was
+        # reported while the transport's own closure was pending.
+        assert client.closes == []
+        assert not on_closed.called
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: on_closed.called)
+        assert on_closed.calls == [(Closed(),)]
+        assert client.closes == []
+
+    async def test_a_stream_failure_from_an_ended_transport_does_not_hide_the_close_code(self) -> None:
+        # The peer ended the session with an application close code, and its teardown also stopped
+        # the control stream. The stop is a stream error, so only the transport's `ended` tells the
+        # watcher that the closure caused it. The session must report the peer's close, not the stop.
+        peer_close = SessionEnded(close_code=SESSION_ERROR.UNAUTHORIZED)
+        client, session, on_closed = await self._ended_harness(end_aware=True, closure=peer_close)
+
+        client.end(StreamStopped())
+        await settle(0.05)
+
+        assert client.closes == []
+        assert not on_closed.called
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: on_closed.called)
+        assert len(on_closed.calls) == 1
+        assert on_closed.last.error is peer_close
+        assert client.closes == []
 
 
 def _room() -> MoqtSubscribeNamespaceOptions:

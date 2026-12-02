@@ -36,6 +36,13 @@ all its packages. [ADR 0003](adr/0003-hand-cut-lockstep-releases.md) records why
    git tag ts/v0.2.0 && git push caprids ts/v0.2.0
    ```
 
+5. Right after the release PR merges, open a PR that adds an empty `## Unreleased` heading above
+   `## 0.2.0` in the `CHANGELOG.md` of each language released, so the next PR has a place for its
+   entry. A PR that branched before the release and adds an entry under `## Unreleased` still
+   merges with no conflict, and its entry then reads as shipped in 0.2.0. So list the open PRs
+   that touch a `CHANGELOG.md` (`gh pr diff <n> -R muxinc/relay-sdks`) and ask their authors to
+   merge `main` and move the entry under `## Unreleased`.
+
 The workflow checks the tag against every manifest and the changelog, and runs the language's full
 check. It builds and packs everything, installs the packages into an empty project, and imports
 them. Then it publishes and creates a GitHub release with the changelog section and the packages

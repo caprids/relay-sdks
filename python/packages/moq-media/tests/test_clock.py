@@ -292,3 +292,9 @@ class TestPlayoutClock:
             clock.due(float("nan"))  # ty: ignore[invalid-argument-type]
         with pytest.raises(ValueError):
             clock.report_audio(0, at_us=float("inf"))  # ty: ignore[invalid-argument-type]
+        # An int too large for a float is not finite, not an OverflowError.
+        for huge in (10**400, -(10**400)):
+            with pytest.raises(ValueError):
+                clock.due(huge)
+            with pytest.raises(ValueError):
+                PlayoutClock(late_drop_us=huge)

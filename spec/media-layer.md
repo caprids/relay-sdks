@@ -1359,7 +1359,10 @@ track is the conforming way. A supervised publisher's new generation would repla
 connection, so the track name it is. The listener subscribes to the new track once the new catalog
 reaches it, about a round trip, and a frame writer skips frames the relay has no subscription for,
 so frames written to a replacement wait, in order, for its first relay subscription (`demandWaitMs` /
-`demand_wait`, default 2 s), then go out.
+`demand_wait`, default 2 s), then go out. The wait is a number from 0 up to the deadline bound,
+2147483647 ms or 2147483.647 s. A value that is not a number is a `TypeError`, and one that is
+negative, NaN, infinite or above the bound is a `RangeError` / `ValueError`
+([behavior.md, Arguments](behavior.md#arguments)).
 
 **The listener** keeps the catalog subscription open. When a catalog no longer lists the track it
 plays and lists another of the same role, render group and namespace (`findReplacementTrack` /

@@ -111,6 +111,43 @@ export function rotationDue(deadline: number | undefined, manual: Promise<void>,
   return Promise.race([timed.catch(() => new Promise<void>(() => {})), manual]);
 }
 
+/**
+ * Paces the rotations a relay's GOAWAY asks for. A GOAWAY on a connection that was up for less than the backoff's
+ * longest delay continues a streak: its connection was a replacement that landed on the draining relay again, before
+ * anything steered new connections away from it. Any other GOAWAY starts a streak. The first two in a streak rotate at
+ * once; from the third, the rotation waits out the reconnection backoff first, so a supervisor does not redial a
+ * draining relay in a loop while the connection it has still serves.
+ */
+export function goawayPacer(backoff: Required<SupervisionBackoff>) {
+  let streak = 0;
+  return (upAt: number, rotate: () => void, signal: AbortSignal): void => {
+    streak = streak > 0 && performance.now() - upAt < backoff.maxDelayMs ? streak + 1 : 1;
+    if (streak < 3) {
+      rotate();
+      return;
+    }
+    sleep(backoffDelay(streak - 3, backoff), signal).then(rotate, () => {});
+  };
+}
+
+/** Check `allowGoawayHostChange`: a boolean, or left out. */
+export function goawayHostOption(value: unknown): void {
+  if (value !== undefined && typeof value !== 'boolean') throw new TypeError('allowGoawayHostChange must be a boolean');
+}
+
+/** The longest a GOAWAY's rotation waits before dialing its replacement. */
+export const GOAWAY_SPREAD_MS = 1_000;
+
+/**
+ * How long a GOAWAY's rotation waits before dialing: a random share of a second, or of a tenth of the GOAWAY's timeout
+ * when it gives one, so that every client of a draining relay does not redial, and call its token provider, in the
+ * same instant. The old connection serves meanwhile.
+ */
+export function goawaySpreadDelay(timeoutMs: number): number {
+  const ceiling = timeoutMs > 0 ? Math.min(GOAWAY_SPREAD_MS, timeoutMs / 10) : GOAWAY_SPREAD_MS;
+  return Math.floor(Math.random() * ceiling);
+}
+
 /** Resolve after `ms`, or reject with the abort reason once `signal` aborts. */
 export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {

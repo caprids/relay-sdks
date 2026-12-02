@@ -63,6 +63,11 @@ export interface WriteSlotDependencies {
   settlingGroups: SettlingGroups;
   /** Whether a current relay solicitation covers the namespace; undefined before any arrived. */
   namespaceSolicited(): boolean | undefined;
+  /**
+   * Set when the connection's token grants no publishing: a write that would wait for demand fails at once with
+   * {@link noPublishGrantError}, since no solicitation and so no demand can come.
+   */
+  noPublishGrant?: boolean;
   /** Throws the connection's closing error once the connection has ended. */
   assertOpen(): void;
   /** Tell the core the track is done, so it FINs any live subscription stream. */
@@ -146,11 +151,24 @@ export const MOVED_OFF: unique symbol = Symbol('movedOff');
 /** A group writer that may carry {@link MOVED_OFF}. */
 export type MaybeMovedOff = { readonly [MOVED_OFF]?: boolean };
 
+/**
+ * The failure for publishing on a connection whose token grants no publishing: it has a `get` claim and no `put` claim
+ * ("Publishing" in spec/behavior.md). A session's grant cannot change, so the relay will never solicit the namespace.
+ */
+export function noPublishGrantError(phase: RelayErrorPhase): RelayError {
+  return new RelayError(
+    'NAMESPACE_NOT_SOLICITED',
+    "The connection's token grants no publishing (a get claim and no put claim), so the relay will not solicit this namespace; connect with a token whose put claim covers it",
+    phase,
+  );
+}
+
 export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
   const {
     openSubgroup,
     settlingGroups,
     namespaceSolicited,
+    noPublishGrant = false,
     assertOpen,
     endTrack,
     writeTimeoutMs,
@@ -349,6 +367,9 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
   };
   const openStream = async (operation: Operation) => {
     if (alias === undefined) {
+      // No solicitation can come, so no demand can either: fail now rather than at the write deadline.
+      if (noPublishGrant) operation.cancel(noPublishGrantError(operation.phase), RESET_CODE.CANCELLED);
+      check(operation);
       await operation.demand;
       check(operation);
       if (alias === undefined)

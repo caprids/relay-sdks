@@ -337,6 +337,12 @@ async def test_refuses_a_banned_key_an_event_it_cannot_see_and_options_of_the_wr
         publish(batch_count=1.5)
     with pytest.raises(ValueError):
         publish(batch_interval=-1)
+    # NaN, infinity and an int too large for a float are out of range, not an OverflowError.
+    for seconds in (float("nan"), float("inf"), 10**400, -(10**400)):
+        with pytest.raises(ValueError):
+            publish(interval=seconds)
+        with pytest.raises(ValueError):
+            publish(batch_interval=seconds)
     with pytest.raises(ValueError):
         publish(priority=256)
     with pytest.raises(TypeError):

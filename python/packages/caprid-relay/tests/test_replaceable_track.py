@@ -129,6 +129,12 @@ class TestCreation:
             ({"demand_wait": True}, TypeError),
             ({"demand_wait": -1}, ValueError),
             ({"demand_wait": float("nan")}, ValueError),
+            ({"demand_wait": float("inf")}, ValueError),
+            ({"demand_wait": 2_147_483.648}, ValueError),
+            ({"demand_wait": 10**400}, ValueError),
+            ({"demand_wait": -(10**400)}, ValueError),
+            ({"writer_options": "frame"}, TypeError),
+            ({"writer_options": ["grouping"]}, TypeError),
         ]:
             arguments: dict[str, Any] = {
                 "track": "audio",
@@ -141,6 +147,15 @@ class TestCreation:
                 ReplaceableTrack(publisher, **arguments)
 
         assert publisher.calls == []
+
+    async def test_demand_wait_takes_the_deadline_bound(self) -> None:
+        publisher, catalog = Publisher(), Catalog()
+        reply = ReplaceableTrack(
+            publisher, track="audio", catalog_service=catalog, build_catalog=catalog.build, demand_wait=2_147_483.647
+        )
+
+        assert reply.track == "audio"
+        await reply.close()
 
 
 class TestReplace:

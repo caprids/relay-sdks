@@ -20,7 +20,7 @@ import {
 } from '@caprid/moq-core';
 import type { Diagnostics } from './client-diagnostics.js';
 import { type ConnectRelaySubscriberOptions, connectRelaySubscriber, type RelaySubscriber } from './connect.js';
-import { assertTimeoutMs, type RelaySessionHooks } from './connect-session.js';
+import { assertTimeoutMs, type RelaySessionHooks, type TransportFraming } from './connect-session.js';
 import { diagnosticsOption, wantDiagnostics } from './diagnostics-report.js';
 import { DISCOVERY_LINGER_MS, type DiscoveryIndex, discoveryEnding, refusedForGood } from './discovery.js';
 import {
@@ -34,6 +34,7 @@ import { SubscriptionRequestError, synchronousCallback } from './subscription.js
 import {
   backoffDelay,
   backoffOptions,
+  goawayHostOption,
   isFreshNamespaceRejection,
   isPermanentRequestError,
   RECONNECT_BACKOFF,
@@ -64,6 +65,12 @@ export interface ConnectSupervisedSubscriberOptions extends ConnectRelaySubscrib
    * opened, make-before-break. Default 60 seconds; never earlier than halfway through the time left.
    */
   rotateBeforeMs?: number;
+  /**
+   * Whether a GOAWAY's New Session URI may move the connection to another host. A supervisor rotates when the relay
+   * sends GOAWAY, and dials the URI the relay names if it has the live connection's host; with this set, whatever its
+   * host. An empty URI dials the same endpoint again. Default false.
+   */
+  allowGoawayHostChange?: boolean;
   /**
    * Called on every status change; `error` is what ended the previous connection or failed the last attempt. A throw
    * stops the supervisor with that error: a pending `connectSupervisedSubscriber` rejects with it and `closed` resolves
@@ -209,6 +216,14 @@ export interface SupervisedSubscriber {
    * Ignored for an unknown key and while no subscription is accepted.
    */
   catchUp(key: string): void;
+  /**
+   * Which transport the live connection runs on, as its `RelaySubscriber.framing` says, or `undefined` while no
+   * connection serves: before the first one, while reconnecting, and from `close()` on. It already holds the new
+   * connection's value when `onStatus('live')` is called, and it is `undefined` again before `onStatus` reports
+   * `reconnecting`. A rotation keeps the status `live` and changes this in the turn the replacement takes over, with
+   * no callback, since a supervised subscriber has no generation: read it when it matters, not once per `live`.
+   */
+  readonly framing: TransportFraming | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
@@ -345,10 +360,19 @@ export async function superviseRelaySubscriber(
   if (typeof options !== 'object' || options === null) {
     throw new TypeError('connectSupervisedSubscriber takes an options object');
   }
-  const { reconnect, rotateBeforeMs: rotateBefore, onStatus, signal, diagnostics, ...connection } = options;
+  const {
+    reconnect,
+    rotateBeforeMs: rotateBefore,
+    allowGoawayHostChange,
+    onStatus,
+    signal,
+    diagnostics,
+    ...connection
+  } = options;
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
   const reporting = diagnosticsOption(diagnostics)?.scope('subscriber');
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
+  goawayHostOption(allowGoawayHostChange);
   signal?.throwIfAborted();
 
   const supervisor = createSupervisor<ConnectRelaySubscriberOptions>(
@@ -360,10 +384,20 @@ export async function superviseRelaySubscriber(
         get expiresAt() {
           return subscriber.expiresAt;
         },
+        framing: subscriber.framing,
         close: () => subscriber.close(),
       };
     },
-    { what: 'Supervised subscriber', connection, signal, backoff, rotateBeforeMs, onStatus, diagnostics: reporting },
+    {
+      what: 'Supervised subscriber',
+      connection,
+      signal,
+      backoff,
+      rotateBeforeMs,
+      allowGoawayHostChange,
+      onStatus,
+      diagnostics: reporting,
+    },
   );
   const wants = createWantSurface(supervisor, reporting);
   await supervisor.start();
@@ -371,6 +405,9 @@ export async function superviseRelaySubscriber(
   return {
     get status() {
       return supervisor.status;
+    },
+    get framing() {
+      return supervisor.framing;
     },
     closed: supervisor.closed,
     ...wants,
