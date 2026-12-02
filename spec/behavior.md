@@ -148,7 +148,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `UPDATE_QUEUE_FULL` | More than eight updates were issued before the subscription was accepted; await acceptance (`onSubscribed` / `on_subscribed`) before updating again. Nothing was sent for the refused update. |
 | `SUBSCRIPTION_CHANGED` | Upstream demand ended or changed during an operation; choose fresh data or a new random-access point. It can be group-level: the relay may stop one group's stream while its subscription continues, so check `hasDemand` / `has_demand` rather than assume demand ended. |
 | `RECONNECTING` | A [supervised publisher](#supervised-publisher) had no live generation for the operation, or the connection under it ended (phase `connection`). Nothing is replayed: write the next object once the publisher is live again. |
-| `GOAWAY` | The relay requested migration; open a replacement connection. A supervised connection never reports it for a connection that is up: it rotates instead ([rotation](#rotation)). A GOAWAY while a connection is still being set up fails that attempt, retried as any other failure: reported with the status while reconnecting, and not at all during a rotation, where the old connection serves on. |
+| `GOAWAY` | The relay requested migration; open a replacement connection. A supervised connection never reports it for a connection that is up: it rotates instead ([rotation](#rotation)). A GOAWAY before the relay's SETUP fails that attempt, retried as any other failure: reported with the status while reconnecting, and not at all during a rotation, where the old connection serves on. |
 | `TRANSPORT_ERROR` | Inspect the original cause and connection state before deciding whether to reconnect or publish again. In TypeScript, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake, so a retry policy should treat it like `CONNECTION_TIMEOUT` (see [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits)). |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without a WebTransport that can negotiate protocols; in Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed (TypeScript). |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. In phase `connection`, the relay ended a live session because its credential expired or its grant was revoked ([credential lifetime](#credential-lifetime)); connect again with a fresh token. TypeScript reports it in browsers and over native QUIC (`@caprid/relay/node`); against relays before moq-relay 0.17.0 a browser does not see the close, so there it arrives as `TRANSPORT_ERROR`. |
@@ -801,8 +801,10 @@ Every supervisor:
 - Replace their connection before its credential expires, make-before-break ([rotation](#rotation)).
 - Treat a GOAWAY from the relay as a request to rotate, not as the connection ending: the connection
   keeps serving, and a [rotation](#rotation) replaces it, with no `reconnecting` status (draft-22
-  §6.6.1). The status stays `live`. A GOAWAY while a connection is still being set up fails that
-  attempt, which is retried as any other failure.
+  §6.6.1). The status stays `live`. A GOAWAY that arrives with the relay's SETUP, before the
+  connection is handed back, counts as one on a connection that is up: a replacement the relay
+  drains at once rotates again, paced, while the connection it replaces serves on. Only a GOAWAY
+  before the relay's SETUP fails the attempt, which is retried as any other failure.
 - Say which transport the connection that serves runs on, as a read-only `framing`: that
   connection's own `framing` ([connection](#transport-fallback)), or `undefined` / `None` while no
   connection serves: before the first, while reconnecting, and from `close()` on. There is no

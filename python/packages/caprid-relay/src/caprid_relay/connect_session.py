@@ -316,10 +316,11 @@ class _SessionHooks:
     """
 
     on_goaway: Callable[[Goaway], None] | None = None
-    """Told a GOAWAY on an established connection, which then keeps serving until the relay closes it or the
-    supervisor does (draft-22 §6.6.1). It can be told more than once for one connection: a duplex connection hears
-    the GOAWAY on both its halves. Without it, a GOAWAY ends the connection with ``GOAWAY``, as the primitives
-    document. A GOAWAY while the connection is still being set up fails the attempt either way."""
+    """Told a GOAWAY on a connection whose SETUP the relay has sent, even one read with the SETUP before the
+    connect call returns, which then keeps serving until the relay closes it or the supervisor does (draft-22
+    §6.6.1). It can be told more than once for one connection: a duplex connection hears the GOAWAY on both its
+    halves. Without it, a GOAWAY ends the connection with ``GOAWAY``, as the primitives document. A GOAWAY before
+    the relay's SETUP fails the attempt either way."""
     url: str | None = None
     """Dial this endpoint instead of ``options.url``: a GOAWAY's New Session URI."""
     token: tuple[str | RelayCredential | None] | None = None
@@ -600,10 +601,21 @@ async def open_relay_session(
 
         return remove
 
+    def setup_received() -> bool:
+        """Whether the relay's SETUP has arrived: the session's ``ready`` settled without failing."""
+        if established:
+            return True
+        session = state.session
+        if session is None or not session.ready.done() or session.ready.cancelled():
+            return False
+        return session.ready.exception() is None
+
     def on_goaway(goaway: Goaway) -> None:
         migrate = None if hooks is None else hooks.on_goaway
 
-        if established and migrate is not None:
+        # From the relay's SETUP on, the session serves: a GOAWAY read with it, before this call returns, is the
+        # supervisor's to rotate on, as one after it is. Only a GOAWAY before SETUP fails the attempt.
+        if setup_received() and migrate is not None:
             if not stopped:
                 migrate(goaway)
 

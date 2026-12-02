@@ -256,6 +256,45 @@ class TestAGoawayWithTheSupervisorHook:
         assert (failure.value.code, failure.value.phase) == ("GOAWAY", "connecting")
         assert heard == []
 
+    async def test_hands_the_hook_a_goaway_read_with_the_setup_and_the_attempt_succeeds(self) -> None:
+        fake = create_fake_transport()
+        heard: list[Goaway] = []
+        given: list[LifetimeCallbacks] = []
+
+        class ScriptedSession:
+            """A session whose SETUP arrives with a GOAWAY right behind it, before the connect call resumes."""
+
+            def __init__(self) -> None:
+                self.ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+            def destroy(self, error: BaseException | None = None) -> None:
+                pass
+
+        sessions: list[ScriptedSession] = []
+
+        def create_session(_transport: object, callbacks: LifetimeCallbacks, _options: object) -> ScriptedSession:
+            given.append(callbacks)
+            sessions.append(ScriptedSession())
+            return sessions[-1]
+
+        opening = connect_with(
+            _SessionHooks(on_goaway=heard.append),
+            lambda: open_relay_session(
+                ConnectRelayOptions(
+                    url=URL, create_transport=lambda _url, _protocols: ConnectingTransport(fake, completed())
+                ),
+                create_session,
+            ),
+        )
+        await wait_for(lambda: bool(given))
+        # In one turn, as the session's reader does: SETUP settles `ready`, then the GOAWAY behind it is read.
+        sessions[0].ready.set_result(None)
+        given[0].on_goaway(Goaway(timeout=10_000))
+        lifetime = await opening
+        assert heard == [Goaway(timeout=10_000)]
+        assert not await settled(lifetime.closed)
+        lifetime.close()
+
     async def test_keeps_the_hooks_from_a_connection_opened_by_the_connection_s_own_tasks(
         self, cleanup: Cleanup
     ) -> None:

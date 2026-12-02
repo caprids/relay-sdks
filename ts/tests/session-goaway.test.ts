@@ -185,6 +185,40 @@ describe('a GOAWAY with the supervisor hook', () => {
   });
 });
 
+describe('a GOAWAY read with the SETUP', () => {
+  it('goes to the hook, and the attempt succeeds', async () => {
+    const fake = createFakeTransport();
+    const hook = vi.fn();
+    let callbacks: Pick<MoqtSessionCallbacks, 'onReady' | 'onGoaway'> | undefined;
+    let ready!: () => void;
+    // The relay's SETUP and a GOAWAY right behind it: the session reports both before `ready` settles.
+    const opening = openRelaySession(
+      {
+        url,
+        createTransport: () => ({ transport: fake.transport, ready: Promise.resolve() }),
+        [onSessionGoaway]: hook,
+      },
+      (_transport, given) => {
+        callbacks = given;
+        return {
+          ready: new Promise<void>((resolve) => {
+            ready = resolve;
+          }),
+          destroy: () => {},
+        };
+      },
+    );
+    await vi.waitFor(() => expect(callbacks).toBeDefined());
+    callbacks?.onReady?.([]);
+    callbacks?.onGoaway?.({ newSessionUri: '', timeout: 10_000 });
+    ready();
+    const lifetime = await opening;
+    cleanup.push(() => lifetime.close());
+    expect(hook).toHaveBeenCalledWith({ newSessionUri: '', timeout: 10_000 });
+    expect(await settled(lifetime.closed)).toBe(false);
+  });
+});
+
 describe('a GOAWAY without the hook', () => {
   it('still ends a publisher connection with GOAWAY', async () => {
     const pair = createTransportPair();

@@ -259,11 +259,12 @@ export const resolveTransport = Symbol('resolveTransport');
 export const reportEndpoint = Symbol('reportEndpoint');
 
 /**
- * Internal to the supervisors, never part of the public options: a GOAWAY on a connection that is up goes here, with
- * its New Session URI and timeout, and the connection keeps serving until the relay closes it or the supervisor does
- * (draft-22 §6.6.1). It can be told more than once for one connection: a duplex connection hears the GOAWAY on both
- * its halves. Without it, a GOAWAY ends the connection with `GOAWAY`, as the primitives document. A GOAWAY while the
- * connection is still being set up fails the attempt either way.
+ * Internal to the supervisors, never part of the public options: a GOAWAY on a connection whose SETUP the relay has
+ * sent goes here, with its New Session URI and timeout, even one read with the SETUP before the connect call returns,
+ * and the connection keeps serving until the relay closes it or the supervisor does (draft-22 §6.6.1). It can be told
+ * more than once for one connection: a duplex connection hears the GOAWAY on both its halves. Without it, a GOAWAY
+ * ends the connection with `GOAWAY`, as the primitives document. A GOAWAY before the relay's SETUP fails the attempt
+ * either way.
  */
 export const onSessionGoaway = Symbol('onSessionGoaway');
 
@@ -463,7 +464,9 @@ export async function openRelaySession<T extends Session>(
         },
         onGoaway: (goaway) => {
           const migrate = options[onSessionGoaway];
-          if (established && migrate) {
+          // From the relay's SETUP on, the session serves: a GOAWAY read with it, before this call returns, is the
+          // supervisor's to rotate on, as one after it is. Only a GOAWAY before SETUP fails the attempt.
+          if (setupReceived && migrate) {
             if (!stopped) migrate(goaway);
             return;
           }
