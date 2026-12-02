@@ -38,8 +38,11 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
   WebSocket at once. The adapter calls `onFallback(report)` each time a connection ends up on WebSocket, and every
   connection decides afresh. `report.reason` says why: `'unavailable'` (no usable `WebTransport`, or the runtime
   refused the dial), `'slow'` (the WebSocket was ready first) or `'failed'` (the WebTransport handshake failed), with
-  what failed in `report.error`. It is the same `WebSocketFallbackReport` the connection's `fallback` holds. After `ready`, the factory's `framing` and the transport's `carrier` say which transport
-  won.
+  what failed in `report.error`. It is the same `WebSocketFallbackReport` the connection's `fallback` holds. After `ready`, the factory result's
+  `framing` and the transport's `framing` say which transport won: `'webtransport'` or `'websocket'`. Before `ready`,
+  the transport's reads `undefined` and the factory result's reads `'webtransport'`. An application does not need
+  either: every `@caprid/relay` connection, supervised or not, has a `framing` member that says which transport it
+  is on.
 
 ## What differs from WebTransport
 

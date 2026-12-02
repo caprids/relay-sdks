@@ -20,7 +20,7 @@ import {
 } from '@caprid/moq-core';
 import type { Diagnostics } from './client-diagnostics.js';
 import { type ConnectRelaySubscriberOptions, connectRelaySubscriber, type RelaySubscriber } from './connect.js';
-import { assertTimeoutMs, type RelaySessionHooks } from './connect-session.js';
+import { assertTimeoutMs, type RelaySessionHooks, type TransportFraming } from './connect-session.js';
 import { diagnosticsOption, wantDiagnostics } from './diagnostics-report.js';
 import { DISCOVERY_LINGER_MS, type DiscoveryIndex, discoveryEnding, refusedForGood } from './discovery.js';
 import {
@@ -209,6 +209,14 @@ export interface SupervisedSubscriber {
    * Ignored for an unknown key and while no subscription is accepted.
    */
   catchUp(key: string): void;
+  /**
+   * Which transport the live connection runs on, as its `RelaySubscriber.framing` says, or `undefined` while no
+   * connection serves: before the first one, while reconnecting, and from `close()` on. It already holds the new
+   * connection's value when `onStatus('live')` is called, and it is `undefined` again before `onStatus` reports
+   * `reconnecting`. A rotation keeps the status `live` and changes this in the turn the replacement takes over, with
+   * no callback, since a supervised subscriber has no generation: read it when it matters, not once per `live`.
+   */
+  readonly framing: TransportFraming | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
@@ -360,6 +368,7 @@ export async function superviseRelaySubscriber(
         get expiresAt() {
           return subscriber.expiresAt;
         },
+        framing: subscriber.framing,
         close: () => subscriber.close(),
       };
     },
@@ -371,6 +380,9 @@ export async function superviseRelaySubscriber(
   return {
     get status() {
       return supervisor.status;
+    },
+    get framing() {
+      return supervisor.framing;
     },
     closed: supervisor.closed,
     ...wants,

@@ -6,7 +6,7 @@
  * `RECONNECTING`. See spec/behavior.md, "Supervised connections".
  */
 import type { Diagnostics } from './client-diagnostics.js';
-import type { ConnectRelayOptions, RelaySessionHooks } from './connect-session.js';
+import type { ConnectRelayOptions, RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { diagnosticsOption } from './diagnostics-report.js';
 import {
   type ConnectRelayPublisherOptions,
@@ -75,6 +75,14 @@ export interface PublisherGeneration {
 export interface SupervisedPublisher {
   /** The live generation, or `undefined` between connections and after closing. */
   readonly generation: PublisherGeneration | undefined;
+  /**
+   * Which transport the live connection runs on, as its `RelayPublisher.framing` says, or `undefined` while no
+   * connection serves: before the first one, while reconnecting, and from `close()` on. It already holds the new
+   * connection's value when `onStatus('live')` is called, and it is `undefined` again before `onStatus` reports
+   * `reconnecting`. A rotation keeps the status `live`: this changes with `generation`, in the turn the replacement
+   * takes over and before `onGeneration` is called for it.
+   */
+  readonly framing: TransportFraming | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /**
@@ -164,6 +172,7 @@ export async function superviseRelayPublisher(
         get expiresAt() {
           return publisher.expiresAt;
         },
+        framing: publisher.framing,
         close: () => publisher.close(),
       };
     },
@@ -187,6 +196,9 @@ export async function superviseRelayPublisher(
     get generation() {
       const generation = supervisor.generation;
       return generation === undefined ? undefined : { generation, namespace: [...root, generation] };
+    },
+    get framing() {
+      return supervisor.framing;
     },
     get status() {
       return supervisor.status;

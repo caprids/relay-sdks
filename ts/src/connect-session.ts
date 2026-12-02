@@ -44,9 +44,9 @@ export type RelayTransportFactory = (
    * in SETUP. `'websocket'` is QMux over a WebSocket (`@caprid/relay-websocket`), whose upgrade
    * request carries the URL as a CONNECT does. Read once `ready` has resolved.
    */
-  framing?: 'webtransport' | 'native-quic' | 'websocket';
+  framing?: TransportFraming;
   /**
-   * For client diagnostics, optional: set by a factory that falls back from one carrier to another, saying why. Read
+   * For client diagnostics, optional: set by a factory that falls back from one transport to another, saying why. Read
    * when the connection attempt ends, ready or failed. `@caprid/relay-websocket`'s `withWebSocketFallback` sets it
    * once its WebSocket dial starts.
    */
@@ -56,14 +56,14 @@ export type RelayTransportFactory = (
 /** What carries a connection: a {@link RelayTransportFactory}'s `framing`. */
 export type TransportFraming = 'webtransport' | 'native-quic' | 'websocket';
 
-/** Why a transport factory dialed a second carrier: a {@link RelayTransportFactory}'s `fallback`. */
+/** Why a transport factory dialed a second transport: a {@link RelayTransportFactory}'s `fallback`. */
 export interface TransportFallback {
-  /** The carrier it fell back from. */
+  /** The framing it fell back from. */
   readonly from: TransportFraming;
-  /** The carrier it dialed instead. Whichever was ready first carries the connection. */
+  /** The framing it dialed instead. Whichever was ready first carries the connection. */
   readonly to: TransportFraming;
   /**
-   * `unavailable`: the runtime has no usable `from` carrier. `slow`: its handshake had not completed within the
+   * `unavailable`: the runtime has no usable `from` transport. `slow`: its handshake had not completed within the
    * factory's head start. `failed`: it failed, with `error`.
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
@@ -143,6 +143,8 @@ interface RelaySessionLifetime<T extends Session> {
   protocol: MoqtProtocolId;
   /** When the relay ends the session for the credential's expiry, if known. */
   expiresAt: Date | undefined;
+  /** Which transport carries the connection: the factory's `framing`, `'webtransport'` when it named none. */
+  framing: TransportFraming;
   /**
    * Whether the session's token grants no publishing at all, read from its claims without verifying it (see
    * {@link grantsNoPublishing}). A session's grant cannot change, so the relay will never solicit any namespace.
@@ -251,7 +253,7 @@ export const resolveTransport = Symbol('resolveTransport');
 /**
  * Internal to the supervisors, never part of the public options: told the endpoint a connection dialed, before the
  * provider's token was added, and what carries it, once the connection is up. A supervisor given no `url` dials the
- * endpoint from then on; one with diagnostics records the carrier.
+ * endpoint from then on; one with diagnostics records the framing.
  */
 export const reportEndpoint = Symbol('reportEndpoint');
 
@@ -267,7 +269,7 @@ export interface DialReport {
   endpoint?: string;
   /** What carries the connection, once ready; on a failure, what the factory said at the end. */
   framing?: TransportFraming;
-  /** Why the factory fell back to a second carrier, if it did. */
+  /** Why the factory fell back to a second transport, if it did. */
   fallback?: TransportFallback;
   /** The transport, once the connection is up. */
   transport?: MoqtTransport;
@@ -425,7 +427,9 @@ export async function openRelaySession<T extends Session>(
     await created.ready;
     assertOpen();
     assertNegotiatedProtocol(transport.protocol);
-    const setupOptions = endpointSetupOptions(created.framing, url);
+    // Read once, so the connection reports the framing its SETUP was built for.
+    const framing: unknown = created.framing;
+    const setupOptions = endpointSetupOptions(framing, url);
 
     session = createSession(
       transport,
@@ -457,7 +461,8 @@ export async function openRelaySession<T extends Session>(
 
     await session.ready;
     assertOpen();
-    return { session, transport, endpoint, framing: created.framing ?? 'webtransport' };
+    // endpointSetupOptions admitted it: one of the three, or absent, which is WebTransport.
+    return { session, transport, endpoint, framing: (framing ?? 'webtransport') as TransportFraming };
   };
 
   let connected: Awaited<ReturnType<typeof establish>>;
@@ -494,6 +499,7 @@ export async function openRelaySession<T extends Session>(
     // assertNegotiatedProtocol admitted it before the session started.
     protocol: connected.transport.protocol as MoqtProtocolId,
     expiresAt,
+    framing: connected.framing,
     noPublishGrant,
     assertOpen,
     close: () => finish(),
@@ -521,11 +527,11 @@ function reportAttempt(
   };
   const fallback = read(() => dial.created?.fallback);
   // A factory that names no framing is WebTransport, as a ready connection reads it.
-  const carrier = framing ?? (dial.created ? (read(() => dial.created?.framing) ?? 'webtransport') : undefined);
+  const reached = framing ?? (dial.created ? (read(() => dial.created?.framing) ?? 'webtransport') : undefined);
   try {
     report({
       ...(dial.endpoint === undefined ? {} : { endpoint: dial.endpoint }),
-      ...(carrier === undefined ? {} : { framing: carrier }),
+      ...(reached === undefined ? {} : { framing: reached }),
       ...(fallback ? { fallback } : {}),
       ...(transport === undefined ? {} : { transport }),
     });

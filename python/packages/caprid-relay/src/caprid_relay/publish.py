@@ -45,6 +45,7 @@ from .cancellation import CancellationToken
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
     ConnectRelayOptions,
+    Framing,
     LifetimeCallbacks,
     RelaySessionLifetime,
     RelayTransportFactory,
@@ -441,6 +442,16 @@ class RelayPublisher:
         ``UNAUTHORIZED`` in phase ``connection``; open a replacement before it. Supervised connections do.
         """
         return self._lifetime.expires_at
+
+    @property
+    def framing(self) -> Framing:
+        """Which transport this connection runs on: ``"webtransport"``, ``"native-quic"`` or ``"websocket"``.
+
+        It is the transport factory's ``framing``, read once the transport was ready: ``"native-quic"`` with the
+        default factory, :func:`caprid_relay.quic.connect_quic`. A :class:`ConnectingTransport` that leaves it out is
+        ``"webtransport"``, as the connection's SETUP takes it. Fixed for the connection's life.
+        """
+        return self._lifetime.framing
 
     @property
     def namespace(self) -> list[str]:

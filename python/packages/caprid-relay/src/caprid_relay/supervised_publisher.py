@@ -32,7 +32,7 @@ from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
 from ._validation import namespace_fields
 from ._write_slot import RelayTrackWriter
 from .cancellation import CancellationToken
-from .connect_session import DEFAULT_CONNECT_TIMEOUT, RelayTransportFactory, TokenProvider
+from .connect_session import DEFAULT_CONNECT_TIMEOUT, Framing, RelayTransportFactory, TokenProvider
 from .publish import DEFAULT_WRITE_TIMEOUT, RelayPublisher, connect_relay_publisher
 
 if TYPE_CHECKING:
@@ -72,6 +72,17 @@ class SupervisedPublisher:
         """The live generation, or ``None`` between connections and after closing."""
         namespace = self._publication.namespace
         return None if namespace is None else PublisherGeneration(namespace[-1], namespace)
+
+    @property
+    def framing(self) -> Framing | None:
+        """Which transport the live connection runs on, as its :attr:`RelayPublisher.framing` says.
+
+        ``None`` while no connection serves: before the first one, while reconnecting, and from :meth:`close` on. It
+        already holds the new connection's value when ``on_status("live")`` is called, and it is ``None`` again before
+        ``on_status`` reports ``reconnecting``. A rotation keeps the status ``live``: this changes with
+        ``generation``, in the turn the replacement takes over and before ``on_generation`` is called for it.
+        """
+        return self._supervisor.framing
 
     @property
     def status(self) -> SupervisedStatus:
@@ -218,7 +229,11 @@ async def _supervise_relay_publisher(
             return publisher
 
         return SupervisedConnection(
-            closed=publisher.closed, expires_at=publisher.expires_at, close=publisher.close, publish=publish
+            closed=publisher.closed,
+            expires_at=publisher.expires_at,
+            framing=publisher.framing,
+            close=publisher.close,
+            publish=publish,
         )
 
     def report(generation: str) -> None:

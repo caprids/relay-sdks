@@ -28,6 +28,20 @@ is in [docs/releasing.md](../docs/releasing.md).
 - `caprid-relay`: `FrameWriter` raises `TypeError` when `stale` is given and is not callable, as the TypeScript SDK
   does (#498). It used to accept it and fail at the first frame it checked. `ReplaceableTrack` raises `TypeError` for
   any `writer_options` that are not a mapping. A falsy one, such as `""`, used to be taken as no options.
+- **Breaking**, `caprid-relay`: client diagnostics name the transport `framing`, not `carrier`, on the `link` and
+  `dial` events and in the `link` section, as in the TypeScript SDK (#382). A collector, dashboard or
+  `follow_diagnostics` reader that reads `carrier` from 0.6.0 clients has to read `framing` from this release on; while
+  both versions report, read `framing` and fall back to `carrier`. The `link` section now holds `framing` and `relay`
+  only while the status is `live`, and they are the connection serving then (#381). Before, it kept the last
+  connection's values while reconnecting and after closing.
+- `caprid-relay`: every connection says which transport it runs on, as a read-only `framing` typed `Framing`
+  (`"webtransport"`, `"native-quic"` or `"websocket"`), which `caprid_relay` now exports (#381). On `RelayPublisher`,
+  `RelaySubscriber` and `RelaySession` it is the transport factory's `framing` once the transport is ready, fixed for
+  the connection's life: `"native-quic"` with the default factory, and `"webtransport"` for a `ConnectingTransport`
+  that leaves it out. On `SupervisedPublisher`, `SupervisedSubscriber` and `SupervisedRelay` it is the current
+  connection's, `None` while none is up. It holds the new connection's value by the time `on_status("live")` runs,
+  and changes on a rotation, with `generation`, before `on_generation` runs. The first `on_status("live")` comes
+  before the connect call returns, so read the first value from the returned handle.
 - `caprid-moq-core`: the core contains every application callback it calls, so one that raises ends nothing and is never
   mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `track_status` and
   `subscribe_namespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to

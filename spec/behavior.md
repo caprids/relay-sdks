@@ -83,6 +83,17 @@ against that file.
 - The application can give the SDK a cancellation primitive, such as an abort signal or a
   cancellation token, that governs the connection's entire lifetime rather than only setup.
 - Every connection exposes a way to observe its closure and the error that caused it, if any.
+- Every connection says which transport it runs on, as `framing`: `webtransport`, `native-quic` or
+  `websocket` ([TA-1](transport-adapter.md)), typed `TransportFraming` in TypeScript and `Framing` in
+  Python ([#381](https://github.com/muxinc/relay-sdks/issues/381)). It is the transport factory's
+  `framing`, read once the transport is ready, the same value the connection's CLIENT_SETUP was
+  built for. A factory that leaves `framing` out is WebTransport, as SETUP takes it. On
+  `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the connection's life. A
+  `withWebSocketFallback()` connection reports the dial that won, never `webtransport` while both are
+  dialing, because the connection reads the factory only once `ready` has resolved. Python's default
+  factory gives `native-quic`; Python has no WebSocket transport, so `websocket` appears there only
+  from an application's own factory. The supervised connections' `framing` follows the connection
+  that serves ([supervised connections](#supervised-connections)).
 - A GOAWAY from the relay ends the connection with an error. The application opens a replacement.
   Subscriptions still awaiting their first response end as terminated by the closure (see
   "Subscription lifecycle"). Accepted or cancelled requests do not receive a second initial
@@ -787,6 +798,16 @@ Every supervisor:
   attempt that is not retried (that failure). It never rejects. A [rotation](#rotation) reports
   nothing: the status stays `live`.
 - Replace their connection before its credential expires, make-before-break ([rotation](#rotation)).
+- Say which transport the connection that serves runs on, as a read-only `framing`: that
+  connection's own `framing` ([connection](#transport-fallback)), or `undefined` / `None` while no
+  connection serves: before the first, while reconnecting, and from `close()` on. There is no
+  callback argument or observable for it. It already holds the new connection's value when the
+  status callback reports `live`, and it is `undefined` / `None` again before the status callback
+  reports `reconnecting`. A [rotation](#rotation) keeps the status `live` and changes `framing` in the
+  turn the replacement takes over, together with `generation`, before `onGeneration` /
+  `on_generation` runs for it. A supervised subscriber has no generation and no callback marks its
+  rotation, so an application that shows the transport reads `framing` when it renders, not once per
+  `live` ([#381](https://github.com/muxinc/relay-sdks/issues/381)).
 - Given no endpoint, dial the [token-rooted endpoint](#token-rooted-endpoint) their first connection
   dialed, once it is up, for every later connection, so a later token whose grant does not cover it
   fails `UNAUTHORIZED` instead of moving to another room.
@@ -2294,22 +2315,28 @@ fallback factory.
   CMCD's `ec` carries.
   - A supervised publisher, under its scope `publisher`, a supervised subscriber, under
     `subscriber`, and a supervised relay, under `relay`: a `link` event on each status change
-    (`status`; `carrier`, the transport's framing, and `relay`, the endpoint's host and port, when it
-    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `carrier`,
-    `relay`, `connects`, and the `generation` of a publisher or relay). `relay` is never the path or
+    (`status`; `framing`, the transport's framing, and `relay`, the endpoint's host and port, when it
+    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `framing`,
+    `relay`, `connects`, and the `generation` of a publisher or relay). The section holds `framing` and
+    `relay` only while the status is `live`, and they are the connection serving then: a rotation's
+    replacement once it takes over, never an attempt still connecting or one the supervisor discarded,
+    and neither while reconnecting or closed. Before
+    [#382](https://github.com/muxinc/relay-sdks/issues/382), 0.6.0 named the field `carrier` on the
+    `link` and `dial` events and in the `link` section, and kept the last connection's values in
+    the section while reconnecting. `relay` is never the path or
     the query, which can carry the token; it joins a client's lines with that relay's logs. The publisher and the relay add a `generation` event for each generation
     they serve, a reconnect's or a rotation's; a subscriber's connections serve no namespace, so it
     reports none.
   - Each of them also reports a `dial` event for every connection attempt, its first and each
-    reconnect's or rotation's, as it ends: `attempt` (from 1), `carrier` (the transport's framing:
+    reconnect's or rotation's, as it ends: `attempt` (from 1), `framing` (the transport's framing:
     the one that came up, or on a failure the last one dialed), `relay` (the host and port, as
     above), `ms` (from the attempt's start, the token's fetch included, to its outcome) and
     `outcome`: `ok`, `timeout` (`CONNECTION_TIMEOUT`), `refused` (`UNAUTHORIZED`) or `error`, each but
     `ok` with `error` as above. An attempt the client's own `close()` cut short is not reported. A
-    field the attempt never reached is absent: no `relay` when the token never came, no `carrier`
-    before a transport was made. When the transport factory fell back to a second carrier
+    field the attempt never reached is absent: no `relay` when the token never came, no `framing`
+    before a transport was made. When the transport factory fell back to a second transport
     (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`; TypeScript only,
-    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the carriers), and `reason`: `unavailable` (no
+    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the framings), and `reason`: `unavailable` (no
     usable `WebTransport`, or the runtime refused the dial, with `error`), `slow` (its handshake had
     not completed within the WebSocket delay, 250 ms by default) or `failed` (with `error`). It is
     reported whichever dial then won, and whether the attempt succeeded: a WebSocket dial stuck

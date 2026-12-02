@@ -1481,7 +1481,7 @@ unfollow = follow_diagnostics(
 ```
 
 The SDK reports into the recorder when you give it one: the supervised connections (their status, the
-carrier and relay host they ended up on, each dial attempt with how long it took and whether it came up,
+framing and relay host they ended up on, each dial attempt with how long it took and whether it came up,
 timed out or was refused, generations, each root they publish, and every want's subscribe, first object,
 restart, move and error, with how long a move waited for its first object and how far behind a catch-up
 was), frame writers (what became of each frame, bytes sent, slow writes, keyframe requests, and gaps in
@@ -1657,6 +1657,15 @@ subscriber = await connect_relay_subscriber(
 ```
 
 The package has no WebTransport session and no HTTP/3. Native QUIC is its only way to dial a relay.
+
+Every connection has a read-only `framing`, typed `Framing`: `"native-quic"` with the default factory,
+or whatever an application's own `create_transport` names in its `ConnectingTransport`
+(`"webtransport"` when it names none). On `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is
+fixed for the connection's life. On the supervised connections it is the current connection's, `None`
+while none is up, and it holds the new value by the time `on_status("live")` runs. The first
+`on_status("live")` runs before the connect call returns its handle, so read the first value from the
+handle. A rotation keeps the status `live` and calls no `on_status`; a supervised publisher or relay
+calls `on_generation` once the replacement serves, with `framing` already naming its transport.
 
 The connection lets the relay keep 1000 unidirectional streams open to it at once, the same number
 `@caprid/relay-quic` grants. The relay delivers each group on a stream of its own, and the credit for a

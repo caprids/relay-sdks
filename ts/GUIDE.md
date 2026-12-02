@@ -563,6 +563,33 @@ These things change over WebSocket:
 relay's side. [Transport adapter](../spec/transport-adapter.md#known-deviations) lists the adapter's
 own deviations from the transport contract.
 
+### Which transport a connection is on
+
+Every connection has a read-only `framing`: `'webtransport'`, `'native-quic'` or `'websocket'`, typed
+`TransportFraming`. On `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the
+connection's life. Behind `withWebSocketFallback()` it names the dial that won. A transport factory
+that names no `framing` reads as `'webtransport'`.
+
+On the supervised connections, `framing` is the current connection's, and `undefined` while none is
+up. It changes with each reconnect and rotation, and holds the new value by the time `onStatus('live')`
+runs. The first `onStatus('live')` runs before the connect call returns its handle, so read the first
+value from the handle, and later ones from `onStatus`:
+
+```ts
+let subscriber: SupervisedSubscriber | undefined;
+subscriber = await connectSupervisedSubscriber({
+  getToken,
+  createTransport: withWebSocketFallback(),
+  // undefined while reconnecting; the new connection's framing once live again
+  onStatus: () => showTransport(subscriber?.framing),
+});
+showTransport(subscriber.framing); // the first connection
+```
+
+A rotation keeps the status `live`, so `onStatus` does not run for it. A supervised publisher or relay
+calls `onGeneration` once the replacement serves, and `framing` already names its transport then. A
+supervised subscriber has no such callback, so read `framing` where you render it.
+
 ## Consume asynchronously
 
 `subscribeEvents` creates a subscription that a single async iterator owns. Await work directly in
@@ -1889,7 +1916,7 @@ catch-up was), frame writers (what became of each frame, bytes sent, keyframe re
 the timestamps the encoder hands over), frame readers (bytes, arrival gaps, objects that arrived out
 of order, the spread of arrival delays, and the sequencer's counters) and, through
 `watchAudioInput`, audio player inputs (their counters, and each stretch of concealed audio). The
-supervised connections also report each dial attempt (carrier, relay host, how long, and whether it
+supervised connections also report each dial attempt (framing, relay host, how long, and whether it
 came up, timed out or was refused), why a `withWebSocketFallback` transport fell back to WebSocket,
 each root they publish, and, while live, the transport's RTT and send rate where the browser's
 WebTransport `getStats()` gives them. `watchPage(diagnostics)` adds the page: visibility, freezes,
@@ -1982,7 +2009,7 @@ Field text, such as `"br": "(1200;v)"`. The SDK leaves out what it cannot know h
 ### When the first connection fails
 
 A client that never connects publishes nothing, and that is the client you most want to hear from.
-The recorder holds its `start` event and every `dial` attempt (with the carrier, the relay host, the
+The recorder holds its `start` event and every `dial` attempt (with the framing, the relay host, the
 outcome and, behind a WebSocket fallback, why it fell back) whether or not a connection came up.
 Send what it holds to your own server when the first connection fails. `connectSupervisedRelay`
 rejects at once only when the relay refuses the token or an argument is wrong; a timeout or a lost

@@ -21,6 +21,7 @@ from test_relay_session import scripted_relay
 from caprid_relay import (
     CancellationToken,
     ConnectingTransport,
+    Framing,
     KeyValuePair,
     MoqtObject,
     MoqtTransport,
@@ -239,7 +240,59 @@ async def test_an_attempt_that_comes_up_after_stop_reports_no_dial_and_leaves_th
     # One dial, the first: the attempt stop() cut is no dial, whatever it brought back.
     assert [event["outcome"] for event in recorded(diagnostics, "dial")] == ["ok"]
     assert all(event.get("relay") != "relay2.example:4443" for event in recorded(diagnostics))
-    assert diagnostics.snapshot()["relay.link"]["relay"] == "relay1.example:4443"
+    # Closed, the link names no connection: neither the one close() closed nor the one it cut.
+    link = diagnostics.snapshot()["relay.link"]
+    assert (link["status"], "framing" in link, "relay" in link) == ("closed", False, False)
+
+
+async def test_the_link_shows_the_connection_serving_now_none_while_reconnecting_the_replacement_after_a_rotation(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    diagnostics = create_diagnostics()
+    framings: list[Framing] = ["native-quic", "websocket", "webtransport"]
+    gates: list[asyncio.Event] = []
+    connections: list[FakeSession] = []
+
+    async def connect(_attempt: CancellationToken) -> Any:
+        attempt = len(connections) + len(gates)
+        report_of = DIAL_REPORT.get()
+        assert report_of is not None
+        if attempt > 0:
+            gate = asyncio.Event()
+            gates.append(gate)
+            await gate.wait()
+        report_of.framing = framings[attempt]
+        report_of.endpoint = f"https://relay{attempt + 1}.example:4443/"
+        session = FakeSession(framing=framings[attempt])
+        connections.append(session)
+        return session
+
+    relay = await _supervise_relay(connect, reconnect=FAST, diagnostics=diagnostics)
+    cleanup.append(relay.close)
+
+    def link() -> dict[str, Any]:
+        return cast(dict[str, Any], diagnostics.snapshot()["relay.link"])
+
+    def serving() -> tuple[object, ...]:
+        return (link()["status"], link().get("framing"), link().get("relay"))
+
+    assert serving() == ("live", "native-quic", "relay1.example:4443")
+
+    connections[0].end(RelayError("lost", code="TRANSPORT_ERROR", phase="connection"))
+    await until(lambda: len(gates) == 1, "the reconnect attempt")
+    assert relay.status == "reconnecting"
+    assert serving() == ("reconnecting", None, None)
+    gates.pop(0).set()
+    await until(lambda: relay.status == "live", "reconnect")
+    assert serving() == ("live", "websocket", "relay2.example:4443")
+
+    relay.rotate()
+    await until(lambda: len(gates) == 1, "the rotation attempt")
+    # The replacement is still connecting: the link is the connection serving.
+    assert serving() == ("live", "websocket", "relay2.example:4443")
+    gates.pop(0).set()
+    await until(lambda: len(connections) == 3 and relay.framing == "webtransport", "rotation")
+    assert serving() == ("live", "webtransport", "relay3.example:4443")
 
 
 async def test_a_supervised_relay_reports_its_link_dials_generations_publications_and_wants(
@@ -521,13 +574,13 @@ async def test_hears_from_a_real_connection_what_it_dialed_and_reads_its_transpo
     relay = await connect_supervised_relay(URL, create_transport=create_transport, diagnostics=diagnostics)
     cleanup.append(relay.close)
     dial, live = recorded(diagnostics, "dial", "link")
-    assert (dial["attempt"], dial["carrier"], dial["relay"], dial["outcome"]) == (
+    assert (dial["attempt"], dial["framing"], dial["relay"], dial["outcome"]) == (
         1,
         "native-quic",
         "relay.example:4443",
         "ok",
     )
-    assert (live["status"], live["carrier"], live["relay"]) == ("live", "native-quic", "relay.example:4443")
+    assert (live["status"], live["framing"], live["relay"]) == ("live", "native-quic", "relay.example:4443")
     # The token is in no event and no section.
     assert TOKEN not in repr(diagnostics.events()) + repr(diagnostics.snapshot())
     # No section while a read gives none of its fields, then the fields it gives, then none once it ends.

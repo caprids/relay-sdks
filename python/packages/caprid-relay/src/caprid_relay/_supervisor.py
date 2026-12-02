@@ -39,7 +39,7 @@ from ._validation import track_name, track_property_pairs
 from ._write_slot import RelayTrackWriter, _observe
 from .cancellation import CancellationToken
 from .connect import _Subscribing
-from .connect_session import validate_timeout
+from .connect_session import Framing, validate_timeout
 from .errors import RelayError
 from .publish import DEFAULT_WRITE_TIMEOUT
 
@@ -54,6 +54,8 @@ class SupervisedConnection:
 
     closed: RelayAwaitable[Closed]
     expires_at: datetime | None
+    framing: Framing
+    """Which transport carries the connection: the connection's own ``framing``."""
     close: Callable[[], Awaitable[None] | None]
     """Close the connection. It returns an awaitable when it drains its publications first."""
     subscriber: _Subscribing | None = None
@@ -111,6 +113,8 @@ class _Connection:
     """Settles once the connection ended, or once a publication was lost under it (its ``error``)."""
     transport: object | None = None
     """The transport under it, as the connection attempt reported it, for the diagnostics' transport stats."""
+    dialed: DialReport | None = None
+    """What the attempt reached, when the supervisor has diagnostics: the link takes it once this one serves."""
     end: Literal["session", "fault"] | None = None
     """What ended it: the session reporting its end, or a publication lost while the session stayed open."""
     closing: bool = False
@@ -234,7 +238,7 @@ class Supervisor:
         self.name = name
         self.diagnostics = diagnostics
         """The scope the supervisor and its wants report into (spec/behavior.md, "Client diagnostics"): a ``link``
-        event on each status change, with the carrier once live, a ``dial`` event per connection attempt, a
+        event on each status change, with the framing once live, a ``dial`` event per connection attempt, a
         ``generation`` event for each generation a publishing connection serves, a ``publication`` event per root, the
         ``link`` section, and the ``transport`` section while a connection is live. Nothing is reported without it."""
         self._link = None if diagnostics is None else LinkReport(diagnostics)
@@ -293,6 +297,13 @@ class Supervisor:
         """The live connection's generation field, or ``None`` between connections and after stopping."""
         current = self.current
         return None if current is None else current.generation
+
+    @property
+    def framing(self) -> Framing | None:
+        """The live connection's framing, or ``None`` between connections and after stopping. Changes with
+        ``generation``."""
+        current = self.current
+        return None if current is None else current.session.framing
 
     @property
     def stopped(self) -> bool:
@@ -415,6 +426,11 @@ class Supervisor:
         for waiter in waiters:
             if not waiter.done():
                 waiter.set_result(None)
+
+    def _serving(self, live: _Connection) -> None:
+        """The link diagnostics take what carries ``live``, about to serve, before its status is reported."""
+        if self._link is not None and live.dialed is not None:
+            self._link.serving(live.dialed.framing, live.dialed.endpoint)
 
     def _report(self, live: _Connection) -> None:
         link = self._link
@@ -613,7 +629,6 @@ class Supervisor:
         # An attempt stop() cut short is no dial, whatever it brought back, and its connection never goes live.
         if link is not None and not self.stopped:
             link.dial(started, dialed)
-            link.carrier(dialed.framing, dialed.endpoint)
         connecting.set_result(session)
         # stop() ran while the attempt was in progress: it closes what the attempt brought back.
         if self.stopped:
@@ -629,6 +644,7 @@ class Supervisor:
             rotate_at=rotation_deadline(session.expires_at, self._rotate_before),
             over=loop.create_future(),
             transport=dialed.transport,
+            dialed=None if link is None else dialed,
         )
         session.closed.add_done_callback(lambda done: self._end(live, "session", done.result()))
         return live
@@ -743,6 +759,7 @@ class Supervisor:
         if self.stopped:
             return None
         self._connecting = None
+        self._serving(nxt)
         self._enter(_Serving(nxt, retiring=live))
         self._report(nxt)
         self._wake_waiters()
@@ -893,6 +910,7 @@ class Supervisor:
                 if self.stopped:
                     return
                 self._connecting = None
+                self._serving(live)
                 self._enter(_Serving(live))
                 first, self._first = self._first, None
                 if first is not None:
