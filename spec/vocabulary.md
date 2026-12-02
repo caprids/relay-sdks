@@ -509,9 +509,12 @@ NAMESPACE entry was handed to the transport on a solicitation that covers the na
 about a round trip later, so a subscribe that races the announce is rejected (16 `unroutable` from
 moq-relay 0.15.8, 404 before) and the application retries it (see `behavior.md`); a process that
 owns both sides awaits `announced` before subscribing, which removes most of that race. It stays
-pending while no solicitation covers the namespace, where the first write's
-`NAMESPACE_NOT_SOLICITED` is the diagnostic, and the connection's closure terminates it if that
-comes first, as it does `subscribed`.
+pending while no solicitation covers the namespace. The diagnostic is then what a write reports at
+its deadline: `NAMESPACE_NOT_SOLICITED` when solicitations arrived and none covers the namespace,
+`WRITE_TIMEOUT` when none arrived at all. A token that grants no publishing (a `get` claim and no
+`put` claim) can never be solicited, so for it `announced` rejects at once with
+`NAMESPACE_NOT_SOLICITED` (#489). The connection's closure terminates it if that comes first, as it
+does `subscribed`.
 
 It is a property awaitable like `closed` and `subscribed`; in Python a `RelayAwaitable[None]`.
 Not adopted: `announce()` as an awaitable verb (announcing is part of connecting and registering,

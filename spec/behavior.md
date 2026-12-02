@@ -139,7 +139,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `DELIVERY_TIMEOUT` | An object outlived its [delivery timeout](#delivery-timeouts) before it reached the transport. The data is stale: do not retry it as it is; choose fresh data or the next random-access point. |
 | `CLOSED` | The handle is closed; use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation or finish/abort the open group before starting another. |
-| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher; check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher; check the namespace and token configuration. A later matching solicitation can restore demand. Reported at once, and final for the connection, when the token grants no publishing at all (a `get` claim and no `put` claim): connect with a token whose `put` covers the namespace ([publishing](#publishing)). |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement; open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed; inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled; the subscription was cancelled. Choose a suitable capacity or faster consumption before subscribing again. |
@@ -233,6 +233,8 @@ connection state, because it depends on the connection's registry.
 | Media track timing | A media kind, `'audio'` or `'video'`; every duration a positive integer number of microseconds (a safe integer in TypeScript, an `int` other than a boolean in Python) of at most 2147483647000, the deadline bound in whole milliseconds. Video needs a keyframe interval, and a target latency is at least the keyframe interval. A publisher priority, when given, is an integer from 0 to 255. | a kind that is not a string; video without a keyframe interval; a duration or publisher priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a target latency below the keyframe interval; a duration that is zero, negative or above the bound, and in TypeScript also fractional, NaN or infinite; a publisher priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaTrackProperties` / `media_track_properties` |
 | Media subscribe parameters | A media kind, `'audio'` or `'video'`; overrides that are message parameters (an object in TypeScript, `MessageParameters` in Python); a subscriber priority in them, when given, is an integer from 0 to 255. | a kind that is not a string; overrides that are not an object (TypeScript) or not `MessageParameters` (Python); a subscriber priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a subscriber priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaSubscribeParameters` / `media_subscribe_parameters` |
 | Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. The status is sent only with an empty payload, where it marks the end of the group or track; an object with a payload is sent as `normal`. An object sent with another status carries no properties ([draft-22 protocol boundaries](#draft-22-protocol-boundaries)). | not a string | any other string; `end-of-group` or `end-of-track` with an empty payload and a non-empty property list | `write`, `writeText`, `writeJSON` on a group writer |
+| Frame writer options | `grouping` is `'keyframe'` (the default) or `'frame'`. `maxBacklog` / `max_backlog`, when given, is a positive integer: a safe integer in TypeScript, an `int` other than a boolean in Python, so Python refuses `2.0` where TypeScript takes it. `stale` and `onKeyframeNeeded` / `on_keyframe_needed`, when given, are callable. | a `grouping` that is not a string; a `maxBacklog` that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python); a `stale` or `onKeyframeNeeded` that is not callable | another `grouping` string; a `maxBacklog` below 1, and in TypeScript also fractional, NaN or infinite | `createFrameWriter` / `FrameWriter`, before the track is touched |
+| Replaceable track demand wait | `demandWaitMs` / `demand_wait`: a number from 0 to 2147483647 milliseconds in TypeScript, 0 to 2147483.647 seconds in Python, the Deadline bound; default 2 s. Frame writer options, when given, are an object (`writer`, TypeScript) or a mapping (`writer_options`, Python); the frame writer checks what they hold when the first track is registered. | a demand wait that is not a number, including a boolean; frame writer options that are not an object or a mapping | a demand wait that is negative, NaN, infinite, or above the bound | `createReplaceableTrack` / `ReplaceableTrack`, before the first track is registered |
 | Event capacity | A positive integer (a safe integer in TypeScript); defaults to 64. | not a number, including a boolean | zero, negative, fractional, NaN, or infinite | `subscribeEvents` / `subscribe_events`, `namespaceEvents` / `namespace_events` |
 | Payload | A byte sequence: any `ArrayBufferView` in TypeScript; any object supporting the buffer protocol in Python (`bytes`, `bytearray`, `memoryview`, ...). Copied once. At most `limits.maxObjectPayloadBytes`. | a string, an `ArrayBuffer`, a list of integers, anything else | longer than the object payload limit | `write`, `writeText`, `writeJSON` on a track or group writer |
 
@@ -899,6 +901,15 @@ taken over.
 - `demandChanges()` spans generations. It reports the current state first, `false` when a
   generation that had demand is lost, and the next generation's changes after it. It ends when
   the track closes.
+- **A generation whose token grants no publishing stays up.** The supervisor checks each
+  generation's own token, since the provider can return a different one per connection. A
+  generation whose token grants no publishing ([publishing](#publishing)) serves nothing: its
+  writes that would wait for demand fail with `NAMESPACE_NOT_SOLICITED` (after the 250 ms
+  closure grace that tells a failed operation from the connection's end), not `RECONNECTING`.
+  The supervisor does not reconnect for it, since the session has not ended, so a token that cannot
+  publish never drives a reconnect loop. The next rotation, at the credential's expiry or on
+  `rotate()`, asks the provider again and checks the new token. A supervised relay's publications
+  behave the same.
 - `close()` stops reconnecting and closes the live generation, as the primitive's `close()` does.
 
 ### Supervised subscriber
@@ -991,7 +1002,8 @@ taken over.
   newest group. `onRestarted` reports `catch-up`. The replacement opens without delay when the
   cancelled subscription had progressed (delivered an object from a later group than its first),
   and otherwise after the retry backoff, so a link too slow for the track cannot make it spin. It
-  is ignored for an unknown key and while no subscription is accepted. During a move it ends both
+  is ignored for an unknown key and while no subscription is accepted. A key that is not a string
+  is a `TypeError` in both languages. During a move it ends both
   subscriptions, and the replacement is made for whatever the want asks for then. It exists
   because moq-relay 0.17.5 (measured) and 0.17.7 (read in source) drop nothing for a late
   subscriber, whatever delivery timeout the subscriber sends
@@ -1189,6 +1201,7 @@ and every publishing-roots view.
   the demand deadline expires, the write reports a namespace coverage error instead of an ordinary
   demand timeout. Check the token and namespace before retrying. This does not prove authorization
   was denied: solicitations can arrive independently, and a later matching prefix permits writes.
+  The one exception is a token that grants no publishing at all, below.
 - `publisher.announced` settles once the namespace has been handed to the transport on a
   solicitation that covers it, no earlier than the first registered track. It is the strongest fact
   the publisher has: the relay acknowledges an announce with nothing and routes subscribes about a
@@ -1196,7 +1209,38 @@ and every publishing-roots view.
   connection's closure terminates it if that comes first, with the closure's error or `CLOSED`
   after a clean shutdown. What a write waiting for demand reports at its deadline meanwhile depends
   on whether any solicitation arrived: `NAMESPACE_NOT_SOLICITED` when some did and none covers the
-  namespace, `WRITE_TIMEOUT` when none arrived at all, as with a token that grants no publishing.
+  namespace, `WRITE_TIMEOUT` when none arrived at all.
+- **A token that grants no publishing fails at once.** moq-relay solicits a publisher's namespaces
+  from its token's publish grant, so a token that grants subscribing and nothing to publish gets no
+  solicitation and no refusal at all ([get-only publisher](relay-interop.md#get-only-publisher)). On
+  the wire that silence looks like a solicitation that has not arrived yet, so the SDKs read the
+  token instead (#489). When the connection's token is a JWT with a `get` claim and no `put` claim,
+  read without verifying it, every publication on that connection fails with
+  `NAMESPACE_NOT_SOLICITED` and a message that names the token's missing publish grant:
+  `announced` rejects at once, in phase `connection`, and a write or group that would wait for
+  demand fails at once, in phase `waiting-for-demand`, instead of at its deadline. Connecting and
+  `registerTrack` / `register_track` still succeed, the connection and its tracks stay open, and
+  demand that arrives anyway is served. Unlike the general case above, this error is final for the
+  connection: a session's grant cannot change, so no later solicitation will come. There is no
+  timer on `announced`, and the SDK never sends PUBLISH_NAMESPACE to provoke a refusal.
+  The rule is narrow. Anything it does not match skips the check and leaves the relay the
+  authority:
+  - `get` is a string or a non-empty array of strings. A token without one, including a token with
+    neither claim, is skipped.
+  - `put` is absent, which is how Switchboard writes an empty publish grant, or an empty array. A
+    `put` string (`""` grants everything under the root), a non-empty array, `null` or any other
+    type is skipped.
+  - A token with `publish` or `subscribe` claims uses moq-auth's pattern encoding, which never mixes
+    with `put` and `get`, and is skipped. So are a token that is not a JWT with a JSON object
+    payload and a connection with no token.
+  - The SDKs do not match `put` prefixes against the namespace. A `put` that grants some other
+    namespace gets solicitations for that prefix, and its writes report `NAMESPACE_NOT_SOLICITED`
+    at the deadline, as above.
+  This check is the only use the SDKs make of `put` and `get`. With `exp`
+  ([credential lifetime](#credential-lifetime)) and `root`
+  ([token-rooted endpoint](#token-rooted-endpoint)), they are the only claims the SDKs read, and
+  they never verify them. Code that matched `WRITE_TIMEOUT` for a get-only token now sees
+  `NAMESPACE_NOT_SOLICITED`.
 - Two publishers may announce the same namespace, and nothing warns either one or any subscriber.
   On moq-relay 0.17.0 the relay picks one of the two announcing connections for new subscribers,
   effectively at random (a hash of the namespace and each connection's random hop id ranks the
@@ -1485,6 +1529,7 @@ unless stated otherwise.
 | Phase | Interruption | Reported to the caller | Wire effect | Track afterwards | Source |
 | --- | --- | --- | --- | --- | --- |
 | waiting-for-demand | write deadline expires | `WRITE_TIMEOUT`, or `NAMESPACE_NOT_SOLICITED` when solicitations arrived but none covers the namespace; phase `waiting-for-demand` | nothing sent | open; the next write waits for demand again | SDK policy: the protocol has no timer for awaiting a subscription (§15.6 only warns of idle timeout) |
+| waiting-for-demand | the operation starts with no demand, on a connection whose token grants no publishing | `NAMESPACE_NOT_SOLICITED` at once, phase `waiting-for-demand` | nothing sent | open; every later write that would wait for demand fails the same way | SDK policy: a session's grant cannot change, so no solicitation will come ([publishing](#publishing)) |
 | waiting-for-demand | object timeout expires: the publisher's value, the only one that applies before the group's value is fixed | `DELIVERY_TIMEOUT`, phase `waiting-for-demand` | nothing sent | open; the next write waits for demand again | §5.2: an object's age counts from when the application provided it, and is checked before it reaches the transport |
 | waiting-for-demand | relay subscription ends while waiting | the wait continues until the deadline | nothing sent | open | SDK policy |
 | waiting-for-demand | caller cancels | the caller's reason, unwrapped; phase `waiting-for-demand` | nothing sent | open | SDK policy |
@@ -1813,7 +1858,8 @@ object properties and a catalog is bytes. Implemented in both SDKs.
 - Writes on one writer are served one at a time, in the order they were called, so an encoder whose
   output callback cannot await may call `write` without waiting for the previous one. Frames waiting
   behind the one being written are the writer's backlog, bounded by `maxBacklog` / `max_backlog` (a
-  positive integer, default 8 under keyframe grouping). Under frame grouping there is no bound unless
+  positive integer, default 8 under keyframe grouping; a value that is not a number is a
+  `TypeError` and one below 1 is a `RangeError` / `ValueError`, as [Arguments](#arguments) lists). Under frame grouping there is no bound unless
   one is given, so no frame is dropped for the backlog, and memory is then unbounded while delivery is
   blocked (open). A caller that awaits every
   write never has a backlog. A waiting write that is cancelled (in Python only, because a TypeScript
