@@ -157,8 +157,10 @@ export function createFrameWriter<F extends Frame = Frame>(
 ): FrameWriter<F> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
   const grouping = options.grouping ?? 'keyframe';
-  if (grouping !== 'keyframe' && grouping !== 'frame') throw new TypeError("grouping must be 'keyframe' or 'frame'");
+  if (typeof grouping !== 'string') throw new TypeError("grouping must be 'keyframe' or 'frame'");
+  if (grouping !== 'keyframe' && grouping !== 'frame') throw new RangeError("grouping must be 'keyframe' or 'frame'");
   const given = options.maxBacklog ?? undefined;
+  if (given !== undefined && typeof given !== 'number') throw new TypeError('maxBacklog must be a positive integer');
   if (given !== undefined && (!Number.isSafeInteger(given) || given < 1))
     throw new RangeError('maxBacklog must be a positive integer');
   const maxBacklog = given ?? DEFAULT_BACKLOG[grouping];
