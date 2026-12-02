@@ -487,7 +487,8 @@ export async function openRelaySession<T extends Session>(
     const framing: unknown = created.framing;
     const setupOptions = endpointSetupOptions(framing, url);
     // endpointSetupOptions admitted the framing: undefined is a WebTransport session.
-    if (keepAliveMs !== undefined && (framing ?? 'webtransport') === 'webtransport') keepAlive = watchTransport(transport);
+    if (keepAliveMs !== undefined && (framing ?? 'webtransport') === 'webtransport')
+      keepAlive = watchTransport(transport);
 
     session = createSession(
       keepAlive?.transport ?? transport,
