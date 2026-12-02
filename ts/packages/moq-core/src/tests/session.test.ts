@@ -1,7 +1,7 @@
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 
 import { ByteWriter, StreamReader, utf8Encode } from '../protocol/bytes.js';
 import {
@@ -32,12 +32,13 @@ import {
   REQUEST_ERROR_CODE,
   SETUP_OPTION,
 } from '../protocol/control-messages.js';
-import { SESSION_ERROR } from '../protocol/errors.js';
+import { MoqtProtocolError, SESSION_ERROR } from '../protocol/errors.js';
 import type { MoqtObject } from '../protocol/object-stream.js';
 import type { BidirectionalStreamLike } from '../protocol/request-stream.js';
 import {
   createMoqtSession,
   isStreamFailure,
+  type MoqtSession,
   type MoqtSessionCallbacks,
   type MoqtSessionConfig,
   type MoqtTransport,
@@ -2174,5 +2175,321 @@ describe('MoQ Active Count (ACTIVE_COUNT)', () => {
 
     await vi.waitFor(() => expect(harness.getCloseInfo()?.closeCode).toBe(SESSION_ERROR.PROTOCOL_VIOLATION));
     expect(onUpdateOk).toHaveBeenCalledTimes(1);
+  });
+});
+
+// #575: the core contains every application handler it calls. A throw is logged with the handler's error as `cause`,
+// and is never read as a stream reset, a protocol violation or a reason to cancel the request.
+describe('a handler that throws', () => {
+  let logged: MockInstance<typeof console.error>;
+
+  beforeEach(() => {
+    logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The errors the core logged, by their `cause`. */
+  const causes = () => logged.mock.calls.map(([error]) => (error as Error).cause);
+
+  /** A one-subgroup stream of `payloads` for `trackAlias`, objects 0, 1, ... in group `groupId`. */
+  function encodeObjects(trackAlias: number, groupId: number, payloads: string[]): Uint8Array {
+    const writer = new ByteWriter();
+
+    writer.writeVarint(0x38);
+    writer.writeVarint(trackAlias);
+    writer.writeVarint(groupId);
+    for (const payload of payloads) {
+      const bytes = utf8Encode(payload);
+
+      writer.writeVarint(0); // object 0, then each a delta of 0 from the one before
+      writer.writeVarint(bytes.length);
+      writer.writeBytes(bytes);
+    }
+    return writer.toBytes();
+  }
+
+  /** A fetch stream for request `requestId` carrying `payloads` as objects 0, 1, ... of group 41. */
+  function encodeFetchEntries(requestId: number, payloads: string[]): Uint8Array {
+    const writer = new ByteWriter();
+
+    writer.writeVarint(0x05);
+    writer.writeVarint(requestId);
+    payloads.forEach((payload, index) => {
+      const bytes = utf8Encode(payload);
+
+      if (index === 0) {
+        writer.writeVarint(0x1c); // group delta + object delta + priority present
+        writer.writeVarint(41);
+        writer.writeVarint(0);
+        writer.writeUint8(128);
+      } else {
+        writer.writeVarint(0x00); // same group, next object, prior priority
+      }
+      writer.writeVarint(bytes.length);
+      writer.writeBytes(bytes);
+    });
+    return writer.toBytes();
+  }
+
+  async function acceptedSubscription(
+    handlers: Parameters<MoqtSession['subscribe']>[1],
+    callbacks?: MoqtSessionCallbacks
+  ) {
+    const onClosed = vi.fn();
+    const harness = createSessionHarness({ ...callbacks, onClosed });
+
+    harness.sendServerSetup();
+    const subscription = harness.session.subscribe({ trackNamespace: ['live'], trackName: 'video' }, handlers);
+    const request = await harness.nextRequestStream();
+    let clientEnd: 'fin' | 'reset' | undefined;
+
+    void request.clientEnd.then((end) => {
+      clientEnd = end;
+    });
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    return { harness, subscription, request, onClosed, clientEnd: () => clientEnd };
+  }
+
+  it('delivers the rest of a subgroup after onObject throws, with no reset and nothing ended', async () => {
+    const failure = new Error('app');
+    const objects: string[] = [];
+    const onSubgroupEnd = vi.fn();
+    const onSubgroupReset = vi.fn();
+    const { harness, onClosed } = await acceptedSubscription({
+      onObject: (object) => {
+        objects.push(new TextDecoder().decode(object.payload));
+        if (objects.length === 1) throw failure;
+      },
+      onSubgroupEnd,
+      onSubgroupReset,
+    });
+
+    harness.openDataStream(encodeObjects(11, 4, ['a', 'b']));
+    await vi.waitFor(() => expect(onSubgroupEnd).toHaveBeenCalledWith({ groupId: 4, subgroupId: 0, endOfGroup: true }));
+    expect(objects).toEqual(['a', 'b']);
+    expect(onSubgroupReset).not.toHaveBeenCalled();
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(causes()).toEqual([failure]);
+    harness.session.destroy();
+  });
+
+  it('reports no reset when onSubgroupEnd throws', async () => {
+    const failure = new Error('app');
+    const onSubgroupReset = vi.fn();
+    const onSubgroupEnd = vi.fn(() => {
+      throw failure;
+    });
+    const { harness } = await acceptedSubscription({ onSubgroupEnd, onSubgroupReset });
+
+    harness.openDataStream(encodeObjects(11, 4, ['a']));
+    await vi.waitFor(() => expect(onSubgroupEnd).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onSubgroupReset).not.toHaveBeenCalled();
+    expect(causes()).toEqual([failure]);
+    harness.session.destroy();
+  });
+
+  it("does not read a handler's MoqtProtocolError as the peer's protocol violation", async () => {
+    const failure = new MoqtProtocolError('app');
+    const objects: string[] = [];
+    const onGoaway = vi.fn();
+    const { harness, request, onClosed } = await acceptedSubscription({
+      onObject: (object) => {
+        objects.push(new TextDecoder().decode(object.payload));
+        if (objects.length === 1) throw failure;
+      },
+      onDone: () => {
+        throw failure;
+      },
+      onGoaway,
+    });
+
+    harness.openDataStream(encodeObjects(11, 4, ['a', 'b']));
+    await vi.waitFor(() => expect(objects).toEqual(['a', 'b']));
+    await request.send(encodePublishDone(PUBLISH_DONE_STATUS.TRACK_ENDED, 1, 'ended'));
+    await request.send(encodeGoaway());
+    await vi.waitFor(() => expect(onGoaway).toHaveBeenCalled());
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(harness.getCloseInfo()).toBeUndefined();
+    expect(causes()).toEqual([failure, failure]);
+    harness.session.destroy();
+  });
+
+  it('keeps the request open and delivering after a control handler throws', async () => {
+    const thrown: string[] = [];
+    const fail = (name: string) => () => {
+      thrown.push(name);
+      throw new Error(name);
+    };
+    const onError = vi.fn();
+    const { harness, subscription, request, onClosed, clientEnd } = await acceptedSubscription({
+      onOk: fail('onOk'),
+      onDone: fail('onDone'),
+      onStateNotify: fail('onStateNotify'),
+      onGoaway: fail('onGoaway'),
+      onUpdateOk: fail('onUpdateOk'),
+      onError: (error) => {
+        onError(error);
+        throw new Error('onError');
+      },
+    });
+
+    await vi.waitFor(() => expect(thrown).toEqual(['onOk']));
+    await request.send(encodePublishStateNotify({ forward: 0 }));
+    await request.send(encodePublishDone(PUBLISH_DONE_STATUS.TRACK_ENDED, 1, 'ended'));
+    await request.send(encodeGoaway());
+    subscription.update({ forward: 1 });
+    await vi.waitFor(() => expect(request.messages).toHaveLength(2));
+    await request.send(encodeRequestOk());
+    await vi.waitFor(() => expect(thrown).toEqual(['onOk', 'onStateNotify', 'onDone', 'onGoaway', 'onUpdateOk']));
+    // No raise cancelled the request on the wire.
+    expect(clientEnd()).toBeUndefined();
+    await request.send(encodeRequestError(REQUEST_ERROR_CODE.INTERNAL_ERROR, 'gone'));
+    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(expect.objectContaining({ reason: 'gone' })));
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(causes().map((cause) => (cause as Error).message)).toEqual([...thrown, 'onError']);
+    harness.session.destroy();
+  });
+
+  it('delivers the rest of a fetch after onEntry throws, ending it cleanly', async () => {
+    const failure = new Error('app');
+    const entries: unknown[] = [];
+    const onEnd = vi.fn();
+    const onReset = vi.fn();
+    const onOk = vi.fn(() => {
+      throw failure;
+    });
+    const harness = createSessionHarness();
+
+    harness.sendServerSetup();
+    harness.session.fetch(
+      { trackNamespace: ['live'], trackName: 'catalog', parameters: { locationFilter: CURRENT_GROUP } },
+      {
+        onOk,
+        onEntry: (entry) => {
+          entries.push(entry);
+          if (entries.length === 1) throw failure;
+        },
+        onEnd,
+        onReset,
+      }
+    );
+    const request = await harness.nextRequestStream();
+    let clientEnd: 'fin' | 'reset' | undefined;
+
+    void request.clientEnd.then((end) => {
+      clientEnd = end;
+    });
+    await request.firstMessage;
+    await request.send(encodeFetchOk(false, { group: 41, object: 1 }));
+    await vi.waitFor(() => expect(onOk).toHaveBeenCalled());
+    harness.openDataStream(encodeFetchEntries(0, ['a', 'b']));
+    await vi.waitFor(() => expect(onEnd).toHaveBeenCalled());
+    expect(entries).toHaveLength(2);
+    expect(onReset).not.toHaveBeenCalled();
+    expect(clientEnd).not.toBe('reset');
+    expect(causes()).toEqual([failure, failure]);
+    harness.session.destroy();
+  });
+
+  it('reports no reset when a fetch onEnd throws', async () => {
+    const failure = new Error('app');
+    const onReset = vi.fn();
+    const onEnd = vi.fn(() => {
+      throw failure;
+    });
+    const harness = createSessionHarness();
+
+    harness.sendServerSetup();
+    harness.session.fetch(
+      { trackNamespace: ['live'], trackName: 'catalog', parameters: { locationFilter: CURRENT_GROUP } },
+      { onEnd, onReset }
+    );
+    await (await harness.nextRequestStream()).firstMessage;
+    harness.openDataStream(encodeFetchEntries(0, ['a']));
+    await vi.waitFor(() => expect(onEnd).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onReset).not.toHaveBeenCalled();
+    expect(causes()).toEqual([failure]);
+    harness.session.destroy();
+  });
+
+  it('logs a track status onOk that throws and keeps the session', async () => {
+    const failure = new MoqtProtocolError('app');
+    const onClosed = vi.fn();
+    const harness = createSessionHarness({ onClosed });
+    const onOk = vi.fn(() => {
+      throw failure;
+    });
+
+    harness.sendServerSetup();
+    harness.session.trackStatus({ trackNamespace: ['live'], trackName: 'video' }, { onOk });
+    const request = await harness.nextRequestStream();
+
+    await request.firstMessage;
+    await request.send(encodeRequestOk());
+    await vi.waitFor(() => expect(onOk).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(causes()).toEqual([failure]);
+    harness.session.destroy();
+  });
+
+  it('keeps the session when onReady or a control-stream onGoaway throws', async () => {
+    const failure = new MoqtProtocolError('app');
+    const onClosed = vi.fn();
+    const onGoaway = vi.fn(() => {
+      throw failure;
+    });
+    const harness = createSessionHarness({
+      onReady: () => {
+        throw failure;
+      },
+      onGoaway,
+      onClosed,
+    });
+    const control = new ByteWriter();
+
+    control.writeBytes(encodeSetup([]));
+    control.writeBytes(encodeGoaway());
+    const stream = harness.openControlledDataStream();
+
+    await stream.write(control.toBytes());
+    await harness.session.ready;
+    await vi.waitFor(() => expect(onGoaway).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(causes()).toEqual([failure, failure]);
+    harness.session.destroy();
+  });
+
+  it('finishes teardown when a pending request or onClosed throws', async () => {
+    const onClosed = vi.fn(() => {
+      throw new Error('onClosed');
+    });
+    const harness = createSessionHarness({ onClosed });
+    const second = vi.fn();
+
+    harness.sendServerSetup();
+    harness.session.subscribe(
+      { trackNamespace: ['live'], trackName: 'video' },
+      {
+        onError: () => {
+          throw new Error('first');
+        },
+      }
+    );
+    harness.session.subscribe({ trackNamespace: ['live'], trackName: 'audio' }, { onError: second });
+    await (await harness.nextRequestStream()).firstMessage;
+    await (await harness.nextRequestStream()).firstMessage;
+    harness.dropTransport();
+
+    await vi.waitFor(() => expect(onClosed).toHaveBeenCalled());
+    expect(second).toHaveBeenCalled();
+    expect(causes().map((cause) => (cause as Error).message)).toEqual(['first', 'onClosed']);
   });
 });

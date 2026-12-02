@@ -139,7 +139,10 @@ async def connect_relay(
                 ),
                 # A protocol failure on the publishing side, or a GOAWAY on one of the relay's requests to it, ends
                 # the connection as on a publisher connection.
-                publisher=MoqtPublishSessionConfig(callbacks=host.session_callbacks(callbacks, on_namespace_ended)),
+                publisher=MoqtPublishSessionConfig(
+                    callbacks=host.session_callbacks(callbacks, on_namespace_ended),
+                    serves_after_goaway=callbacks.serves_after_goaway,
+                ),
             ),
         )
         # Ending the subscribe driver ends the session in order. The subscriber ends at once, and the transport

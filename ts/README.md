@@ -145,7 +145,7 @@ relay does with it. The behavior contract is in
 ## Node
 
 `@caprid/relay/node` exports everything `@caprid/relay` does. Its `connectRelayPublisher`,
-`connectRelaySubscriber`, and both `connectSupervised*` functions connect over native QUIC through
+`connectRelaySubscriber`, and all `connectSupervised*` functions connect over native QUIC through
 [`@caprid/relay-quic`](https://github.com/caprids/relay-sdks/blob/main/ts/packages/relay-quic/README.md), Caprid's transport adapter for Node. Native QUIC
 means MOQT directly on QUIC, with ALPN `moqt-22` and a fallback to `moqt-20`. Pass the same
 `https://` endpoint you pass in a browser.

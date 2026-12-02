@@ -30,6 +30,7 @@ import logging
 import math
 import platform
 import secrets
+import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -194,7 +195,7 @@ class Diagnostics:
         """The events still held whose sequence number is at least ``seq``, oldest first: the ``start`` event, which
         is held for the recorder's life, then the rest. Also what an application can send its own server when the
         client never connects."""
-        if isinstance(seq, bool) or not isinstance(seq, int | float) or math.isnan(seq):
+        if isinstance(seq, bool) or not isinstance(seq, int | float) or (isinstance(seq, float) and math.isnan(seq)):
             raise TypeError("seq must be a number")
         recorder = self._recorder
         rest = [event for event in recorder.held if event["seq"] >= seq]
@@ -282,7 +283,9 @@ def create_diagnostics(
     """
     if isinstance(keep, bool) or not isinstance(keep, int | float):
         raise TypeError("keep must be a positive number of seconds")
-    if not math.isfinite(keep) or keep <= 0:
+    # Any finite number, as in TypeScript. The comparison refuses NaN, infinity and an int too large for a float, which
+    # math.isfinite would raise OverflowError on and the recorder could not subtract from a float time.
+    if not 0 < keep <= sys.float_info.max:
         raise ValueError("keep must be a positive number of seconds")
     if isinstance(keep_events, bool) or not isinstance(keep_events, int):
         raise TypeError("keep_events must be a positive integer")

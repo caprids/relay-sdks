@@ -4,6 +4,7 @@
  */
 import type { MoqtObject, RequestError, SubscribeOk } from '../../packages/moq-core/src/index.js';
 import type { RelaySubscriber, RelaySubscriptionHandlers, RelayTrackOptions } from '../../src/connect.js';
+import type { TransportFraming } from '../../src/connect-session.js';
 import { RelayError } from '../../src/errors.js';
 import type { NamespaceEvent } from '../../src/namespace-events.js';
 import type { RegisterTrackOptions, RelayPublication, RelayPublisher, RelayTrackWriter } from '../../src/publish.js';
@@ -49,6 +50,8 @@ export interface FakeTrack {
 
 export interface FakePublisher extends RelayPublisher {
   expiresAt: Date | undefined;
+  /** Set before the connection is handed to the supervisor; `'webtransport'` by default. */
+  framing: TransportFraming;
   namespace: string[];
   tracks: Map<string, FakeTrack>;
   /** The connection ends, with `error` or cleanly. */
@@ -56,13 +59,18 @@ export interface FakePublisher extends RelayPublisher {
   closeCalls: number;
 }
 
-export function fakePublisher(namespace: string[], expiresAt?: Date): FakePublisher {
+export function fakePublisher(
+  namespace: string[],
+  expiresAt?: Date,
+  framing: TransportFraming = 'webtransport',
+): FakePublisher {
   const ended = deferred<{ error?: unknown }>();
   let isEnded = false;
   const tracks = new Map<string, FakeTrack>();
   const publisher: FakePublisher = {
     namespace,
     expiresAt,
+    framing,
     tracks,
     closeCalls: 0,
     registerStoredTrack() {
@@ -222,12 +230,14 @@ export interface FakeSubscription {
 
 export interface FakeSubscriber extends RelaySubscriber {
   expiresAt: Date | undefined;
+  /** Set before the connection is handed to the supervisor; `'webtransport'` by default. */
+  framing: TransportFraming;
   subscriptions: FakeSubscription[];
   discoveries: { prefix: string[]; push(event: NamespaceEvent): void; fail(error: unknown): void; closed: boolean }[];
   end(error?: unknown): void;
 }
 
-export function fakeSubscriber(expiresAt?: Date): FakeSubscriber {
+export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'webtransport'): FakeSubscriber {
   const ended = deferred<{ error?: unknown }>();
   let isEnded = false;
   const closers = new Set<(error?: unknown) => void>();
@@ -235,6 +245,7 @@ export function fakeSubscriber(expiresAt?: Date): FakeSubscriber {
     subscriptions: [],
     discoveries: [],
     expiresAt,
+    framing,
     maxAgeSupported: false,
     closed: ended.promise,
     trackSource: undefined as never,
@@ -375,15 +386,15 @@ export interface FakeSession extends FakeSubscriber {
 }
 
 /** A connection that publishes and subscribes: a fake subscriber plus one fake publisher per published namespace. */
-export function fakeSession(expiresAt?: Date): FakeSession {
-  const subscriber = fakeSubscriber(expiresAt);
+export function fakeSession(expiresAt?: Date, framing: TransportFraming = 'webtransport'): FakeSession {
+  const subscriber = fakeSubscriber(expiresAt, framing);
   const publications = new Map<string, FakePublisher>();
   const session = subscriber as FakeSession;
   session.publications = publications;
   session.publish = (namespace) => {
     const key = namespace.join('/');
     if (publications.has(key)) throw new RangeError('Namespace is already published on this connection');
-    const publisher = fakePublisher([...namespace], expiresAt);
+    const publisher = fakePublisher([...namespace], expiresAt, subscriber.framing);
     publications.set(key, publisher);
     // The connection's end ends its publications.
     void subscriber.closed.then(({ error }) => publisher.end(error));
