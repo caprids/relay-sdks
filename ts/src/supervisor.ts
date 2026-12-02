@@ -6,16 +6,28 @@
  * `connectSupervisedPublisher` and `connectSupervisedSubscriber` are views over this loop that differ only in the
  * connection they open. See spec/behavior.md, "Supervised connections".
  */
+import type { Goaway } from '@caprid/moq-core';
+import type { Diagnostics } from './client-diagnostics.js';
 import type { RelaySubscriber } from './connect.js';
-import type { ConnectRelayOptions, RelaySessionHooks } from './connect-session.js';
-import { assertTimeoutMs, reportEndpoint } from './connect-session.js';
+import type {
+  ConnectRelayOptions,
+  DialReport,
+  RelayCredential,
+  RelaySessionHooks,
+  TransportFraming,
+} from './connect-session.js';
+import { assertTimeoutMs, onSessionGoaway, reportDial, reportEndpoint } from './connect-session.js';
+import { linkDiagnostics } from './diagnostics-report.js';
 import { createDiscoveryIndex, DISCOVERY_CAPACITY } from './discovery.js';
 import { RelayError } from './errors.js';
 import type { RegisterTrackOptions, RelayPublication, RelayTrackWriter } from './publish.js';
+import { endpointUrl } from './room-endpoint.js';
 import type { Connection } from './supervised-subscriber.js';
 import { idle, SupervisedTrack, type TrackGeneration } from './supervised-track.js';
 import {
   backoffDelay,
+  goawayPacer,
+  goawaySpreadDelay,
   isSetupFailure,
   newGeneration,
   ROTATION_OVERLAP_MS,
@@ -34,6 +46,8 @@ export interface SupervisedConnection {
   publish?(namespace: string[]): Pick<RelayPublication, 'registerTrack' | 'closed' | 'close'>;
   readonly closed: Promise<{ error?: unknown }>;
   readonly expiresAt: Date | undefined;
+  /** Which transport carries the connection: the connection's own `framing`. */
+  readonly framing: TransportFraming;
   /** Close the connection: a promise when it drains publications first. */
   close(): Promise<void> | void;
 }
@@ -56,6 +70,27 @@ export interface SupervisorConfig<O extends ConnectRelayOptions> {
   onStatus?: ((status: SupervisedStatus, error?: unknown) => void) | undefined;
   /** Called once a generation is up and every publication's tracks are registered on it. */
   onGeneration?: ((generation: string) => void) | undefined;
+  /** Dial a GOAWAY's New Session URI that names another host than the live connection's; same host only otherwise. */
+  allowGoawayHostChange?: boolean | undefined;
+  /**
+   * The scope the supervisor reports its link into (spec/behavior.md, "Client diagnostics"): a `link` event on each
+   * status change, with the framing once live, a `dial` event per connection attempt (and a `fallback` event when its
+   * transport fell back), a `generation` event for each generation a publishing connection serves, a `publication`
+   * event per root, the `link` section, and the `transport` section while a connection is live. Nothing is reported
+   * without it.
+   */
+  diagnostics?: Diagnostics | undefined;
+}
+
+/** What the token provider returned for one connection. */
+type Issued = string | RelayCredential | undefined;
+
+/** How one attempt dials, when it differs from the configured options: a GOAWAY's rotation. */
+interface Dial {
+  /** The New Session URI the relay named, in place of the endpoint. */
+  url?: string;
+  /** The live connection's token, reused instead of calling the provider. */
+  credential?: { value: Issued };
 }
 
 /** One publication across generations: its root, its tracks, and its namespace on each connection. */
@@ -73,6 +108,8 @@ export interface Supervisor {
   readonly status: SupervisedStatus;
   /** The live generation's field, or `undefined` between connections and after closing. */
   readonly generation: string | undefined;
+  /** The live connection's framing, or `undefined` between connections and after closing. Changes with `generation`. */
+  readonly framing: TransportFraming | undefined;
   readonly closed: Promise<{ error?: unknown }>;
   /** Resolves once the first generation is up; rejects as `connectSupervised*` does. Call once. */
   start(): Promise<void>;
@@ -107,6 +144,10 @@ const NO_SUBSCRIBER = new Proxy({} as RelaySubscriber, {
 interface Live extends Connection {
   session: SupervisedConnection;
   generation: string;
+  /** The transport under it, as the connection attempt reported it, for the diagnostics' transport stats. */
+  transport: unknown;
+  /** What the attempt reached, as the connection reported it: the link diagnostics take it once this one serves. */
+  reached: { framing: TransportFraming; endpoint: string } | undefined;
   /** When it went live, for resetting the backoff. */
   upAt: number;
   ended: AbortController;
@@ -122,6 +163,14 @@ interface Live extends Connection {
   sessionEnded: boolean;
   /** Set once a lost publication ended it while the session was still open. */
   faulted: boolean;
+  /** The endpoint it dialed, before the provider's token was added. */
+  endpoint: string | undefined;
+  /** What the token provider returned for it; absent when the provider was not called. */
+  credential: { value: Issued } | undefined;
+  /** The relay's GOAWAY, once one arrived: the connection serves on until it is replaced or the relay ends it. */
+  goaway: Goaway | undefined;
+  /** Its GOAWAY's rotation is due and has not started: the serve loop starts it once this connection is current. */
+  goawayDue: boolean;
 }
 
 interface PublicationGeneration extends TrackGeneration {
@@ -145,7 +194,9 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   connect: ConnectSupervised<O>,
   config: SupervisorConfig<O>,
 ): Supervisor {
-  const { what, connection, signal, backoff, rotateBeforeMs, onStatus, onGeneration } = config;
+  const { what, connection, signal, backoff, rotateBeforeMs, onStatus, onGeneration, allowGoawayHostChange } = config;
+  const paceGoaway = goawayPacer(backoff);
+  const linkReport = config.diagnostics && linkDiagnostics(config.diagnostics);
   const publications = new Set<Publication>();
   /** Every root ever published, by key and as given: a closed publication's root stays taken. */
   const roots = new Set<string>();
@@ -155,8 +206,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   /** The connection a rotation is replacing, while what it carries moves off it. */
   let retiring: Live | undefined;
   /**
-   * Connections given up and still closing: draining groups the relay has not acknowledged. `stop()` waits for them, and
-   * a publication's `close()` for those that carry it.
+   * Connections ended or given up and still closing: draining groups the relay has not acknowledged. `stop()` waits for
+   * them, and a publication's `close()` for those that carry it.
    */
   const draining = new Map<Live, Promise<void>>();
   const connectionWaiters: (() => void)[] = [];
@@ -171,6 +222,11 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   const lifetime = new AbortController();
   /** Aborts the connection attempt in progress only: once connected, a connection is closed, not aborted. */
   let attemptInProgress: AbortController | undefined;
+  /**
+   * The attempt in progress, until the connection it brings back is taken (made current, or discarded): `stop()` closes
+   * a connection that comes back, or was not taken, before it ran.
+   */
+  let connecting: Promise<SupervisedConnection> | undefined;
   /**
    * Set by `rotate()` while a connection is up, and consumed by the rotation that answers it: the next one to start, or
    * one whose replacement is still connecting or being discarded.
@@ -188,6 +244,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   const setStatus = (next: SupervisedStatus, error?: unknown) => {
     if (status === next && error === undefined) return;
     status = next;
+    linkReport?.status(next, error);
     onStatus?.(next, error);
   };
 
@@ -211,26 +268,39 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     return closing ? closing.catch(() => {}) : undefined;
   };
 
-  /** Close a connection given up while the loop runs on, draining in the background; `after` runs once it closed. */
+  /**
+   * Close a connection ended or given up while the loop runs on, draining in the background; `after` runs once it
+   * closed. The connection is closed once: a later call only adds its `after`.
+   */
   const drainLive = (live: Live, after?: () => void) => {
     const already = draining.get(live);
     if (already) {
-      // Started for a lost root before a rotation gave the connection up: its clean-up still runs once it closed.
+      // Started when the connection ended, or for a lost root, before a rotation gave it up: its clean-up still runs
+      // once it closed.
       if (after) void already.then(after);
       return;
     }
-    const closing = closeLive(live);
+    let drained!: { resolve(): void; reject(error: unknown): void };
+    // Registered before the close runs: a close that stops the supervisor finds it among the drains to wait for.
+    draining.set(
+      live,
+      new Promise<void>((resolve, reject) => {
+        drained = { resolve, reject };
+      }),
+    );
+    const closing = live.closing ? undefined : closeLive(live);
     if (!closing) {
+      draining.delete(live);
+      drained.resolve();
       after?.();
       return;
     }
-    draining.set(
-      live,
-      closing.then(() => {
+    closing
+      .then(() => {
         draining.delete(live);
         after?.();
-      }),
-    );
+      })
+      .then(drained.resolve, drained.reject);
   };
 
   /** The connection ended or was given up: release what it ran and stop anything still waiting on it. */
@@ -242,6 +312,14 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   const stop = (result: { error?: unknown }): Promise<void> => {
     if (shutdown) return shutdown;
     stopped = true;
+    // Set first: a `close()` made while this one runs (from a session's close, or onStatus) is the same stop, keeps
+    // this one's result, and waits for what this one waits for.
+    let settle!: { resolve(): void; reject(error: unknown): void };
+    shutdown = new Promise<void>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    // A throwing onStatus fails `close()` for the caller that made it; a stop nobody awaits leaves it observed.
+    shutdown.catch(() => {});
     const reason = result.error ?? closedError();
     lifetime.abort(reason);
     attemptInProgress?.abort(reason);
@@ -255,13 +333,30 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     for (const track of allTracks()) track.retire();
     for (const live of open) {
       // Registered as drains, so a publication's `close()` after this one waits for its groups too.
-      if (!draining.has(live)) {
+      // One the loop already closed, and that closed at once, needs no second close.
+      if (!draining.has(live) && !live.closing) {
         const closing = closeLive(live);
         if (closing) draining.set(live, closing);
       }
       settleEnded(live);
     }
     const pending: Promise<void>[] = [...draining.values()];
+    // A connection still on its way back to the loop, or not yet taken: only this stop sees it.
+    if (connecting) {
+      pending.push(
+        connecting.then(
+          (session) => {
+            try {
+              return Promise.resolve(session.close()).catch(() => {});
+            } catch {
+              // A close that throws at once has nothing left to wait for.
+              return undefined;
+            }
+          },
+          () => {},
+        ),
+      );
+    }
     wakeWaiters();
     const finish = () => {
       try {
@@ -272,21 +367,17 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     };
     if (pending.length === 0) {
       // Nothing drains: report `closed` now, so a throwing onStatus reaches the caller of `close()` as it runs.
-      // Set first: a `close()` from inside onStatus is then the same stop, and keeps this one's result.
-      shutdown = Promise.resolve();
       try {
         finish();
       } catch (error) {
         // Every later `close()` reports the same failure.
-        shutdown = Promise.reject(error);
-        shutdown.catch(() => {});
+        settle.reject(error);
         throw error;
       }
+      settle.resolve();
       return shutdown;
     }
-    shutdown = Promise.all(pending).then(finish);
-    // A throwing onStatus fails `close()` for the caller that made it; a stop nobody awaits leaves it observed.
-    shutdown.catch(() => {});
+    Promise.all(pending).then(finish).then(settle.resolve, settle.reject);
     return shutdown;
   };
   /** Stop from a place with no caller to tell: a throwing onStatus reporting `closed` settles `closed` regardless. */
@@ -315,29 +406,105 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     return undefined;
   };
 
+  /**
+   * The relay sent GOAWAY on `live` (draft-22 §6.6.1): it keeps serving, and a rotation replaces it make-before-break,
+   * paced by {@link goawayPacer}. A GOAWAY on a replacement that is not current yet rotates it once it is.
+   */
+  const onGoaway = (live: Live, goaway: Goaway) => {
+    // A connection a rotation already replaced is on its way out: its GOAWAY asks for nothing, and must not move the
+    // pacing streak of the connection that replaced it.
+    if (live.goaway || stopped || live.signal.aborted || live.retire.signal.aborted) return;
+    live.goaway = goaway;
+    paceGoaway(
+      live.upAt,
+      () => {
+        if (stopped || live.signal.aborted || live.retire.signal.aborted) return;
+        live.goawayDue = true;
+        if (current === live) wakeRotation();
+      },
+      lifetime.signal,
+    );
+  };
+
   /** Open one connection, or `undefined` if the loop stopped first. Throws the attempt's failure. */
-  const connectOnce = async (): Promise<Live | undefined> => {
+  const connectOnce = async (dial: Dial = {}): Promise<Live | undefined> => {
     const generation = newGeneration();
     let session: SupervisedConnection;
+    let endpoint: string | undefined;
+    let credential: { value: Issued } | undefined;
+    // The connection is up before it is held here: a GOAWAY in between is kept for it.
+    let held: Live | undefined;
+    let early: Goaway | undefined;
+    const { getToken } = connection;
+    const reused = dial.credential;
+    const issue =
+      typeof getToken !== 'function'
+        ? {}
+        : reused
+          ? {
+              getToken: () => {
+                credential = reused;
+                return reused.value;
+              },
+            }
+          : {
+              getToken: async () => {
+                const value = await getToken();
+                credential = { value };
+                return value;
+              },
+            };
+    // Registered before the connector runs: a `close()` it makes before returning is a `stop()` that must see it.
+    let arrived!: { resolve(session: SupervisedConnection): void; reject(error: unknown): void };
+    connecting = new Promise<SupervisedConnection>((resolve, reject) => {
+      arrived = { resolve, reject };
+    });
+    connecting.catch(() => {});
+    const startedAt = performance.now();
+    let dialed: DialReport | undefined;
+    // What the attempt reached; the link takes it only once the attempt is a connection the loop keeps.
+    let reached: { framing: TransportFraming; endpoint: string } | undefined;
     try {
       attemptInProgress = new AbortController();
       session = await connect(
         {
           ...connection,
+          ...(dial.url === undefined ? {} : { url: dial.url }),
+          ...issue,
           signal: signal ? AbortSignal.any([signal, attemptInProgress.signal]) : attemptInProgress.signal,
-          [reportEndpoint]: (endpoint: string) => {
-            connection.url ??= endpoint;
+          [reportEndpoint]: (reported: string, framing: TransportFraming) => {
+            endpoint = reported;
+            connection.url ??= reported;
+            reached = { framing, endpoint: reported };
           },
+          [onSessionGoaway]: (goaway: Goaway) => {
+            if (held) onGoaway(held, goaway);
+            else early ??= goaway;
+          },
+          ...(linkReport
+            ? {
+                [reportDial]: (report: DialReport) => {
+                  dialed = report;
+                },
+              }
+            : {}),
         },
         generation,
       );
+    } catch (error) {
+      // An attempt `stop()` cut short is no failure of the dial.
+      if (!stopped) linkReport?.dial(startedAt, dialed, error);
+      arrived.reject(error);
+      connecting = undefined;
+      throw error;
     } finally {
       attemptInProgress = undefined;
     }
-    if (stopped) {
-      await Promise.resolve(session.close()).catch(() => {});
-      return undefined;
-    }
+    // An attempt `stop()` cut short is no dial, whatever it brought back, and its connection never goes live.
+    if (!stopped) linkReport?.dial(startedAt, dialed);
+    arrived.resolve(session);
+    // `stop()` ran while the attempt was in progress: it closes what the attempt brought back.
+    if (stopped) return undefined;
     const ended = new AbortController();
     const retire = new AbortController();
     let fault: (error: unknown) => void = () => {};
@@ -351,6 +518,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     const live: Live = {
       session,
       generation,
+      transport: dialed?.transport,
+      reached,
       subscriber,
       signal: ended.signal,
       retiring: retire.signal,
@@ -367,6 +536,10 @@ export function createSupervisor<O extends ConnectRelayOptions>(
       closing: false,
       sessionEnded: false,
       faulted: false,
+      endpoint,
+      credential,
+      goaway: undefined,
+      goawayDue: false,
     };
     void session.closed.then(() => {
       live.sessionEnded = true;
@@ -375,15 +548,22 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     // progress sees it and falls back to reconnecting.
     void live.over.then(() => {
       ended.abort();
-      // Given up for a lost publication while the session is still open, whichever path was serving it: close it. Its
-      // wants move to the next connection once that is up, as on a rotation (`run`).
-      if (live.faulted && !stopped) drainLive(live, () => settleEnded(live));
+      if (!stopped) {
+        // Given up for a lost publication while the session is still open, whichever path was serving it: close it.
+        // Its wants move to the next connection once that is up, as on a rotation (`run`).
+        if (live.faulted) drainLive(live, () => settleEnded(live));
+        // A session can report its end before it drained: after a GOAWAY a duplex session's publisher still waits for
+        // the relay to read its tracks' ends. Closing it waits for that, and `stop()` for the close.
+        else drainLive(live);
+      }
       for (const publication of live.publications.values()) {
         publication.ended = true;
         // The connection's end closed its groups under the application, which may never close them itself.
         for (const release of [...publication.groupHolds.keys()]) release();
       }
     });
+    held = live;
+    if (early) onGoaway(live, early);
     return live;
   };
 
@@ -430,18 +610,47 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     }
   };
 
+  /** The link diagnostics take what carries `live`, now current, before its status is reported. */
+  const serving = (live: Live) => {
+    if (live.reached) linkReport?.serving(live.reached.framing, live.reached.endpoint);
+  };
+
   const report = (live: Live) => {
+    // A generation is a namespace field: one that only subscribes serves none, so there is nothing to report.
+    if (live.session.publish) linkReport?.generation(live.generation);
+    linkReport?.watch(live.transport, live.signal);
     onGeneration?.(live.generation);
+  };
+
+  /**
+   * How a GOAWAY's rotation dials `live`'s replacement. A non-empty New Session URI is dialed in place of the endpoint
+   * when it names the same host, or any host with `allowGoawayHostChange` ({@link sessionUri}). On the same host, the
+   * live connection's token is reused while more than the rotation's overlap is left of it, so a draining relay does
+   * not send every client to its token provider at once; a `rotate()` asks for a fresh one, and so does another host.
+   */
+  const goawayDial = (live: Live, goaway: Goaway, manual: boolean): Dial => {
+    const dial: Dial = {};
+    const url = sessionUri(goaway.newSessionUri, live.endpoint, allowGoawayHostChange === true);
+    if (url !== undefined) dial.url = url;
+    // The live token goes only to the host it was issued for: another host gets the provider's. Without a URI the
+    // replacement dials the configured endpoint, which is another host for a connection an earlier GOAWAY moved.
+    const destination = url ?? connection.url;
+    if (!manual && live.credential && destination !== undefined && sameHost(destination, live.endpoint)) {
+      const expiresAt = live.session.expiresAt?.getTime();
+      if (expiresAt === undefined || expiresAt - Date.now() > ROTATION_OVERLAP_MS) dial.credential = live.credential;
+    }
+    return dial;
   };
 
   /**
    * Bring up the connection that replaces `live` and move what it carries, make-before-break. Returns it, or
    * `undefined` when `live` ended or the loop stopped before a replacement was up, or when an automatic rotation found
-   * no fresher credential.
+   * no fresher credential. `goaway` is the relay's GOAWAY when it started this rotation.
    */
-  const rotateFrom = async (live: Live, manual: () => boolean): Promise<Live | undefined> => {
+  const rotateFrom = async (live: Live, manual: () => boolean, goaway?: Goaway): Promise<Live | undefined> => {
     let failures = 0;
     let next: Live | undefined;
+    let dial: Dial = {};
     // The live connection ending while its replacement is still connecting is a reconnect: report it at once.
     void live.over.then(({ error }) => {
       if (stopped || current !== live) return;
@@ -453,36 +662,50 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         stopQuietly({ error: thrown });
       }
     });
+    if (goaway) {
+      // Spread over a moment, inside the GOAWAY's timeout: the old connection serves meanwhile.
+      const spread = goawaySpreadDelay(goaway.timeout);
+      if (spread > 0) await Promise.race([sleep(spread, lifetime.signal).catch(() => {}), live.over]);
+      dial = goawayDial(live, goaway, manual());
+    }
     while (!stopped && !live.signal.aborted) {
       try {
-        next = await connectOnce();
+        next = await connectOnce(dial);
         break;
       } catch {
         if (stopped) return undefined;
+        // What a GOAWAY changed did not connect: the retries dial the configured endpoint, and the provider runs, as
+        // for any rotation. A New Session URI that never answers would otherwise be redialed until the drain ends.
+        dial = {};
         // The live connection keeps serving; try again after the backoff unless it ends first.
         await Promise.race([sleep(backoffDelay(failures++, backoff), lifetime.signal).catch(() => {}), live.over]);
       }
     }
-    if (!next) return undefined;
-    // `stop()` may have run while the helper's result was on its way here: it could not see this connection.
-    if (stopped) {
-      await closeLive(next);
-      return undefined;
-    }
-    // Consulted whatever happened to the old connection: a queued `rotate()` is answered by this replacement.
-    const asked = manual();
-    if (!live.signal.aborted && !asked) {
+    // `stop()` may have run while the helper's result was on its way here: it closed this connection.
+    if (!next || stopped) return undefined;
+    // Consulted whatever happened to the old connection: a queued `rotate()` is answered by this replacement. Not by
+    // one that reused the live token, though: a `rotate()` asks for a fresh one, so it stays queued, and the
+    // replacement rotates again once it is current.
+    const asked = dial.credential && rotateRequested ? false : manual();
+    // A connection the relay is draining is replaced whatever the replacement's credential.
+    if (!live.signal.aborted && !asked && !live.goaway) {
       // A credential that expires no later than the live one replaces nothing: the relay would end both together.
       const was = live.session.expiresAt?.getTime();
       const now = next.session.expiresAt?.getTime();
       if (was !== undefined && (now === undefined || now <= was)) {
-        await closeLive(next);
+        if (stopped) return undefined;
+        connecting = undefined;
+        drainLive(next);
         return undefined;
       }
     }
+    // Checked again just before taking it: an application callback above may have stopped the loop.
+    if (stopped) return undefined;
+    connecting = undefined;
     current = next;
     retiring = live;
     const moved = [...publications].flatMap((publication) => attach(next, publication, true));
+    serving(next);
     setStatus('live');
     report(next);
     wakeWaiters();
@@ -547,7 +770,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         const asked = new Promise<void>((resolve) => {
           wakeRotation = resolve;
         });
-        if (rotateRequested) wakeRotation();
+        // A GOAWAY that came while this connection was still a rotation's replacement rotates it now.
+        if (rotateRequested || live.goawayDue) wakeRotation();
         const due = rotationDue(
           automatic ? live.rotateAt : undefined,
           asked,
@@ -565,7 +789,10 @@ export function createSupervisor<O extends ConnectRelayOptions>(
           return manual;
         };
         isManual();
-        const next = await rotateFrom(live, isManual);
+        // A rotation the relay's GOAWAY asked for always takes the replacement: the live connection is draining.
+        const goaway = live.goawayDue ? live.goaway : undefined;
+        live.goawayDue = false;
+        const next = await rotateFrom(live, isManual, goaway);
         if (next) return { next };
         if (live.signal.aborted || stopped) return await live.over;
         if (!manual) automatic = false;
@@ -603,14 +830,12 @@ export function createSupervisor<O extends ConnectRelayOptions>(
           await sleep(backoffDelay(attempt++, backoff), lifetime.signal).catch(() => {});
           continue;
         }
-        if (!live) return;
-        // `stop()` may have run while the helper's result was on its way here: it could not see this connection.
-        if (stopped) {
-          await closeLive(live);
-          return;
-        }
+        // `stop()` may have run while the helper's result was on its way here: it closed this connection.
+        if (!live || stopped) return;
+        connecting = undefined;
         current = live;
         for (const publication of publications) attach(live, publication, false);
+        serving(live);
         setStatus('live');
         report(live);
         first?.resolve();
@@ -670,6 +895,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     published.push(root);
     const publication: Publication = { root, tracks: new Map(), names: new Set(), closed: false };
     publications.add(publication);
+    linkReport?.publication(root, 'published');
     if (current) attach(current, publication, false);
     let closing: Promise<void> | undefined;
     return {
@@ -711,6 +937,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
       close() {
         closing ??= (async () => {
           publication.closed = true;
+          linkReport?.publication(root, 'closed');
           for (const track of [...publication.tracks.values()]) track.writer.close();
           publications.delete(publication);
           const ends: Promise<void>[] = [];
@@ -735,6 +962,9 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     },
     get generation() {
       return current?.generation;
+    },
+    get framing() {
+      return current?.session.framing;
     },
     get stopped() {
       return stopped;
@@ -763,4 +993,41 @@ export function createSupervisor<O extends ConnectRelayOptions>(
       stopListeners.push(listener);
     },
   };
+}
+
+/**
+ * The New Session URI a GOAWAY's rotation dials, or `undefined` to dial the endpoint again. An empty URI, which
+ * moq-relay sends, means the same address. A URI that is not a valid relay endpoint is ignored, and so is one naming
+ * another host than `endpoint` unless `anyHost`. The endpoint's `jwt` is carried over to a URI that has none only when
+ * the URI names the same host and path.
+ */
+export function sessionUri(uri: string, endpoint: string | undefined, anyHost: boolean): string | undefined {
+  if (uri.length === 0) return undefined;
+  let next: URL;
+  try {
+    next = endpointUrl(uri);
+  } catch {
+    return undefined;
+  }
+  let from: URL | undefined;
+  try {
+    from = endpoint === undefined ? undefined : new URL(endpoint);
+  } catch {
+    from = undefined;
+  }
+  if (!anyHost && from?.host !== next.host) return undefined;
+  // The endpoint's token was granted for its path on its host: it goes only to the same endpoint.
+  const jwt = from?.host === next.host && from.pathname === next.pathname ? from.searchParams.get('jwt') : null;
+  if (jwt && !next.searchParams.has('jwt')) next.searchParams.set('jwt', jwt);
+  return next.href;
+}
+
+/** Whether `url` names the host and port `endpoint` does. */
+function sameHost(url: string, endpoint: string | undefined): boolean {
+  if (endpoint === undefined) return false;
+  try {
+    return new URL(url).host === new URL(endpoint).host;
+  } catch {
+    return false;
+  }
 }

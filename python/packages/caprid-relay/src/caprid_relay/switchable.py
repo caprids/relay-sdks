@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Literal
@@ -194,8 +193,9 @@ def _check_drain(drain: object) -> None:
     """Check a drain duration in seconds; shared with the supervised want."""
     if isinstance(drain, bool) or not isinstance(drain, (int, float)):
         raise TypeError("drain must be a number of seconds")
-    # The same bound as every SDK deadline, which the TypeScript SDK's timers impose.
-    if not math.isfinite(drain) or not 0 <= drain <= MAX_TIMEOUT:
+    # The same bound as every SDK deadline, which the TypeScript SDK's timers impose. The comparison alone refuses
+    # NaN and infinity, and unlike math.isfinite it cannot overflow on a huge int.
+    if not 0 <= drain <= MAX_TIMEOUT:
         raise ValueError(f"drain must be between 0 and {MAX_TIMEOUT} seconds")
 
 

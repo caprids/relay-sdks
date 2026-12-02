@@ -1,9 +1,16 @@
 """Publish-side session driver tests, ported from the Video.js publish session tests (Apache-2.0)."""
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
+from core_helpers.control_stream import (
+    ControlStreamTransport,
+    EndingControlStreamTransport,
+    SessionEnded,
+    StreamStopped,
+)
 from core_helpers.raw_peer import RawRequest, open_raw_request, solicit_namespace
 from core_helpers.raw_peer import raw_subscribe as raw_subscribe_to
 from core_helpers.streams import StreamClosedError
@@ -38,6 +45,7 @@ from moq_core.control_messages import (
     Subscribe,
     SubscribeNamespace,
     SubscribeOk,
+    SubscribeTracks,
     TrackStatus,
     decode_control_message,
     encode_goaway,
@@ -48,6 +56,7 @@ from moq_core.control_messages import (
     encode_subscribe,
     encode_subscribe_namespace,
     encode_subscribe_ok,
+    encode_subscribe_tracks,
     encode_track_status,
 )
 from moq_core.errors import SESSION_ERROR, MoqtProtocolError
@@ -72,6 +81,7 @@ from moq_core.session import (
     TrackStatusOk,
     create_moqt_session,
 )
+from moq_core.transport import AcknowledgedSendStream
 from moq_core.varint import MAX_VARINT_VALUE
 
 NAMESPACE = ["live", "abc123"]
@@ -93,6 +103,22 @@ def raw_track_status(
             server,
             encode_track_status(
                 TrackStatus(request_id=request_id, track_namespace=NAMESPACE, track_name=track_name), protocol
+            ),
+        )
+    )
+
+
+def raw_subscribe_tracks(
+    server: PairTransport, request_id: int, prefix: Sequence[str] | None = None
+) -> asyncio.Future[RawRequest]:
+    """A peer-initiated draft-22 §9.18 SUBSCRIBE_TRACKS request this publish-only endpoint refuses."""
+    return asyncio.ensure_future(
+        open_raw_request(
+            server,
+            encode_subscribe_tracks(
+                SubscribeTracks(
+                    request_id=request_id, track_namespace_prefix=list(prefix if prefix is not None else NAMESPACE)
+                )
             ),
         )
     )
@@ -196,6 +222,37 @@ class TestCreateMoqtPublishSession:
         assert await harness.session.ready is None
         assert await harness.subscriber.ready is None
         harness.destroy()
+
+    async def test_rejects_incoming_subscribe_tracks_with_not_supported_and_keeps_session_open(self) -> None:
+        harness = Harness()
+
+        await harness.session.ready
+
+        # A draft-22 §9.18 SUBSCRIBE_TRACKS request this publish-only endpoint does not serve:
+        # answered with REQUEST_ERROR NOT_SUPPORTED, not by tearing down the session (spec/behavior.md).
+        request = await raw_subscribe_tracks(harness.pair.server, 1, ["live"])
+
+        await wait_for(lambda: request.kinds() == ["request-error"] and request.ended())
+        assert isinstance(request.received[0], RequestError)
+        assert request.received[0].error_code == REQUEST_ERROR_CODE.NOT_SUPPORTED
+        assert harness.pair.client._shared.close_info is None
+        harness.destroy()
+
+    async def test_counts_a_rejected_subscribe_tracks_as_consuming_its_request_id(self) -> None:
+        closes: list[Any] = []
+        harness = Harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await harness.session.ready
+
+        await raw_subscribe_tracks(harness.pair.server, 1, ["live"])
+        # A second request reusing the id is session-fatal even though the first was refused.
+        await raw_subscribe_tracks(harness.pair.server, 1, ["live"])
+
+        await wait_for(lambda: len(closes) == 1)
+        assert harness.pair.client._shared.close_info == CloseInfo(
+            SESSION_ERROR.INVALID_REQUEST_ID, "peer reused request id 1"
+        )
+        harness.subscriber.destroy()
 
     async def test_accepts_a_namespace_solicitation_and_announces_the_namespace_on_it(self) -> None:
         announced: list[list[str]] = []
@@ -1046,19 +1103,31 @@ class TestCreateMoqtPublishSession:
 
         await wait_for(lambda: sub.kinds() == ["subscribe-ok"] and len(bindings) == 1)
         assert bindings[0] == TrackBinding(
-            track_name="video", track_alias=121, object_delivery_timeout=40, subgroup_delivery_timeout=300
+            track_namespace=NAMESPACE,
+            track_name="video",
+            track_alias=121,
+            object_delivery_timeout=40,
+            subgroup_delivery_timeout=300,
         )
 
         await sub.send(encode_request_update(123, MessageParameters(subgroup_delivery_timeout=50)))
         await wait_for(lambda: sub.kinds() == ["subscribe-ok", "request-ok"])
         assert bindings[-1] == TrackBinding(
-            track_name="video", track_alias=121, object_delivery_timeout=40, subgroup_delivery_timeout=50
+            track_namespace=NAMESPACE,
+            track_name="video",
+            track_alias=121,
+            object_delivery_timeout=40,
+            subgroup_delivery_timeout=50,
         )
 
         await sub.send(encode_request_update(125, MessageParameters(object_delivery_timeout=0)))
         await wait_for(lambda: sub.kinds() == ["subscribe-ok", "request-ok", "request-ok"])
         assert bindings[-1] == TrackBinding(
-            track_name="video", track_alias=121, object_delivery_timeout=0, subgroup_delivery_timeout=50
+            track_namespace=NAMESPACE,
+            track_name="video",
+            track_alias=121,
+            object_delivery_timeout=0,
+            subgroup_delivery_timeout=50,
         )
         assert ended_requests == []
         assert not sub.ended()
@@ -1098,7 +1167,7 @@ class TestCreateMoqtPublishSession:
         await raw_subscribe(harness.pair.server, "video", 131)
 
         await wait_for(lambda: len(bindings) == 1)
-        assert bindings[0] == TrackBinding(track_name="video", track_alias=131)
+        assert bindings[0] == TrackBinding(track_namespace=NAMESPACE, track_name="video", track_alias=131)
         harness.destroy()
 
     async def test_teardown_does_not_reset_a_request_stream_that_already_carried_its_publish_done_and_fin(
@@ -1162,6 +1231,40 @@ class TestCreateMoqtPublishSession:
         await settle(0.03)
         assert endings == []
         harness.destroy()
+
+    async def test_reports_announce_carrier_loss_after_a_goaway_when_the_application_keeps_the_session_serving(
+        self,
+    ) -> None:
+        goaways: list[int] = []
+        endings: list[BaseException | None] = []
+        pair = create_transport_pair()
+        subscriber = create_moqt_session(
+            with_server_request_ids(pair.server), MoqtSessionConfig(unknown_alias_timeout=0.5)
+        )
+        session = create_moqt_publish_session(
+            pair.client,
+            MoqtPublishSessionConfig(
+                serves_after_goaway=True,
+                callbacks=MoqtPublishSessionCallbacks(
+                    on_goaway=lambda goaway: goaways.append(goaway.timeout),
+                    on_announce_ended=lambda ended: endings.append(ended.error),
+                ),
+            ),
+        )
+
+        await session.ready
+        session.announce(NAMESPACE)
+        register(session, "catalog")
+        solicitation = await solicit_namespace(pair.server, [])
+        await wait_for(lambda: len(solicitation.received) == 2)
+
+        # The session serves on after the GOAWAY: its namespace's carrier ending is a loss, not the drain.
+        await solicitation.send(encode_goaway(1500))
+        await wait_for(lambda: goaways == [1500])
+        solicitation.reset()
+        await wait_for(lambda: len(endings) == 1)
+        session.destroy()
+        subscriber.destroy()
 
     async def test_clears_the_binding_when_the_only_subscription_ends(self) -> None:
         bindings: list[int | None] = []
@@ -1888,3 +1991,184 @@ class TestTrackStatus:
             SESSION_ERROR.INVALID_REQUEST_ID, "peer reused request id 71"
         )
         harness.subscriber.destroy()
+
+
+# =============================================================================
+# §6.3 control-stream watcher: a peer stopping the publisher's control stream ends the session
+# =============================================================================
+
+
+class TestControlStreamWatcher:
+    """§6.3: a peer stopping the publisher's control stream ends the session immediately."""
+
+    def _harness(
+        self, callbacks: MoqtPublishSessionCallbacks | None = None
+    ) -> tuple[TransportPair, ControlStreamTransport, MoqtSession, MoqtPublishSession]:
+        pair = create_transport_pair()
+        client = ControlStreamTransport(pair.client)
+        subscriber = create_moqt_session(
+            with_server_request_ids(pair.server), MoqtSessionConfig(unknown_alias_timeout=0.5)
+        )
+        session = create_moqt_publish_session(
+            client, MoqtPublishSessionConfig(callbacks=callbacks or MoqtPublishSessionCallbacks())
+        )
+        return pair, client, subscriber, session
+
+    async def test_the_stoppable_control_stream_satisfies_acknowledged_send_stream(self) -> None:
+        # The watcher observing the control stream rides the seam the production adapter offers: a
+        # send stream whose wait_acknowledged settles on a peer stop. The raw PairTransport pipe
+        # has no such seam, so the wrapper stands in for one that does.
+        _pair, client, _subscriber, session = self._harness()
+        await session.ready
+        assert isinstance(client.control, AcknowledgedSendStream)
+        assert client.control is not None
+
+    async def test_fails_the_session_when_the_peer_stops_the_publisher_control_stream(self) -> None:
+        closes: list[Any] = []
+        pair, client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+        register(session, "video")
+        subscribe = await raw_subscribe(pair.server, "video", 51)
+        await wait_for(lambda: len(subscribe.received) == 1)
+
+        # Fully live: a data stream can be opened against a healthy control stream.
+        data = await session.open_uni_stream(51)
+        assert data is not None
+        assert closes == []
+        assert not session._destroyed
+        assert not pair.client._shared.closed
+
+        # The peer STOPs the publisher's control stream (STOP_SENDING), leaving the transport open;
+        # the control stream itself is idle after SETUP, so without the watcher nothing would surface.
+        assert client.control is not None
+        stop = StreamStopped()
+        client.control.peer_stop(stop)
+
+        # §6.3: the session fails immediately with the stop error — not a clean close, and before
+        # the transport happens to close. Before the fix, on_closed would not fire at all while the
+        # transport stayed open, and even on transport close it was reported as Closed.error = None.
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is stop
+        assert session._destroyed
+
+        # A busy publisher can no longer churn streams against the dead session.
+        with pytest.raises(RuntimeError, match="closed"):
+            await session.open_uni_stream(51)
+
+        subscriber.destroy()
+
+    async def test_the_watcher_is_silent_while_the_control_stream_is_healthy(self) -> None:
+        closes: list[Any] = []
+        pair, _client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+        register(session, "video")
+        subscribe = await raw_subscribe(pair.server, "video", 61)
+        await wait_for(lambda: len(subscribe.received) == 1)
+
+        # The watcher is armed (wait_acknowledged is pending). The session keeps serving: a data
+        # stream opens against a healthy control stream, and the peer's subscription stays live.
+        data = await session.open_uni_stream(61)
+        assert data is not None
+
+        await settle(0.05)
+
+        # No false positive: the watcher has not ended the session, and the transport is still up.
+        assert closes == []
+        assert not session._destroyed
+        assert not pair.client._shared.closed
+
+        subscriber.destroy()
+
+    async def test_a_clean_local_close_is_not_reported_as_a_control_stream_failure(self) -> None:
+        closes: list[Any] = []
+        _pair, _client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+
+        # The watcher is armed (its wait_acknowledged is pending). A clean local close must still
+        # be reported clean: the watcher settling on the transport's end must not turn it into a
+        # failure. _fatal no-ops once closing or destroyed, so the orderly drain's reason stands.
+        session.close()
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is None
+
+        subscriber.destroy()
+
+    async def test_does_not_double_close_when_the_watcher_and_transport_close_race(self) -> None:
+        # When the peer stops the control stream and the transport also closes (the common case),
+        # both the watcher and _watch_transport wake. _fatal / _handle_closed must settle on the
+        # stop error exactly once, not double-fire on_closed.
+        closes: list[Any] = []
+        pair, client, subscriber, session = self._harness(MoqtPublishSessionCallbacks(on_closed=closes.append))
+
+        await session.ready
+
+        assert client.control is not None
+        stop = StreamStopped()
+        client.control.peer_stop(stop)
+        # Let the watcher fire _fatal before the transport's own closure lands.
+        await settle()
+        pair.server.close()
+
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is stop
+        subscriber.destroy()
+
+    async def _ended_harness(
+        self, *, end_aware: bool, closure: BaseException | None = None
+    ) -> tuple[EndingControlStreamTransport, MoqtSession, MoqtPublishSession, list[Any]]:
+        closes: list[Any] = []
+        pair = create_transport_pair()
+        client = EndingControlStreamTransport(pair.client, end_aware=end_aware, closure=closure)
+        subscriber = create_moqt_session(
+            with_server_request_ids(pair.server), MoqtSessionConfig(unknown_alias_timeout=0.5)
+        )
+        session = create_moqt_publish_session(
+            client, MoqtPublishSessionConfig(callbacks=MoqtPublishSessionCallbacks(on_closed=closes.append))
+        )
+        await session.ready
+        return client, subscriber, session, closes
+
+    async def test_a_session_error_on_the_control_stream_leaves_the_closure_to_the_transport(self) -> None:
+        # The peer closed the session cleanly. The transport fails the control stream with a session
+        # error (TA-23) before wait_closed returns. The watcher must not turn that into a failure.
+        client, subscriber, session, closes = await self._ended_harness(end_aware=False)
+
+        client.end(SessionEnded())
+        await settle(0.05)
+
+        # The watcher stood aside: the session did not close the transport with INTERNAL_ERROR and
+        # reported nothing while the transport's own closure was still pending.
+        assert client.closes == []
+        assert closes == []
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is None
+        assert client.closes == []
+
+        subscriber.destroy()
+
+    async def test_a_stream_failure_from_an_ended_transport_does_not_hide_the_close_code(self) -> None:
+        # The peer ended the session with an application close code, and its teardown also stopped
+        # the control stream. The stop is a stream error, so only the transport's `ended` tells the
+        # watcher the closure caused it. The session must report the peer's close, not the stop.
+        peer_close = SessionEnded(close_code=SESSION_ERROR.UNAUTHORIZED)
+        client, subscriber, session, closes = await self._ended_harness(end_aware=True, closure=peer_close)
+
+        client.end(StreamStopped())
+        await settle(0.05)
+
+        assert client.closes == []
+        assert closes == []
+        assert not session._destroyed
+
+        client.release()
+        await wait_for(lambda: len(closes) == 1)
+        assert closes[0].error is peer_close
+        assert client.closes == []
+
+        subscriber.destroy()

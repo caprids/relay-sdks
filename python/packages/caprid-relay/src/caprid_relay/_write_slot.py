@@ -3,9 +3,9 @@
 One slot per registered track. It owns the relay's demand binding for the track, the one active
 operation (a single write or an open group) and its phases, the write deadline, cancellation, and
 the demand observers behind ``has_demand`` and ``demand_changes()``. Its public face is
-:class:`RelayTrackWriter`, the class the application holds; the publisher connection drives it
-through two inbound calls, ``_bind()`` when the relay's binding changes and ``_disconnect()`` when the
-connection ends.
+:class:`RelayTrackWriter`, the class the application holds; the publication drives it through
+inbound calls: ``_bind()`` when the relay's binding changes, ``_disconnect()`` when the connection
+ends, and ``_end()`` when the relay stops soliciting the namespace while the connection stays open.
 
 An operation completes once the transport has taken its group's FIN, not once the relay has
 acknowledged it: the slot frees itself and passes the group on to the connection as a settling group
@@ -157,6 +157,20 @@ def _connection_reset_code(error: BaseException | None) -> int:
     return STREAM_RESET_CODE.SESSION_CLOSED
 
 
+def no_publish_grant_error(phase: RelayErrorPhase) -> RelayError:
+    """The failure for publishing on a connection whose token grants no publishing.
+
+    The token has a ``get`` claim and no ``put`` claim ("Publishing" in ``spec/behavior.md``). A session's
+    grant cannot change, so the relay will never solicit the namespace.
+    """
+    return RelayError(
+        "The connection's token grants no publishing (a get claim and no put claim), so the relay will not "
+        "solicit this namespace; connect with a token whose put claim covers it",
+        code="NAMESPACE_NOT_SOLICITED",
+        phase=phase,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class WriteSlotDependencies:
     """What a track's write slot borrows from the publisher connection and the core session."""
@@ -177,6 +191,12 @@ class WriteSlotDependencies:
     """The track's properties as registered: its 0x02 and 0x06 are the publisher's delivery timeouts."""
     clock: Callable[[], float] | None = None
     """Seconds on a monotonic clock, for an object's age; the event loop's clock when ``None``."""
+    no_publish_grant: bool = False
+    """Set when the connection's token grants no publishing.
+
+    A write that would wait for demand then fails at once with :func:`no_publish_grant_error`, since no
+    solicitation and so no demand can come.
+    """
 
 
 class _Operation:
@@ -515,6 +535,8 @@ class RelayGroupWriter:
         Properties are encoded as supplied; the relay may transform them before delivery.
         Each call has its own ``write_timeout`` deadline; expiry resets the group and leaves the
         track open. ``status`` is only meaningful for an empty payload (an end-of-group or end-of-track marker).
+        Such a marker cannot carry properties (draft-22 section 11.1.2): the call raises ``ValueError``
+        and writes nothing.
         On the group's first object, a 0x02 or 0x06 property sets the group's delivery timeout
         instead of the track's; on a later object it is only sent. An object older than the
         group's OBJECT_DELIVERY_TIMEOUT when it reaches the transport raises ``DELIVERY_TIMEOUT``
@@ -530,6 +552,11 @@ class RelayGroupWriter:
 
         if status not in ("normal", "end-of-group", "end-of-track"):
             raise ValueError("Unknown object status")
+
+        # Only an object with status normal can have properties (draft-22 section 11.1.2). The status
+        # is sent only with an empty payload.
+        if status != "normal" and len(data) == 0 and object_properties:
+            raise ValueError("An object with a non-normal status cannot carry properties")
 
         self._check()
         object_id = self._next_object_id
@@ -711,6 +738,11 @@ class RelayTrackWriter:
         """The publisher connection ended; ``error`` is its failure, ``None`` after a clean shutdown."""
         self._close(error, _connection_reset_code(error))
 
+    def _end(self, error: BaseException) -> None:
+        """The track ends while the connection stays open, as ``close()`` ends it, except that an operation in
+        flight fails with ``error``. Groups already handed to the transport keep their delivery timeouts."""
+        self._close(error, STREAM_RESET_CODE.CANCELLED)
+
     # ------------------------------------------------------------------ public API
 
     def close(self) -> None:
@@ -854,6 +886,12 @@ class RelayTrackWriter:
     # ------------------------------------------------------------------ steps
 
     async def _await_demand(self, operation: _Operation) -> int:
+        # No solicitation can come on a token that grants no publishing, so no demand can either: fail now
+        # rather than at the write deadline.
+        if self._alias is None and self._deps.no_publish_grant:
+            operation.cancel(no_publish_grant_error(operation.phase), STREAM_RESET_CODE.CANCELLED)
+            operation.check()
+
         # Demand can disappear between its notification and this continuation.
         while self._alias is None:
             await operation.demand

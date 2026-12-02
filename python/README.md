@@ -1,5 +1,7 @@
 # Relay Python SDK
 
+> **Note:** The published task-oriented Relay and media guides now live in [`../docs/guides/`](../docs/guides/connecting.md) and at [caprid.com/docs](https://www.caprid.com/docs/). This file is retained for local reference and repo-checkout walkthroughs.
+
 The Python SDK for Relay. It connects to a Relay endpoint from any Python 3.11+ asyncio program,
 publishes data, and subscribes to track objects. No browser is involved. The SDK speaks MOQT
 directly on QUIC (native QUIC) through aioquic.
@@ -533,8 +535,8 @@ so later assignments to the handler object do not change that subscription.
 
 ## Stay connected: supervised connections
 
-`connect_relay_publisher` and `connect_relay_subscriber` never reconnect or resubscribe. A live
-application that has to survive network loss can use the supervisors instead. They take the same
+`connect_relay_publisher`, `connect_relay_subscriber` and `connect_relay` never reconnect or resubscribe. A
+live application that has to survive network loss can use the supervisors instead. They take the same
 connection options and return once their first connection is up. With no `url`, every later
 connection dials the endpoint the first one rooted at its token's root, so a later token that does
 not grant that path fails with `UNAUTHORIZED` rather than moving the connection.
@@ -586,7 +588,7 @@ never silent while live. With `generations=True`, it discovers the publisher's r
 newest generation, moving as soon as a newer one is announced, with no application channel. A
 rejection that waiting does not fix, such as bad credentials or a malformed request, reaches
 `on_error`, and the want stops. To change the backoff bounds, pass
-`SupervisionBackoff(initial_delay=..., max_delay=...)` as `reconnect=` to either supervisor or as
+`SupervisionBackoff(initial_delay=..., max_delay=...)` as `reconnect=` to any supervisor or as
 `retry=` to a want. See the [supervised contract](../spec/behavior.md#supervised-connections).
 
 A move to a newer generation is make-before-break, as with `switch_to`. The old subscription keeps
@@ -613,7 +615,7 @@ numbers its own groups. Wanting the key again with only `until`, `drain`, `stale
 the handlers changed swaps them without resubscribing. Another namespace, or turning `generations` on
 or off, replaces the want.
 
-Both supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
+The supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
 session never reaches the relay's deadline. `rotate_before` seconds (default 60) before `expires_at`,
 they call `get_token` again and open the replacement while the old connection still serves. The
 publisher's next generation is announced, each track moves to it once viewers subscribe there, and
@@ -621,6 +623,13 @@ the old generation closes. Each want moves its subscription to the new connectio
 move. When the want's target is unchanged, the cutover is invisible: no callback runs, and nothing is
 lost or repeated. Call `rotate()` to rotate now, for example after you revoke a token. See
 [rotation](../spec/behavior.md#rotation).
+
+They rotate the same way when the relay sends **GOAWAY**, as a relay does when it drains: the
+connection keeps serving until the replacement has taken over, and the status stays `live`. The
+replacement reuses the live token while more than 10 s of it is left, so a drain doesn't send every
+client to your token endpoint at once, and it dials after a random wait of up to a second, so they
+don't all redial in the same instant. If the relay names a new URI on the same host, the replacement
+dials it; pass `allow_goaway_host_change=True` to follow a URI on another host.
 
 For video, viewers keep the old generation's picture until the new generation's first keyframe. A
 `FrameWriter` asks for that keyframe through `on_keyframe_needed` as soon as viewers subscribe to the
@@ -976,7 +985,9 @@ loads empty, because every generation is three fields below it.
 ## Publishing lifecycle
 
 A publisher connection serves one namespace with any number of tracks. It uses a separate transport
-from subscriber connections. Publishing needs no camera, microphone, catalog, or timestamps.
+from subscriber connections. Publishing needs no camera, microphone, catalog, or timestamps. To
+publish and subscribe on one connection, use
+[`connect_relay`](#publish-and-subscribe-on-one-connection). Its publications behave as described here.
 
 Publishing follows Relay's announce-and-serve flow. `register_track()` registers the track and sends
 nothing. `write()` waits for the relay to subscribe upstream, which is called demand, before it sends
@@ -990,6 +1001,14 @@ none covers this publisher's namespace, the demand deadline raises `NAMESPACE_NO
 Check the token and namespace rather than retrying blindly. The track stays open, and a later
 matching solicitation can let it continue. An ordinary absence of subscribers still raises
 `WRITE_TIMEOUT`.
+
+A token that grants no publishing at all never gets a solicitation, so the SDK fails it early. When
+the connection's token is a JWT with a `get` claim and no `put` claim, a write that would wait for
+demand raises `NAMESPACE_NOT_SOLICITED` at once instead of timing out, and so does `announced`. This
+usually means the publisher connected with a viewer's token. The connection and the tracks stay open,
+but nothing will publish until you connect with a token whose `put` claim covers the namespace. The
+SDK reads the claims without verifying them and checks nothing else: a token whose `put` grants some
+other namespace still raises `NAMESPACE_NOT_SOLICITED` at the write deadline.
 
 A failed or cancelled write resets its stream and leaves `track.closed` false while the publisher
 connection stays open. A change in the relay's subscription raises `SUBSCRIPTION_CHANGED`, and a
@@ -1016,7 +1035,8 @@ every time on another relay ([measurements](../spec/relay-interop.md#announce-pr
 discovery, a later `unroutable` means the namespace has gone since. Wait for its next `announced`
 instead of retrying on a timer ([discovery contract](../spec/behavior.md#discovery)). `announced`
 stays pending while no solicitation covers the namespace, and the connection's closure ends it if
-that comes first.
+that comes first. For a token that grants no publishing at all, it raises `NAMESPACE_NOT_SOLICITED`
+at once, as described above.
 
 Each write copies its bytes and sends one independent group that holds one object. Await each write.
 A concurrent call raises `WRITE_PENDING` instead of growing a queue. Completion means the transport
@@ -1086,6 +1106,72 @@ timeouts, roughly 0.3 s against a relay 50 ms away. Because `close()` waits for 
 exits right after `close()` leaves no UDP socket open and sees no `ResourceWarning`. TypeScript
 returns sooner because the browser keeps its closing period to itself. A track name cannot be reused
 on the same publisher connection, even after its writer closes.
+
+### Publish and subscribe on one connection
+
+`connect_relay` opens one connection that subscribes as `connect_relay_subscriber` does and publishes
+any number of namespaces. A participant in a room needs one connection and one token for both
+directions:
+
+```python
+from caprid_relay import RelaySubscriptionHandlers, connect_relay
+
+async with await connect_relay(get_token=get_token) as session:
+    me = session.publish(["room", "p", my_id])
+    video = me.register_track("video")
+
+    session.subscribe(["room", "p", their_id], "video", RelaySubscriptionHandlers(on_object=render))
+    async with session.namespace_events(["room", "p"]) as events:
+        async for event in events:
+            ...  # Everyone else under the prefix. The relay never reports this connection's own namespaces.
+```
+
+`publish()` returns a `RelayPublication`. Its tracks work as on a publisher connection, and
+`announced` settles the same way. Publish another namespace with another `publish()` call. The token
+must grant every namespace the connection publishes and every one it subscribes to.
+
+- `await publication.close()` ends that namespace's tracks, waits for their last groups, and withdraws
+  the namespace. The connection stays open. The namespace stays taken on this connection, so
+  publishing it again raises `ValueError`.
+- If the relay stops soliciting a namespace, only its publication ends. `await publication.closed`
+  returns `Closed` with a `NAMESPACE_ENDED` error, and the publication's writes and registrations
+  raise that error. A publisher connection would end instead.
+- The relay does not route the connection's own announcements back to it. Its discovery leaves them
+  out, and the relay refuses a subscribe to one of the connection's own tracks with request error 16.
+- `await session.close()` closes every publication, then the connection. Unlike
+  `RelaySubscriber.close()`, it is a coroutine, because it waits for the publications' groups as
+  `RelayPublisher.close()` does. A `RelaySession` has every `RelaySubscriber` method and property, but
+  it is not a `RelaySubscriber` instance.
+
+`connect_supervised_relay` does the same and reconnects. Each connection is one generation. The
+supervisor serves every root you publish as the root followed by that generation's field, so all of
+a client's namespaces move to a new connection together:
+
+```python
+from caprid_relay import PublishingRootsHandlers, WantHandlers, connect_supervised_relay
+
+relay = await connect_supervised_relay(get_token=get_token, on_status=lambda status, error: show(status))
+me = relay.publish(["room", "p", my_id])  # served as room/p/<my_id>/<generation>
+video = me.register_track("video")  # the writer outlives the connections
+
+
+def on_changed(change):
+    # Your own root is not reported. The relay never routes a connection's own announcements back to it.
+    for root in change.added:
+        relay.want(f"video/{root.id}", root.namespace, "video", WantHandlers(on_object=render), generations=True)
+    for root in change.removed:
+        relay.unwant(f"video/{root.id}")
+
+
+relay.publishing_roots(["room", "p"], PublishingRootsHandlers(on_changed=on_changed))
+```
+
+It has every `want()` and `publishing_roots()` feature of the supervised subscriber, and the track
+writers of the supervised publisher. If the relay stops soliciting one of your roots, the supervisor
+replaces the whole connection, so every root moves to the next generation together.
+`relay.generation` is the live connection's field, and `on_generation` receives it as each
+connection comes up. `await relay.close()` drains the publications' groups as
+`RelaySession.close()` does. See the [supervised relay contract](../spec/behavior.md#supervised-relay).
 
 ### Advanced media groups
 
@@ -1342,6 +1428,119 @@ The TypeScript sequencer can also ask to catch up when frames keep arriving late
 (`catchUpAfterUs` with `catchUp(key)`). The Python sequencer cannot yet, but `catch_up(key)` on a
 supervised subscriber is there to call.
 
+## Client diagnostics
+
+Every client can record what it saw and publish it, for a collector or an operator to read while it
+happens: `caprid_relay.diagnostics`, the counterpart of the TypeScript SDK's
+`@caprid/relay/diagnostics`, on the same wire. Nothing is sent while nobody subscribes
+([contract](../spec/behavior.md#client-diagnostics)).
+
+A client publishes its diagnostics on a publication of its own, separate from its media, at
+`<account>/diag/<app>/<group>/<client>`. Your server mints the client's token, so your server fixes
+the path: `group` is the id you already group clients by (a room, an event), and `client` is the id
+you give this client, random per session and never a person's name. One token and one connection
+carry both, the token granting the media and that one diag path, such as
+`{"root": "huddle", "get": ["rooms/<room>"], "put": ["rooms/<room>/p/<pid>", "diag/huddle/<room>/<pid>"]}`.
+A collector's key then reads diagnostics and never media: `{"root": "<account>", "get": ["diag"]}`.
+
+```python
+from caprid_relay import connect_supervised_relay
+from caprid_relay.diagnostics import DiagnosticsApp, create_diagnostics, publish_diagnostics
+
+# Name the app and its build: they go in the recorder's start event, with the SDK's and Python's versions.
+diagnostics = create_diagnostics(app=DiagnosticsApp("huddle", BUILD_SHA))
+relay = await connect_supervised_relay(get_token=get_token, diagnostics=diagnostics)
+media = relay.publish(["rooms", room, "p", pid])
+publication = publish_diagnostics(diagnostics, relay.publish(["diag", "huddle", room, pid]))
+
+# Your own events and counters. Ids and counters only: they leave the client.
+diagnostics.event("app.joined", {"participant": pid})
+diagnostics.section("app.video", lambda: {"layer": layer, "freezes": freezes})
+...
+await publication.close()
+```
+
+The recorder holds the last 10 minutes of events (`keep`, in seconds) and at most 5,000
+(`keep_events`). `diag.events` carries them, and `diag.stats` carries a snapshot of every section once
+a second (`stats_interval`). When the relay subscribes to `diag.events`, the client first sends
+everything it holds, so a collector that starts following after a complaint still sees what led up to
+it. Both tracks go behind media on a congested uplink (publisher priorities 224 and 240), and a
+snapshot that cannot go out within two intervals is dropped, since the next one replaces it.
+
+A client that never connects publishes nothing. What the recorder holds is yours to read
+(`diagnostics.events()`, `diagnostics.snapshot()`), so send it to your own server when the first
+connection fails.
+
+A collector follows a client's diag path, each generation as it appears, and gets each event once:
+
+```python
+from caprid_relay.diagnostics import FollowDiagnosticsHandlers, follow_diagnostics
+
+unfollow = follow_diagnostics(
+    collector,  # a SupervisedSubscriber or a SupervisedRelay
+    ["diag", "huddle", room, pid],
+    FollowDiagnosticsHandlers(
+        on_events=lambda events, instance, backlog: [log(instance, event) for event in events],
+        on_stats=store,
+    ),
+    generations=True,
+)
+```
+
+The SDK reports into the recorder when you give it one: the supervised connections (their status, the
+framing and relay host they ended up on, each dial attempt with how long it took and whether it came up,
+timed out or was refused, generations, each root they publish, and every want's subscribe, first object,
+restart, move and error, with how long a move waited for its first object and how far behind a catch-up
+was), frame writers (what became of each frame, bytes sent, slow writes, keyframe requests, and gaps in
+the media timestamps the encoder hands over) and frame readers (bytes, arrival gaps, objects that
+arrived out of order, the spread of arrival delays, and the sequencer's counters). While a connection
+is live, a `transport` section carries what aioquic knows of it: RTTs, bytes and packets sent, bytes
+received, packets and bytes lost, and its pacing rate. A supervised publisher reports under the scope
+`publisher`, a supervised subscriber under `subscriber`, and a supervised relay under `relay`. Give
+each writer and reader a scope of its own:
+
+```python
+from caprid_relay.media import FrameReader, FrameWriter
+
+relay = await connect_supervised_relay(get_token=get_token, diagnostics=diagnostics)
+audio = FrameWriter(track, grouping="frame", diagnostics=diagnostics.scope("audio"))
+reader = FrameReader(sequencer, diagnostics=diagnostics.scope(f"{peer}/audio"))
+```
+
+The field names are the TypeScript SDK's, so a collector reads both the same way: spec/behavior.md,
+"Client diagnostics", lists every field. There is no `watch_page`, since Python runs in no browser, no
+`watch_audio_input`, since `moq_media` has no audio player input, and no `fallback` event, since there
+is no WebSocket fallback factory.
+
+### CMCD
+
+`publish_cmcd` publishes a third track beside the other two, `diag.cmcd`: CMCD v2 (CTA-5004-B) records,
+one per remote media track, derived from what the recorder holds, in the shape
+draft-wilaw-moq-cmcd-event-timeline-00 gives them. The records are the TypeScript SDK's, byte for byte:
+
+```python
+from caprid_relay.diagnostics import publish_cmcd
+
+root = relay.publish(["diag", "huddle", room, pid])
+publication = publish_diagnostics(diagnostics, root)
+cmcd = publish_cmcd(
+    diagnostics,
+    root,
+    events=("t", "ps", "e"),  # every 10 s, on a play state change, on an error
+    interval=10.0,
+    keys=lambda track: {"com.example-freezes": str(freezes[track.cid])},
+    enabled_keys=["cid", "br", "mtp", "sta", "bs", "bsa", "bsd", "dfa", "ec", "msd", "com.example-freezes"],
+)
+```
+
+A remote media track is a frame reader that reads a want, with `cid` its namespace and track. From what
+the SDK records, a record carries `sta`, `br`, `mtp`, `dfa`, video starvation (`bs`, `bsa`, `bsd`,
+`bsda`, from arrival gaps), `ec`, `msd`, `sid`, `sn` and `st`. Nothing in Python records an audio
+player's buffer or a page, so there is no `bl`, `tbl`, audio starvation or `bg`, and every track is `v`,
+unless you record an `audio` or `page` section the way the TypeScript SDK's `watchAudioInput` and
+`watchPage` do, or set the keys with `keys`. A collector reads the records with
+`FollowDiagnosticsHandlers(on_cmcd=...)`. spec/behavior.md, "CMCD", has every key and rule.
+
 ## Errors and recovery
 
 Branch on `code` and `phase`, not on message wording. SDK errors use these stable codes:
@@ -1353,15 +1552,15 @@ Branch on `code` and `phase`, not on message wording. SDK errors use these stabl
 | `DELIVERY_TIMEOUT` | The object outlived its delivery timeout (property `0x02`) before reaching the transport, and its group was reset. The data is stale. Write fresh data, at the next random-access point for a group, instead of retrying it as-is. |
 | `CLOSED` | The handle is closed. Use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation, or finish or abort the open group, before starting another. |
-| `NAMESPACE_NOT_SOLICITED` | The relay's namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | The relay's namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. Raised at once, by `announced` and by a write waiting for demand, when the token grants no publishing at all (a `get` claim and no `put` claim). No solicitation will ever come then: connect with a token whose `put` claim covers the namespace. |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement. Open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed. Inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled and the subscription was cancelled. Choose a larger capacity or consume faster before subscribing again. |
 | `SUBSCRIPTION_CHANGED` | Upstream demand ended or changed during an operation. Choose fresh data or a new random-access point. |
 | `UPDATE_QUEUE_FULL` | Eight updates already wait for the relay to accept the subscription. Wait for `subscribed` before updating again. |
 | `PREFIX_OVERLAP` | `namespace_events` refused a prefix that equals, contains, or falls under one this connection already discovers. Nothing was sent. Widen one iterator's prefix and filter, or use a second connection. |
-| `GOAWAY` | The relay asked the client to migrate. Open a replacement connection. |
-| `RECONNECTING` | A supervised publisher had no generation up, or the connection ended under the operation. Nothing was replayed. Write the next object, or the next keyframe, once the publisher is live. |
+| `GOAWAY` | The relay asked the client to migrate. Open a replacement connection. A supervised connection never raises it for a connection that is up: it keeps serving and moves to a new connection make-before-break. A GOAWAY before the relay's SETUP fails that attempt, which the supervisor retries as any other failure: `on_status` reports it while reconnecting, and nothing does during a rotation, where the old connection serves on. |
+| `RECONNECTING` | A supervised publisher or relay had no generation up, or the connection ended under the operation. Nothing was replayed. Write the next object, or the next keyframe, once the publisher is live. |
 | `TRANSPORT_ERROR` | Inspect the original cause and the connection state before deciding whether to reconnect or publish again. |
 | `TRANSPORT_UNAVAILABLE` | No transport is available in this runtime. In TypeScript, supply a transport where browser WebTransport is missing. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed. |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. TypeScript reports it too, in browsers only against moq-relay 0.17.0 or later. Older relays' refusals reach a browser as `TRANSPORT_ERROR`. |
@@ -1466,25 +1665,34 @@ subscriber = await connect_relay_subscriber(
 
 The package has no WebTransport session and no HTTP/3. Native QUIC is its only way to dial a relay.
 
+Every connection has a read-only `framing`, typed `Framing`: `"native-quic"` with the default factory,
+or whatever an application's own `create_transport` names in its `ConnectingTransport`
+(`"webtransport"` when it names none). On `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is
+fixed for the connection's life. On the supervised connections it is the current connection's, `None`
+while none is up, and it holds the new value by the time `on_status("live")` runs. The first
+`on_status("live")` runs before the connect call returns its handle, so read the first value from the
+handle. A rotation keeps the status `live` and calls no `on_status`; a supervised publisher or relay
+calls `on_generation` once the replacement serves, with `framing` already naming its transport.
+
+The connection lets the relay keep 1000 unidirectional streams open to it at once, the same number
+`@caprid/relay-quic` grants. The relay delivers each group on a stream of its own, and the credit for a
+finished stream returns over the subscriber's uplink, so the number is how far that uplink can fall
+behind before delivery stalls. aioquic's own limit is 128 and it has no option to change it.
+
 ### Receive throughput
 
 The QUIC stack is pure Python, so the CPU of the event loop's one core limits a subscriber's receive
-rate, not the network. On an idle host, a connection receiving 1 MiB objects from
-`sjc.relay.mux.global` spends about 25 ms of CPU per MB, a ceiling of roughly **40 MB/s** (measured
-2026-09-30, aioquic 1.3). A host whose CPU is contended, or an application that does its own work on
-the same loop, gets much less. The adapter reads every datagram already waiting on the socket before
-it transmits. Most of the remaining cost is aioquic's per-packet receive work.
+rate, not the network. On an idle host, a connection receiving 1 MiB objects from a relay spends
+about 33 ms of CPU per MB, a ceiling of roughly **30 MB/s**. A host whose CPU is contended, or an
+application that does its own work on the same loop, gets much less. The adapter reads every datagram
+already waiting on the socket before it transmits. Most of the remaining cost is aioquic's per-packet
+receive work, which includes decrypting each packet in Python.
 
 Media bitrates are far below this ceiling, but bulk data transfers may not be. A subscriber that
 falls behind gets no signal. The relay keeps queueing toward it, and the only symptoms are growing
 end-to-end latency and growing subscriber memory. The SDK has no transport-wide backpressure. The
 async consumption limits bound local buffering only (see
 [async subscription consumption](../spec/behavior.md#async-subscription-consumption)).
-
-A very long-lived connection also grows slowly in memory. aioquic keeps every finished stream's ID in
-`QuicConnection._streams_finished` for the life of the connection, and nothing prunes it. A publisher
-therefore holds about 28 bytes for every group it has sent until it reconnects. That is roughly
-2.4 MB a day for each group per second it sends, or 2.4 GB a day at 1000 groups per second.
 
 ## Video.js media example
 
@@ -1527,6 +1735,7 @@ The observable behavior is the same. The spelling follows Python conventions:
 | TypeScript | Python |
 | --- | --- |
 | `connectRelaySubscriber({ url, getToken, signal, connectTimeoutMs })` | `connect_relay_subscriber(url, get_token=..., cancellation=CancellationToken(), connect_timeout=seconds)` |
+| `connectRelay(options)` returns a `RelaySession` that extends `RelaySubscriber`; `session.close()` returns a promise | `connect_relay(url, ...)` returns a `RelaySession` that has every `RelaySubscriber` method but is not a subclass; `await session.close()` |
 | `subscriber.subscribeEvents(options, { capacity, signal })` | `subscriber.subscribe_events(namespace, track, capacity=..., cancellation=...)` |
 | `subscriber.namespaceEvents({ prefix, capacity, signal })` | `subscriber.namespace_events(prefix, capacity=..., cancellation=...)`. `NamespaceEvent.namespace` is `tuple[str, ...] \| None`. It is `None` only on a `loaded` event, which marks the end of the relay's initial snapshot, so check `type` before you read it. A prefix that overlaps one the connection already discovers raises `RelayError` with code `PREFIX_OVERLAP`. |
 | `subscriber.subscribe({ namespace, track, parameters }, handlers)` | `subscriber.subscribe(namespace, track, RelaySubscriptionHandlers(...), parameters=...)` |
@@ -1546,23 +1755,29 @@ The observable behavior is the same. The spelling follows Python conventions:
 | Browser `WebTransport`, or `@caprid/relay-quic` on Node | aioquic native QUIC client (`caprid_relay.quic.connect_quic`) |
 | `subscriber.want(key, { namespace, track, generations, staleAfterMs, retry, until, drainMs }, handlers)` | `subscriber.want(key, namespace, track, WantHandlers(...), generations=..., stale_after=seconds, retry=..., until=..., drain=seconds)` |
 | `onSubscribed(info, { namespace })`, `onRestarted({ reason, namespace })`, `onSwitched({ from, to, subscribed })` | `on_subscribed(info, namespace)`, `on_restarted(reason, namespace)`, `on_switched(WantSwitchedInfo)` with `from_namespace`, `from_track`, `to_namespace`, `to_track` |
+| `connectSupervisedRelay({ ..., onGeneration })` with `onGeneration({ generation })`; `relay.close()` returns a promise | `connect_supervised_relay(url, ..., on_generation=...)` with `on_generation(generation)`, the field itself; `await relay.close()` |
 | `SupervisionBackoff` in milliseconds (`initialDelayMs`, `maxDelayMs`) | `SupervisionBackoff` in seconds (`initial_delay`, `max_delay`) |
 | `subscriber.publishingRoots({ prefix }, { onChanged, onError })`; `present` is a `Map` by id | `subscriber.publishing_roots(prefix, PublishingRootsHandlers(on_changed=..., on_error=...))`; `present` is a tuple of `PublishingRoot`, and `on_changed` is required |
+| `createDiagnostics({ keepMs, keepEvents, app: { name, build } })`, `publishDiagnostics(diagnostics, publisher, { statsIntervalMs })` in `@caprid/relay/diagnostics` | `create_diagnostics(keep=seconds, keep_events=..., app=DiagnosticsApp(name, build))`, `publish_diagnostics(diagnostics, publisher, stats_interval=seconds)` in `caprid_relay.diagnostics`; `await publication.close()` |
+| `followDiagnostics(subscriber, { namespace, generations }, { onEvents(events, { instance, backlog }) })` | `follow_diagnostics(subscriber, namespace, FollowDiagnosticsHandlers(on_events=...), generations=...)` with `on_events(events, instance, backlog)` |
+| `watchPage`, `watchAudioInput` | None: no browser, and no audio player input in `moq_media` |
 | `publishPresence`, `createPresenceView` in `@caprid/relay/media` | No helper. Read the `presence` track with a want ([recipe](#presence-read-the-documents-with-a-want)). |
 
 ## Scope and limits
 
 The SDK subscribes to tracks over reliable streams, updates and cancels subscriptions, discovers
 namespaces with `namespace_events` ([discovery contract](../spec/behavior.md#discovery)), and publishes
-on a dedicated connection. The supervised connections add reconnection, resubscription, and token
-rotation. The generic core also exposes FETCH and TRACK_STATUS. The SDK offers `moqt-22`, then
-`moqt-20` as a fallback, and speaks whichever the relay selects.
+on a dedicated connection or on one that also subscribes (`connect_relay`). The supervised
+connections add reconnection, resubscription, and token rotation. The generic core also exposes FETCH
+and TRACK_STATUS. The SDK offers `moqt-22`, then `moqt-20` as a fallback, and speaks whichever the
+relay selects.
 
 The SDK does not refresh the token of a live session, receive datagrams, or discover tracks within a
 namespace. A GOAWAY ends the connection with a `RelayError` of code `GOAWAY`. Subscriptions still
 waiting for their first response end with it, never through `on_error`: `subscribed` raises
 `SubscriptionConnectionClosedError` and `ended` resolves with `terminated`. Callers can open a
-replacement connection.
+replacement connection. A supervised connection keeps serving instead, and moves to a new connection
+make-before-break, as it does before its token expires.
 
 ## Development
 
@@ -1583,15 +1798,15 @@ listeners on `localhost` (aioquic, self-signed certificates) in front of the in-
 test per rule, against the conformance peer's native QUIC mode. `test_quic_session.py` drives the
 session against a loopback server on the same QUIC plumbing (`tests/relay_helpers/quic_server.py`).
 That server can impair its inbound link to test backpressure, the drain before close, pruning, the
-keepalive, and the socket. The stream halves and the dropped-FIN retry
-(`caprid_relay/quic/_fin_retry.py`) have in-process tests that need no socket: `test_quic_streams.py`
-holds the halves to the same expectations as the core's in-memory `Pipe`, and
-`test_quic_fin_retry.py` covers the retry. `test_quic_aioquic.py` pins the aioquic internals the
-adapter reaches into, all named in `caprid_relay/quic/_aioquic.py`, and the aioquic behavior its
-workarounds exist for. A test that needs real packets handshakes a client and server
-`QuicConnection` in memory (`tests/relay_helpers/quic_pair.py`). The package pins
-`aioquic>=1.3,<1.4` until that list is checked against a newer minor version. The live smoke test
-dials native QUIC.
+keepalive, and the socket. The stream halves have in-process tests that need no socket:
+`test_quic_streams.py` holds them to the same expectations as the core's in-memory `Pipe`.
+`test_quic_aioquic.py` pins the aioquic internals the adapter reaches into, all named in
+`caprid_relay/quic/_aioquic.py`, and the aioquic behavior its workarounds exist for. A test that
+needs real packets handshakes a client and server `QuicConnection` in memory
+(`tests/relay_helpers/quic_pair.py`). The package requires `aioquic>=1.7.1,<1.10`. The adapter reads
+private members of aioquic, which have changed between its minor versions, so the range has an
+upper bound. Check that test module and the rest of the suite against a new minor version before
+widening it. The live smoke test dials native QUIC.
 
 import-linter keeps `moq_core` from importing `caprid_relay`, `moq_media`, or any transport library,
 and keeps `moq_media` from importing Relay or a transport library. The contracts are in

@@ -14,16 +14,20 @@
 import type { MoqtTransport } from '@caprid/moq-core';
 import {
   assertFallbackOptions,
-  type FallbackCarrier,
   FallbackTransport,
   toWebSocketUrl,
   type WebSocketFallbackOptions,
+  type WebSocketFallbackReport,
 } from './fallback.js';
 import { WebSocketTransport } from './transport.js';
 
 export type { CloseInfo } from './errors.js';
 export { WebSocketSessionError } from './errors.js';
-export type { FallbackCarrier, FallbackTransport, WebSocketFallbackOptions } from './fallback.js';
+export type {
+  FallbackTransport,
+  WebSocketFallbackOptions,
+  WebSocketFallbackReport,
+} from './fallback.js';
 
 /** The transport a {@link WebSocketConnection} carries: a `MoqtTransport` that reports the selected protocol. */
 export interface WebSocketMoqtTransport extends MoqtTransport {
@@ -75,10 +79,18 @@ export interface FallbackConnection {
   /** Resolves once one of the dials is ready and its peer selected a protocol. */
   ready: Promise<void>;
   /**
-   * `'webtransport'` while the dials are in progress or once WebTransport won, `'websocket'` once the WebSocket won.
-   * Both carry the path and token in the URL, so the SDK's SETUP is the same either way.
+   * Which transport the connection runs on, `@caprid/relay`'s `TransportFraming` narrowed to the two this factory
+   * dials. It is meaningful only once `ready` has resolved: `'webtransport'` if WebTransport won, `'websocket'` if the
+   * WebSocket won. While the dials are in progress it reads `'webtransport'`, which the SDK never reads; the transport's
+   * {@link FallbackTransport.framing} is `undefined` then instead. Both carry the path and token in the URL, so the
+   * SDK's SETUP is the same either way.
    */
-  readonly framing: FallbackCarrier;
+  readonly framing: 'webtransport' | 'websocket';
+  /**
+   * Why the WebSocket dial started, once it has, for the SDK's client diagnostics (its `TransportFallback`): the
+   * transport's {@link FallbackTransport.fallback}.
+   */
+  readonly fallback: WebSocketFallbackReport | undefined;
 }
 
 /** Dials WebTransport, then races QMux over WebSocket against it; see {@link withWebSocketFallback}. */
@@ -106,7 +118,10 @@ export function withWebSocketFallback(options: WebSocketFallbackOptions = {}): F
       transport,
       ready: transport.ready,
       get framing() {
-        return transport.carrier ?? 'webtransport';
+        return transport.framing ?? 'webtransport';
+      },
+      get fallback() {
+        return transport.fallback;
       },
     };
   };

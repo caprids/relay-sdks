@@ -292,7 +292,7 @@ congested uplink the publisher's own transport sends audio before video, and bot
 and request streams.
 **Evidence:** a browser's `WebTransport` takes `sendOrder` itself (W3C WebTransport,
 `WebTransportSendOptions`): Firefox 155 schedules by it, and Chromium 153 ignores it (see
-[Known deviations](#known-deviations)). `@moq/qmux` 0.3.3 schedules stream data
+[Known deviations](#known-deviations)). `@moq/qmux` 0.3.5 schedules stream data
 highest `sendOrder` first, round-robin among equals (`scheduler.d.ts`). quinn 0.11's
 `SendStream::set_priority` takes an `i32`, higher sent first and 0 by default; `@caprid/relay-quic`
 clamps the send order to that range.
@@ -415,7 +415,7 @@ adapters MUST NOT copy them.
 
 ### QMux over WebSocket (`@caprid/relay-websocket`)
 
-The adapter wraps `@moq/qmux` 0.3.3 (ADR 0005). It meets every other rule. The conformance suite
+The adapter wraps `@moq/qmux` 0.3.5 (ADR 0005). It meets every other rule. The conformance suite
 runs it in Node, Chromium, Firefox and WebKit (`conformance/targets/websocket.js`).
 
 - **No acknowledgement (TA-15, and TA-16 while close waits).** QMux runs over TCP and acknowledges
@@ -470,7 +470,7 @@ stream halves and QUIC plumbing (#232). How the rules map:
 | TA-3, TA-4 | Native QUIC: `connect_quic` takes the `https:` URL, dials its host and port (443 by default) with the host as the server name, and reads nothing else from it. |
 | TA-5 | The ALPN list is exactly `protocols`, with no `h3`. |
 | TA-6 | `open_relay_session` sends PATH and AUTHORITY through moq_core's `setup_options` on native QUIC only (`test_setup_options.py`, against `vectors/setup-options.json`). |
-| TA-7, TA-8 | `protocol_id` is the negotiated ALPN. A handshake that negotiates none, or one that was not offered, fails the dial. |
+| TA-7, TA-8 | `protocol_id` is the negotiated ALPN. A handshake that negotiates none, or one that was not offered, fails the dial: aioquic refuses it with TLS's `no_application_protocol` alert. |
 | TA-9 | `wait_closed()` returns after a clean end and raises the error otherwise. A peer's application close (0x1d) is a clean end whatever its code, and `close_info` holds its `(code, reason)`. A QUIC-layer close, an idle timeout or a failed dial raises. |
 | TA-10 | `close(close_code=0, reason="")` is idempotent and ignored after the session ends. It waits, within a bound, for every send stream to be acknowledged first (#209), then ends the connection with an application CONNECTION_CLOSE carrying the code and reason. |
 | TA-11 | `close()` before `ready` cancels the dial: `ready` and `wait_closed()` raise. |

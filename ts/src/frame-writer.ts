@@ -1,3 +1,5 @@
+import type { Diagnostics } from './client-diagnostics.js';
+import { diagnosticsOption, gapJudge, mediaTimeMs } from './diagnostics-report.js';
 import { RelayError } from './errors.js';
 import type { PublishProperty, RelayGroupWriter, RelayTrackWriter } from './publish.js';
 import { type MaybeMovedOff, MOVED_OFF } from './write-slot.js';
@@ -22,6 +24,11 @@ export interface Frame {
   readonly properties?: readonly PublishProperty[];
   /** Frames before this one were dropped, so an open group can no longer be completed and is reset. */
   readonly discontinuity?: boolean;
+  /**
+   * The frame's presentation time in microseconds, as `LocFrame` has it. Only diagnostics read it, to see gaps in what
+   * the encoder hands over; without it they read the LOC Timestamp (0x10) among `properties`.
+   */
+  readonly timestampUs?: number;
 }
 
 /**
@@ -61,6 +68,16 @@ export interface FrameWriterOptions<F extends Frame = Frame> {
    * {@link FrameWriter.keyframeNeeded}), so an encoder can force one. An exception from it goes to `console.error`.
    */
   onKeyframeNeeded?: () => void;
+  /**
+   * A scope from `@caprid/relay/diagnostics` (spec/behavior.md, "Client diagnostics"), such as
+   * `diagnostics.scope('audio')`: the writer reports a `send` section with the track's demand, its objects, their
+   * payload bytes, groups and backlog, how many frames ended each way (`outcomes`), how many writes took over 100 ms
+   * (`slowWrites`), how many times it asked for a keyframe, and the gaps in the media timestamps of the frames handed to
+   * it, until it closes, with an `input-gap` event for each. A gap is judged as the frame reader judges arrival gaps,
+   * and only while the relay wants the track: the first frame after demand returns is measured from nothing.
+   * Give each writer its own scope.
+   */
+  diagnostics?: Diagnostics;
 }
 
 /**
@@ -107,6 +124,10 @@ interface Pending<F> {
 
 /** Frame grouping has no default bound: a bound of its own dropped voice frames in outages of 2 s or more. */
 const DEFAULT_BACKLOG: Record<FrameGrouping, number> = { keyframe: 8, frame: Number.POSITIVE_INFINITY };
+/** A write that takes longer than this, from the call to its outcome, counts as slow in the `send` section. */
+const SLOW_WRITE_MS = 100;
+/** A media timestamp this far behind the latest one starts a new timeline, rather than being a reordered frame. */
+const TIMELINE_RESET_MS = 1_000;
 
 /** A failure ends the track exactly when the SDK says so: `CLOSED`, or the track is closed afterwards. */
 const retired = (track: RelayTrackWriter, error: RelayError) => error.code === 'CLOSED' || track.closed;
@@ -122,7 +143,7 @@ const reaching = (group: RelayGroupWriter | undefined): boolean =>
  * deadline; publishing resumes at the next keyframe. When the backlog is full the transport has fallen behind:
  * keyframe grouping drops the backlog and the open group, frame grouping drops the oldest frame when `maxBacklog` is set
  * (it has no bound by default). Under keyframe grouping the writer watches the track's demand from now until it
- * closes, and says when it needs a keyframe.
+ * closes, and says when it needs a keyframe; with diagnostics it watches demand under either grouping.
  *
  * ```ts
  * const writer = createFrameWriter(track, { onKeyframeNeeded: () => (forceKeyframe = true) });
@@ -136,8 +157,10 @@ export function createFrameWriter<F extends Frame = Frame>(
 ): FrameWriter<F> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
   const grouping = options.grouping ?? 'keyframe';
-  if (grouping !== 'keyframe' && grouping !== 'frame') throw new TypeError("grouping must be 'keyframe' or 'frame'");
+  if (typeof grouping !== 'string') throw new TypeError("grouping must be 'keyframe' or 'frame'");
+  if (grouping !== 'keyframe' && grouping !== 'frame') throw new RangeError("grouping must be 'keyframe' or 'frame'");
   const given = options.maxBacklog ?? undefined;
+  if (given !== undefined && typeof given !== 'number') throw new TypeError('maxBacklog must be a positive integer');
   if (given !== undefined && (!Number.isSafeInteger(given) || given < 1))
     throw new RangeError('maxBacklog must be a positive integer');
   const maxBacklog = given ?? DEFAULT_BACKLOG[grouping];
@@ -146,6 +169,7 @@ export function createFrameWriter<F extends Frame = Frame>(
   if (options.onKeyframeNeeded !== undefined && typeof options.onKeyframeNeeded !== 'function') {
     throw new TypeError('onKeyframeNeeded must be a function');
   }
+  const diagnostics = diagnosticsOption(options.diagnostics);
   const stale: (frame: F) => boolean = options.stale ?? never;
   const onKeyframeNeeded = options.onKeyframeNeeded;
   const keyframes = grouping === 'keyframe';
@@ -168,12 +192,15 @@ export function createFrameWriter<F extends Frame = Frame>(
   let ended: RelayError | undefined;
   let groups = 0;
   let objects = 0;
+  let bytes = 0;
+  let keyframeRequests = 0;
   let idle: Promise<void> = Promise.resolve();
   let demand: AsyncIterableIterator<boolean> | undefined;
 
   const needKeyframe = () => {
     if (!keyframes || keyframeNeeded || closing || ended) return;
     keyframeNeeded = true;
+    keyframeRequests++;
     try {
       onKeyframeNeeded?.();
     } catch (error) {
@@ -282,6 +309,7 @@ export function createFrameWriter<F extends Frame = Frame>(
       }
       groups++;
       objects++;
+      bytes += frame.payload.byteLength;
       // From here the open group itself says whether a demand change was recovered from.
       keyOpening = false;
       if (droppedUnder()) {
@@ -328,6 +356,7 @@ export function createFrameWriter<F extends Frame = Frame>(
       return failed(error, target.groupId);
     }
     objects++;
+    bytes += frame.payload.byteLength;
     // The transport took the object, but an overflow reset its group before this resumed: it will not arrive.
     if (droppedUnder()) return { kind: 'dropped', groupId: target.groupId };
     return { kind: 'sent', groupId: target.groupId };
@@ -346,6 +375,7 @@ export function createFrameWriter<F extends Frame = Frame>(
     }
     groups++;
     objects++;
+    bytes += frame.payload.byteLength;
     // From here on the group holds the track's write slot: whatever happens, it is reset before this returns.
     try {
       if (stale(frame)) {
@@ -443,9 +473,77 @@ export function createFrameWriter<F extends Frame = Frame>(
     return outcome;
   };
 
+  const outcomes: Record<FrameOutcomeKind, number> = {
+    sent: 0,
+    skipped: 0,
+    stale: 0,
+    dropped: 0,
+    interrupted: 0,
+    ended: 0,
+  };
+  let slowWrites = 0;
+  let inputGaps = 0;
+  let longestInputGapMs = 0;
+  let latestMediaMs: number | undefined;
+  const isInputGap = gapJudge();
+  /**
+   * A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder. A gap counts only
+   * while the relay wants the track: an encoder may idle a track nobody subscribes to (a simulcast layer), so the frame
+   * after demand returns starts afresh rather than counting the idle time as frames lost.
+   */
+  const watchInput = (frame: F) => {
+    if (typeof frame !== 'object' || frame === null) return;
+    if (!track.hasDemand) {
+      latestMediaMs = undefined;
+      return;
+    }
+    const mediaMs =
+      typeof frame.timestampUs === 'number' && Number.isFinite(frame.timestampUs)
+        ? frame.timestampUs / 1000
+        : mediaTimeMs(frame.properties);
+    if (mediaMs === undefined) return;
+    // Measured from the latest media time so far: frames in decode order (B-frames) go back and forward around it,
+    // and a step from a B-frame to the next P-frame is no gap. A step back of over a second is a new timeline.
+    const interval = latestMediaMs === undefined ? undefined : mediaMs - latestMediaMs;
+    if (interval === undefined || interval > 0 || -interval > TIMELINE_RESET_MS) latestMediaMs = mediaMs;
+    if (interval === undefined || interval <= 0) return;
+    if (isInputGap(interval)) {
+      inputGaps++;
+      longestInputGapMs = Math.max(longestInputGapMs, interval);
+      diagnostics?.event('input-gap', { ms: Math.round(interval) });
+    }
+  };
+  /** `write`, counting what became of each frame and how long it took. */
+  const countedWrite = (frame: F): Promise<FrameOutcome> => {
+    const startedAt = performance.now();
+    watchInput(frame);
+    const outcome = write(frame);
+    outcome.then(
+      ({ kind }) => {
+        outcomes[kind]++;
+        if (performance.now() - startedAt > SLOW_WRITE_MS) slowWrites++;
+      },
+      () => {},
+    );
+    return outcome;
+  };
+  const removeSection = diagnostics?.section('send', () => ({
+    demand: track.hasDemand,
+    objects,
+    bytes,
+    groups,
+    backlog: waiting.length,
+    outcomes: { ...outcomes },
+    slowWrites,
+    keyframeRequests,
+    inputGaps,
+    longestInputGapMs: Math.round(longestInputGapMs),
+  }));
+
   const close = async () => {
     if (closing) return idle;
     closing = true;
+    removeSection?.();
     for (const dropped of waiting.splice(0)) dropped.resolve({ kind: 'dropped' });
     stopWatching();
     idle = idle.then(async () => {
@@ -454,13 +552,17 @@ export function createFrameWriter<F extends Frame = Frame>(
     return idle;
   };
 
-  if (keyframes && !track.closed) {
+  // Under keyframe grouping, for the keyframe a new subscription needs; with diagnostics, for the input gaps.
+  if ((keyframes || diagnostics) && !track.closed) {
     const changes = track.demandChanges();
     demand = changes;
     void (async () => {
       let first = true;
-      for await (const _ of changes) {
+      for await (const wanted of changes) {
         if (demand !== changes) break;
+        // Demand ended: no frame is wanted until it returns, so a jump in media time across it is no input gap.
+        if (!wanted) latestMediaMs = undefined;
+        if (!keyframes) continue;
         // The first value is the state at creation, which the writer already starts from.
         if (first) {
           first = false;
@@ -477,7 +579,7 @@ export function createFrameWriter<F extends Frame = Frame>(
   }
 
   return {
-    write,
+    write: diagnostics ? countedWrite : write,
     close,
     get closed() {
       return closing || ended !== undefined;

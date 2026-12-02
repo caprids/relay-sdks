@@ -23,6 +23,7 @@ Conventions:
 | `frame-sequencer.json` | Frame sequencer step sequences over a playout clock: ordering, waits, late drops, resyncs, restarts, and stats, per "Media subscribing" in `../behavior.md` |
 | `room-endpoint.json` | Room-rooted endpoint URLs `roomEndpoint` / `room_endpoint` builds, and the endpoints and rooms it refuses, per "Room-rooted endpoints" in `../behavior.md` |
 | `token-rooted-endpoint.json` | The endpoint a connect call given no endpoint dials for a token, and the tokens it refuses, per "Token-rooted endpoint" in `../behavior.md` |
+| `diagnostics.json` | Client diagnostics: the two track names and their properties, how a replay is cut into objects, example `diag.events` and `diag.stats` objects, the start event's fields in each language, the stand-in for a value JSON cannot encode, and what a follower delivers or skips, per "Client diagnostics" in `../behavior.md` |
 
 Planned: the rest of control message framing (`track-status-ok.json` is the first), parameters,
 subgroup and fetch stream headers, and object status markers. The regression tests under `ts/packages/moq-core/src/tests` are the seed for those.

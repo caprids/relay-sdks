@@ -18,8 +18,10 @@ import {
   type PublishDone,
   type SubscribeOk,
 } from '@caprid/moq-core';
+import type { Diagnostics } from './client-diagnostics.js';
 import { type ConnectRelaySubscriberOptions, connectRelaySubscriber, type RelaySubscriber } from './connect.js';
-import { assertTimeoutMs, type RelaySessionHooks } from './connect-session.js';
+import { assertTimeoutMs, type RelaySessionHooks, type TransportFraming } from './connect-session.js';
+import { diagnosticsOption, wantDiagnostics } from './diagnostics-report.js';
 import { DISCOVERY_LINGER_MS, type DiscoveryIndex, discoveryEnding, refusedForGood } from './discovery.js';
 import {
   openPublishingRoots,
@@ -32,6 +34,7 @@ import { SubscriptionRequestError, synchronousCallback } from './subscription.js
 import {
   backoffDelay,
   backoffOptions,
+  goawayHostOption,
   isFreshNamespaceRejection,
   isPermanentRequestError,
   RECONNECT_BACKOFF,
@@ -63,11 +66,23 @@ export interface ConnectSupervisedSubscriberOptions extends ConnectRelaySubscrib
    */
   rotateBeforeMs?: number;
   /**
+   * Whether a GOAWAY's New Session URI may move the connection to another host. A supervisor rotates when the relay
+   * sends GOAWAY, and dials the URI the relay names if it has the live connection's host; with this set, whatever its
+   * host. An empty URI dials the same endpoint again. Default false.
+   */
+  allowGoawayHostChange?: boolean;
+  /**
    * Called on every status change; `error` is what ended the previous connection or failed the last attempt. A throw
    * stops the supervisor with that error: a pending `connectSupervisedSubscriber` rejects with it and `closed` resolves
    * with it. A throw reporting `closed` is rethrown from the `close()` that caused it; `closed` resolves either way.
    */
   onStatus?(status: SupervisedStatus, error?: unknown): void;
+  /**
+   * A recorder, or a scope of one, from `@caprid/relay/diagnostics` (spec/behavior.md, "Client diagnostics"): the
+   * supervisor reports under its scope `subscriber` a `link` event on each status change, a `want` event at each turn
+   * of a want's life, and the `link` and `wants` sections. Give two subscribers their own scopes.
+   */
+  diagnostics?: Diagnostics;
 }
 
 /** What a want asks for. */
@@ -145,10 +160,10 @@ export interface WantSwitchedInfo {
 /** The callbacks a want delivers to. Like `RelaySubscriptionHandlers`, they must be synchronous. */
 export interface WantHandlers {
   /**
-   * A subscription was accepted; `namespace` is the one it was made on, the generation's when following one. A move's
-   * replacement reports its acceptance in `onSwitched` instead.
+   * A subscription was accepted; `namespace` is the one it was made on, the generation's when following one, and
+   * `track` its track. A move's replacement reports its acceptance in `onSwitched` instead.
    */
-  onSubscribed?(info: SubscribeOk, context: { namespace: string[] }): void;
+  onSubscribed?(info: SubscribeOk, context: WantTarget): void;
   /** One object, from whichever subscription is current. */
   onObject?(object: MoqtObject): void;
   /** A subgroup stream ended cleanly. */
@@ -201,6 +216,14 @@ export interface SupervisedSubscriber {
    * Ignored for an unknown key and while no subscription is accepted.
    */
   catchUp(key: string): void;
+  /**
+   * Which transport the live connection runs on, as its `RelaySubscriber.framing` says, or `undefined` while no
+   * connection serves: before the first one, while reconnecting, and from `close()` on. It already holds the new
+   * connection's value when `onStatus('live')` is called, and it is `undefined` again before `onStatus` reports
+   * `reconnecting`. A rotation keeps the status `live` and changes this in the turn the replacement takes over, with
+   * no callback, since a supervised subscriber has no generation: read it when it matters, not once per `live`.
+   */
+  readonly framing: TransportFraming | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
@@ -314,6 +337,8 @@ interface Want {
   catchUp?: (() => void) | undefined;
   /** The PUBLISH_DONE status that ended the running attempt's subscription, if one did. */
   doneStatus?: number | undefined;
+  /** For diagnostics: the latest move's time from its replacement's SUBSCRIBE to the object that cut over, in ms. */
+  switchMs?: number | undefined;
   /**
    * A fixed namespace's watch the want holds from its first wait until a subscription is accepted, so an announcement
    * between two attempts is heard (spec/behavior.md, "Supervised connections").
@@ -335,9 +360,19 @@ export async function superviseRelaySubscriber(
   if (typeof options !== 'object' || options === null) {
     throw new TypeError('connectSupervisedSubscriber takes an options object');
   }
-  const { reconnect, rotateBeforeMs: rotateBefore, onStatus, signal, ...connection } = options;
+  const {
+    reconnect,
+    rotateBeforeMs: rotateBefore,
+    allowGoawayHostChange,
+    onStatus,
+    signal,
+    diagnostics,
+    ...connection
+  } = options;
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
+  const reporting = diagnosticsOption(diagnostics)?.scope('subscriber');
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
+  goawayHostOption(allowGoawayHostChange);
   signal?.throwIfAborted();
 
   const supervisor = createSupervisor<ConnectRelaySubscriberOptions>(
@@ -349,17 +384,30 @@ export async function superviseRelaySubscriber(
         get expiresAt() {
           return subscriber.expiresAt;
         },
+        framing: subscriber.framing,
         close: () => subscriber.close(),
       };
     },
-    { what: 'Supervised subscriber', connection, signal, backoff, rotateBeforeMs, onStatus },
+    {
+      what: 'Supervised subscriber',
+      connection,
+      signal,
+      backoff,
+      rotateBeforeMs,
+      allowGoawayHostChange,
+      onStatus,
+      diagnostics: reporting,
+    },
   );
-  const wants = createWantSurface(supervisor);
+  const wants = createWantSurface(supervisor, reporting);
   await supervisor.start();
 
   return {
     get status() {
       return supervisor.status;
+    },
+    get framing() {
+      return supervisor.framing;
     },
     closed: supervisor.closed,
     ...wants,
@@ -377,23 +425,29 @@ export type WantSurface = Pick<SupervisedSubscriber, 'want' | 'unwant' | 'catchU
 
 /**
  * Keep wants and publishing-roots views on `supervisor`'s connections: each moves with a rotation and comes back on
- * the next connection. Everything is cancelled when the supervisor stops.
+ * the next connection. Everything is cancelled when the supervisor stops. Given `reporting`, a diagnostics scope, each
+ * want's life is reported into it (`want` events and the `wants` section).
  */
 export function createWantSurface(
   supervisor: Pick<Supervisor, 'liveConnection' | 'current' | 'stopped' | 'closedError' | 'onStop' | 'ownsNamespace'>,
+  reporting?: Diagnostics,
 ): WantSurface {
   const wants = new Map<string, Want>();
   const views = new Set<PublishingRoots>();
+  const wantReport = reporting && wantDiagnostics(reporting);
   const liveConnection = (scope: AbortSignal) => supervisor.liveConnection(scope);
   supervisor.onStop(() => {
     for (const want of wants.values()) want.controller.abort();
     wants.clear();
+    wantReport?.forgetAll();
     for (const view of [...views]) view.close();
   });
 
   const forget = (key: string, want: Want) => {
     want.controller.abort();
-    if (wants.get(key) === want) wants.delete(key);
+    if (wants.get(key) !== want) return;
+    wants.delete(key);
+    wantReport?.forget(key);
   };
   const guard = <H extends object>(handlers: H, what: string): H => {
     if (typeof handlers !== 'object' || handlers === null) throw new TypeError(`${what} handlers must be an object`);
@@ -427,7 +481,9 @@ export function createWantSurface(
       const target = targetKey([], track, parameters);
       const existing = wants.get(key);
       if (existing && existing.source === source) {
-        existing.handlers = safeHandlers;
+        existing.handlers = wantReport
+          ? wantReport.observe(key, track, safeHandlers, () => existing.switchMs)
+          : safeHandlers;
         existing.retry = retryBackoff;
         existing.until = predicate;
         existing.drainMs = drainMs;
@@ -443,7 +499,7 @@ export function createWantSurface(
         options: { namespace, track, parameters, generations, staleAfterMs },
         source,
         target,
-        handlers: safeHandlers,
+        handlers: wantReport ? wantReport.observe(key, track, safeHandlers, () => want.switchMs) : safeHandlers,
         retry: retryBackoff,
         until: predicate,
         drainMs,
@@ -796,6 +852,8 @@ interface Slot {
   ended?: RestartReason;
   /** While pending: its events held until the cutover, as a switchable holds them. */
   held: HeldEvent[];
+  /** When its SUBSCRIBE was made, on `performance.now()`. */
+  openedAt: number;
 }
 
 /**
@@ -1051,6 +1109,7 @@ async function follow(
     }
     lastObjectAt = performance.now();
     if (!silent) {
+      want.switchMs = Math.round(lastObjectAt - slot.openedAt);
       try {
         handlers().onSwitched?.({
           from: { namespace: [...from.namespace], track: from.track },
@@ -1204,7 +1263,7 @@ async function follow(
           // Accepted: the watch that waited for the namespace to be announced again is done with.
           releaseWake(want);
           lastObjectAt = performance.now();
-          handlers().onSubscribed?.(info, { namespace: [...slot.namespace] });
+          handlers().onSubscribed?.(info, { namespace: [...slot.namespace], track });
         },
         onObject: (object) => onObject(slot, object),
         onSubgroupEnd: (info) => {
@@ -1239,6 +1298,7 @@ async function follow(
       progressed: false,
       ends: new Set(),
       held: [],
+      openedAt: performance.now(),
     };
     slot = opened;
     holdOn(on);

@@ -63,6 +63,7 @@ describe('public vocabulary', () => {
       trackSource: true,
       closed: true,
       expiresAt: true,
+      framing: true,
       maxAgeSupported: true,
       close: true,
     } satisfies Record<keyof RelaySubscriber, true>;
@@ -71,6 +72,7 @@ describe('public vocabulary', () => {
       announced: true,
       closed: true,
       expiresAt: true,
+      framing: true,
       close: true,
     } satisfies Record<keyof RelayPublisher, true>;
     const writer = {
@@ -106,6 +108,25 @@ describe('public vocabulary', () => {
     expect(shared).not.toHaveProperty('requestTimeoutMs');
     expect(publisher).not.toHaveProperty('requestTimeoutMs');
     expect(subscriber).not.toHaveProperty('namespace');
+  });
+});
+
+/** `@caprid/relay/diagnostics`: client diagnostics, which the root does not export (spec/vocabulary.md). */
+describe('diagnostics vocabulary', () => {
+  it('exports the recorder, its three track names, publishing, CMCD, following, and the audio and page watches, and nothing else', async () => {
+    const diagnostics = await import('../src/diagnostics.js');
+    expect(Object.keys(diagnostics).sort()).toEqual([
+      'DIAGNOSTICS_TRACKS',
+      'createDiagnostics',
+      'followDiagnostics',
+      'publishCmcd',
+      'publishDiagnostics',
+      'watchAudioInput',
+      'watchPage',
+    ]);
+    expect(diagnostics.DIAGNOSTICS_TRACKS).toEqual({ events: 'diag.events', stats: 'diag.stats', cmcd: 'diag.cmcd' });
+    expect(relay).not.toHaveProperty('createDiagnostics');
+    expect(relay).not.toHaveProperty('publishCmcd');
   });
 });
 
@@ -146,6 +167,7 @@ describe('media vocabulary', () => {
       stale: true,
       maxBacklog: true,
       onKeyframeNeeded: true,
+      diagnostics: true,
     } satisfies Record<keyof FrameWriterOptions, true>;
     const kinds = {
       sent: true,

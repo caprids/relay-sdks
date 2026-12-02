@@ -625,13 +625,22 @@ class TestGroups:
         not_a_status: Any = 7
         with pytest.raises(TypeError, match="Object status must be a string"):
             await group.write(b"", status=not_a_status)
+        # Only an object with status normal can have properties (draft-22 section 11.1.2).
+        for status in ("end-of-group", "end-of-track"):
+            with pytest.raises(ValueError, match="non-normal status cannot carry properties"):
+                await group.write(b"", properties=[KeyValuePair(2, 7)], status=status)
+            with pytest.raises(ValueError, match="non-normal status cannot carry properties"):
+                await group.write_text("", properties=[KeyValuePair(2, 7)], status=status)
+        assert group.object_count == 0
+        assert h.opened[0].objects == []
         await group.write(b"\x01")
-        await group.write(b"\x02", properties=[KeyValuePair(2, 7)])
-        await group.write(b"", status="end-of-group")
+        # Allowed: the core writes a status only with an empty payload, so it sends this object as normal.
+        await group.write(b"\x02", properties=[KeyValuePair(2, 7)], status="end-of-group")
+        await group.write(b"", properties=[], status="end-of-group")
         assert group.object_count == 3
         assert [(obj["object_id"], obj["status"]) for obj in h.opened[0].objects] == [
             (0, "normal"),
-            (1, "normal"),
+            (1, "end-of-group"),
             (2, "end-of-group"),
         ]
         await group.close()
@@ -897,6 +906,23 @@ class TestSettlingGroups:
         for group in groups:
             await group.close()
         assert shared.size == SETTLING_GROUP_LIMIT + 1  # the count can exceed the limit by the open groups
+
+    async def test_publications_share_the_connections_limit_and_each_drains_only_its_own_groups(self) -> None:
+        connection = SettlingGroups(limit=1)
+        first, second = (Harness(acknowledge=False, settling_groups=connection.subset()) for _ in range(2))
+        for h in (first, second):
+            h.writer._bind(1)
+        await first.writer.write(b"\x01")
+        assert (connection.size, first.settling_groups.size, second.settling_groups.size) == (1, 1, 0)
+
+        writing = await started(second.writer.write(b"\x02"))
+        never: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        await asyncio.wait_for(second.settling_groups.drain(10, never), SHORT)
+        assert not writing.done()
+
+        first.opened[0].acknowledge()
+        await writing
+        assert (connection.size, first.settling_groups.size, second.settling_groups.size) == (1, 0, 1)
 
     async def test_a_subscription_change_or_track_close_never_resets_a_settling_group(self) -> None:
         h = Harness(acknowledge=False)

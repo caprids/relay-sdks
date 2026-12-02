@@ -31,7 +31,7 @@ from caprid_relay import (
     SupervisionBackoff,
     WantHandlers,
     WantSwitchedInfo,
-    supervised_publisher,
+    _supervised_track,
 )
 from caprid_relay._supervision import RESUBSCRIBE_BACKOFF, _Backoff, backoff_delay, new_generation, wait_any
 from caprid_relay.media import FrameWriter
@@ -149,14 +149,14 @@ async def test_times_an_object_from_the_supervised_call_so_checking_its_argument
     writer = publisher.register_track("video")
     loop = asyncio.get_running_loop()
     checked_at: list[float] = []
-    check = supervised_publisher.object_property_pairs
+    check = _supervised_track.object_property_pairs
 
     def slow_check(properties: object) -> list[KeyValuePair]:
         time.sleep(0.02)  # a large property list takes this long to check
         checked_at.append(loop.time())
         return check(properties)
 
-    monkeypatch.setattr(supervised_publisher, "object_property_pairs", slow_check)
+    monkeypatch.setattr(_supervised_track, "object_property_pairs", slow_check)
     await writer.write(b"\x01")
     await writer.open_group(b"\x02")
     started = p.connections[0].tracks["video"].started
@@ -372,6 +372,11 @@ async def test_publisher_checks_its_arguments_at_once() -> None:
         await _supervise_relay_publisher(
             p.connect, ["room"], reconnect=SupervisionBackoff(initial_delay=2, max_delay=1)
         )
+    # NaN, infinity and an int too large for a float are out of range, not an OverflowError.
+    for delay in (float("nan"), float("inf"), 10**400, -(10**400)):
+        for backoff in (SupervisionBackoff(initial_delay=delay), SupervisionBackoff(max_delay=delay)):
+            with pytest.raises(ValueError):
+                await _supervise_relay_publisher(p.connect, ["room"], reconnect=backoff)
     assert p.calls == 0
 
 
@@ -417,6 +422,36 @@ class Recorder:
     def _error(self, error: BaseException) -> None:
         self.errors.append(error)
         self.seen.append(f"error {cast(RelayError, error).code}")
+
+
+async def test_on_subscribed_gets_the_track_when_it_takes_a_third_argument(cleanup: list[Callable[[], object]]) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    seen: list[tuple[object, ...]] = []
+
+    def with_default(_info: object, namespace: tuple[str, ...], track: str = "") -> None:
+        seen.append(("default", namespace, track))
+
+    subscriber.want("two", ["room"], "video", WantHandlers(on_subscribed=lambda _info, ns: seen.append(("two", ns))))
+    subscriber.want(
+        "three",
+        ["room"],
+        "audio",
+        WantHandlers(on_subscribed=lambda _info, ns, track: seen.append(("three", ns, track))),
+    )
+    subscriber.want(
+        "star", ["room"], "screen", WantHandlers(on_subscribed=lambda *args: seen.append(("star", *args[1:])))
+    )
+    subscriber.want("default", ["room"], "chat", WantHandlers(on_subscribed=with_default))
+    await until(lambda: len(s.first.subscriptions) == 4, "four subscribes")
+    for subscription in s.first.subscriptions:
+        subscription.accept()
+    await until(lambda: len(seen) == 4, "four acceptances")
+    assert sorted(seen) == [
+        ("default", ("room",), "chat"),
+        ("star", ("room",), "screen"),
+        ("three", ("room",), "audio"),
+        ("two", ("room",)),
+    ]
 
 
 async def test_retries_the_announce_race_silently(cleanup: list[Callable[[], object]]) -> None:
@@ -615,6 +650,9 @@ async def test_checks_a_want_at_once(cleanup: list[Callable[[], object]]) -> Non
         subscriber.want("k", ["room"], "")
     with pytest.raises(ValueError):
         subscriber.want("k", ["room"], "v", stale_after=-1)
+    for drain in (float("nan"), float("inf"), 10**400, -(10**400)):
+        with pytest.raises(ValueError):
+            subscriber.want("k", ["room"], "v", drain=drain)
 
     async def handler(_obj: object) -> None:
         pass
@@ -1798,7 +1836,7 @@ async def test_rotation_asks_a_frame_writer_for_a_keyframe_and_finishes_the_open
     # The old generation's viewers keep their GOP until the keyframe comes.
     assert (await writer.write(_Frame(b"\x02"))).kind == "sent"
     assert (await writer.write(_Frame(b"\x03", key=True))).kind == "sent"
-    assert [group.objects for group in old.groups] == [[b"\x02"]]
+    assert [group.objects for group in old.groups] == [[b"\x01", b"\x02"]]
     assert len(following.groups) == 1
     assert not writer.keyframe_needed
     await until(lambda: p.connections[0].close_calls == 1, "old generation closed once its group finished")

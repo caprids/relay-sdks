@@ -41,6 +41,7 @@ import {
   type TrackNamespace,
 } from './control-messages.js';
 import { isMoqtProtocolError, MoqtProtocolError, SESSION_ERROR } from './errors.js';
+import { callHandler } from './handlers.js';
 import {
   type FetchStreamEntry,
   isSubgroupHeaderType,
@@ -140,7 +141,10 @@ export interface PublishDone {
   reason: string;
 }
 
-/** Callbacks for {@link MoqtSession.subscribe}. Each must be synchronous; an async function throws `TypeError`. */
+/**
+ * Callbacks for {@link MoqtSession.subscribe}. Each must be synchronous; an async function throws `TypeError`. A
+ * callback that throws is logged with `console.error`, and delivery carries on.
+ */
 export interface SubscriptionHandlers {
   /** SUBSCRIBE_OK arrived. */
   onOk?(ok: SubscribeOk): void;
@@ -241,7 +245,7 @@ export interface FetchOk {
   trackProperties: KeyValuePair[];
 }
 
-/** Callbacks for {@link MoqtSession.fetch}. */
+/** Callbacks for {@link MoqtSession.fetch}. A callback that throws is logged with `console.error`, and delivery carries on. */
 export interface FetchHandlers {
   /** FETCH_OK arrived. Not called when the peer answers with a bare REQUEST_OK instead. */
   onOk?(ok: FetchOk): void;
@@ -265,7 +269,7 @@ export interface FetchHandle {
   cancel(reason?: unknown): void;
 }
 
-/** Callbacks for {@link MoqtSession.trackStatus}. */
+/** Callbacks for {@link MoqtSession.trackStatus}. A callback that throws is logged with `console.error`. */
 export interface TrackStatusHandlers {
   /** REQUEST_OK arrived with the track's current parameters and Track Properties. */
   onOk?(status: { parameters: MessageParameters; trackProperties: KeyValuePair[] }): void;
@@ -283,7 +287,8 @@ export interface MoqtSubscribeNamespaceOptions {
 
 /**
  * Callbacks for {@link MoqtSession.subscribeNamespace}. NAMESPACE and NAMESPACE_DONE entries name a namespace by its
- * suffix relative to the requested prefix; an empty suffix is the prefix itself.
+ * suffix relative to the requested prefix; an empty suffix is the prefix itself. A callback that throws is logged with
+ * `console.error`, and delivery carries on.
  */
 export interface NamespaceSubscriptionHandlers {
   /**
@@ -350,7 +355,10 @@ export interface IncomingPublish {
   parameters: MessageParameters;
 }
 
-/** Session-level event callbacks for {@link createMoqtSession}. All are optional. */
+/**
+ * Session-level event callbacks for {@link createMoqtSession}. All are optional. A callback that throws is logged with
+ * `console.error`, and the session carries on.
+ */
 export interface MoqtSessionCallbacks {
   /** The server's SETUP arrived; the session is fully established. */
   onReady?(serverOptions: KeyValuePair[]): void;
@@ -515,6 +523,8 @@ interface FetchRecord extends RequestRecordBase {
   requestId: number;
   handlers: FetchHandlers;
   groupOrder: 'ascending' | 'descending';
+  /** The data stream being read, so a cancel stops it at once rather than at the next entry. */
+  reader?: StreamReader | undefined;
   /** The data stream ended or reset. The session forgets the fetch once its request is answered too (#419). */
   dataEnded?: boolean;
 }
@@ -776,7 +786,7 @@ class MoqtSessionImpl implements MoqtSession {
       error instanceof Error ? error.message : 'session closed before the request was answered'
     );
 
-    for (const record of pending) record.handlers.onError?.(failure);
+    for (const record of pending) callHandler(record.handlers, 'onError', failure);
 
     // A transport that drops before server SETUP is a session failure even
     // when the close itself was clean — callback-only consumers observing
@@ -784,7 +794,7 @@ class MoqtSessionImpl implements MoqtSession {
     // stays a clean close.
     const closeError = error ?? (expected ? undefined : setupError);
 
-    this.#callbacks.onClosed?.(closeError === undefined ? {} : { error: closeError });
+    callHandler(this.#callbacks, 'onClosed', closeError === undefined ? {} : { error: closeError });
   }
 
   close(closeCode = SESSION_ERROR.NO_ERROR, reason = ''): void {
@@ -865,7 +875,7 @@ class MoqtSessionImpl implements MoqtSession {
       (msg) => this.#handleSubscriptionMessage(record, msg),
       (error) => {
         this.#removeSubscription(record);
-        handlers.onError?.(error);
+        callHandler(handlers, 'onError', error);
       },
       () => {
         // §6.4.2.2: once the publisher's FIN after PUBLISH_DONE completes the request, the requester
@@ -916,7 +926,7 @@ class MoqtSessionImpl implements MoqtSession {
       (msg) => this.#handleFetchMessage(record, msg),
       (error) => {
         this.#fetches.delete(requestId);
-        handlers.onError?.(error);
+        callHandler(handlers, 'onError', error);
       },
       () => {
         // §6.4.2.2: the requester SHOULD FIN once the peer's FIN completes the request. Left open, the stream would
@@ -959,18 +969,18 @@ class MoqtSessionImpl implements MoqtSession {
         if (msg.kind === 'request-ok') {
           this.#settleRequest(record);
           this.#trackStatuses.delete(requestId);
-          handlers.onOk?.({ parameters: msg.parameters, trackProperties: msg.trackProperties });
+          callHandler(handlers, 'onOk', { parameters: msg.parameters, trackProperties: msg.trackProperties });
           record.stream?.finWrite().catch(() => {});
         } else if (msg.kind === 'request-error') {
           this.#settleRequest(record);
           this.#trackStatuses.delete(requestId);
-          handlers.onError?.(msg);
+          callHandler(handlers, 'onError', msg);
           record.stream?.finWrite().catch(() => {});
         }
       },
       (error) => {
         this.#trackStatuses.delete(requestId);
-        handlers.onError?.(error);
+        callHandler(handlers, 'onError', error);
       }
     );
   }
@@ -1011,9 +1021,9 @@ class MoqtSessionImpl implements MoqtSession {
       record.active.clear();
       for (const suffix of active) {
         if (!this.#live(record)) return;
-        handlers.onNamespaceDone?.(suffix, { requestEnded: true });
+        callHandler(handlers, 'onNamespaceDone', suffix, { requestEnded: true });
       }
-      if (this.#live(record)) handlers.onEnd?.(error === undefined ? {} : { error });
+      if (this.#live(record)) callHandler(handlers, 'onEnd', error === undefined ? {} : { error });
     };
 
     void this.#openRequest(
@@ -1025,7 +1035,7 @@ class MoqtSessionImpl implements MoqtSession {
         // Removing the record puts the stream out of teardown's reach, so drop it now.
         record.stream?.cancel(error);
         this.#namespaceSubscriptions.delete(requestId);
-        handlers.onError?.(error);
+        callHandler(handlers, 'onError', error);
       },
       () => {
         // §6.4.2.2: the requester SHOULD FIN once the peer's FIN completes the request.
@@ -1208,7 +1218,7 @@ class MoqtSessionImpl implements MoqtSession {
           }
         }
 
-        record.handlers.onOk?.({
+        callHandler(record.handlers, 'onOk', {
           trackAlias: message.trackAlias,
           parameters: message.parameters,
           trackProperties: message.trackProperties,
@@ -1216,27 +1226,27 @@ class MoqtSessionImpl implements MoqtSession {
         break;
       }
       case 'request-ok':
-        record.handlers.onUpdateOk?.();
+        callHandler(record.handlers, 'onUpdateOk');
         break;
       case 'request-error':
         this.#settleRequest(record);
         this.#removeSubscription(record);
-        record.handlers.onError?.(message);
+        callHandler(record.handlers, 'onError', message);
         break;
       case 'publish-done':
         // Data streams may still be inbound; the alias route stays until
         // the subscription is cancelled or the session ends, so late
         // subgroups still deliver (§9.9 leaves the timing policy to us).
         record.publisherDone = true;
-        record.handlers.onDone?.(message);
+        callHandler(record.handlers, 'onDone', message);
         break;
       case 'publish-state-notify':
         // Unilateral (§9.10): no REQUEST_OK back, and it does not count
         // against MAX_REQUEST_UPDATES.
-        record.handlers.onStateNotify?.(message.parameters);
+        callHandler(record.handlers, 'onStateNotify', message.parameters);
         break;
       case 'goaway':
-        record.handlers.onGoaway?.(message);
+        callHandler(record.handlers, 'onGoaway', message);
         break;
       default:
         this.#fatal(new MoqtProtocolError(`unexpected ${message.kind} on a subscribe request stream`));
@@ -1247,7 +1257,7 @@ class MoqtSessionImpl implements MoqtSession {
     switch (message.kind) {
       case 'fetch-ok':
         this.#settleFetch(record);
-        record.handlers.onOk?.({
+        callHandler(record.handlers, 'onOk', {
           endOfTrack: message.endOfTrack,
           endLocation: message.endLocation,
           parameters: message.parameters,
@@ -1268,11 +1278,11 @@ class MoqtSessionImpl implements MoqtSession {
       case 'request-error':
         this.#settleRequest(record);
         this.#fetches.delete(record.requestId);
-        record.handlers.onError?.(message);
+        callHandler(record.handlers, 'onError', message);
         record.stream?.finWrite().catch(() => {});
         break;
       case 'goaway':
-        record.handlers.onGoaway?.(message);
+        callHandler(record.handlers, 'onGoaway', message);
         break;
       default:
         this.#fatal(new MoqtProtocolError(`unexpected ${message.kind} on a fetch request stream`));
@@ -1291,10 +1301,12 @@ class MoqtSessionImpl implements MoqtSession {
         this.#settleRequest(record);
         record.accepted = true;
         record.owed = message.parameters.activeCount ?? 0;
-        record.handlers.onOk?.(
+        callHandler(
+          record.handlers,
+          'onOk',
           message.parameters.activeCount === undefined ? {} : { activeCount: message.parameters.activeCount }
         );
-        if (message.parameters.activeCount === 0 && this.#live(record)) record.handlers.onSynced?.();
+        if (message.parameters.activeCount === 0 && this.#live(record)) callHandler(record.handlers, 'onSynced');
         break;
       case 'request-error':
         // After REQUEST_OK the response is spent: an error then is outside the stream's grammar.
@@ -1305,7 +1317,7 @@ class MoqtSessionImpl implements MoqtSession {
 
         this.#settleRequest(record);
         this.#namespaceSubscriptions.delete(record.requestId);
-        record.handlers.onError?.(message);
+        callHandler(record.handlers, 'onError', message);
         record.stream?.finWrite().catch(() => {});
         break;
       case 'namespace':
@@ -1324,10 +1336,10 @@ class MoqtSessionImpl implements MoqtSession {
 
         if (message.kind === 'namespace') {
           record.active.set(JSON.stringify(message.trackNamespaceSuffix), message.trackNamespaceSuffix);
-          record.handlers.onNamespace?.(message.trackNamespaceSuffix);
-          if (synced && this.#live(record)) record.handlers.onSynced?.();
+          callHandler(record.handlers, 'onNamespace', message.trackNamespaceSuffix);
+          if (synced && this.#live(record)) callHandler(record.handlers, 'onSynced');
         } else if (record.active.delete(JSON.stringify(message.trackNamespaceSuffix))) {
-          record.handlers.onNamespaceDone?.(message.trackNamespaceSuffix, { requestEnded: false });
+          callHandler(record.handlers, 'onNamespaceDone', message.trackNamespaceSuffix, { requestEnded: false });
         } else {
           // §9.15: NAMESPACE_DONE before the corresponding NAMESPACE MUST close the session.
           this.#fatal(
@@ -1338,7 +1350,7 @@ class MoqtSessionImpl implements MoqtSession {
       }
       case 'goaway':
         if (this.#count(record, 'goaway') === undefined) return;
-        record.handlers.onGoaway?.(message);
+        callHandler(record.handlers, 'onGoaway', message);
         break;
       default:
         this.#fatal(new MoqtProtocolError(`unexpected ${message.kind} on a subscribe-namespace request stream`));
@@ -1392,6 +1404,7 @@ class MoqtSessionImpl implements MoqtSession {
     record.pendingCancelReason = reason;
     this.#settleRequest(record);
     record.stream?.cancel(reason);
+    void record.reader?.cancel(reason).catch(() => {});
     this.#fetches.delete(record.requestId);
   }
 
@@ -1489,7 +1502,7 @@ class MoqtSessionImpl implements MoqtSession {
       declares(this.#config.setupOptions ?? [], SETUP_OPTION.ACTIVE_COUNT) &&
       declares(setup.options, SETUP_OPTION.ACTIVE_COUNT);
     this.#resolveReady();
-    this.#callbacks.onReady?.(setup.options);
+    callHandler(this.#callbacks, 'onReady', setup.options);
 
     // Subsequent control-stream messages: GOAWAY (at most once).
     while (!(await reader.atEnd())) {
@@ -1503,7 +1516,7 @@ class MoqtSessionImpl implements MoqtSession {
       }
 
       this.#receivedControlGoaway = true;
-      this.#callbacks.onGoaway?.(message);
+      callHandler(this.#callbacks, 'onGoaway', message);
     }
 
     // A closed control stream ends the session (§6.3).
@@ -1556,11 +1569,11 @@ class MoqtSessionImpl implements MoqtSession {
         }
 
         lastSubgroupId = object.subgroupId;
-        record.handlers.onObject?.(object);
+        callHandler(record.handlers, 'onObject', object);
       }
 
       if (record.cancelled) return;
-      record.handlers.onSubgroupEnd?.({
+      callHandler(record.handlers, 'onSubgroupEnd', {
         groupId: header.groupId,
         subgroupId: lastSubgroupId,
         endOfGroup: header.endOfGroup,
@@ -1571,7 +1584,7 @@ class MoqtSessionImpl implements MoqtSession {
 
       // A reset stream is a delivery event (timeout, cancellation), not a
       // session error — surface it to the subscription.
-      record.handlers.onSubgroupReset?.({ groupId: header.groupId, error });
+      callHandler(record.handlers, 'onSubgroupReset', { groupId: header.groupId, error });
     } finally {
       record.readers.delete(reader);
     }
@@ -1588,6 +1601,8 @@ class MoqtSessionImpl implements MoqtSession {
       return;
     }
 
+    record.reader = reader;
+
     try {
       for await (const entry of readFetchEntries(reader, record.groupOrder)) {
         if (record.cancelled || this.#destroyed) {
@@ -1595,22 +1610,25 @@ class MoqtSessionImpl implements MoqtSession {
           return;
         }
 
-        record.handlers.onEntry?.(entry);
+        callHandler(record.handlers, 'onEntry', entry);
       }
 
-      // Teardown's cancel of this reader reads as a clean end.
-      if (!this.#destroyed) record.handlers.onEnd?.();
+      // Teardown's or the fetch's own cancel of this reader reads as a clean end.
+      if (this.#destroyed || record.cancelled) return;
+      callHandler(record.handlers, 'onEnd');
     } catch (error) {
+      if (record.cancelled) return;
       if (isMoqtProtocolError(error)) throw error;
 
       // A reset mid-replay means entries may be missing — never report it
       // as the clean FIN `onEnd` promises.
-      if (!this.#destroyed) record.handlers.onReset?.({ error });
+      if (!this.#destroyed) callHandler(record.handlers, 'onReset', { error });
     } finally {
       // Nothing more arrives for the fetch once its data stream and its response have, so the session forgets it
       // then (#419): kept, the record's handlers held everything they had collected for the session's life. Data can
       // beat the response; until the response, or the request timeout, the record stays for teardown to fail.
       record.dataEnded = true;
+      record.reader = undefined;
       if (record.settled) this.#fetches.delete(requestId);
     }
   }
@@ -1653,6 +1671,7 @@ class MoqtSessionImpl implements MoqtSession {
         ? message.request.requestId
         : message.kind === 'subscribe' ||
             message.kind === 'subscribe-namespace' ||
+            message.kind === 'subscribe-tracks' ||
             message.kind === 'publish' ||
             message.kind === 'publish-namespace' ||
             message.kind === 'track-status'
@@ -1692,7 +1711,7 @@ class MoqtSessionImpl implements MoqtSession {
       const callbacks = this.#callbacks;
 
       if (callbacks.onIncomingPublish) {
-        callbacks.onIncomingPublish(message, {
+        callHandler(callbacks, 'onIncomingPublish', message, {
           accept: () => void respond(encodeRequestOk({}, this.#protocol)),
           reject: (errorCode = REQUEST_ERROR_CODE.UNINTERESTED, reason = '') =>
             void respond(encodeRequestError(errorCode, reason)),

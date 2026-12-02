@@ -17,8 +17,10 @@ all its packages. [ADR 0003](adr/0003-hand-cut-lockstep-releases.md) records why
    cd python && uv run python scripts/release.py version 0.2.0
    ```
 
-2. In that language's `CHANGELOG.md`, rename `## Unreleased` to `## 0.2.0`. A date may follow
-   the version. Say what changed, and what a user must do about anything that breaks.
+   This also cuts the language's `CHANGELOG.md`: `## Unreleased` becomes `## 0.2.0`, under a new,
+   empty `## Unreleased`, so the next PR has a place for its entry as soon as the release PR merges.
+2. Read the new `## 0.2.0` section. A date may follow the version. It should say what changed, and
+   what a user must do about anything that breaks.
 3. Check it, then open the release PR:
 
    ```sh
@@ -35,6 +37,11 @@ all its packages. [ADR 0003](adr/0003-hand-cut-lockstep-releases.md) records why
    git push caprids main
    git tag ts/v0.2.0 && git push caprids ts/v0.2.0
    ```
+
+5. A PR that branched before the release and adds an entry under `## Unreleased` still merges with
+   no conflict, and its entry then reads as shipped in 0.2.0. So list the open PRs that touch a
+   `CHANGELOG.md` (`gh pr diff <n> -R muxinc/relay-sdks`) and ask their authors to merge `main` and
+   move the entry under `## Unreleased`.
 
 The workflow checks the tag against every manifest and the changelog, and runs the language's full
 check. It builds and packs everything, installs the packages into an empty project, and imports

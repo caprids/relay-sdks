@@ -520,10 +520,18 @@ describe('closing and arguments', () => {
 
   it('refuses bad options before touching the track', () => {
     const track = slotTrack();
-    expect(() => createFrameWriter(track.writer, { grouping: 'gop' as never })).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { grouping: 'gop' as never })).toThrow(RangeError);
+    expect(() => createFrameWriter(track.writer, { grouping: 3 as never })).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { grouping: true as never })).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { maxBacklog: '8' as never })).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { maxBacklog: true as never })).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { maxBacklog: false as never })).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { maxBacklog: -1 })).toThrow(RangeError);
+    expect(() => createFrameWriter(track.writer, { maxBacklog: Number.NaN })).toThrow(RangeError);
     expect(() => createFrameWriter(track.writer, { maxBacklog: 0 })).toThrow(RangeError);
     expect(() => createFrameWriter(track.writer, { maxBacklog: 1.5 })).toThrow(RangeError);
     expect(() => createFrameWriter(track.writer, { stale: true as never })).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { stale: 3 as never })).toThrow(TypeError);
     expect(() => createFrameWriter(track.writer, { onKeyframeNeeded: 1 as never })).toThrow(TypeError);
   });
 

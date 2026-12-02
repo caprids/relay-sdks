@@ -5,7 +5,9 @@
  * turn. Nothing written is replayed onto a new generation; a write made while no generation is up fails at once with
  * `RECONNECTING`. See spec/behavior.md, "Supervised connections".
  */
-import type { ConnectRelayOptions, RelaySessionHooks } from './connect-session.js';
+import type { Diagnostics } from './client-diagnostics.js';
+import type { ConnectRelayOptions, RelaySessionHooks, TransportFraming } from './connect-session.js';
+import { diagnosticsOption } from './diagnostics-report.js';
 import {
   type ConnectRelayPublisherOptions,
   connectRelayPublisher,
@@ -15,6 +17,7 @@ import {
 } from './publish.js';
 import {
   backoffOptions,
+  goawayHostOption,
   newGeneration,
   RECONNECT_BACKOFF,
   rotateBeforeOption,
@@ -39,6 +42,12 @@ export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
    */
   rotateBeforeMs?: number;
   /**
+   * Whether a GOAWAY's New Session URI may move the connection to another host. A supervisor rotates when the relay
+   * sends GOAWAY, and dials the URI the relay names if it has the live connection's host; with this set, whatever its
+   * host. An empty URI dials the same endpoint again. Default false.
+   */
+  allowGoawayHostChange?: boolean;
+  /**
    * Called once each generation's connection is up and every registered track is bound to it. On a rotation, once
    * the next generation is up and every track is registered on it; each track moves to it as described in `rotate()`. A throw stops the
    * supervisor with that error, as `onStatus` does.
@@ -50,6 +59,12 @@ export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
    * with it. A throw reporting `closed` rejects the `close()` that caused it; `closed` resolves either way.
    */
   onStatus?(status: SupervisedStatus, error?: unknown): void;
+  /**
+   * A recorder, or a scope of one, from `@caprid/relay/diagnostics` (spec/behavior.md, "Client diagnostics"): the
+   * supervisor reports under its scope `publisher` a `link` event on each status change, a `generation` event for each
+   * generation it serves, and the `link` section. Publishing the recorder is `publishDiagnostics`, separately.
+   */
+  diagnostics?: Diagnostics;
 }
 
 /** One publisher generation: a connection and the namespace it serves. */
@@ -67,6 +82,14 @@ export interface PublisherGeneration {
 export interface SupervisedPublisher {
   /** The live generation, or `undefined` between connections and after closing. */
   readonly generation: PublisherGeneration | undefined;
+  /**
+   * Which transport the live connection runs on, as its `RelayPublisher.framing` says, or `undefined` while no
+   * connection serves: before the first one, while reconnecting, and from `close()` on. It already holds the new
+   * connection's value when `onStatus('live')` is called, and it is `undefined` again before `onStatus` reports
+   * `reconnecting`. A rotation keeps the status `live`: this changes with `generation`, in the turn the replacement
+   * takes over and before `onGeneration` is called for it.
+   */
+  readonly framing: TransportFraming | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /**
@@ -122,16 +145,20 @@ export async function superviseRelayPublisher(
     namespace: given,
     reconnect,
     rotateBeforeMs: rotateBefore,
+    allowGoawayHostChange,
     onGeneration,
     onStatus,
     signal,
+    diagnostics,
     ...connection
   } = options;
+  const reporting = diagnosticsOption(diagnostics)?.scope('publisher');
   const root = namespaceFields(given);
   // A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
   namespaceFields([...root, newGeneration()]);
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
+  goawayHostOption(allowGoawayHostChange);
   signal?.throwIfAborted();
 
   const supervisor = createSupervisor<ConnectRelayOptions>(
@@ -154,6 +181,7 @@ export async function superviseRelayPublisher(
         get expiresAt() {
           return publisher.expiresAt;
         },
+        framing: publisher.framing,
         close: () => publisher.close(),
       };
     },
@@ -163,10 +191,12 @@ export async function superviseRelayPublisher(
       signal,
       backoff,
       rotateBeforeMs,
+      allowGoawayHostChange,
       onStatus,
       onGeneration: onGeneration
         ? (generation) => onGeneration({ generation, namespace: [...root, generation] })
         : undefined,
+      diagnostics: reporting,
     },
   );
   const publication = supervisor.publish(root);
@@ -176,6 +206,9 @@ export async function superviseRelayPublisher(
     get generation() {
       const generation = supervisor.generation;
       return generation === undefined ? undefined : { generation, namespace: [...root, generation] };
+    },
+    get framing() {
+      return supervisor.framing;
     },
     get status() {
       return supervisor.status;

@@ -1,7 +1,14 @@
 # Relay JavaScript SDK
 
-Publish and subscribe to arbitrary track objects through Relay without Video.js, a media catalog,
-or a player. `@caprid/relay` runs in a browser page, and its default transport is **browser
+> **Note:** The published task-oriented Relay and media guides now live in [`../docs/guides/`](../docs/guides/connecting.md) and at [caprid.com/docs](https://www.caprid.com/docs/). This file is retained for local reference and repo-checkout walkthroughs.
+
+Publish and subscribe to arbitrary track objects through Relay from a browser page or Node, or to
+live video and audio with WebCodecs and the headless players in `@caprid/moq-media`. A track of data
+needs no Video.js, media catalog, or player. For media, go to [publishing media](#publishing-media)
+and [subscribing to media](#subscribing-to-media), which covers [playing audio](#playing-audio) and
+[playing video](#playing-video).
+
+`@caprid/relay` runs in a browser page, and its default transport is **browser
 WebTransport in a secure context** (HTTPS or localhost). In Node 24 or later, import from
 `@caprid/relay/node`, which connects over native QUIC through the optional `@caprid/relay-quic`
 package (see the [README's Node section](README.md#node)). Other runtimes must supply a compatible
@@ -561,6 +568,9 @@ WebTransport handshake has not completed within `webSocketDelayMs` (default 250 
 Eyeballs), the WebSocket dial starts alongside it, and whichever is ready first carries the
 connection; the other is closed. A WebTransport handshake that fails sooner starts the WebSocket at
 once, and where the runtime has no usable WebTransport the fallback dials WebSocket straight away.
+`onFallback(report)` gets a `WebSocketFallbackReport`, the same one the connection's `fallback`
+holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket was ready first) or `'failed'`, and
+`error` holds what the WebTransport dial failed with.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the
@@ -587,6 +597,33 @@ These things change over WebSocket:
 [QMux over WebSocket](../spec/relay-interop.md#qmux-over-websocket) has the measurements and the
 relay's side. [Transport adapter](../spec/transport-adapter.md#known-deviations) lists the adapter's
 own deviations from the transport contract.
+
+### Which transport a connection is on
+
+Every connection has a read-only `framing`: `'webtransport'`, `'native-quic'` or `'websocket'`, typed
+`TransportFraming`. On `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the
+connection's life. Behind `withWebSocketFallback()` it names the dial that won. A transport factory
+that names no `framing` reads as `'webtransport'`.
+
+On the supervised connections, `framing` is the current connection's, and `undefined` while none is
+up. It changes with each reconnect and rotation, and holds the new value by the time `onStatus('live')`
+runs. The first `onStatus('live')` runs before the connect call returns its handle, so read the first
+value from the handle, and later ones from `onStatus`:
+
+```ts
+let subscriber: SupervisedSubscriber | undefined;
+subscriber = await connectSupervisedSubscriber({
+  getToken,
+  createTransport: withWebSocketFallback(),
+  // undefined while reconnecting; the new connection's framing once live again
+  onStatus: () => showTransport(subscriber?.framing),
+});
+showTransport(subscriber.framing); // the first connection
+```
+
+A rotation keeps the status `live`, so `onStatus` does not run for it. A supervised publisher or relay
+calls `onGeneration` once the replacement serves, and `framing` already names its transport then. A
+supervised subscriber has no such callback, so read `framing` where you render it.
 
 ## Consume asynchronously
 
@@ -748,7 +785,7 @@ its own groups. If you want the key again and change only `until`, `drainMs`, `s
 `retry`, or the handlers, the want swaps them without resubscribing. Another namespace, or turning
 `generations` on or off, replaces the want.
 
-Both supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
+The supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
 session never hits the relay's deadline. At `rotateBeforeMs` (default 60 s) before `expiresAt`, they
 call `getToken` again and open the replacement while the old connection still serves. The
 publisher announces its next generation, moves each track to it once viewers subscribe there, and
@@ -757,6 +794,15 @@ moves between generations. When its target is unchanged, the cutover is invisibl
 and nothing is lost or repeated. Call `rotate()` to rotate now, for example after you revoke a token.
 In a local test with 12 s tokens, 989 objects written every 40 ms over 9 rotations all arrived, with
 no gap longer than 42 ms. See [rotation](../spec/behavior.md#rotation).
+
+They rotate the same way when the relay sends **GOAWAY**, as a relay does when it drains: the
+connection keeps serving until the replacement has taken over, and the status stays `live`. The
+replacement reuses the live token while more than 10 s of it is left, so a drain doesn't send every
+client to your token endpoint at once, and it dials after a random wait of up to a second, so they
+don't all redial in the same instant. If the relay names a new URI on the same host, the replacement
+dials it; set `allowGoawayHostChange: true` to follow a URI on another host. In a local test where
+new connections went to a second relay half a second before the first was stopped with a 10 s
+drain, a supervised publisher and subscriber lost no object, with no gap longer than 44 ms.
 
 For video, viewers keep the old generation's picture until the new generation's first keyframe. A
 frame writer asks for that keyframe through `onKeyframeNeeded` as soon as viewers subscribe to the
@@ -1099,6 +1145,15 @@ A page that owns both sides awaits `announced` before it subscribes, which narro
 not close it. `announced` stays pending while no solicitation covers the namespace, and the
 connection's closure rejects it if that comes first. The SDK handles its rejection in advance, so
 you do not have to await it.
+
+A token that grants no publishing at all never gets a solicitation, so the SDK fails it early. When
+the connection's token is a JWT with a `get` claim and no `put` claim, `announced` rejects at once
+with `NAMESPACE_NOT_SOLICITED`, and a write that would wait for demand fails with it at once instead
+of timing out. This usually means the page connected with a viewer's token. The connection and the
+tracks stay open, but nothing will publish until you connect with a token whose `put` claim covers
+the namespace. The SDK reads the claims without verifying them and checks nothing else: a token
+whose `put` grants some other namespace still reports `NAMESPACE_NOT_SOLICITED` at the write
+deadline.
 
 Each write copies its bytes and sends one independent group containing one object. The payload is a
 `Uint8Array`. The SDK accepts any other `ArrayBufferView` and copies the raw bytes it spans. A
@@ -1848,6 +1903,186 @@ The publisher and the viewer set different things, under similar names:
 | `mediaTrackProperties(kind, { targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
 
+## Client diagnostics
+
+Every client can record what it saw (links coming and going, dial attempts, subscriptions
+restarting, audio running dry, the tab going to the background) and publish it, for a collector or
+an operator to read while it happens. It is in `@caprid/relay/diagnostics`.
+Nothing is sent while nobody subscribes.
+
+A client publishes its diagnostics on a publication of its own, separate from its media, at
+`<account>/diag/<app>/<group>/<client>`. Your server mints the client's token, so your server fixes
+the path: `group` is the id you already group clients by (a room, an event), and `client` is the id
+you give this client, random per session and never a person's name. One token and one connection
+carry both, the token granting the media and that one diag path:
+
+```json
+{ "root": "huddle", "get": ["rooms/<room>"], "put": ["rooms/<room>/p/<pid>", "diag/huddle/<room>/<pid>"] }
+```
+
+A collector's key then reads diagnostics and never media: `{ "root": "<account>", "get": ["diag"] }`.
+
+```ts
+import { createDiagnostics, publishDiagnostics, watchPage } from '@caprid/relay/diagnostics';
+
+// Name the app and its build: they go in the recorder's start event, with the SDK's version and the browser.
+const diagnostics = createDiagnostics({ app: { name: 'huddle', build: BUILD_SHA } });
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+const media = relay.publish(['rooms', room, 'p', pid]);
+const publication = publishDiagnostics(diagnostics, relay.publish(['diag', 'huddle', room, pid]));
+
+// Your own events and counters, alongside the SDK's. Ids and counters only: they leave the client.
+diagnostics.event('app.joined', { participant: pid });
+diagnostics.section('app.video', () => ({ layer, freezes }));
+```
+
+A client that only plays reports the same way. It wants its media and publishes nothing but its
+diagnostics:
+
+```ts
+const diagnostics = createDiagnostics({ app: { name: 'player', build: BUILD_SHA } });
+// The token grants { get: ["events/<id>"], put: ["diag/player/<id>/<viewer>"] }.
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+relay.want('video', { namespace: ['events', id], track: 'video', generations: true }, { onObject });
+relay.want('audio', { namespace: ['events', id], track: 'audio', generations: true }, { onObject });
+const unwatch = watchPage(diagnostics);
+publishDiagnostics(diagnostics, relay.publish(['diag', 'player', id, viewer]));
+```
+
+Each published root's tracks move to each new connection with it, so the diag tracks follow
+reconnects and rotations. A supervised publisher can also carry them on its media broadcast,
+`publishDiagnostics(diagnostics, publisher)`, but then whoever reads them can read the media too.
+
+The SDK reports into the recorder when you give it one: the supervised connections (their status,
+the transport and relay host they ended up on, generations, and every want's subscribe, first object,
+restart, move and error, with how long a move waited for its first object and how far behind a
+catch-up was), frame writers (what became of each frame, bytes sent, keyframe requests, and gaps in
+the timestamps the encoder hands over), frame readers (bytes, arrival gaps, objects that arrived out
+of order, the spread of arrival delays, and the sequencer's counters) and, through
+`watchAudioInput`, audio player inputs (their counters, and each stretch of concealed audio). The
+supervised connections also report each dial attempt (framing, relay host, how long, and whether it
+came up, timed out or was refused), why a `withWebSocketFallback` transport fell back to WebSocket,
+each root they publish, and, while live, the transport's RTT and send rate where the browser's
+WebTransport `getStats()` gives them. `watchPage(diagnostics)` adds the page: visibility, freezes,
+the back/forward cache, going offline, and network changes. A supervised publisher reports under the scope `publisher`, a supervised subscriber under
+`subscriber`, and a supervised relay, which carries the links and wants of both, under `relay`. Give
+each writer and reader a scope of its own, and a second subscriber too:
+
+```ts
+const relay = await connectSupervisedRelay({ getToken, diagnostics });
+publishDiagnostics(diagnostics, relay.publish(root));
+// Or, on separate connections:
+const subscriber = await connectSupervisedSubscriber({ getToken, diagnostics });
+const roster = await connectSupervisedSubscriber({ getToken, diagnostics: diagnostics.scope('roster') });
+const audio = createFrameWriter(track, { grouping: 'frame', diagnostics: diagnostics.scope('audio') });
+const reader = createFrameReader(sequencer, { onFrame: input.push, diagnostics: diagnostics.scope(`${peer}/audio`) });
+watchAudioInput(diagnostics.scope(`${peer}/audio`), input);
+```
+
+The recorder holds the last 10 minutes of events. `diag.events` carries them, and `diag.stats`
+carries a snapshot of every section once a second. When the relay subscribes to `diag.events`, the
+client first sends everything it holds, so a collector that starts following after a complaint
+still sees what led up to it. Another follower that joins while one already reads gets live events
+only; give its subscription a location filter to ask the relay for the groups it still holds.
+
+Counters run from the start, so a collector takes rates from the change between two snapshots: bits
+per second from `bytes`, for instance. spec/behavior.md, "Client diagnostics", lists every field.
+
+Both tracks go behind media on a congested uplink: their publisher priorities are 224 for events and
+240 for stats, where audio has 16 and video 96 (`eventsPriority` and `statsPriority` change them). A
+snapshot that cannot go out within two stats intervals is dropped, since the next one replaces it.
+Events are never dropped that way.
+
+```ts
+import { followDiagnostics } from '@caprid/relay/diagnostics';
+
+const unfollow = followDiagnostics(subscriber, { namespace: clientRoot, generations: true }, {
+  onEvents: (events, { instance }) => events.forEach((event) => log(instance, event)),
+  onStats: (snapshot) => store(snapshot),
+});
+```
+
+A collector follows a client's diag path, here one participant's, each generation as it appears:
+
+```ts
+const unfollow = followDiagnostics(collector, { namespace: ['diag', 'huddle', room, pid], generations: true }, handlers);
+```
+
+Diagnostics published on a client's media broadcast instead can be read only with read access to
+that broadcast, media included. A central collector whose credential reads every client's broadcast
+is for debugging, and should be off before anyone else's clients are on the relay.
+
+### CMCD
+
+`publishCmcd` adds a third track, `diag.cmcd`, for tools that speak CMCD v2 (CTA-5004-B): Event mode
+records, one per remote media track, derived from the same recorder. A remote media track is a frame
+reader on a want, so give each one a scope, and watch each audio input under the same scope as its
+reader. Each record's `cid` is the track's broadcast path and name. The records are in the shape
+draft-wilaw-moq-cmcd-event-timeline-00 gives them, each object an MSF Event Timeline array, but no MSF
+catalog asks for the track yet: you call `publishCmcd` with the configuration yourself.
+
+```ts
+import { publishCmcd } from '@caprid/relay/diagnostics';
+
+const diag = relay.publish(['diag', 'huddle', room, pid]);
+publishDiagnostics(diagnostics, diag);
+const cmcd = publishCmcd(diagnostics, diag, {
+  // A record every 10 s, and at each play state change, error and trip to the background.
+  events: ['t', 'ps', 'e', 'b'],
+  intervalMs: 10_000,
+  enabledKeys: ['sid', 'cid', 'sta', 'br', 'mtp', 'bl', 'bs', 'bsa', 'bsd', 'dfa', 'ec', 'msd', 'com.mux-freezes'],
+  // Keys only the app knows: here, the video freezes Huddle counts, as a custom key, and its own dropped frames.
+  keys: ({ cid, type }) =>
+    type === 'v' ? { 'com.mux-freezes': String(freezes(cid)), dfa: videoPlayer(cid).stats.dropped } : undefined,
+});
+```
+
+A collector reads the records with `onCmcd`:
+
+```ts
+followDiagnostics(collector, { namespace: ['diag', 'huddle', room, pid], generations: true }, {
+  onCmcd: (records) => records.forEach(({ T, data }) => send(T, data)),
+});
+```
+
+`intervalMs` below 5000 counts as 5000. `batchCount` and `batchIntervalMs` gather records into fewer
+groups. Values follow CTA-5004-B's types: numbers, `true`, strings, and lists as their Structured
+Field text, such as `"br": "(1200;v)"`. The SDK leaves out what it cannot know honestly, such as
+`ltc` and `pt`. spec/behavior.md, "CMCD", has every key and how it is estimated.
+
+### When the first connection fails
+
+A client that never connects publishes nothing, and that is the client you most want to hear from.
+The recorder holds its `start` event and every `dial` attempt (with the framing, the relay host, the
+outcome and, behind a WebSocket fallback, why it fell back) whether or not a connection came up.
+Send what it holds to your own server when the first connection fails. `connectSupervisedRelay`
+rejects at once only when the relay refuses the token or an argument is wrong; a timeout or a lost
+network is retried with backoff until the connection comes up or `signal` aborts. So report on a
+rejection, and on a first connection that is not up in the time you will wait:
+
+```ts
+const diagnostics = createDiagnostics({ app: { name: 'huddle', build: BUILD_SHA } });
+// `sendBeacon` survives the page closing; keep the body under its 64 KiB limit.
+const report = () => {
+  // The start event, then the latest 200.
+  const [start, ...rest] = diagnostics.events();
+  const body = { instance: diagnostics.instance, events: [start, ...rest.slice(-200)], stats: diagnostics.snapshot() };
+  navigator.sendBeacon(`/api/rooms/${room}/diagnostics/${pid}`, JSON.stringify(body));
+};
+const notUp = setTimeout(report, 15_000);
+try {
+  relay = await connectSupervisedRelay({ getToken, diagnostics, signal });
+} catch (error) {
+  report();
+  throw error;
+} finally {
+  clearTimeout(notUp);
+}
+```
+
+`events()` returns the `start` event first, then the rest, oldest first. The SDK sends diagnostics
+nowhere but the relay.
+
 ## Errors and recovery
 
 Branch on `code` and `phase`, not on message wording. SDK lifecycle errors use these stable codes:
@@ -1859,7 +2094,7 @@ Branch on `code` and `phase`, not on message wording. SDK lifecycle errors use t
 | `DELIVERY_TIMEOUT` | An object outlived its delivery timeout before it reached the transport. The data is stale. Do not retry it as it is. Choose fresh data or the next random-access point. See [delivery timeouts](../spec/behavior.md#delivery-timeouts). |
 | `CLOSED` | The handle is closed. Use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation, or finish or abort the open group, before you start another. |
-| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. Reported at once, from `announced` and from a write waiting for demand, when the token grants no publishing at all (a `get` claim and no `put` claim). No solicitation will ever come then: connect with a token whose `put` claim covers the namespace. |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement. Open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed. Inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled, and the SDK cancelled the subscription. Choose a suitable capacity or consume faster before you subscribe again. |
@@ -1867,7 +2102,7 @@ Branch on `code` and `phase`, not on message wording. SDK lifecycle errors use t
 | `UPDATE_QUEUE_FULL` | Eight updates already wait for the subscription's acceptance. Wait for `subscribed` before you update again. |
 | `PREFIX_OVERLAP` | The prefix equals, contains, or falls under one this connection already discovers. Widen one iterator's prefix and filter, or use a second connection. |
 | `RECONNECTING` | A supervised publisher had no live generation for the write. Write the next object, or the next keyframe, once it is live again. |
-| `GOAWAY` | The relay requested migration. Open a replacement connection. |
+| `GOAWAY` | The relay requested migration. Open a replacement connection. A supervised connection never reports it for a connection that is up: it keeps serving and moves to a new connection make-before-break. A GOAWAY before the relay's SETUP fails that attempt, which the supervisor retries as any other failure: `onStatus` reports it while reconnecting, and nothing does during a rotation, where the old connection serves on. |
 | `TRANSPORT_ERROR` | Inspect the original cause and the connection state before you decide whether to reconnect or publish again. |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without browser WebTransport. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed. |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before you connect again. In phase `connection`, the credential of a live session expired or its grant was revoked ([token expiry](#token-expiry)). Browsers and native QUIC (`@caprid/relay/node`) report it. Against relays before moq-relay 0.17.0, a browser does not see the refusal, so it arrives as `TRANSPORT_ERROR`. |
@@ -1962,8 +2197,9 @@ fallback, and speaks whichever the relay selects.
 The SDK does not implement datagram reception, discovery of tracks within a namespace, or a Video.js
 adapter. On a plain connection, a GOAWAY ends the connection with an error. Subscriptions still
 waiting for their first response end with it, never through `onError`: `subscribed` rejects with
-`SubscriptionConnectionClosedError`, and `ended` resolves `terminated`. You can open a replacement,
-and a supervisor does that for you.
+`SubscriptionConnectionClosedError`, and `ended` resolves `terminated`. You can open a replacement.
+A supervised connection keeps serving instead, and moves to a new connection make-before-break,
+as it does before its token expires.
 
 A custom `createTransport` factory supports tests, and runtimes with a compatible transport. The
 default uses browser WebTransport. A factory whose transport carries MOQT directly on QUIC, rather

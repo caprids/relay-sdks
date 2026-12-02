@@ -330,7 +330,14 @@ export function createSubscription(
     core?.cancel(next.error);
     const consumersToTell = [...consumers];
     consumers.clear();
-    for (const consumer of consumersToTell) consumer.ended(next);
+    for (const consumer of consumersToTell) {
+      try {
+        consumer.ended(next);
+      } catch (error) {
+        // biome-ignore lint/suspicious/noConsole: the application's handler failed and has no caller to report to
+        console.error(new Error('A consumer threw on ending; the subscription ends regardless', { cause: error }));
+      }
+    }
   };
   const failRequest = (error: RequestError) => {
     if (accepted) {
@@ -342,8 +349,8 @@ export function createSubscription(
       try {
         finish({ kind: 'rejected', cause: 'request-error', accepted: false, error });
       } catch {
-        // Inside the core's request reader a throwing callback is caught and dropped. This runs
-        // outside it, so contain the throw the same way rather than let it escape the microtask.
+        // finish() contains a throwing consumer itself. This catches anything else it throws, which
+        // would otherwise escape the microtask.
       }
     };
     // The core fails a pending request before it reports the closure that killed it, in the same
@@ -375,14 +382,23 @@ export function createSubscription(
         for (const parameters of queuedUpdates.splice(0)) core?.update(parameters);
       } catch (error) {
         // Enqueue-time validation encoded each update with this request's id, so a throw here is
-        // a core fault. Letting it escape into the core's request reader would disable the
-        // subscription silently; end it loudly instead. Readiness settled first, so a caller
+        // a core fault. Escaping into the core, it would only be logged and leave the update unsent;
+        // end the subscription loudly instead. Readiness settled first, so a caller
         // awaiting it sees the acceptance and then this ending.
         cancelWith(error);
         return;
       }
     }
-    for (const consumer of [...consumers]) consumer.event(event);
+    for (const consumer of [...consumers]) {
+      try {
+        consumer.event(event);
+      } catch (error) {
+        // biome-ignore lint/suspicious/noConsole: the application's handler failed and has no caller to report to
+        console.error(
+          new Error('A consumer threw during delivery; the subscription delivers regardless', { cause: error }),
+        );
+      }
+    }
   };
   /** Read through a call: the core's callbacks can end the subscription inside deps.subscribe(). */
   const ending = (): SubscriptionEnd | undefined => end;

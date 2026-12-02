@@ -28,18 +28,24 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Generic, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
 
 from moq_core import KeyValuePair, MessageParameters, ObjectStatus
 
+from ._diagnostics_report import InputGaps, diagnostics_option, js_round, media_time_ms, monotonic_ms
 from ._frame_reader import FrameReader, FrameReaderPoll, FrameReaderSequencer
 from ._latest_value_reader import LatestValueReader, LatestValueStats
 from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY, payload_bytes
 from ._write_slot import SUBGROUP_DELIVERY_TIMEOUT
+from .connect_session import MAX_TIMEOUT
 from .errors import RelayError
+
+if TYPE_CHECKING:
+    from .diagnostics import Diagnostics
 
 FrameOutcomeKind = Literal["sent", "skipped", "stale", "dropped", "interrupted", "ended"]
 """What became of a frame: sent, or one of the five ways it was not."""
@@ -67,6 +73,10 @@ class Frame(Protocol):
 
     @property
     def discontinuity(self) -> bool: ...
+
+
+# A write that takes longer than this, in milliseconds from the call to its outcome, counts as slow in `send`.
+_SLOW_WRITE_MS = 100
 
 
 class _GroupWriter(Protocol):
@@ -197,13 +207,24 @@ class FrameWriter(Generic[F]):
     keyframe, and ``on_keyframe_needed`` is called each time it becomes true after the start, so an
     encoder can force one instead of waiting out its interval. The writer watches the track's demand
     from its creation, so it must be created with an event loop running.
+
+    ``diagnostics`` is a scope from :mod:`caprid_relay.diagnostics` (spec/behavior.md, "Client diagnostics"),
+    such as ``diagnostics.scope("audio")``. The writer reports a ``send`` section with the track's ``demand``, its
+    ``objects``, their payload ``bytes``, ``groups`` and ``backlog``, how many frames ended each way (``outcomes``),
+    ``slowWrites`` (writes that took over 100 ms), ``keyframeRequests`` (the times it came to need a keyframe after
+    its start), and ``inputGaps`` and ``longestInputGapMs``, gaps in the media timestamps of the frames handed to it,
+    each also an ``input-gap`` event, counted only while the relay wants the track (the first frame after demand
+    returns is measured from nothing). A frame's media time is its ``timestamp_us`` attribute when it has one, else the
+    LOC Timestamp among its properties. The section is removed when the writer closes.
     """
 
     __slots__ = (
         "_backlog",
         "_busy",
+        "_bytes",
         "_closed",
         "_closing",
+        "_diagnostics",
         "_drop_epoch",
         "_dropped_group",
         "_dropping",
@@ -215,14 +236,19 @@ class FrameWriter(Generic[F]):
         "_grouping",
         "_groups",
         "_idle",
+        "_input_gaps",
         "_key_opening",
         "_keyframe_needed",
+        "_keyframe_requests",
         "_loop",
         "_max_backlog",
         "_objects",
         "_on_keyframe_needed",
         "_opening",
+        "_outcomes",
         "_recovering",
+        "_remove_section",
+        "_slow_writes",
         "_stale",
         "_track",
         "_watch",
@@ -236,7 +262,10 @@ class FrameWriter(Generic[F]):
         stale: Callable[[F], bool] | None = None,
         max_backlog: int | None = None,
         on_keyframe_needed: Callable[[], object] | None = None,
+        diagnostics: Diagnostics | None = None,
     ) -> None:
+        reporting = diagnostics_option(diagnostics)
+
         if not isinstance(grouping, str):
             raise TypeError("grouping must be 'keyframe' or 'frame'")
 
@@ -249,6 +278,9 @@ class FrameWriter(Generic[F]):
 
             if max_backlog < 1:
                 raise ValueError("max_backlog must be a positive integer")
+
+        if stale is not None and not callable(stale):
+            raise TypeError("stale must be callable")
 
         if on_keyframe_needed is not None and not callable(on_keyframe_needed):
             raise TypeError("on_keyframe_needed must be callable")
@@ -284,13 +316,24 @@ class FrameWriter(Generic[F]):
         self._ended: RelayError | None = None
         self._groups = 0
         self._objects = 0
+        self._bytes = 0
+        self._keyframe_requests = 0
+        self._slow_writes = 0
+        self._outcomes: dict[FrameOutcomeKind, int] = dict.fromkeys(
+            ("sent", "skipped", "stale", "dropped", "interrupted", "ended"), 0
+        )
+        self._input_gaps = InputGaps()
+        self._diagnostics = reporting
+        self._remove_section = None if reporting is None else reporting.section("send", self._send_section)
         self._backlog: deque[tuple[F, asyncio.Future[FrameOutcome | None]]] = deque()
         self._busy = False
         self._idle = asyncio.Event()
         self._idle.set()
-        # Only GOPs care about demand changes; an independent frame needs nothing reset.
+        # GOPs care about demand changes, and so do input gaps; an independent frame needs nothing reset.
         self._watch: asyncio.Task[None] | None = (
-            loop.create_task(self._watch_demand(track.demand_changes())) if grouping == "keyframe" else None
+            loop.create_task(self._watch_demand(track.demand_changes()))
+            if grouping == "keyframe" or reporting is not None
+            else None
         )
 
     @property
@@ -330,6 +373,61 @@ class FrameWriter(Generic[F]):
         sent. Raises ``RelayError`` with code ``CLOSED`` after :meth:`close`; a track that ended on
         its own is reported as an ``ended`` outcome instead, because the encoder keeps producing.
         """
+        if self._diagnostics is None:
+            return await self._write(frame)
+
+        # Counting what became of each frame and how long it took.
+        started = monotonic_ms()
+        self._watch_input(frame)
+        outcome = await self._write(frame)
+        self._outcomes[outcome.kind] += 1
+
+        if monotonic_ms() - started > _SLOW_WRITE_MS:
+            self._slow_writes += 1
+
+        return outcome
+
+    def _send_section(self) -> dict[str, object]:
+        return {
+            "demand": self._track.has_demand,
+            "objects": self._objects,
+            "bytes": self._bytes,
+            "groups": self._groups,
+            "backlog": len(self._backlog),
+            "outcomes": dict(self._outcomes),
+            "slowWrites": self._slow_writes,
+            "keyframeRequests": self._keyframe_requests,
+            "inputGaps": self._input_gaps.gaps,
+            "longestInputGapMs": js_round(self._input_gaps.longest_ms),
+        }
+
+    def _watch_input(self, frame: F) -> None:
+        """A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder.
+
+        A gap counts only while the relay wants the track: an encoder may idle a track nobody subscribes to (a
+        simulcast layer), so the frame after demand returns starts afresh rather than counting the idle time as
+        frames lost.
+        """
+        if not self._track.has_demand:
+            self._input_gaps.forget()
+            return
+
+        timestamp_us = getattr(frame, "timestamp_us", None)
+
+        if isinstance(timestamp_us, int | float) and not isinstance(timestamp_us, bool) and math.isfinite(timestamp_us):
+            media_ms: float | None = timestamp_us / 1000
+        else:
+            media_ms = media_time_ms(getattr(frame, "properties", None))
+
+        if media_ms is None:
+            return
+
+        gap = self._input_gaps.frame(media_ms)
+
+        if gap is not None and self._diagnostics is not None:
+            self._diagnostics.event("input-gap", {"ms": js_round(gap)})
+
+    async def _write(self, frame: F) -> FrameOutcome:
         if self._closed:
             # The application's own close wins over everything, a retirement seen earlier included.
             raise RelayError("Frame writer is closed", code="CLOSED", phase="waiting-for-demand")
@@ -396,6 +494,9 @@ class FrameWriter(Generic[F]):
         application's to close.
         """
         if self._closing is None:
+            if self._remove_section is not None:
+                self._remove_section()
+
             self._drop_backlog()
 
             # One cleanup for every caller, which a cancelled caller cannot cut short.
@@ -490,6 +591,7 @@ class FrameWriter(Generic[F]):
             return
 
         self._keyframe_needed = True
+        self._keyframe_requests += 1
         callback = self._on_keyframe_needed
 
         if callback is None:
@@ -506,7 +608,14 @@ class FrameWriter(Generic[F]):
     async def _watch_demand(self, changes: AsyncIterator[bool]) -> None:
         first = True
 
-        async for _ in changes:
+        async for wanted in changes:
+            if not wanted:
+                # Demand ended: no frame is wanted until it returns, so a jump in media time across it is no input gap.
+                self._input_gaps.forget()
+
+            if self._grouping != "keyframe":
+                continue
+
             if first:
                 # The state the writer started in: it already needs a keyframe.
                 first = False
@@ -653,6 +762,7 @@ class FrameWriter(Generic[F]):
 
             self._groups += 1
             self._objects += 1
+            self._bytes += len(payload)
             # From here the open group itself says whether a demand change was recovered from.
             self._key_opening = False
 
@@ -704,6 +814,7 @@ class FrameWriter(Generic[F]):
             return self._failed(error, group_id=group.group_id)
 
         self._objects += 1
+        self._bytes += len(frame.payload)
 
         if self._drop_epoch != epoch:
             # Accepted, but the overflow reset the group around it.
@@ -765,13 +876,16 @@ class FrameWriter(Generic[F]):
             return FrameOutcome("skipped")
 
         # The frame opens its group as object 0, so its delivery timeout counts the wait for the stream (§5.2).
+        payload = _first_payload(frame)
+
         try:
-            group = await self._track.open_group(_first_payload(frame), properties=frame.properties)
+            group = await self._track.open_group(payload, properties=frame.properties)
         except RelayError as error:
             return self._failed(error, group_id=None)
 
         self._groups += 1
         self._objects += 1
+        self._bytes += len(payload)
 
         # From here on the group holds the track's write slot: whatever happens, including the
         # caller's own predicate raising, it is reset before this method is left.
@@ -1026,7 +1140,8 @@ class ReplaceableTrack(Generic[F]):
     new catalog has reached it, about a round trip, and a frame writer skips what it is handed before
     then: the first words of the new reply. So frames written to a replacement before the relay
     subscribes wait, in order, and go out once it does; any still waiting after ``demand_wait`` seconds
-    go to the writer, which skips them. ``demand_wait=0`` waits for nothing. The first track never
+    go to the writer, which skips them. ``demand_wait`` is a number of seconds from 0 to 2147483.647,
+    the bound every SDK deadline shares; ``demand_wait=0`` waits for nothing. The first track never
     waits.
 
     Create one with an event loop running: the frame writers need it. The first track is registered at
@@ -1075,8 +1190,13 @@ class ReplaceableTrack(Generic[F]):
         if isinstance(demand_wait, bool) or not isinstance(demand_wait, int | float):
             raise TypeError("demand_wait must be a number of seconds")
 
-        if demand_wait != demand_wait or demand_wait < 0:
-            raise ValueError("demand_wait must be zero or more seconds")
+        # The same bound as every SDK deadline, which the TypeScript SDK's timers impose. The comparison alone refuses
+        # NaN and infinity, and unlike math.isfinite it cannot overflow on a huge int.
+        if not 0 <= demand_wait <= MAX_TIMEOUT:
+            raise ValueError(f"demand_wait must be between 0 and {MAX_TIMEOUT} seconds")
+
+        if writer_options is not None and not isinstance(writer_options, Mapping):
+            raise TypeError("writer_options must be a mapping")
 
         self._publisher = publisher
         self._name: Callable[[int], str] = (
@@ -1351,9 +1471,10 @@ def media_track_properties(
     video, lower being more urgent; ``publisher_priority``, an integer from 0 to 255, replaces it.
     moq-relay 0.17 passes it on to viewers in SUBSCRIBE_OK but orders delivery by subscriber
     priority alone, so on that relay it changes nothing yet.
-    No object timeout is set, in either SDK: through a frame writer it would never fire in a browser,
-    because a group's wait for settling room is not counted and, once its stream is open, the
-    browser's transport takes each object at once even during a stall.
+    No object timeout is set, in either SDK: through a frame writer in a browser it would count
+    only a group's wait for settling room, because the writer opens each group with its first frame
+    and, once the stream is open, the browser's transport takes each object at once even during a
+    stall. Whether the defaults should add one is undecided.
     """
     if not isinstance(kind, str):
         raise TypeError("kind must be 'audio' or 'video'")

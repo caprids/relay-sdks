@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import caprid_relay
+import caprid_relay.diagnostics
 import caprid_relay.media
 import caprid_relay.quic
 import moq_core
@@ -30,6 +31,7 @@ PUBLIC_NAMES = [
     "Cancelled",
     "Closed",
     "ConnectingTransport",
+    "Framing",
     "Goaway",
     "GoawayEvent",
     "KeyValuePair",
@@ -51,7 +53,9 @@ PUBLIC_NAMES = [
     "RelayErrorCode",
     "RelayErrorPhase",
     "RelayGroupWriter",
+    "RelayPublication",
     "RelayPublisher",
+    "RelaySession",
     "RelaySubscriber",
     "RelaySubscription",
     "RelaySubscriptionHandlers",
@@ -77,7 +81,9 @@ PUBLIC_NAMES = [
     "UpdateOkEvent",
     "PublisherGeneration",
     "RestartReason",
+    "SupervisedPublication",
     "SupervisedPublisher",
+    "SupervisedRelay",
     "SupervisedStatus",
     "SupervisedSubscriber",
     "SupervisionBackoff",
@@ -86,9 +92,11 @@ PUBLIC_NAMES = [
     "SwitchedInfo",
     "WantHandlers",
     "WantSwitchedInfo",
+    "connect_relay",
     "connect_relay_publisher",
     "connect_relay_subscriber",
     "connect_supervised_publisher",
+    "connect_supervised_relay",
     "connect_supervised_subscriber",
     "read_json",
     "read_text",
@@ -116,6 +124,28 @@ MEDIA_NAMES = [
 ]
 """The public interface of ``caprid_relay.media``, the media policy; the root exports none of it."""
 
+DIAGNOSTICS_NAMES = [
+    "DIAGNOSTICS_TRACKS",
+    "CmcdEventType",
+    "CmcdRecord",
+    "CmcdTrack",
+    "CmcdValue",
+    "DiagnosticEvent",
+    "Diagnostics",
+    "DiagnosticsApp",
+    "DiagnosticsEventsObject",
+    "DiagnosticsPublication",
+    "DiagnosticsPublisher",
+    "DiagnosticsStatsObject",
+    "FollowDiagnosticsHandlers",
+    "create_diagnostics",
+    "follow_diagnostics",
+    "publish_cmcd",
+    "publish_diagnostics",
+]
+"""The public interface of ``caprid_relay.diagnostics``, client diagnostics; the root exports none of it, as
+``@caprid/relay`` keeps it in the ``@caprid/relay/diagnostics`` subpath."""
+
 QUIC_NAMES = ["connect_quic"]
 """The public interface of ``caprid_relay.quic``, the aioquic native QUIC transport: its factory, kept out of root."""
 
@@ -131,6 +161,14 @@ def test_the_media_module_is_exactly_the_pinned_list_and_stays_out_of_the_root()
 
     for name in MEDIA_NAMES:
         assert hasattr(caprid_relay.media, name)
+
+
+def test_the_diagnostics_module_is_exactly_the_pinned_list_and_stays_out_of_the_root() -> None:
+    assert sorted(caprid_relay.diagnostics.__all__) == sorted(DIAGNOSTICS_NAMES)
+    assert not set(DIAGNOSTICS_NAMES) & set(caprid_relay.__all__)
+
+    for name in DIAGNOSTICS_NAMES:
+        assert hasattr(caprid_relay.diagnostics, name)
 
 
 def test_the_package_has_no_webtransport_dialing_end() -> None:
@@ -164,7 +202,12 @@ def test_all_matches_the_names_the_package_binds() -> None:
 def test_every_export_appears_in_the_spec() -> None:
     """``spec/vocabulary.md``: a name that exists in one SDK without a row is a bug."""
     spec = (REPO / "spec" / "vocabulary.md").read_text() + (REPO / "spec" / "behavior.md").read_text()
-    names = [*caprid_relay.__all__, *caprid_relay.media.__all__, *caprid_relay.quic.__all__]
+    names = [
+        *caprid_relay.__all__,
+        *caprid_relay.media.__all__,
+        *caprid_relay.quic.__all__,
+        *caprid_relay.diagnostics.__all__,
+    ]
     missing = [name for name in names if re.search(rf"\b{re.escape(name)}\b", spec) is None]
     assert missing == []
 
@@ -202,13 +245,12 @@ def test_the_snapshot_windows_are_exported_and_equal_the_typescript_constants(
     assert getattr(caprid_relay, python) == int(declared.group(1).replace("_", "")) / 1000 == seconds
 
 
-def test_exports_one_entry_point_per_connection_role_and_nothing_under_the_old_names() -> None:
+def test_exports_one_entry_point_per_connection_kind_and_nothing_under_the_old_names() -> None:
+    assert callable(caprid_relay.connect_relay)
     assert callable(caprid_relay.connect_relay_subscriber)
     assert callable(caprid_relay.connect_relay_publisher)
-
-    for old in ("connect_relay", "RelayConnection"):
-        assert not hasattr(caprid_relay, old)
-        assert old not in caprid_relay.__all__
+    assert not hasattr(caprid_relay, "RelayConnection")
+    assert "RelayConnection" not in caprid_relay.__all__
 
 
 def test_spells_subscription_events_after_what_happened_not_after_the_protocol_message() -> None:
@@ -230,6 +272,8 @@ def test_spells_subscription_events_after_what_happened_not_after_the_protocol_m
 def test_names_the_subscriber_the_publisher_and_the_track_writer_by_role_and_by_demand() -> None:
     assert isinstance(RelaySubscriber.track_source, property)
     assert isinstance(RelaySubscriber.max_age_supported, property)
+    assert isinstance(RelaySubscriber.framing, property)
+    assert isinstance(RelayPublisher.framing, property)
     assert callable(RelaySubscriber.subscribe_events)
     assert callable(RelaySubscriber.subscribe_switchable)
     assert callable(RelaySubscriber.namespace_events)

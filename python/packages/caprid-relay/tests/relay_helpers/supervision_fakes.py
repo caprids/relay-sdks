@@ -1,5 +1,5 @@
-"""Scripted connections for the supervisor tests: each fake stands in for one ``connect_relay_publisher``
-or ``connect_relay_subscriber`` result, and the test drives what the relay would do to it.
+"""Scripted connections for the supervisor tests: each fake stands in for one ``connect_relay_publisher``,
+``connect_relay_subscriber`` or ``connect_relay`` result, and the test drives what the relay would do to it.
 
 Mirrors ``ts/tests/helpers/supervision-fakes.ts``.
 """
@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Literal
 
 from caprid_relay import (
+    Framing,
     NamespaceEvent,
     RelayAwaitable,
     RelayError,
@@ -121,7 +122,11 @@ class _FakeWriter:
     ) -> FakeGroup:
         if self._track.closed:
             raise RelayError("Published track is closed", code="CLOSED", phase="waiting-for-demand")
-        return FakeGroup(self._track)
+        group = FakeGroup(self._track)
+        if payload is not None:
+            # The first object goes with the open, as on the real track writer.
+            group.objects.append(bytes(payload))
+        return group
 
     def close(self) -> None:
         self._track.end()
@@ -161,9 +166,12 @@ class FakeGroup:
 class FakePublisher:
     """A publisher connection the test ends at will."""
 
-    def __init__(self, namespace: Sequence[str], expires_at: datetime | None = None) -> None:
+    def __init__(
+        self, namespace: Sequence[str], expires_at: datetime | None = None, framing: Framing = "webtransport"
+    ) -> None:
         self.namespace = tuple(namespace)
         self.expires_at = expires_at
+        self.framing: Framing = framing
         self.tracks: dict[str, FakeTrack] = {}
         self.close_calls = 0
         self._ended = False
@@ -302,11 +310,12 @@ class FakeDiscovery:
         self._wake.set()
 
 
-class FakeSubscriber:
-    """A subscriber connection the test ends at will."""
+class _FakeSubscribing:
+    """What a fake subscriber and a fake session share: the subscribing side of a connection the test ends at will."""
 
-    def __init__(self, expires_at: datetime | None = None) -> None:
+    def __init__(self, expires_at: datetime | None = None, framing: Framing = "webtransport") -> None:
         self.expires_at = expires_at
+        self.framing: Framing = framing
         self.max_age_supported = False
         self.subscriptions: list[FakeSubscription] = []
         self.discoveries: list[FakeDiscovery] = []
@@ -327,9 +336,6 @@ class FakeSubscriber:
             if not discovery.closed:
                 discovery.fail(SubscriptionConnectionClosedError(error))
         self._closed.set_result(Closed(error))
-
-    def close(self) -> None:
-        self.end()
 
     def subscribe(
         self,
@@ -363,4 +369,44 @@ class FakeSubscriber:
         return self.subscriptions[-1]
 
 
-__all__ = ["FakeDiscovery", "FakeGroup", "FakePublisher", "FakeSubscriber", "FakeSubscription", "FakeTrack", "until"]
+class FakeSubscriber(_FakeSubscribing):
+    """A subscriber connection the test ends at will."""
+
+    def close(self) -> None:
+        self.end()
+
+
+class FakeSession(_FakeSubscribing):
+    """A connection that publishes and subscribes: a fake subscriber plus one fake publisher per published namespace."""
+
+    def __init__(self, expires_at: datetime | None = None, framing: Framing = "webtransport") -> None:
+        super().__init__(expires_at, framing)
+        self.publications: dict[str, FakePublisher] = {}
+        """Each publication made on this connection, by its namespace joined with ``/``."""
+
+    def publish(self, namespace: Sequence[str]) -> FakePublisher:
+        key = "/".join(namespace)
+        if key in self.publications:
+            raise ValueError("Namespace is already published on this connection")
+        publisher = FakePublisher(namespace, self.expires_at, self.framing)
+        self.publications[key] = publisher
+        # The connection's end ends its publications.
+        self.closed.add_done_callback(lambda done: publisher.end(done.result().error))
+        return publisher
+
+    async def close(self) -> None:
+        for publisher in self.publications.values():
+            publisher.end()
+        self.end()
+
+
+__all__ = [
+    "FakeDiscovery",
+    "FakeGroup",
+    "FakePublisher",
+    "FakeSession",
+    "FakeSubscriber",
+    "FakeSubscription",
+    "FakeTrack",
+    "until",
+]

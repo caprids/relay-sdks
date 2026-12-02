@@ -1,4 +1,5 @@
 import {
+  type Goaway,
   type KeyValuePair,
   MOQT_PROTOCOL_IDS,
   type MoqtProtocolId,
@@ -45,8 +46,32 @@ export type RelayTransportFactory = (
    * in SETUP. `'websocket'` is QMux over a WebSocket (`@caprid/relay-websocket`), whose upgrade
    * request carries the URL as a CONNECT does. Read once `ready` has resolved.
    */
-  framing?: 'webtransport' | 'native-quic' | 'websocket';
+  framing?: TransportFraming;
+  /**
+   * For client diagnostics, optional: set by a factory that falls back from one transport to another, saying why. Read
+   * when the connection attempt ends, ready or failed. `@caprid/relay-websocket`'s `withWebSocketFallback` sets it
+   * once its WebSocket dial starts.
+   */
+  readonly fallback?: TransportFallback | undefined;
 };
+
+/** What carries a connection: a {@link RelayTransportFactory}'s `framing`. */
+export type TransportFraming = 'webtransport' | 'native-quic' | 'websocket';
+
+/** Why a transport factory dialed a second transport: a {@link RelayTransportFactory}'s `fallback`. */
+export interface TransportFallback {
+  /** The framing it fell back from. */
+  readonly from: TransportFraming;
+  /** The framing it dialed instead. Whichever was ready first carries the connection. */
+  readonly to: TransportFraming;
+  /**
+   * `unavailable`: the runtime has no usable `from` transport. `slow`: its handshake had not completed within the
+   * factory's head start. `failed`: it failed, with `error`.
+   */
+  readonly reason: 'unavailable' | 'slow' | 'failed';
+  /** What the `from` dial failed with, or what refused it: with `failed`, and with `unavailable` when the runtime refused the dial outright. */
+  readonly error?: unknown;
+}
 
 /**
  * A token together with when the relay stops honoring it. moq-relay ends a session at its grant's deadline, which is
@@ -142,6 +167,13 @@ interface RelaySessionLifetime<T extends Session> {
   protocol: MoqtProtocolId;
   /** When the relay ends the session for the credential's expiry, if known. */
   expiresAt: Date | undefined;
+  /** Which transport carries the connection: the factory's `framing`, `'webtransport'` when it named none. */
+  framing: TransportFraming;
+  /**
+   * Whether the session's token grants no publishing at all, read from its claims without verifying it (see
+   * {@link grantsNoPublishing}). A session's grant cannot change, so the relay will never solicit any namespace.
+   */
+  noPublishGrant: boolean;
   /** Throws the closing error once the connection has ended. */
   assertOpen(): void;
   /** Close the connection. Idempotent. */
@@ -258,14 +290,48 @@ export const resolveTransport = Symbol('resolveTransport');
 
 /**
  * Internal to the supervisors, never part of the public options: told the endpoint a connection dialed, before the
- * provider's token was added, once the connection is up. A supervisor given no `url` dials it from then on.
+ * provider's token was added, and what carries it, once the connection is up. A supervisor given no `url` dials the
+ * endpoint from then on; one with diagnostics records the framing.
  */
 export const reportEndpoint = Symbol('reportEndpoint');
 
-/** The options only the SDK's own entry points and supervisors pass: see {@link resolveTransport}, {@link reportEndpoint}. */
+/**
+ * Internal to the supervisors, never part of the public options: a GOAWAY on a connection whose SETUP the relay has
+ * sent goes here, with its New Session URI and timeout, even one read with the SETUP before the connect call returns,
+ * and the connection keeps serving until the relay closes it or the supervisor does (draft-22 §6.6.1). It can be told
+ * more than once for one connection: a duplex connection hears the GOAWAY on both its halves. Without it, a GOAWAY
+ * ends the connection with `GOAWAY`, as the primitives document. A GOAWAY before the relay's SETUP fails the attempt
+ * either way.
+ */
+export const onSessionGoaway = Symbol('onSessionGoaway');
+
+/**
+ * Internal to the supervisors, never part of the public options: told how each connection attempt went, once it ends,
+ * ready or failed, for client diagnostics. See {@link DialReport}.
+ */
+export const reportDial = Symbol('reportDial');
+
+/** What a connection attempt reached, as {@link reportDial} hears it. Each field is absent when the attempt never got that far. */
+export interface DialReport {
+  /** The endpoint dialed, before the provider's token was added. */
+  endpoint?: string;
+  /** What carries the connection, once ready; on a failure, what the factory said at the end. */
+  framing?: TransportFraming;
+  /** Why the factory fell back to a second transport, if it did. */
+  fallback?: TransportFallback;
+  /** The transport, once the connection is up. */
+  transport?: MoqtTransport;
+}
+
+/**
+ * The options only the SDK's own entry points and supervisors pass: see {@link resolveTransport}, {@link reportEndpoint},
+ * {@link reportDial}, {@link onSessionGoaway}.
+ */
 export interface RelaySessionHooks {
   [resolveTransport]?: () => Promise<RelayTransportFactory>;
-  [reportEndpoint]?: (endpoint: string) => void;
+  [reportEndpoint]?: (endpoint: string, framing: TransportFraming) => void;
+  [reportDial]?: (report: DialReport) => void;
+  [onSessionGoaway]?: (goaway: Goaway) => void;
 }
 
 /** The options {@link openRelaySession} reads: the public ones, plus the internal hooks. */
@@ -354,13 +420,21 @@ export async function openRelaySession<T extends Session>(
 
   let established = false;
   let usingTransport = false;
+  /** What the attempt reached, for {@link reportDial}. */
+  const dial: { endpoint?: string; created?: ReturnType<RelayTransportFactory> } = {};
   let expiresAt: Date | undefined;
+  let noPublishGrant = false;
   let peerClose: unknown;
   // Set in the turn server SETUP arrives, ahead of `established`: a failure in between is no credentials refusal.
   let setupReceived = false;
   const connectFailure = (error: unknown): RelayError =>
     setupReceived ? transportError(error, 'connecting') : connectingError(error, peerClose);
-  const establish = async (): Promise<{ session: T; transport: MoqtTransport; endpoint: string }> => {
+  const establish = async (): Promise<{
+    session: T;
+    transport: MoqtTransport;
+    endpoint: string;
+    framing: TransportFraming;
+  }> => {
     let issued: Issued | undefined;
     if (!given?.searchParams.has('jwt') && options.getToken) {
       const resolved = await options.getToken();
@@ -368,8 +442,11 @@ export async function openRelaySession<T extends Session>(
       assertOpen();
       issued = credential(resolved);
     }
-    const { url, endpoint, expiresAt: expiry } = dialTarget(given, issued);
-    expiresAt = expiry;
+    const target = dialTarget(given, issued);
+    const { url, endpoint } = target;
+    expiresAt = target.expiresAt;
+    noPublishGrant = target.noPublishGrant;
+    dial.endpoint = endpoint;
 
     let createTransport = options.createTransport ?? dialWebTransport;
     const resolve = options[resolveTransport];
@@ -381,6 +458,7 @@ export async function openRelaySession<T extends Session>(
     assertOpen();
     usingTransport = true;
     const created = createTransport(url.href, [...MOQT_PROTOCOL_IDS]);
+    dial.created = created;
 
     transport = created.transport;
     // WebTransport.closed may reject alongside ready, before a session can observe it. Registered before the
@@ -405,10 +483,11 @@ export async function openRelaySession<T extends Session>(
     await created.ready;
     assertOpen();
     assertNegotiatedProtocol(transport.protocol);
-    const setupOptions = endpointSetupOptions(created.framing, url);
+    // Read once, so the connection reports the framing its SETUP was built for.
+    const framing: unknown = created.framing;
+    const setupOptions = endpointSetupOptions(framing, url);
     // endpointSetupOptions admitted the framing: undefined is a WebTransport session.
-    if (keepAliveMs !== undefined && (created.framing ?? 'webtransport') === 'webtransport')
-      keepAlive = watchTransport(transport);
+    if (keepAliveMs !== undefined && (framing ?? 'webtransport') === 'webtransport') keepAlive = watchTransport(transport);
 
     session = createSession(
       keepAlive?.transport ?? transport,
@@ -426,21 +505,30 @@ export async function openRelaySession<T extends Session>(
             finish(info);
           }
         },
-        onGoaway: () =>
+        onGoaway: (goaway) => {
+          const migrate = options[onSessionGoaway];
+          // From the relay's SETUP on, the session serves: a GOAWAY read with it, before this call returns, is the
+          // supervisor's to rotate on, as one after it is. Only a GOAWAY before SETUP fails the attempt.
+          if (setupReceived && migrate) {
+            if (!stopped) migrate(goaway);
+            return;
+          }
           finish({
             error: new RelayError(
               'GOAWAY',
               'Relay requested session migration; open a new connection',
               established ? 'connection' : 'connecting',
             ),
-          }),
+          });
+        },
       },
       setupOptions,
     );
 
     await session.ready;
     assertOpen();
-    return { session, transport, endpoint };
+    // endpointSetupOptions admitted it: one of the three, or absent, which is WebTransport.
+    return { session, transport, endpoint, framing: (framing ?? 'webtransport') as TransportFraming };
   };
 
   let connected: Awaited<ReturnType<typeof establish>>;
@@ -451,6 +539,7 @@ export async function openRelaySession<T extends Session>(
   } catch (error) {
     const failure = stopped ? stopError : usingTransport ? connectFailure(error) : error;
     finish({ error: failure });
+    reportAttempt(options, dial);
     throw failure;
   }
 
@@ -458,7 +547,8 @@ export async function openRelaySession<T extends Session>(
   established = true;
   // Only once the session is up, so the setup exchange is the first thing on the wire.
   if (keepAliveMs !== undefined) keepAlive?.start(keepAliveMs);
-  options[reportEndpoint]?.(connected.endpoint);
+  reportAttempt(options, dial, connected.framing, connected.transport);
+  options[reportEndpoint]?.(connected.endpoint, connected.framing);
 
   return {
     session: connected.session,
@@ -477,9 +567,45 @@ export async function openRelaySession<T extends Session>(
     // assertNegotiatedProtocol admitted it before the session started.
     protocol: connected.transport.protocol as MoqtProtocolId,
     expiresAt,
+    framing: connected.framing,
+    noPublishGrant,
     assertOpen,
     close: () => finish(),
   };
+}
+
+/**
+ * Tell {@link reportDial} what an attempt reached. A factory's `framing` and `fallback` may be getters: one that throws
+ * reads as absent, and a report that throws is the supervisor's, not the connection's, failure.
+ */
+function reportAttempt(
+  options: RelaySessionOptions,
+  dial: { endpoint?: string; created?: ReturnType<RelayTransportFactory> },
+  framing?: TransportFraming,
+  transport?: MoqtTransport,
+): void {
+  const report = options[reportDial];
+  if (!report) return;
+  const read = <T>(get: () => T): T | undefined => {
+    try {
+      return get();
+    } catch {
+      return undefined;
+    }
+  };
+  const fallback = read(() => dial.created?.fallback);
+  // A factory that names no framing is WebTransport, as a ready connection reads it.
+  const reached = framing ?? (dial.created ? (read(() => dial.created?.framing) ?? 'webtransport') : undefined);
+  try {
+    report({
+      ...(dial.endpoint === undefined ? {} : { endpoint: dial.endpoint }),
+      ...(reached === undefined ? {} : { framing: reached }),
+      ...(fallback ? { fallback } : {}),
+      ...(transport === undefined ? {} : { transport }),
+    });
+  } catch {
+    // Diagnostics never fail a connection.
+  }
 }
 
 /** A token the provider returned, and its expiry if the provider gave one. */
@@ -509,13 +635,18 @@ function credential(resolved: unknown): Issued {
 function dialTarget(
   given: URL | undefined,
   issued: Issued | undefined,
-): { url: URL; endpoint: string; expiresAt: Date | undefined } {
+): { url: URL; endpoint: string; expiresAt: Date | undefined; noPublishGrant: boolean } {
   const token = issued ? issued.token : (given?.searchParams.get('jwt') ?? '');
   const claims = jwtClaims(token);
   const url = given ?? tokenRootedEndpoint(token, claims);
   const endpoint = url.href;
   if (issued && token.length > 0) url.searchParams.set('jwt', token);
-  return { url, endpoint, expiresAt: issued?.expiresAt ?? claimsExpiry(claims) };
+  return {
+    url,
+    endpoint,
+    expiresAt: issued?.expiresAt ?? claimsExpiry(claims),
+    noPublishGrant: grantsNoPublishing(claims),
+  };
 }
 
 /** Why a connection given no endpoint has none to dial, and what to do instead. */
@@ -548,11 +679,17 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
 interface JwtClaims {
   exp?: unknown;
   root?: unknown;
+  put?: unknown;
+  get?: unknown;
+  publish?: unknown;
+  subscribe?: unknown;
 }
 
 /**
- * A JWT's claims, read without verifying the token: the relay verifies it, and the SDK only reads when the session will
- * end and, with no endpoint, where to dial. Anything that is not a JWT with a JSON object payload has none.
+ * A JWT's claims, read without verifying the token: the relay verifies it and stays the authority. The SDK reads only
+ * when the session will end (`exp`), with no endpoint where to dial (`root`), and whether the token grants no
+ * publishing at all (`put` and `get`, see {@link grantsNoPublishing}). Anything that is not a JWT with a JSON object
+ * payload has none.
  */
 function jwtClaims(token: string): JwtClaims | undefined {
   const parts = token.split('.');
@@ -570,6 +707,32 @@ function jwtClaims(token: string): JwtClaims | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether the token grants subscribing and no publishing: a `get` claim and no `put` claim ("Publishing" in
+ * spec/behavior.md). Switchboard omits `put` when it is empty, so a get-only token has no `put` at all. The check is
+ * narrow, so that only a token that certainly cannot publish fails early:
+ *
+ * - `get` must be a string or a non-empty array of strings. A token with no usable `get` is skipped.
+ * - `put` must be absent or an empty array. A string (`""` is everything under the root), a non-empty array, `null`
+ *   or any other type is skipped.
+ * - A token with `publish` or `subscribe` claims uses moq-auth's pattern encoding, which a token never mixes with
+ *   `put` and `get`. It is skipped.
+ *
+ * The SDK never matches `put` prefixes against a namespace: a grant that covers some other namespace is the relay's
+ * to report.
+ */
+function grantsNoPublishing(claims: JwtClaims | undefined): boolean {
+  if (!claims) return false;
+  const has = (name: keyof JwtClaims) => Object.hasOwn(claims, name);
+  if (has('publish') || has('subscribe')) return false;
+  const { get, put } = claims;
+  const subscribes =
+    typeof get === 'string' ||
+    (Array.isArray(get) && get.length > 0 && get.every((prefix) => typeof prefix === 'string'));
+  if (!subscribes) return false;
+  return !has('put') || (Array.isArray(put) && put.length === 0);
 }
 
 /** When the token expires: its numeric `exp` claim. Anything else has no known expiry. */

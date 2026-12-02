@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import aclosing
@@ -55,6 +56,7 @@ from .control_messages import (
     Subscribe,
     SubscribeNamespace,
     SubscribeOk,
+    SubscribeTracks,
     TrackStatus,
     decode_control_message,
     encode_fetch,
@@ -80,7 +82,17 @@ from .object_stream import (
     read_subgroup_objects,
 )
 from .request_stream import RequestStream, RequestStreamHandlers, open_request_stream
-from .transport import BidirectionalStream, MoqtTransport, ReceiveStream
+from .transport import (
+    BidirectionalStream,
+    MoqtTransport,
+    ReceiveStream,
+    SendStream,
+    is_session_error,
+    transport_ended,
+    wait_acknowledged,
+)
+
+_log = logging.getLogger("moq_core")
 
 # ============================================================================
 # Public session surface
@@ -136,6 +148,7 @@ class SubscriptionHandlers:
 
     An async callback raises ``TypeError`` at subscribe time; a callback that returns an awaitable
     has it discarded with a ``RuntimeWarning``. Relay's ``subscribe_events()`` is the async way in.
+    A callback that raises is logged on the ``moq_core`` logger, and delivery carries on.
     """
 
     on_ok: Callable[[SubscribeOk], None] | None = None
@@ -164,7 +177,10 @@ class SubscriptionHandlers:
 
 @dataclass(slots=True, kw_only=True)
 class FetchHandlers:
-    """Callbacks for one fetch. Every one is optional."""
+    """Callbacks for one fetch. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and delivery carries on.
+    """
 
     on_ok: Callable[[FetchOk], None] | None = None
     """The publisher accepted the fetch."""
@@ -182,7 +198,10 @@ class FetchHandlers:
 
 @dataclass(slots=True, kw_only=True)
 class TrackStatusHandlers:
-    """Callbacks for one TRACK_STATUS request. Both are optional."""
+    """Callbacks for one TRACK_STATUS request. Both are optional.
+
+    A callback that raises is logged on the ``moq_core`` logger.
+    """
 
     on_ok: Callable[[TrackStatusOk], None] | None = None
     """The publisher answered with the track's status."""
@@ -195,7 +214,8 @@ class NamespaceSubscriptionHandlers:
     """Callbacks for :meth:`MoqtSession.subscribe_namespace`. Every one is optional.
 
     NAMESPACE and NAMESPACE_DONE entries name a namespace by its suffix relative to the requested
-    prefix; an empty suffix is the prefix itself.
+    prefix; an empty suffix is the prefix itself. A callback that raises is logged on the ``moq_core``
+    logger, and delivery carries on.
     """
 
     on_ok: Callable[[int | None], None] | None = None
@@ -267,7 +287,10 @@ class PublishResponder:
 
 @dataclass(slots=True, kw_only=True)
 class MoqtSessionCallbacks:
-    """Synchronous callbacks a subscribe-side session calls as its state changes. Every one is optional."""
+    """Synchronous callbacks a subscribe-side session calls as its state changes. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and the session carries on.
+    """
 
     on_ready: Callable[[list[KeyValuePair]], None] | None = None
     """The server's SETUP arrived; the session is fully established."""
@@ -279,7 +302,11 @@ class MoqtSessionCallbacks:
     Absent, the session rejects with UNINTERESTED (a subscribe-only client).
     """
     on_closed: Callable[[Closed], None] | None = None
-    """The session ended: transport closed, or a fatal protocol error."""
+    """The session ended: transport closed, or a fatal protocol error.
+
+    It is the last callback: no session callback and no request handler runs after it, and a request started
+    afterwards does nothing.
+    """
 
 
 DEFAULT_UNKNOWN_ALIAS_TIMEOUT = 2.0
@@ -306,6 +333,12 @@ class MoqtSessionConfig:
     The draft expects implementations to bound control exchanges (§12.2's CONTROL_MESSAGE_TIMEOUT);
     without this a relay that accepts the stream and then goes quiet leaves the request pending
     forever.
+    """
+    peer_request_ids: set[int] | None = None
+    """The peer's consumed Request IDs (§6.4.2.1). With ``None``, the session keeps a set of its own.
+
+    Sessions that share one transport pass the same set, so an ID one of them consumed is a reuse to the
+    other. :func:`moq_core.create_moqt_duplex_session` passes one.
     """
     callbacks: MoqtSessionCallbacks = field(default_factory=MoqtSessionCallbacks)
 
@@ -357,8 +390,20 @@ def _describe(error: BaseException, fallback: str) -> str:
 
 
 def _call(callback: Callable[..., None] | None, *args: object) -> None:
-    if callback is not None:
+    """Call the application's ``callback``, if given, and contain what it raises (spec/behavior.md, "Synchronous
+    callback policy").
+
+    A callback is the application's code, so its raise is never a stream reset, a protocol violation or a reason to
+    cancel the request: it is logged at error level, and the session carries on delivering, to the same callback as to
+    the rest. Only :class:`Exception` is contained; a cancellation passes.
+    """
+    if callback is None:
+        return
+
+    try:
         callback(*args)
+    except Exception:
+        _log.exception("A callback raised; the session carries on")
 
 
 def _synchronous_subscription_handlers(handlers: SubscriptionHandlers) -> SubscriptionHandlers:
@@ -431,6 +476,8 @@ class _SubscriptionRecord(_RequestRecord):
 class _FetchRecord(_RequestRecord):
     handlers: FetchHandlers
     group_order: GroupOrder = "ascending"
+    reader: StreamReader | None = None
+    """The data stream being read, so a cancel stops it at once rather than at the next entry."""
     # The data stream ended or reset. The session forgets the fetch once its request is answered too (#419).
     data_ended: bool = False
 
@@ -578,13 +625,21 @@ class MoqtSession:
 
         self._next_request_id = 0  # client request IDs: even, starting at 0 (§6.4.2.1)
         # Every inbound request ID ever seen. Reuse, or the client's (even) parity, closes the session (§6.4.2.1).
-        self._peer_request_ids: set[int] = set()
+        self._peer_request_ids: set[int] = (
+            self._config.peer_request_ids if self._config.peer_request_ids is not None else set()
+        )
         self._subscriptions: dict[int, _SubscriptionRecord] = {}
         self._fetches: dict[int, _FetchRecord] = {}
         self._track_statuses: dict[int, _TrackStatusRecord] = {}
         self._namespace_subscriptions: dict[int, _NamespaceSubscriptionRecord] = {}
         self._alias_routes: dict[int, _SubscriptionRecord] = {}
         self._alias_waiters: dict[int, list[_AliasWaiter]] = {}
+        # Every request stream with a direction still open, answered or not: teardown cancels them all, whatever the
+        # maps hold. One leaves once both directions are over, so a completed fetch is still forgotten (#419).
+        self._request_streams: set[RequestStream] = set()
+        # Every incoming stream still being read but the control stream, from its first read on, with the response
+        # direction teardown aborts: an incoming request's until its response has been written, None for a data stream.
+        self._incoming_streams: dict[StreamReader, SendStream | None] = {}
 
         loop = asyncio.get_running_loop()
         self.ready: asyncio.Future[None] = loop.create_future()
@@ -641,12 +696,31 @@ class MoqtSession:
         try:
             control = await self._transport.create_unidirectional_stream()
             self._control_writer = control
+            # A control stream stays open for the session's lifetime (§6.3), so a peer that stops it
+            # has ended the session. The session writes only SETUP on it, so nothing else would
+            # notice the stop before the transport closes. On a transport that reports
+            # acknowledgement, ``wait_acknowledged`` raises the peer's stop as soon as it arrives,
+            # even on an idle stream. On one that cannot, the watcher returns at once.
+            spawn(self._watch_control_stream(control))
             options = [
                 KeyValuePair(SETUP_OPTION.MOQT_IMPLEMENTATION, utf8_encode(self._config.implementation_name)),
                 *self._config.setup_options,
             ]
             await control.write(encode_setup(options))
         except Exception as error:  # any failure to open the control stream ends the session
+            self._fatal(error)
+
+    async def _watch_control_stream(self, control: SendStream) -> None:
+        try:
+            await wait_acknowledged(control)
+        except Exception as error:  # a stop or reset of the control stream has ended the session (§6.3)
+            # A session error (TA-23), or a stream failure from a transport that has already ended,
+            # is the closure's doing and not a stop the peer sent. ``_watch_transport`` reports that
+            # closure, with the peer's close code when it sent one. A local ``close()`` or
+            # ``destroy()`` sets ``_destroyed`` in the call that closes the transport, so ``_fatal``
+            # returns for a failure that close causes.
+            if is_session_error(error) or transport_ended(self._transport):
+                return
             self._fatal(error)
 
     async def _watch_transport(self) -> None:
@@ -710,8 +784,12 @@ class MoqtSession:
 
         for record in records:
             self._settle_request(record)
-            if record.stream is not None:
-                record.stream.cancel(error)
+
+        for stream in list(self._request_streams):
+            stream.cancel(error)
+
+        for reader in list(self._incoming_streams):
+            self._drop_incoming(reader, error)
 
         for record in list(self._subscriptions.values()):
             self._remove_subscription(record)
@@ -800,6 +878,9 @@ class MoqtSession:
             self._protocol,
         )
         record = _SubscriptionRecord(request_id=request_id, handlers=handlers)
+        if self._destroyed:
+            return Subscription(self, record)
+
         self._subscriptions[request_id] = record
 
         def on_failure(error: RequestError) -> None:
@@ -846,15 +927,23 @@ class MoqtSession:
         record = _FetchRecord(
             request_id=request_id, handlers=handlers, group_order=parameters.group_order or "ascending"
         )
+        if self._destroyed:
+            return FetchHandle(self, record)
+
         self._fetches[request_id] = record
 
         def on_failure(error: RequestError) -> None:
             self._fetches.pop(request_id, None)
             _call(handlers.on_error, error)
 
+        def on_end() -> None:
+            # §6.4.2.2: the requester SHOULD FIN once the peer's FIN completes the request.
+            if record.stream is not None:
+                spawn(record.stream.fin_write())
+
         spawn(
             self._open_request(
-                "fetch", message, record, lambda msg: self._handle_fetch_message(record, msg), on_failure
+                "fetch", message, record, lambda msg: self._handle_fetch_message(record, msg), on_failure, on_end
             )
         )
 
@@ -862,6 +951,9 @@ class MoqtSession:
 
     def track_status(self, options: MoqtSubscribeOptions, handlers: TrackStatusHandlers | None = None) -> None:
         """Send TRACK_STATUS (§9.13) on a new request stream; the answer arrives through ``handlers``."""
+        if self._destroyed:
+            return
+
         handlers = handlers or TrackStatusHandlers()
         request_id = self._allocate_request_id()
         message = encode_track_status(
@@ -920,6 +1012,9 @@ class MoqtSession:
             self._protocol,
         )
         record = _NamespaceSubscriptionRecord(request_id=request_id, handlers=handlers)
+        if self._destroyed:
+            return NamespaceSubscription(self, record)
+
         self._namespace_subscriptions[request_id] = record
 
         def end(error: BaseException | None) -> None:
@@ -934,6 +1029,8 @@ class MoqtSession:
             record.active.clear()
             for suffix in active:
                 _call(handlers.on_namespace_done, list(suffix), True)
+                if not self._live(record):
+                    return
             _call(handlers.on_end, error)
 
         def on_failure(error: RequestError) -> None:
@@ -991,6 +1088,9 @@ class MoqtSession:
                 return
 
             self._settle_request(record)
+            # A request that died unanswered keeps no stream: its sending direction would otherwise stay open.
+            if record.stream is not None:
+                record.stream.cancel(error)
             on_failure(error)
 
         try:
@@ -1002,6 +1102,12 @@ class MoqtSession:
             if not self._destroyed:
                 self._fatal(error)
 
+            return
+
+        # The session ended while the stream was opening: nothing is sent on it, and nothing it carries is reported.
+        if self._destroyed:
+            stream.readable.cancel()
+            stream.writable.abort()
             return
 
         timeout = self._config.request_timeout
@@ -1025,6 +1131,10 @@ class MoqtSession:
             if is_moqt_protocol_error(error):
                 self._fatal(error)
                 return
+
+            # The response direction failed, so the request is over: its sending direction goes with it.
+            if record.stream is not None:
+                record.stream.cancel(error)
 
             if record.settled:
                 if on_settled_error is not None and not record.cancelled and not self._destroyed:
@@ -1051,20 +1161,37 @@ class MoqtSession:
             else:
                 self._fatal(MoqtProtocolError(violation))
 
-        record.stream = open_request_stream(
+        request_stream = open_request_stream(
             stream,
             message,
             RequestStreamHandlers(
                 on_message=on_any_message,
                 on_fin=on_fin,
                 on_error=on_error,
+                on_closed=lambda: self._request_streams.discard(request_stream),
             ),
             self._protocol,
         )
+        record.stream = request_stream
+        self._request_streams.add(request_stream)
 
         # A cancel that raced the stream opening lands here.
         if record.cancelled:
             record.stream.cancel(record.pending_cancel_reason)
+
+    def _drop_incoming(self, reader: StreamReader, reason: object = None) -> None:
+        """Stop reading an incoming stream still registered, and abort its response direction."""
+        if reader not in self._incoming_streams:
+            return
+
+        response = self._incoming_streams.pop(reader)
+        reader.cancel(reason)
+        if response is not None:
+            response.abort()
+
+    def _live(self, record: _RequestRecord) -> bool:
+        """Whether ``record``'s handlers may still be called: not after its cancel, and not after ``on_closed``."""
+        return not record.cancelled and not self._destroyed
 
     def _settle_request(self, record: _RequestRecord) -> None:
         """Mark a request answered (or dead) and disarm its response timeout."""
@@ -1139,6 +1266,8 @@ class MoqtSession:
                 self._settle_request(record)
                 self._fetches.pop(record.request_id, None)
                 _call(record.handlers.on_error, message)
+                if record.stream is not None:
+                    spawn(record.stream.fin_write())
             case Goaway():
                 _call(record.handlers.on_goaway, message)
             case _:
@@ -1158,7 +1287,7 @@ class MoqtSession:
                 record.accepted = True
                 record.owed = message.parameters.active_count or 0
                 _call(record.handlers.on_ok, message.parameters.active_count)
-                if message.parameters.active_count == 0 and not record.cancelled:
+                if message.parameters.active_count == 0 and self._live(record):
                     _call(record.handlers.on_synced)
             case RequestError():
                 # After REQUEST_OK the response is spent: an error then is outside the stream's grammar.
@@ -1190,7 +1319,7 @@ class MoqtSession:
                 if isinstance(message, Namespace):
                     record.active[tuple(suffix)] = suffix
                     _call(record.handlers.on_namespace, list(suffix))
-                    if synced and not record.cancelled:
+                    if synced and self._live(record):
                         _call(record.handlers.on_synced)
                 elif record.active.pop(tuple(suffix), None) is not None:
                     _call(record.handlers.on_namespace_done, suffix, False)
@@ -1276,6 +1405,8 @@ class MoqtSession:
         self._settle_request(record)
         if record.stream is not None:
             record.stream.cancel(reason)
+        if record.reader is not None:
+            record.reader.cancel(reason)
         self._fetches.pop(record.request_id, None)
 
     # --------------------------------------------------------------------------
@@ -1291,28 +1422,41 @@ class MoqtSession:
 
     async def _handle_unidirectional_stream(self, stream: ReceiveStream) -> None:
         reader = StreamReader(stream)
-        stream_type = await reader.read_varint()
-
-        if stream_type == STREAM_TYPE.SETUP:
-            await self._run_control_stream(reader)
-            return
-
-        if is_subgroup_header_type(stream_type):
-            header = await read_subgroup_header(reader, stream_type)
-            await self._run_subgroup_stream(reader, header)
-            return
-
-        if stream_type == STREAM_TYPE.FETCH_HEADER:
-            request_id = await read_fetch_header(reader)
-            await self._run_fetch_stream(reader, request_id)
-            return
-
-        if stream_type == STREAM_TYPE.PADDING:
+        if self._destroyed:
             reader.cancel()
             return
 
-        reader.cancel()
-        raise MoqtProtocolError(f"unknown unidirectional stream type 0x{stream_type:x}")
+        self._incoming_streams[reader] = None
+
+        try:
+            stream_type = await reader.read_varint()
+
+            if stream_type == STREAM_TYPE.SETUP:
+                self._incoming_streams.pop(reader, None)
+                await self._run_control_stream(reader)
+                return
+
+            if is_subgroup_header_type(stream_type):
+                header = await read_subgroup_header(reader, stream_type)
+                await self._run_subgroup_stream(reader, header)
+                return
+
+            if stream_type == STREAM_TYPE.FETCH_HEADER:
+                request_id = await read_fetch_header(reader)
+                await self._run_fetch_stream(reader, request_id)
+                return
+
+            if stream_type == STREAM_TYPE.PADDING:
+                reader.cancel()
+                return
+
+            raise MoqtProtocolError(f"unknown unidirectional stream type 0x{stream_type:x}")
+        except BaseException:
+            # A protocol error closes the session only once this task is over, so its teardown cannot reach the stream.
+            self._drop_incoming(reader)
+            raise
+        finally:
+            self._incoming_streams.pop(reader, None)
 
     async def _read_control_frame(self, reader: StreamReader, message_type: int) -> ControlMessage:
         """Read one control-message frame using the pull-based stream reader."""
@@ -1324,6 +1468,10 @@ class MoqtSession:
     async def _run_control_stream(self, reader: StreamReader) -> None:
         # The stream-type varint (0x2F00) doubles as the first message's type.
         setup = await self._read_control_frame(reader, MESSAGE_TYPE.SETUP)
+        # The adapter's close drains before it ends the connection, so the control stream can still deliver after
+        # `on_closed`.
+        if self._destroyed:
+            return
         if not isinstance(setup, Setup):
             raise MoqtProtocolError("control stream did not begin with SETUP")
 
@@ -1344,6 +1492,8 @@ class MoqtSession:
         while not await reader.at_end():
             message_type = await reader.read_varint()
             message = await self._read_control_frame(reader, message_type)
+            if self._destroyed:
+                return
             if not isinstance(message, Goaway):
                 raise MoqtProtocolError(f"unexpected {message.kind} on the control stream")
 
@@ -1427,27 +1577,34 @@ class MoqtSession:
             reader.cancel()
             return
 
+        record.reader = reader
+
         try:
             async with aclosing(read_fetch_entries(reader, record.group_order)) as entries:
                 async for entry in entries:
-                    if record.cancelled:
+                    if record.cancelled or self._destroyed:
                         reader.cancel()
                         return
 
                     _call(record.handlers.on_entry, entry)
 
-            _call(record.handlers.on_end)
+            # Teardown's or the fetch's own cancel of this reader reads as a clean end.
+            if not self._destroyed and not record.cancelled:
+                _call(record.handlers.on_end)
         except MoqtProtocolError:
-            raise
+            if not record.cancelled:
+                raise
         except Exception as error:  # a reset mid-replay means entries may be missing
             # Never report it as the clean FIN `on_end` promises.
-            _call(record.handlers.on_reset, FetchReset(error=error))
+            if not self._destroyed and not record.cancelled:
+                _call(record.handlers.on_reset, FetchReset(error=error))
         finally:
             # Nothing more arrives for the fetch once its data stream and its response have, so the
             # session forgets it then (#419): kept, the record's handlers held everything they had
             # collected for the session's life. Data can beat the response; until the response, or the
             # request timeout, the record stays for teardown to fail.
             record.data_ended = True
+            record.reader = None
             if record.settled:
                 self._fetches.pop(request_id, None)
 
@@ -1464,25 +1621,47 @@ class MoqtSession:
 
     async def _handle_incoming_request(self, stream: BidirectionalStream) -> None:
         reader = StreamReader(stream.readable)
-        message_type = await reader.read_varint()
-        message = await self._read_control_frame(reader, message_type)
+        if self._destroyed:
+            reader.cancel()
+            stream.writable.abort()
+            return
+
+        # Until its response has been written, the request is teardown's to drop: nothing is answered after
+        # `on_closed`.
+        self._incoming_streams[reader] = stream.writable
+
+        try:
+            message_type = await reader.read_varint()
+            message = await self._read_control_frame(reader, message_type)
+        except BaseException:
+            # Ended or reset before a whole message, there is no request to answer. A protocol error closes the session
+            # only once this task is over, so its teardown cannot reach the stream.
+            self._drop_incoming(reader)
+            raise
+
+        # Teardown dropped the request while its message was arriving.
+        if self._destroyed:
+            return
 
         # Before answering: a request this client rejects still consumes its id.
-        if isinstance(message, Subscribe | SubscribeNamespace | Publish | PublishNamespace | TrackStatus | Fetch):
+        if isinstance(
+            message, Subscribe | SubscribeNamespace | SubscribeTracks | Publish | PublishNamespace | TrackStatus | Fetch
+        ):
             self._claim_peer_request_id(message.request_id)
 
         async def respond(data: bytes) -> None:
             try:
                 await stream.writable.write(data)
                 await stream.writable.close()
-            except Exception:  # peer cancelled; nothing to clean up
+            except Exception:  # peer cancelled, or teardown dropped the request
                 pass
 
+            self._incoming_streams.pop(reader, None)
             reader.cancel()
 
         if isinstance(message, Publish):
             if self._callbacks.on_incoming_publish is not None:
-                self._callbacks.on_incoming_publish(message, PublishResponder(lambda data: spawn(respond(data))))
+                _call(self._callbacks.on_incoming_publish, message, PublishResponder(lambda data: spawn(respond(data))))
                 return
 
             await respond(encode_request_error(REQUEST_ERROR_CODE.UNINTERESTED, "subscribe-only client"))
