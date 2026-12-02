@@ -78,9 +78,11 @@ def _not_json(constant: str) -> object:
 def _jwt_claims(token: str) -> dict[str, object] | None:
     """A JWT's claims, read without verifying the token.
 
-    The relay verifies the token; the SDK only reads when the session will end and, with no endpoint,
-    where to dial. Anything that is not a JWT whose payload is a JSON object in unpadded base64url has
-    none, as in the TypeScript SDK: ``NaN`` and ``Infinity`` are not JSON.
+    The relay verifies the token and stays the authority. The SDK reads only when the session will end
+    (``exp``), with no endpoint where to dial (``root``), and whether the token grants no publishing at
+    all (``put`` and ``get``, see :func:`_grants_no_publishing`). Anything that is not a JWT whose payload
+    is a JSON object in unpadded base64url has none, as in the TypeScript SDK: ``NaN`` and ``Infinity``
+    are not JSON.
     """
     parts = token.split(".")
 
@@ -94,6 +96,36 @@ def _jwt_claims(token: str) -> dict[str, object] | None:
         return None
 
     return claims if isinstance(claims, dict) else None
+
+
+def _grants_no_publishing(claims: dict[str, object] | None) -> bool:
+    """Whether the token grants subscribing and no publishing: a ``get`` claim and no ``put`` claim.
+
+    See "Publishing" in ``spec/behavior.md``. Switchboard omits ``put`` when it is empty, so a get-only
+    token has no ``put`` at all. The check is narrow, so that only a token that certainly cannot publish
+    fails early, and it matches the TypeScript SDK's:
+
+    - ``get`` must be a string or a non-empty list of strings. A token with no usable ``get`` is skipped.
+    - ``put`` must be absent or an empty list. A string (``""`` is everything under the root), a non-empty
+      list, ``null`` or any other type is skipped.
+    - A token with ``publish`` or ``subscribe`` claims uses moq-auth's pattern encoding, which a token
+      never mixes with ``put`` and ``get``. It is skipped.
+
+    The SDK never matches ``put`` prefixes against a namespace: a grant that covers some other namespace
+    is the relay's to report.
+    """
+    if claims is None or "publish" in claims or "subscribe" in claims:
+        return False
+
+    get = claims.get("get")
+    subscribes = isinstance(get, str) or (
+        isinstance(get, list) and len(get) > 0 and all(isinstance(prefix, str) for prefix in get)
+    )
+
+    if not subscribes:
+        return False
+
+    return "put" not in claims or claims["put"] == []
 
 
 def _claims_expiry(claims: dict[str, object] | None) -> datetime | None:
@@ -157,6 +189,8 @@ class _DialTarget:
     url: str
     """The endpoint with the provider's token in ``jwt``."""
     expires_at: datetime | None
+    no_publish_grant: bool
+    """Whether the token grants no publishing at all; see :func:`_grants_no_publishing`."""
 
 
 class _Issued(NamedTuple):
@@ -177,7 +211,12 @@ def _dial_target(given: str | None, issued: _Issued | None) -> _DialTarget:
     endpoint = given if given is not None else _token_rooted_endpoint(token, claims)
     url = _with_token(endpoint, token) if issued is not None and token else endpoint
     expires_at = issued.expires_at if issued is not None else None
-    return _DialTarget(endpoint, url, expires_at if expires_at is not None else _claims_expiry(claims))
+    return _DialTarget(
+        endpoint,
+        url,
+        expires_at if expires_at is not None else _claims_expiry(claims),
+        _grants_no_publishing(claims),
+    )
 
 
 Framing: TypeAlias = Literal["webtransport", "native-quic", "websocket"]
@@ -249,6 +288,7 @@ class _Connecting(Generic[T]):
 
     transport: MoqtTransport | None = None
     session: T | None = None
+    framing: Framing = "webtransport"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -306,6 +346,8 @@ class RelaySessionLifetime(Generic[T]):
         "closed",
         "endpoint",
         "expires_at",
+        "framing",
+        "no_publish_grant",
         "session",
     )
 
@@ -319,10 +361,19 @@ class RelaySessionLifetime(Generic[T]):
         close: Callable[[], None],
         expires_at: datetime | None,
         endpoint: str,
+        framing: Framing,
+        no_publish_grant: bool = False,
     ) -> None:
         self.session = session
         self.expires_at = expires_at
         """When the relay ends the session for the credential's expiry, if known."""
+        self.framing: Framing = framing
+        """Which transport carries the connection: the factory's ``framing`` once the transport was ready."""
+        self.no_publish_grant = no_publish_grant
+        """Whether the session's token grants no publishing at all, read without verifying it.
+
+        A session's grant cannot change, so the relay will never solicit any namespace.
+        """
         self.endpoint = endpoint
         """The endpoint the connection dialed, before the provider's token was added.
 
@@ -619,7 +670,9 @@ async def open_relay_session(
 
         await ready
         assert_open()
-        setup_options = _endpoint_setup_options(created.framing, connect_url)
+        # Read once, so the connection reports the framing its SETUP was built for.
+        state.framing = created.framing
+        setup_options = _endpoint_setup_options(state.framing, connect_url)
 
         session = create_session(
             transport,
@@ -677,6 +730,8 @@ async def open_relay_session(
         lambda: finish(),
         target.expires_at,
         target.endpoint,
+        state.framing,
+        target.no_publish_grant,
     )
 
 

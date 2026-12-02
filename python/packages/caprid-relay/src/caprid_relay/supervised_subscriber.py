@@ -82,6 +82,7 @@ from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_s
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_REQUEST_TIMEOUT,
+    Framing,
     RelayTransportFactory,
     TokenProvider,
     validate_timeout,
@@ -418,6 +419,18 @@ class SupervisedSubscriber:
         return self._supervisor.status
 
     @property
+    def framing(self) -> Framing | None:
+        """Which transport the live connection runs on, as its :attr:`RelaySubscriber.framing` says.
+
+        ``None`` while no connection serves: before the first one, while reconnecting, and from :meth:`close` on. It
+        already holds the new connection's value when ``on_status("live")`` is called, and it is ``None`` again before
+        ``on_status`` reports ``reconnecting``. A rotation keeps the status ``live`` and changes this in the turn the
+        replacement takes over, with no callback, since a supervised subscriber has no generation: read it when it
+        matters, not once per ``live``.
+        """
+        return self._supervisor.framing
+
+    @property
     def closed(self) -> RelayAwaitable[Closed]:
         """Resolves once the supervisor stops, with the failure that stopped it or the cancellation's
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
@@ -617,7 +630,11 @@ async def _supervise_relay_subscriber(
     async def connect_once(attempt: CancellationToken, _generation: str) -> SupervisedConnection:
         subscriber = await connect(attempt)
         return SupervisedConnection(
-            closed=subscriber.closed, expires_at=subscriber.expires_at, close=subscriber.close, subscriber=subscriber
+            closed=subscriber.closed,
+            expires_at=subscriber.expires_at,
+            framing=subscriber.framing,
+            close=subscriber.close,
+            subscriber=subscriber,
         )
 
     supervisor = Supervisor(

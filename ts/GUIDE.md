@@ -563,6 +563,33 @@ These things change over WebSocket:
 relay's side. [Transport adapter](../spec/transport-adapter.md#known-deviations) lists the adapter's
 own deviations from the transport contract.
 
+### Which transport a connection is on
+
+Every connection has a read-only `framing`: `'webtransport'`, `'native-quic'` or `'websocket'`, typed
+`TransportFraming`. On `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the
+connection's life. Behind `withWebSocketFallback()` it names the dial that won. A transport factory
+that names no `framing` reads as `'webtransport'`.
+
+On the supervised connections, `framing` is the current connection's, and `undefined` while none is
+up. It changes with each reconnect and rotation, and holds the new value by the time `onStatus('live')`
+runs. The first `onStatus('live')` runs before the connect call returns its handle, so read the first
+value from the handle, and later ones from `onStatus`:
+
+```ts
+let subscriber: SupervisedSubscriber | undefined;
+subscriber = await connectSupervisedSubscriber({
+  getToken,
+  createTransport: withWebSocketFallback(),
+  // undefined while reconnecting; the new connection's framing once live again
+  onStatus: () => showTransport(subscriber?.framing),
+});
+showTransport(subscriber.framing); // the first connection
+```
+
+A rotation keeps the status `live`, so `onStatus` does not run for it. A supervised publisher or relay
+calls `onGeneration` once the replacement serves, and `framing` already names its transport then. A
+supervised subscriber has no such callback, so read `framing` where you render it.
+
 ## Consume asynchronously
 
 `subscribeEvents` creates a subscription that a single async iterator owns. Await work directly in
@@ -723,7 +750,7 @@ its own groups. If you want the key again and change only `until`, `drainMs`, `s
 `retry`, or the handlers, the want swaps them without resubscribing. Another namespace, or turning
 `generations` on or off, replaces the want.
 
-Both supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
+The supervisors **rotate** before the token expires ([token expiry](#token-expiry)), so a long
 session never hits the relay's deadline. At `rotateBeforeMs` (default 60 s) before `expiresAt`, they
 call `getToken` again and open the replacement while the old connection still serves. The
 publisher announces its next generation, moves each track to it once viewers subscribe there, and
@@ -1083,6 +1110,15 @@ A page that owns both sides awaits `announced` before it subscribes, which narro
 not close it. `announced` stays pending while no solicitation covers the namespace, and the
 connection's closure rejects it if that comes first. The SDK handles its rejection in advance, so
 you do not have to await it.
+
+A token that grants no publishing at all never gets a solicitation, so the SDK fails it early. When
+the connection's token is a JWT with a `get` claim and no `put` claim, `announced` rejects at once
+with `NAMESPACE_NOT_SOLICITED`, and a write that would wait for demand fails with it at once instead
+of timing out. This usually means the page connected with a viewer's token. The connection and the
+tracks stay open, but nothing will publish until you connect with a token whose `put` claim covers
+the namespace. The SDK reads the claims without verifying them and checks nothing else: a token
+whose `put` grants some other namespace still reports `NAMESPACE_NOT_SOLICITED` at the write
+deadline.
 
 Each write copies its bytes and sends one independent group containing one object. The payload is a
 `Uint8Array`. The SDK accepts any other `ArrayBufferView` and copies the raw bytes it spans. A
@@ -1836,7 +1872,7 @@ The publisher and the viewer set different things, under similar names:
 
 Every client can record what it saw (links coming and going, dial attempts, subscriptions
 restarting, audio running dry, the tab going to the background) and publish it, for a collector or
-an operator to read while it happens. It is TypeScript only, in `@caprid/relay/diagnostics`.
+an operator to read while it happens. It is in `@caprid/relay/diagnostics`.
 Nothing is sent while nobody subscribes.
 
 A client publishes its diagnostics on a publication of its own, separate from its media, at
@@ -1889,7 +1925,7 @@ catch-up was), frame writers (what became of each frame, bytes sent, keyframe re
 the timestamps the encoder hands over), frame readers (bytes, arrival gaps, objects that arrived out
 of order, the spread of arrival delays, and the sequencer's counters) and, through
 `watchAudioInput`, audio player inputs (their counters, and each stretch of concealed audio). The
-supervised connections also report each dial attempt (carrier, relay host, how long, and whether it
+supervised connections also report each dial attempt (framing, relay host, how long, and whether it
 came up, timed out or was refused), why a `withWebSocketFallback` transport fell back to WebSocket,
 each root they publish, and, while live, the transport's RTT and send rate where the browser's
 WebTransport `getStats()` gives them. `watchPage(diagnostics)` adds the page: visibility, freezes,
@@ -1982,7 +2018,7 @@ Field text, such as `"br": "(1200;v)"`. The SDK leaves out what it cannot know h
 ### When the first connection fails
 
 A client that never connects publishes nothing, and that is the client you most want to hear from.
-The recorder holds its `start` event and every `dial` attempt (with the carrier, the relay host, the
+The recorder holds its `start` event and every `dial` attempt (with the framing, the relay host, the
 outcome and, behind a WebSocket fallback, why it fell back) whether or not a connection came up.
 Send what it holds to your own server when the first connection fails. `connectSupervisedRelay`
 rejects at once only when the relay refuses the token or an argument is wrong; a timeout or a lost
@@ -2023,7 +2059,7 @@ Branch on `code` and `phase`, not on message wording. SDK lifecycle errors use t
 | `DELIVERY_TIMEOUT` | An object outlived its delivery timeout before it reached the transport. The data is stale. Do not retry it as it is. Choose fresh data or the next random-access point. See [delivery timeouts](../spec/behavior.md#delivery-timeouts). |
 | `CLOSED` | The handle is closed. Use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation, or finish or abort the open group, before you start another. |
-| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. Reported at once, from `announced` and from a write waiting for demand, when the token grants no publishing at all (a `get` claim and no `put` claim). No solicitation will ever come then: connect with a token whose `put` claim covers the namespace. |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement. Open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed. Inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled, and the SDK cancelled the subscription. Choose a suitable capacity or consume faster before you subscribe again. |

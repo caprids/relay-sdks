@@ -73,7 +73,8 @@ export interface FrameWriterOptions<F extends Frame = Frame> {
    * `diagnostics.scope('audio')`: the writer reports a `send` section with the track's demand, its objects, their
    * payload bytes, groups and backlog, how many frames ended each way (`outcomes`), how many writes took over 100 ms
    * (`slowWrites`), how many times it asked for a keyframe, and the gaps in the media timestamps of the frames handed to
-   * it, until it closes, with an `input-gap` event for each. A gap is judged as the frame reader judges arrival gaps.
+   * it, until it closes, with an `input-gap` event for each. A gap is judged as the frame reader judges arrival gaps,
+   * and only while the relay wants the track: the first frame after demand returns is measured from nothing.
    * Give each writer its own scope.
    */
   diagnostics?: Diagnostics;
@@ -142,7 +143,7 @@ const reaching = (group: RelayGroupWriter | undefined): boolean =>
  * deadline; publishing resumes at the next keyframe. When the backlog is full the transport has fallen behind:
  * keyframe grouping drops the backlog and the open group, frame grouping drops the oldest frame when `maxBacklog` is set
  * (it has no bound by default). Under keyframe grouping the writer watches the track's demand from now until it
- * closes, and says when it needs a keyframe.
+ * closes, and says when it needs a keyframe; with diagnostics it watches demand under either grouping.
  *
  * ```ts
  * const writer = createFrameWriter(track, { onKeyframeNeeded: () => (forceKeyframe = true) });
@@ -156,8 +157,10 @@ export function createFrameWriter<F extends Frame = Frame>(
 ): FrameWriter<F> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
   const grouping = options.grouping ?? 'keyframe';
-  if (grouping !== 'keyframe' && grouping !== 'frame') throw new TypeError("grouping must be 'keyframe' or 'frame'");
+  if (typeof grouping !== 'string') throw new TypeError("grouping must be 'keyframe' or 'frame'");
+  if (grouping !== 'keyframe' && grouping !== 'frame') throw new RangeError("grouping must be 'keyframe' or 'frame'");
   const given = options.maxBacklog ?? undefined;
+  if (given !== undefined && typeof given !== 'number') throw new TypeError('maxBacklog must be a positive integer');
   if (given !== undefined && (!Number.isSafeInteger(given) || given < 1))
     throw new RangeError('maxBacklog must be a positive integer');
   const maxBacklog = given ?? DEFAULT_BACKLOG[grouping];
@@ -483,9 +486,17 @@ export function createFrameWriter<F extends Frame = Frame>(
   let longestInputGapMs = 0;
   let latestMediaMs: number | undefined;
   const isInputGap = gapJudge();
-  /** A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder. */
+  /**
+   * A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder. A gap counts only
+   * while the relay wants the track: an encoder may idle a track nobody subscribes to (a simulcast layer), so the frame
+   * after demand returns starts afresh rather than counting the idle time as frames lost.
+   */
   const watchInput = (frame: F) => {
     if (typeof frame !== 'object' || frame === null) return;
+    if (!track.hasDemand) {
+      latestMediaMs = undefined;
+      return;
+    }
     const mediaMs =
       typeof frame.timestampUs === 'number' && Number.isFinite(frame.timestampUs)
         ? frame.timestampUs / 1000
@@ -541,13 +552,17 @@ export function createFrameWriter<F extends Frame = Frame>(
     return idle;
   };
 
-  if (keyframes && !track.closed) {
+  // Under keyframe grouping, for the keyframe a new subscription needs; with diagnostics, for the input gaps.
+  if ((keyframes || diagnostics) && !track.closed) {
     const changes = track.demandChanges();
     demand = changes;
     void (async () => {
       let first = true;
-      for await (const _ of changes) {
+      for await (const wanted of changes) {
         if (demand !== changes) break;
+        // Demand ended: no frame is wanted until it returns, so a jump in media time across it is no input gap.
+        if (!wanted) latestMediaMs = undefined;
+        if (!keyframes) continue;
         // The first value is the state at creation, which the writer already starts from.
         if (first) {
           first = false;

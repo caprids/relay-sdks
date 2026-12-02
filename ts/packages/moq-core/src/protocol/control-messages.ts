@@ -327,11 +327,6 @@ export function compareLocations(a: Location, b: Location): number {
 /** Track namespace as an ordered tuple of UTF-8 fields. Byte strings on the wire; MSF constrains them to UTF-8 text. */
 export type TrackNamespace = string[];
 
-export interface FullTrackName {
-  namespace: TrackNamespace;
-  name: string;
-}
-
 function writeTrackNamespace(writer: ByteWriter, namespace: TrackNamespace): void {
   if (namespace.length > MAX_NAMESPACE_FIELDS) {
     throw new MoqtProtocolError(`track namespace has more than ${MAX_NAMESPACE_FIELDS} fields`);
@@ -1074,23 +1069,6 @@ export function decodeMessageParameters(
 }
 
 // ============================================================================
-// Authorization tokens (§9.20.2)
-// ============================================================================
-
-/**
- * Serialize a Token structure with Alias Type USE_VALUE (0x3) — the stateless form the engine uses to attach an
- * MSF-provided token to a request without alias registration.
- */
-export function encodeAuthTokenUseValue(tokenType: number, value: Uint8Array): Uint8Array {
-  const writer = new ByteWriter(value.length + 8);
-
-  writer.writeVarint(0x3);
-  writer.writeVarint(tokenType);
-  writer.writeBytes(value);
-  return writer.toBytes();
-}
-
-// ============================================================================
 // Message framing
 // ============================================================================
 
@@ -1266,6 +1244,29 @@ export function encodeSubscribeNamespace(
   writeTrackNamespace(body, request.trackNamespacePrefix);
   encodeMessageParameters(body, request.parameters, protocol);
   return frameMessage(MESSAGE_TYPE.SUBSCRIBE_NAMESPACE, body);
+}
+
+/** The body of a SUBSCRIBE_TRACKS (§9.18) — same shape as SUBSCRIBE_NAMESPACE. */
+export interface SubscribeTracksRequest {
+  /** The sender's Request ID (§6.4.2.1). */
+  requestId: number;
+  /** The namespace prefix to subscribe to tracks under (§9.18). */
+  trackNamespacePrefix: TrackNamespace;
+  /** Message parameters; none when omitted. */
+  parameters?: MessageParameters | undefined;
+}
+
+/** SUBSCRIBE_TRACKS (§9.18) — first message on a new request stream; same body as SUBSCRIBE_NAMESPACE. */
+export function encodeSubscribeTracks(
+  request: SubscribeTracksRequest,
+  protocol: MoqtProtocolId = MOQT_PROTOCOL_ID
+): Uint8Array {
+  const body = new ByteWriter();
+
+  body.writeVarint(request.requestId);
+  writeTrackNamespace(body, request.trackNamespacePrefix);
+  encodeMessageParameters(body, request.parameters, protocol);
+  return frameMessage(MESSAGE_TYPE.SUBSCRIBE_TRACKS, body);
 }
 
 /**
@@ -1519,6 +1520,16 @@ export type ControlMessage =
       /** The sender's Request ID. */
       requestId: number;
       /** The namespace prefix to hear about. */
+      trackNamespacePrefix: TrackNamespace;
+      /** The message parameters. */
+      parameters: MessageParameters;
+    }
+  | {
+      /** SUBSCRIBE_TRACKS (§9.18); same body shape as SUBSCRIBE_NAMESPACE. */
+      kind: 'subscribe-tracks';
+      /** The sender's Request ID. */
+      requestId: number;
+      /** The namespace prefix to subscribe to tracks under. */
       trackNamespacePrefix: TrackNamespace;
       /** The message parameters. */
       parameters: MessageParameters;
@@ -1804,6 +1815,17 @@ function decodeControlMessageBody(
 
       return {
         kind: 'subscribe-namespace',
+        requestId,
+        trackNamespacePrefix,
+        parameters: decodeMessageParameters(reader, protocol),
+      };
+    }
+    case MESSAGE_TYPE.SUBSCRIBE_TRACKS: {
+      const requestId = reader.readVarint();
+      const trackNamespacePrefix = readTrackNamespace(reader);
+
+      return {
+        kind: 'subscribe-tracks',
         requestId,
         trackNamespacePrefix,
         parameters: decodeMessageParameters(reader, protocol),

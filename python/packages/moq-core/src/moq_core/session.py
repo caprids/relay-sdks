@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import aclosing
@@ -55,6 +56,7 @@ from .control_messages import (
     Subscribe,
     SubscribeNamespace,
     SubscribeOk,
+    SubscribeTracks,
     TrackStatus,
     decode_control_message,
     encode_fetch,
@@ -80,7 +82,17 @@ from .object_stream import (
     read_subgroup_objects,
 )
 from .request_stream import RequestStream, RequestStreamHandlers, open_request_stream
-from .transport import BidirectionalStream, MoqtTransport, ReceiveStream, SendStream
+from .transport import (
+    BidirectionalStream,
+    MoqtTransport,
+    ReceiveStream,
+    SendStream,
+    is_session_error,
+    transport_ended,
+    wait_acknowledged,
+)
+
+_log = logging.getLogger("moq_core")
 
 # ============================================================================
 # Public session surface
@@ -136,6 +148,7 @@ class SubscriptionHandlers:
 
     An async callback raises ``TypeError`` at subscribe time; a callback that returns an awaitable
     has it discarded with a ``RuntimeWarning``. Relay's ``subscribe_events()`` is the async way in.
+    A callback that raises is logged on the ``moq_core`` logger, and delivery carries on.
     """
 
     on_ok: Callable[[SubscribeOk], None] | None = None
@@ -164,7 +177,10 @@ class SubscriptionHandlers:
 
 @dataclass(slots=True, kw_only=True)
 class FetchHandlers:
-    """Callbacks for one fetch. Every one is optional."""
+    """Callbacks for one fetch. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and delivery carries on.
+    """
 
     on_ok: Callable[[FetchOk], None] | None = None
     """The publisher accepted the fetch."""
@@ -182,7 +198,10 @@ class FetchHandlers:
 
 @dataclass(slots=True, kw_only=True)
 class TrackStatusHandlers:
-    """Callbacks for one TRACK_STATUS request. Both are optional."""
+    """Callbacks for one TRACK_STATUS request. Both are optional.
+
+    A callback that raises is logged on the ``moq_core`` logger.
+    """
 
     on_ok: Callable[[TrackStatusOk], None] | None = None
     """The publisher answered with the track's status."""
@@ -195,7 +214,8 @@ class NamespaceSubscriptionHandlers:
     """Callbacks for :meth:`MoqtSession.subscribe_namespace`. Every one is optional.
 
     NAMESPACE and NAMESPACE_DONE entries name a namespace by its suffix relative to the requested
-    prefix; an empty suffix is the prefix itself.
+    prefix; an empty suffix is the prefix itself. A callback that raises is logged on the ``moq_core``
+    logger, and delivery carries on.
     """
 
     on_ok: Callable[[int | None], None] | None = None
@@ -267,7 +287,10 @@ class PublishResponder:
 
 @dataclass(slots=True, kw_only=True)
 class MoqtSessionCallbacks:
-    """Synchronous callbacks a subscribe-side session calls as its state changes. Every one is optional."""
+    """Synchronous callbacks a subscribe-side session calls as its state changes. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and the session carries on.
+    """
 
     on_ready: Callable[[list[KeyValuePair]], None] | None = None
     """The server's SETUP arrived; the session is fully established."""
@@ -367,8 +390,20 @@ def _describe(error: BaseException, fallback: str) -> str:
 
 
 def _call(callback: Callable[..., None] | None, *args: object) -> None:
-    if callback is not None:
+    """Call the application's ``callback``, if given, and contain what it raises (spec/behavior.md, "Synchronous
+    callback policy").
+
+    A callback is the application's code, so its raise is never a stream reset, a protocol violation or a reason to
+    cancel the request: it is logged at error level, and the session carries on delivering, to the same callback as to
+    the rest. Only :class:`Exception` is contained; a cancellation passes.
+    """
+    if callback is None:
+        return
+
+    try:
         callback(*args)
+    except Exception:
+        _log.exception("A callback raised; the session carries on")
 
 
 def _synchronous_subscription_handlers(handlers: SubscriptionHandlers) -> SubscriptionHandlers:
@@ -661,12 +696,31 @@ class MoqtSession:
         try:
             control = await self._transport.create_unidirectional_stream()
             self._control_writer = control
+            # A control stream stays open for the session's lifetime (§6.3), so a peer that stops it
+            # has ended the session. The session writes only SETUP on it, so nothing else would
+            # notice the stop before the transport closes. On a transport that reports
+            # acknowledgement, ``wait_acknowledged`` raises the peer's stop as soon as it arrives,
+            # even on an idle stream. On one that cannot, the watcher returns at once.
+            spawn(self._watch_control_stream(control))
             options = [
                 KeyValuePair(SETUP_OPTION.MOQT_IMPLEMENTATION, utf8_encode(self._config.implementation_name)),
                 *self._config.setup_options,
             ]
             await control.write(encode_setup(options))
         except Exception as error:  # any failure to open the control stream ends the session
+            self._fatal(error)
+
+    async def _watch_control_stream(self, control: SendStream) -> None:
+        try:
+            await wait_acknowledged(control)
+        except Exception as error:  # a stop or reset of the control stream has ended the session (§6.3)
+            # A session error (TA-23), or a stream failure from a transport that has already ended,
+            # is the closure's doing and not a stop the peer sent. ``_watch_transport`` reports that
+            # closure, with the peer's close code when it sent one. A local ``close()`` or
+            # ``destroy()`` sets ``_destroyed`` in the call that closes the transport, so ``_fatal``
+            # returns for a failure that close causes.
+            if is_session_error(error) or transport_ended(self._transport):
+                return
             self._fatal(error)
 
     async def _watch_transport(self) -> None:
@@ -1590,7 +1644,9 @@ class MoqtSession:
             return
 
         # Before answering: a request this client rejects still consumes its id.
-        if isinstance(message, Subscribe | SubscribeNamespace | Publish | PublishNamespace | TrackStatus | Fetch):
+        if isinstance(
+            message, Subscribe | SubscribeNamespace | SubscribeTracks | Publish | PublishNamespace | TrackStatus | Fetch
+        ):
             self._claim_peer_request_id(message.request_id)
 
         async def respond(data: bytes) -> None:
@@ -1605,7 +1661,7 @@ class MoqtSession:
 
         if isinstance(message, Publish):
             if self._callbacks.on_incoming_publish is not None:
-                self._callbacks.on_incoming_publish(message, PublishResponder(lambda data: spawn(respond(data))))
+                _call(self._callbacks.on_incoming_publish, message, PublishResponder(lambda data: spawn(respond(data))))
                 return
 
             await respond(encode_request_error(REQUEST_ERROR_CODE.UNINTERESTED, "subscribe-only client"))

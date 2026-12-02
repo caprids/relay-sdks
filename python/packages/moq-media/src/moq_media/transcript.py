@@ -6,6 +6,7 @@ listener keeps what it reads in a ``Transcript``, which drops what an interrupt 
 
 import json
 import math
+import sys
 from dataclasses import dataclass
 
 from .loc import AUDIO_TRACK
@@ -147,7 +148,9 @@ class Transcript:
         if from_us is not None and start >= until:
             raise ValueError("fromUs must be before untilUs")
         if position_us is not None:
-            if isinstance(position_us, bool) or not math.isfinite(position_us) or position_us < 0:
+            # The comparison refuses NaN, infinity and an int too large for a float, on which math.isfinite would
+            # raise OverflowError.
+            if isinstance(position_us, bool) or not 0 <= position_us <= sys.float_info.max:
                 raise ValueError("position_us must be a nonnegative number")
             start = max(start, math.floor(position_us))
         if start >= until:

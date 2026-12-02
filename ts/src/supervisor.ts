@@ -46,6 +46,8 @@ export interface SupervisedConnection {
   publish?(namespace: string[]): Pick<RelayPublication, 'registerTrack' | 'closed' | 'close'>;
   readonly closed: Promise<{ error?: unknown }>;
   readonly expiresAt: Date | undefined;
+  /** Which transport carries the connection: the connection's own `framing`. */
+  readonly framing: TransportFraming;
   /** Close the connection: a promise when it drains publications first. */
   close(): Promise<void> | void;
 }
@@ -72,7 +74,7 @@ export interface SupervisorConfig<O extends ConnectRelayOptions> {
   allowGoawayHostChange?: boolean | undefined;
   /**
    * The scope the supervisor reports its link into (spec/behavior.md, "Client diagnostics"): a `link` event on each
-   * status change, with the carrier once live, a `dial` event per connection attempt (and a `fallback` event when its
+   * status change, with the framing once live, a `dial` event per connection attempt (and a `fallback` event when its
    * transport fell back), a `generation` event for each generation a publishing connection serves, a `publication`
    * event per root, the `link` section, and the `transport` section while a connection is live. Nothing is reported
    * without it.
@@ -106,6 +108,8 @@ export interface Supervisor {
   readonly status: SupervisedStatus;
   /** The live generation's field, or `undefined` between connections and after closing. */
   readonly generation: string | undefined;
+  /** The live connection's framing, or `undefined` between connections and after closing. Changes with `generation`. */
+  readonly framing: TransportFraming | undefined;
   readonly closed: Promise<{ error?: unknown }>;
   /** Resolves once the first generation is up; rejects as `connectSupervised*` does. Call once. */
   start(): Promise<void>;
@@ -142,6 +146,8 @@ interface Live extends Connection {
   generation: string;
   /** The transport under it, as the connection attempt reported it, for the diagnostics' transport stats. */
   transport: unknown;
+  /** What the attempt reached, as the connection reported it: the link diagnostics take it once this one serves. */
+  reached: { framing: TransportFraming; endpoint: string } | undefined;
   /** When it went live, for resetting the backoff. */
   upAt: number;
   ended: AbortController;
@@ -456,6 +462,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     connecting.catch(() => {});
     const startedAt = performance.now();
     let dialed: DialReport | undefined;
+    // What the attempt reached; the link takes it only once the attempt is a connection the loop keeps.
+    let reached: { framing: TransportFraming; endpoint: string } | undefined;
     try {
       attemptInProgress = new AbortController();
       session = await connect(
@@ -467,7 +475,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
           [reportEndpoint]: (reported: string, framing: TransportFraming) => {
             endpoint = reported;
             connection.url ??= reported;
-            linkReport?.carrier(framing, reported);
+            reached = { framing, endpoint: reported };
           },
           [onSessionGoaway]: (goaway: Goaway) => {
             if (held) onGoaway(held, goaway);
@@ -492,7 +500,8 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     } finally {
       attemptInProgress = undefined;
     }
-    linkReport?.dial(startedAt, dialed);
+    // An attempt `stop()` cut short is no dial, whatever it brought back, and its connection never goes live.
+    if (!stopped) linkReport?.dial(startedAt, dialed);
     arrived.resolve(session);
     // `stop()` ran while the attempt was in progress: it closes what the attempt brought back.
     if (stopped) return undefined;
@@ -510,6 +519,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
       session,
       generation,
       transport: dialed?.transport,
+      reached,
       subscriber,
       signal: ended.signal,
       retiring: retire.signal,
@@ -600,6 +610,11 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     }
   };
 
+  /** The link diagnostics take what carries `live`, now current, before its status is reported. */
+  const serving = (live: Live) => {
+    if (live.reached) linkReport?.serving(live.reached.framing, live.reached.endpoint);
+  };
+
   const report = (live: Live) => {
     // A generation is a namespace field: one that only subscribes serves none, so there is nothing to report.
     if (live.session.publish) linkReport?.generation(live.generation);
@@ -688,6 +703,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     current = next;
     retiring = live;
     const moved = [...publications].flatMap((publication) => attach(next, publication, true));
+    serving(next);
     setStatus('live');
     report(next);
     wakeWaiters();
@@ -817,6 +833,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         connecting = undefined;
         current = live;
         for (const publication of publications) attach(live, publication, false);
+        serving(live);
         setStatus('live');
         report(live);
         first?.resolve();
@@ -943,6 +960,9 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     },
     get generation() {
       return current?.generation;
+    },
+    get framing() {
+      return current?.session.framing;
     },
     get stopped() {
       return stopped;

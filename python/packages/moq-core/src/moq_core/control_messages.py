@@ -1166,6 +1166,16 @@ class SubscribeNamespace:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class SubscribeTracks:
+    """SUBSCRIBE_TRACKS (§9.18): same body shape as SUBSCRIBE_NAMESPACE."""
+
+    kind: ClassVar[Literal["subscribe-tracks"]] = "subscribe-tracks"
+    request_id: int
+    track_namespace_prefix: TrackNamespace
+    parameters: MessageParameters = field(default_factory=MessageParameters)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SubscribeOk:
     """SUBSCRIBE_OK (§9.7): the publisher accepted a subscription.
 
@@ -1287,6 +1297,7 @@ ControlMessage: TypeAlias = (
     | TrackStatus
     | Fetch
     | SubscribeNamespace
+    | SubscribeTracks
     | SubscribeOk
     | RequestOk
     | RequestError
@@ -1373,6 +1384,15 @@ def encode_subscribe_namespace(request: SubscribeNamespace, protocol: MoqtProtoc
     _write_track_namespace(body, request.track_namespace_prefix)
     encode_message_parameters(body, request.parameters, protocol)
     return _frame_message(MESSAGE_TYPE.SUBSCRIBE_NAMESPACE, body)
+
+
+def encode_subscribe_tracks(request: SubscribeTracks, protocol: MoqtProtocolId = MOQT_PROTOCOL_ID) -> bytes:
+    """SUBSCRIBE_TRACKS (§9.18): first message on a new request stream; same body as SUBSCRIBE_NAMESPACE."""
+    body = ByteWriter()
+    body.write_varint(request.request_id)
+    _write_track_namespace(body, request.track_namespace_prefix)
+    encode_message_parameters(body, request.parameters, protocol)
+    return _frame_message(MESSAGE_TYPE.SUBSCRIBE_TRACKS, body)
 
 
 def encode_request_update(
@@ -1544,6 +1564,8 @@ def encode_control_message(message: ControlMessage, protocol: MoqtProtocolId = M
             return encode_fetch(message, protocol)
         case SubscribeNamespace():
             return encode_subscribe_namespace(message, protocol)
+        case SubscribeTracks():
+            return encode_subscribe_tracks(message, protocol)
         case SubscribeOk(track_alias=alias, parameters=parameters, track_properties=properties):
             return encode_subscribe_ok(alias, parameters, properties, protocol)
         case RequestOk(parameters=parameters, track_properties=properties):
@@ -1738,6 +1760,15 @@ def _decode_control_message_body(
             parameters=decode_message_parameters(reader, protocol),
         )
 
+    if message_type == MESSAGE_TYPE.SUBSCRIBE_TRACKS:
+        request_id = reader.read_varint()
+        track_namespace_prefix = _read_track_namespace(reader)
+        return SubscribeTracks(
+            request_id=request_id,
+            track_namespace_prefix=track_namespace_prefix,
+            parameters=decode_message_parameters(reader, protocol),
+        )
+
     if message_type == MESSAGE_TYPE.NAMESPACE:
         return Namespace(track_namespace_suffix=_read_track_namespace(reader))
 
@@ -1796,6 +1827,7 @@ __all__ = [
     "Subscribe",
     "SubscribeNamespace",
     "SubscribeOk",
+    "SubscribeTracks",
     "TrackNamespace",
     "TrackStatus",
     "compare_locations",
@@ -1824,6 +1856,7 @@ __all__ = [
     "encode_subscribe",
     "encode_subscribe_namespace",
     "encode_subscribe_ok",
+    "encode_subscribe_tracks",
     "encode_track_status",
     "is_retryable_publish_done_status",
     "is_retryable_request_error_code",

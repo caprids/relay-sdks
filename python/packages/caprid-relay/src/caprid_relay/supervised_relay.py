@@ -31,7 +31,13 @@ from ._supervision import (
 from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
 from ._validation import namespace_fields
 from .cancellation import CancellationToken
-from .connect_session import DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RelayTransportFactory, TokenProvider
+from .connect_session import (
+    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT,
+    Framing,
+    RelayTransportFactory,
+    TokenProvider,
+)
 from .publishing_roots import PublishingRoots, PublishingRootsHandlers
 from .relay_session import RelaySession, connect_relay
 from .supervised_subscriber import WantHandlers, _WantSurface
@@ -61,6 +67,17 @@ class SupervisedRelay:
     def generation(self) -> str | None:
         """The live connection's generation field, or ``None`` between connections and after closing."""
         return self._supervisor.generation
+
+    @property
+    def framing(self) -> Framing | None:
+        """Which transport the live connection runs on, as its :attr:`RelaySession.framing` says.
+
+        ``None`` while no connection serves: before the first one, while reconnecting, and from :meth:`close` on. It
+        already holds the new connection's value when ``on_status("live")`` is called, and it is ``None`` again before
+        ``on_status`` reports ``reconnecting``. A rotation keeps the status ``live``: this changes with
+        ``generation``, in the turn the replacement takes over and before ``on_generation`` is called for it.
+        """
+        return self._supervisor.framing
 
     @property
     def status(self) -> SupervisedStatus:
@@ -255,6 +272,7 @@ async def _supervise_relay(
         return SupervisedConnection(
             closed=session.closed,
             expires_at=session.expires_at,
+            framing=session.framing,
             close=session.close,
             subscriber=session,
             publish=session.publish,

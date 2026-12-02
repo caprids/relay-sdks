@@ -295,8 +295,10 @@ describe('withWebSocketFallback', () => {
     const { dialled } = fakeWebTransport('succeed');
     const onFallback = vi.fn();
     const connection = withWebSocketFallback({ onFallback })(`${origin}/moq`, ['moqt-22']);
+    expect(connection.transport.framing).toBeUndefined();
     await connection.ready;
     expect(connection.framing).toBe('webtransport');
+    expect(connection.transport.framing).toBe('webtransport');
     expect(connection.transport.protocol).toBe('moqt-22');
     expect(dialled).toEqual([`${origin}/moq`]);
     expect(onFallback).not.toHaveBeenCalled();
@@ -312,9 +314,12 @@ describe('withWebSocketFallback', () => {
     fakeWebTransport('fail');
     const onFallback = vi.fn();
     const connection = withWebSocketFallback({ onFallback })(`${origin}/moq?jwt=t`, ['moqt-22']);
+    // While dialing, the connection says WebTransport and the transport says nothing yet.
     expect(connection.framing).toBe('webtransport');
+    expect(connection.transport.framing).toBeUndefined();
     await connection.ready;
     expect(connection.framing).toBe('websocket');
+    expect(connection.transport.framing).toBe('websocket');
     expect(connection.transport.protocol).toBe('moqt-22');
     expect(onFallback).toHaveBeenCalledOnce();
     expect(onFallback.mock.calls[0]?.[0]).toBe(connection.fallback);

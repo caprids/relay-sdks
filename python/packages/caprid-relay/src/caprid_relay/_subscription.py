@@ -435,10 +435,9 @@ class RelaySubscription(Subscription):
             try:
                 self._finish(SubscriptionEnd(kind="rejected", cause="request-error", accepted=False, error=error))
             except Exception:
-                # Inside the core's request reader a raising callback fails that task, which is logged
-                # at debug level and dropped. This runs outside it, so contain the raise the same way
-                # rather than hand it to the loop's exception handler.
-                _log.debug("subscription callback failed while recording a rejection", exc_info=True)
+                # _finish() contains a raising consumer itself. This catches anything else it raises,
+                # which would otherwise reach the loop's exception handler.
+                _log.debug("recording a rejection failed", exc_info=True)
 
         asyncio.get_running_loop().call_soon(reject)
 
@@ -465,13 +464,19 @@ class RelaySubscription(Subscription):
                         self._core.update(parameters)
             except Exception as error:
                 # Enqueue-time validation encoded each update with this request's id, so a raise here
-                # is a core fault. Letting it escape into the core's request reader would disable the
-                # subscription silently; end it loudly instead. Readiness settled first, so a caller
+                # is a core fault. Escaping into the core, it would only be logged and leave the update
+                # unsent; end the subscription loudly instead. Readiness settled first, so a caller
                 # awaiting it sees the acceptance and then this ending.
                 self._cancel_with(error)
                 return
+        # Each delivery is isolated, so one raising consumer keeps the event from none of the others.
+        # The core would contain an escaping raise too (issue #575), but the consumers after it would
+        # miss the event.
         for consumer in list(self._consumers):
-            consumer.event(event)
+            try:
+                consumer.event(event)
+            except Exception:
+                _log.exception("A consumer raised during delivery; the subscription delivers regardless")
 
     def _finish(self, end: SubscriptionEnd) -> None:
         if self._end is not None:
@@ -490,7 +495,10 @@ class RelaySubscription(Subscription):
         consumers = list(self._consumers)
         self._consumers.clear()
         for consumer in consumers:
-            consumer.ended(end)
+            try:
+                consumer.ended(end)
+            except Exception:
+                _log.exception("A consumer raised on ending; the subscription ends regardless")
 
 
 __all__ = [

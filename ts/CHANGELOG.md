@@ -7,6 +7,82 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
+  solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
+  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write failed
+  with `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
+  `put` claim, `announced` rejects at once with `NAMESPACE_NOT_SOLICITED` in phase `connection`, and a write or
+  `openGroup` that would wait for demand fails at once with `NAMESPACE_NOT_SOLICITED` in phase `waiting-for-demand`.
+  The message names the token's missing publish grant. This covers `connectRelayPublisher`, publications on
+  `connectRelay`, and every generation of `connectSupervisedPublisher` and `connectSupervisedRelay`, each checked with
+  its own token. Connecting and `registerTrack` still succeed, the connection and its tracks stay open, and a
+  supervisor does not reconnect for such a generation; its next rotation asks `getToken` again. The SDK reads the
+  `put` and `get` claims without verifying them, only for this check, and skips it for anything else: a token with
+  neither claim, a `put` of any kind other than an empty array (`""` grants everything under the root), a token that
+  is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
+  reports `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
+  `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
+- **Breaking**, `@caprid/relay/media`: argument checks now follow the shared rule, a wrong type is a `TypeError` and a
+  value of the right type out of range is a `RangeError` (#498). This changes the error class that four calls throw,
+  which matters to code that catches one class:
+  - `createFrameWriter` throws `TypeError`, not `RangeError`, for a `maxBacklog` that is not a number, such as `'8'`
+    or `true`. A fractional `maxBacklog` or one below 1 is still a `RangeError`.
+  - `createFrameWriter` throws `RangeError`, not `TypeError`, for a `grouping` string other than `'keyframe'` or
+    `'frame'`, such as `'gop'`. A `grouping` that is not a string is still a `TypeError`.
+  - `createReplaceableTrack` throws `TypeError`, not `RangeError`, for a `demandWaitMs` that is not a number, such as
+    `'1'` or `true`. A negative, NaN or infinite value, or one above 2147483647, is still a `RangeError`.
+  - `createReplaceableTrack` throws `TypeError` for a `writer` that is not an object. It used to spread a string's
+    characters into the frame writer options, or ignore a number, and carry on.
+- `@caprid/moq-core`: the core contains every application callback it calls, so one that throws ends nothing and is
+  never mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `trackStatus` and
+  `subscribeNamespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to
+  `subscriber.trackSource`, which reach the core unchanged. Before, a throw from `onObject` or `onSubgroupEnd` was
+  reported as `onSubgroupReset` carrying the application's own error, and the rest of that subgroup was dropped; a throw
+  from `onEntry` or `onEnd` was reported as a fetch `onReset` in the same way. A throw from a control-message handler
+  such as `onOk`, `onDone` or `onGoaway` cancelled the request on the wire with nothing logged, and no later callback
+  for it ran. A thrown `MoqtProtocolError` closed the session with `PROTOCOL_VIOLATION`. A throw from a session or
+  publish session callback could stop the work in progress: a throwing `onSubscribe` left a subscription accepted but
+  never bound; a throwing `onReady` stopped the session reading its control stream, so a later GOAWAY on it was lost;
+  and a throwing callback during teardown stopped the teardown before the rest of the pending requests and `onClosed`
+  heard of it. The core now logs the throw with `console.error`, with the thrown value as the error's `cause`, and
+  carries on delivering, to that callback and to the others. A throw that the subscription from `subscribe`,
+  `subscribeSwitchable` or a supervised `want` contains (#509) never reaches the core, so it is still logged once. This
+  is a behaviour change for an application that threw on purpose. To end a subscription or fetch from a handler, call
+  its `cancel()`. To close the session, call `close()` or `destroy()`. A `destroy()` whose `onClosed` throws no longer
+  throws itself.
+- `@caprid/moq-core` and `@caprid/relay`: an object whose status is not normal can no longer carry properties, in
+  either direction (#514). MOQT draft-22 §11.1.2 allows properties only on an object with status Normal, and requires
+  an endpoint that receives them on any other object to close the session.
+  - Receiving: a subgroup object with an end-of-group or end-of-track status and a non-empty Properties block now
+    closes the session with `PROTOCOL_VIOLATION`. The SDK used to deliver it to `onObject` with the properties
+    attached. A conforming peer never sends one, and moq-relay does not.
+  - Sending: a group writer's `write`, `writeText` and `writeJSON` throw a `RangeError` when called with an empty
+    payload, a `status` of `end-of-group` or `end-of-track`, and a non-empty `properties` list. This is a behaviour
+    change: the call used to succeed and send an object that a conforming receiver answers by closing the session.
+    Nothing is written and the group stays open, so drop `properties` from the marker and write again. A status
+    passed with a payload was never sent and still is not, so that object keeps its properties.
+  - The core subgroup writer's `writeObject` rejects the same object with a `MoqtProtocolError`, for a caller that
+    writes through `@caprid/moq-core` directly.
+- `@caprid/moq-media`: the frame sequencer resyncs forward through a wait for a missing video frame (#511). When a
+  gap inside a group, or a next group that started without its keyframe, coincided with a clock anchored on a
+  backlog, the sequencer used to wait out the gap deadline even though a newer keyframe was more than the target
+  latency ahead of the position. The keyframe then went out marked `gap`, `stats.resyncs` did not count it, the
+  clock was not reset, and the backlog stayed as added latency for the rest of the stream. An audio track on the
+  same clock hid this, so it showed on video-only streams and while audio was silent. The sequencer now passes
+  over the group it was waiting on, resets the clock and delivers the keyframe marked `resync`, as it already did
+  with no gap in the way. Nothing to change in an application.
+- `@caprid/moq-core`: an incoming SUBSCRIBE_TRACKS (0x51) request is refused with REQUEST_ERROR `NOT_SUPPORTED`, as
+  every other request the SDK does not serve already is (#513). It used to close the whole session as an unknown
+  message type. No released moq-relay sends this request, but the relay's main branch does when someone lists a
+  peer's tracks, so a publisher on an older SDK would lose its connection there. A malformed SUBSCRIBE_TRACKS is
+  still a protocol violation. Nothing to change in an application.
+- `@caprid/relay`: a subscription callback that throws no longer ends the subscription (#509). A synchronous throw
+  from a handler such as `onPublisherDone`, `onGoaway` or `onSubscribed` used to cancel the subscription on the wire
+  with nothing logged, and no later callback for the request stream ran. A throw from `onObject` was reported as a reset of the subgroup, and
+  the rest of that subgroup was dropped. The SDK now logs the throw with `console.error`, with the thrown value as
+  the error's `cause`, and keeps delivering to every handler. This covers `subscribe`, `subscribeSwitchable` and a
+  supervised subscriber's `want`. Handlers given to `subscriber.trackSource.subscribe` are contained by the core
+  instead (#575). Nothing to change in an application.
 - **Breaking**, `@caprid/relay-websocket`: `withWebSocketFallback`'s `onFallback` is called with the
   `WebSocketFallbackReport` the connection's `fallback` holds, not with `undefined` or an error (#383). Branch on
   `report.reason`: `'unavailable'` (the runtime has no usable WebTransport, or refused the dial), `'slow'` (the
@@ -34,6 +110,28 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/moq-core`: `createMoqtPublishSession` takes `servesAfterGoaway`. With it, a namespace whose announce carrier
   ends after a GOAWAY is reported through `onAnnounceEnded`, for an application that keeps the session serving after
   the GOAWAY. Without it, nothing changes: after a GOAWAY that ending is the orderly drain and is not reported.
+- **Breaking**, `@caprid/relay-websocket`: `framing` is the one name for which transport a connection runs on
+  (#382). `FallbackCarrier` is removed, and `FallbackTransport.carrier` is now `FallbackTransport.framing`, still
+  `undefined` until `ready`. It and `FallbackConnection.framing` are typed `'webtransport' | 'websocket'`, the two
+  values of `@caprid/relay`'s `TransportFraming` the fallback dials. Read `transport.framing` where you read
+  `transport.carrier`, and use `TransportFraming` from `@caprid/relay` where you used `FallbackCarrier`. No alias is
+  kept. Most applications no longer need either: every connection now has its own `framing`.
+- **Breaking**, `@caprid/relay/diagnostics`: client diagnostics name the transport `framing`, not `carrier`, on the
+  `link` and `dial` events and in the `link` section (#382). A collector, dashboard or `followDiagnostics` reader that
+  reads `carrier` from 0.6.0 clients has to read `framing` from this release on; while both versions report, read
+  `framing` and fall back to `carrier`. The `link` section now holds `framing` and `relay` only while the status is
+  `live`, and they are the connection serving then (#381). Before, it kept the last connection's values while
+  reconnecting and after closing, and took a rotation's replacement's values while that replacement was still being
+  checked, even when the supervisor then discarded it.
+- `@caprid/relay`: every connection says which transport it runs on, as a read-only `framing` typed `TransportFraming`
+  (`'webtransport' | 'native-quic' | 'websocket'`) (#381). On `RelayPublisher`, `RelaySubscriber` and `RelaySession`
+  it is the transport factory's `framing` once the transport is ready, fixed for the connection's life, and
+  `'webtransport'` for a factory that names none; behind `withWebSocketFallback()` it names the dial that won. On
+  `SupervisedPublisher`, `SupervisedSubscriber` and `SupervisedRelay` it is the current connection's, `undefined` while
+  none is up. It holds the new connection's value by the time `onStatus('live')` runs, and changes on a rotation, with
+  `generation`, before `onGeneration` runs. The first `onStatus('live')` comes before the connect call returns, so read
+  the first value from the returned handle. `RelayTransportFactory`'s `framing` is now typed `TransportFraming`, the
+  same three values.
 - `@caprid/relay/diagnostics`: `publishCmcd(diagnostics, publication, options)` publishes CMCD v2 (CTA-5004-B) records
   on a third track, `diag.cmcd`, in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them (#435): one record
   per remote media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each
@@ -44,6 +142,14 @@ each section says what changed and what to do about it. How to cut a release is 
   frame reader on a want names what it reads in its `receive` section (`namespace`, `track`), and how long since its
   latest object (`sinceObjectMs`). A `link` or `want` event with an error carries its `code`. A test that calls
   `onSubscribed` by hand with `{ namespace }` alone needs the track too.
+- `@caprid/relay/diagnostics`: a connection attempt that comes up after `close()` reports no `dial` event and leaves
+  the `link` section's `carrier` and `relay` alone. Before, it recorded a `dial` with outcome `ok` and pointed the
+  link at the relay the supervisor then closed. The link now takes an attempt's carrier and relay only when the
+  attempt succeeds, as Python's SDK does. Nothing to change in an application.
+- `@caprid/relay`: a frame writer's diagnostics count an input gap only while the relay wants the track. A frame handed
+  over without demand is not measured, and the end of demand forgets the latest media time, so a simulcast layer the
+  encoder idled while nobody subscribed no longer reports its idle minutes as an `input-gap` when a viewer wants it
+  again. Nothing to change in an application.
 
 ## 0.6.0
 

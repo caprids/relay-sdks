@@ -6,7 +6,7 @@
  * connections".
  */
 import type { Diagnostics } from './client-diagnostics.js';
-import type { RelaySessionHooks } from './connect-session.js';
+import type { RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { diagnosticsOption } from './diagnostics-report.js';
 import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
 import { type ConnectRelaySessionOptions, connectRelay, type RelaySession } from './relay-session.js';
@@ -92,6 +92,14 @@ export interface SupervisedPublication {
 export interface SupervisedRelay extends WantSurface {
   /** The live connection's generation field, or `undefined` between connections and after closing. */
   readonly generation: string | undefined;
+  /**
+   * Which transport the live connection runs on, as its `RelaySession.framing` says, or `undefined` while no
+   * connection serves: before the first one, while reconnecting, and from `close()` on. It already holds the new
+   * connection's value when `onStatus('live')` is called, and it is `undefined` again before `onStatus` reports
+   * `reconnecting`. A rotation keeps the status `live`: this changes with `generation`, in the turn the replacement
+   * takes over and before `onGeneration` is called for it.
+   */
+  readonly framing: TransportFraming | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
@@ -172,6 +180,7 @@ export async function superviseRelay(
         get expiresAt() {
           return session.expiresAt;
         },
+        framing: session.framing,
         close: () => session.close(),
       };
     },
@@ -193,6 +202,9 @@ export async function superviseRelay(
   return {
     get generation() {
       return supervisor.generation;
+    },
+    get framing() {
+      return supervisor.framing;
     },
     get status() {
       return supervisor.status;
