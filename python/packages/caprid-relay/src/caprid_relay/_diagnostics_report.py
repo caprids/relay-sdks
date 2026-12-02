@@ -163,11 +163,12 @@ DIAL_REPORT: ContextVar[DialReport | None] = ContextVar("caprid_relay_dial_repor
 
 
 class LinkReport:
-    """What a supervisor reports, under the scope it is given: a ``link`` event on each status change (with what
-    carries the connection and the relay's host when it goes live, and the error that ended the last one), a ``dial``
+    """What a supervisor reports, under the scope it is given: a ``link`` event on each status change (with the
+    connection's framing and the relay's host when it goes live, and the error that ended the last one), a ``dial``
     event per connection attempt, a ``generation`` event for each generation a publishing connection serves, a
     ``publication`` event per root it publishes, a ``link`` section, and while a connection whose transport has
-    ``get_stats()`` is live, a ``transport`` section."""
+    ``get_stats()`` is live, a ``transport`` section. The ``link`` section holds ``framing`` and ``relay`` only while
+    the status is ``live``: the connection serving now, never the last one."""
 
     __slots__ = ("_attempts", "_diagnostics", "_state", "_stop_watching")
 
@@ -183,9 +184,14 @@ class LinkReport:
         state["status"] = status
         if status == "live":
             state["connects"] += 1
+        else:
+            # What carried the last connection is not what carries the next: the section shows neither until one is
+            # live.
+            state.pop("framing", None)
+            state.pop("relay", None)
         fields: dict[str, object] = {"status": status}
-        if status == "live" and state.get("carrier") is not None:
-            fields["carrier"] = state["carrier"]
+        if status == "live" and state.get("framing") is not None:
+            fields["framing"] = state["framing"]
         if status == "live" and state.get("relay") is not None:
             fields["relay"] = state["relay"]
         if error is not None:
@@ -193,11 +199,14 @@ class LinkReport:
             fields["code"] = failure_code(error)
         self._diagnostics.event("link", fields)
 
-    def carrier(self, framing: str | None, endpoint: str | None) -> None:
-        """The connection that is about to go live: what carries it, and the endpoint it reached."""
+    def serving(self, framing: str | None, endpoint: str | None) -> None:
+        """The connection that is about to serve, as the supervisor takes it: its framing and the endpoint it reached.
+
+        Called before the status goes ``live``, and again when a rotation's replacement takes over while the status
+        stays ``live``."""
         state = self._state
         if framing is not None:
-            state["carrier"] = framing
+            state["framing"] = framing
         relay = None if endpoint is None else endpoint_host(endpoint)
         if relay is None:
             state.pop("relay", None)
@@ -209,12 +218,12 @@ class LinkReport:
         self._diagnostics.event("generation", {"generation": generation})
 
     def dial(self, started_ms: float, report: DialReport, error: BaseException | None = None) -> None:
-        """A connection attempt ended: a ``dial`` event with its number, the carrier and relay host it reached, how
+        """A connection attempt ended: a ``dial`` event with its number, the framing and relay host it reached, how
         long it took from its start, and how it ended."""
         self._attempts += 1
         fields: dict[str, object] = {"attempt": self._attempts}
         if report.framing is not None:
-            fields["carrier"] = report.framing
+            fields["framing"] = report.framing
         relay = None if report.endpoint is None else endpoint_host(report.endpoint)
         if relay is not None:
             fields["relay"] = relay

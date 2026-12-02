@@ -83,6 +83,17 @@ against that file.
 - The application can give the SDK a cancellation primitive, such as an abort signal or a
   cancellation token, that governs the connection's entire lifetime rather than only setup.
 - Every connection exposes a way to observe its closure and the error that caused it, if any.
+- Every connection says which transport it runs on, as `framing`: `webtransport`, `native-quic` or
+  `websocket` ([TA-1](transport-adapter.md)), typed `TransportFraming` in TypeScript and `Framing` in
+  Python ([#381](https://github.com/muxinc/relay-sdks/issues/381)). It is the transport factory's
+  `framing`, read once the transport is ready, the same value the connection's CLIENT_SETUP was
+  built for. A factory that leaves `framing` out is WebTransport, as SETUP takes it. On
+  `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the connection's life. A
+  `withWebSocketFallback()` connection reports the dial that won, never `webtransport` while both are
+  dialing, because the connection reads the factory only once `ready` has resolved. Python's default
+  factory gives `native-quic`; Python has no WebSocket transport, so `websocket` appears there only
+  from an application's own factory. The supervised connections' `framing` follows the connection
+  that serves ([supervised connections](#supervised-connections)).
 - A GOAWAY from the relay ends the connection with an error. The application opens a replacement.
   Subscriptions still awaiting their first response end as terminated by the closure (see
   "Subscription lifecycle"). Accepted or cancelled requests do not receive a second initial
@@ -128,7 +139,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `DELIVERY_TIMEOUT` | An object outlived its [delivery timeout](#delivery-timeouts) before it reached the transport. The data is stale: do not retry it as it is; choose fresh data or the next random-access point. |
 | `CLOSED` | The handle is closed; use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation or finish/abort the open group before starting another. |
-| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher; check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher; check the namespace and token configuration. A later matching solicitation can restore demand. Reported at once, and final for the connection, when the token grants no publishing at all (a `get` claim and no `put` claim): connect with a token whose `put` covers the namespace ([publishing](#publishing)). |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement; open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed; inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled; the subscription was cancelled. Choose a suitable capacity or faster consumption before subscribing again. |
@@ -787,6 +798,16 @@ Every supervisor:
   attempt that is not retried (that failure). It never rejects. A [rotation](#rotation) reports
   nothing: the status stays `live`.
 - Replace their connection before its credential expires, make-before-break ([rotation](#rotation)).
+- Say which transport the connection that serves runs on, as a read-only `framing`: that
+  connection's own `framing` ([connection](#transport-fallback)), or `undefined` / `None` while no
+  connection serves: before the first, while reconnecting, and from `close()` on. There is no
+  callback argument or observable for it. It already holds the new connection's value when the
+  status callback reports `live`, and it is `undefined` / `None` again before the status callback
+  reports `reconnecting`. A [rotation](#rotation) keeps the status `live` and changes `framing` in the
+  turn the replacement takes over, together with `generation`, before `onGeneration` /
+  `on_generation` runs for it. A supervised subscriber has no generation and no callback marks its
+  rotation, so an application that shows the transport reads `framing` when it renders, not once per
+  `live` ([#381](https://github.com/muxinc/relay-sdks/issues/381)).
 - Given no endpoint, dial the [token-rooted endpoint](#token-rooted-endpoint) their first connection
   dialed, once it is up, for every later connection, so a later token whose grant does not cover it
   fails `UNAUTHORIZED` instead of moving to another room.
@@ -880,6 +901,15 @@ taken over.
 - `demandChanges()` spans generations. It reports the current state first, `false` when a
   generation that had demand is lost, and the next generation's changes after it. It ends when
   the track closes.
+- **A generation whose token grants no publishing stays up.** The supervisor checks each
+  generation's own token, since the provider can return a different one per connection. A
+  generation whose token grants no publishing ([publishing](#publishing)) serves nothing: its
+  writes that would wait for demand fail with `NAMESPACE_NOT_SOLICITED` (after the 250 ms
+  closure grace that tells a failed operation from the connection's end), not `RECONNECTING`.
+  The supervisor does not reconnect for it, since the session has not ended, so a token that cannot
+  publish never drives a reconnect loop. The next rotation, at the credential's expiry or on
+  `rotate()`, asks the provider again and checks the new token. A supervised relay's publications
+  behave the same.
 - `close()` stops reconnecting and closes the live generation, as the primitive's `close()` does.
 
 ### Supervised subscriber
@@ -1171,6 +1201,7 @@ and every publishing-roots view.
   the demand deadline expires, the write reports a namespace coverage error instead of an ordinary
   demand timeout. Check the token and namespace before retrying. This does not prove authorization
   was denied: solicitations can arrive independently, and a later matching prefix permits writes.
+  The one exception is a token that grants no publishing at all, below.
 - `publisher.announced` settles once the namespace has been handed to the transport on a
   solicitation that covers it, no earlier than the first registered track. It is the strongest fact
   the publisher has: the relay acknowledges an announce with nothing and routes subscribes about a
@@ -1178,7 +1209,38 @@ and every publishing-roots view.
   connection's closure terminates it if that comes first, with the closure's error or `CLOSED`
   after a clean shutdown. What a write waiting for demand reports at its deadline meanwhile depends
   on whether any solicitation arrived: `NAMESPACE_NOT_SOLICITED` when some did and none covers the
-  namespace, `WRITE_TIMEOUT` when none arrived at all, as with a token that grants no publishing.
+  namespace, `WRITE_TIMEOUT` when none arrived at all.
+- **A token that grants no publishing fails at once.** moq-relay solicits a publisher's namespaces
+  from its token's publish grant, so a token that grants subscribing and nothing to publish gets no
+  solicitation and no refusal at all ([get-only publisher](relay-interop.md#get-only-publisher)). On
+  the wire that silence looks like a solicitation that has not arrived yet, so the SDKs read the
+  token instead (#489). When the connection's token is a JWT with a `get` claim and no `put` claim,
+  read without verifying it, every publication on that connection fails with
+  `NAMESPACE_NOT_SOLICITED` and a message that names the token's missing publish grant:
+  `announced` rejects at once, in phase `connection`, and a write or group that would wait for
+  demand fails at once, in phase `waiting-for-demand`, instead of at its deadline. Connecting and
+  `registerTrack` / `register_track` still succeed, the connection and its tracks stay open, and
+  demand that arrives anyway is served. Unlike the general case above, this error is final for the
+  connection: a session's grant cannot change, so no later solicitation will come. There is no
+  timer on `announced`, and the SDK never sends PUBLISH_NAMESPACE to provoke a refusal.
+  The rule is narrow. Anything it does not match skips the check and leaves the relay the
+  authority:
+  - `get` is a string or a non-empty array of strings. A token without one, including a token with
+    neither claim, is skipped.
+  - `put` is absent, which is how Switchboard writes an empty publish grant, or an empty array. A
+    `put` string (`""` grants everything under the root), a non-empty array, `null` or any other
+    type is skipped.
+  - A token with `publish` or `subscribe` claims uses moq-auth's pattern encoding, which never mixes
+    with `put` and `get`, and is skipped. So are a token that is not a JWT with a JSON object
+    payload and a connection with no token.
+  - The SDKs do not match `put` prefixes against the namespace. A `put` that grants some other
+    namespace gets solicitations for that prefix, and its writes report `NAMESPACE_NOT_SOLICITED`
+    at the deadline, as above.
+  This check is the only use the SDKs make of `put` and `get`. With `exp`
+  ([credential lifetime](#credential-lifetime)) and `root`
+  ([token-rooted endpoint](#token-rooted-endpoint)), they are the only claims the SDKs read, and
+  they never verify them. Code that matched `WRITE_TIMEOUT` for a get-only token now sees
+  `NAMESPACE_NOT_SOLICITED`.
 - Two publishers may announce the same namespace, and nothing warns either one or any subscriber.
   On moq-relay 0.17.0 the relay picks one of the two announcing connections for new subscribers,
   effectively at random (a hash of the namespace and each connection's random hop id ranks the
@@ -1467,6 +1529,7 @@ unless stated otherwise.
 | Phase | Interruption | Reported to the caller | Wire effect | Track afterwards | Source |
 | --- | --- | --- | --- | --- | --- |
 | waiting-for-demand | write deadline expires | `WRITE_TIMEOUT`, or `NAMESPACE_NOT_SOLICITED` when solicitations arrived but none covers the namespace; phase `waiting-for-demand` | nothing sent | open; the next write waits for demand again | SDK policy: the protocol has no timer for awaiting a subscription (§15.6 only warns of idle timeout) |
+| waiting-for-demand | the operation starts with no demand, on a connection whose token grants no publishing | `NAMESPACE_NOT_SOLICITED` at once, phase `waiting-for-demand` | nothing sent | open; every later write that would wait for demand fails the same way | SDK policy: a session's grant cannot change, so no solicitation will come ([publishing](#publishing)) |
 | waiting-for-demand | object timeout expires: the publisher's value, the only one that applies before the group's value is fixed | `DELIVERY_TIMEOUT`, phase `waiting-for-demand` | nothing sent | open; the next write waits for demand again | §5.2: an object's age counts from when the application provided it, and is checked before it reaches the transport |
 | waiting-for-demand | relay subscription ends while waiting | the wait continues until the deadline | nothing sent | open | SDK policy |
 | waiting-for-demand | caller cancels | the caller's reason, unwrapped; phase `waiting-for-demand` | nothing sent | open | SDK policy |
@@ -2252,22 +2315,28 @@ fallback factory.
   CMCD's `ec` carries.
   - A supervised publisher, under its scope `publisher`, a supervised subscriber, under
     `subscriber`, and a supervised relay, under `relay`: a `link` event on each status change
-    (`status`; `carrier`, the transport's framing, and `relay`, the endpoint's host and port, when it
-    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `carrier`,
-    `relay`, `connects`, and the `generation` of a publisher or relay). `relay` is never the path or
+    (`status`; `framing`, the transport's framing, and `relay`, the endpoint's host and port, when it
+    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `framing`,
+    `relay`, `connects`, and the `generation` of a publisher or relay). The section holds `framing` and
+    `relay` only while the status is `live`, and they are the connection serving then: a rotation's
+    replacement once it takes over, never an attempt still connecting or one the supervisor discarded,
+    and neither while reconnecting or closed. Before
+    [#382](https://github.com/muxinc/relay-sdks/issues/382), 0.6.0 named the field `carrier` on the
+    `link` and `dial` events and in the `link` section, and kept the last connection's values in
+    the section while reconnecting. `relay` is never the path or
     the query, which can carry the token; it joins a client's lines with that relay's logs. The publisher and the relay add a `generation` event for each generation
     they serve, a reconnect's or a rotation's; a subscriber's connections serve no namespace, so it
     reports none.
   - Each of them also reports a `dial` event for every connection attempt, its first and each
-    reconnect's or rotation's, as it ends: `attempt` (from 1), `carrier` (the transport's framing:
+    reconnect's or rotation's, as it ends: `attempt` (from 1), `framing` (the transport's framing:
     the one that came up, or on a failure the last one dialed), `relay` (the host and port, as
     above), `ms` (from the attempt's start, the token's fetch included, to its outcome) and
     `outcome`: `ok`, `timeout` (`CONNECTION_TIMEOUT`), `refused` (`UNAUTHORIZED`) or `error`, each but
     `ok` with `error` as above. An attempt the client's own `close()` cut short is not reported. A
-    field the attempt never reached is absent: no `relay` when the token never came, no `carrier`
-    before a transport was made. When the transport factory fell back to a second carrier
+    field the attempt never reached is absent: no `relay` when the token never came, no `framing`
+    before a transport was made. When the transport factory fell back to a second transport
     (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`; TypeScript only,
-    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the carriers), and `reason`: `unavailable` (no
+    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the framings), and `reason`: `unavailable` (no
     usable `WebTransport`, or the runtime refused the dial, with `error`), `slow` (its handshake had
     not completed within the WebSocket delay, 250 ms by default) or `failed` (with `error`). It is
     reported whichever dial then won, and whether the attempt succeeded: a WebSocket dial stuck

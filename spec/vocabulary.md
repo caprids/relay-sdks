@@ -49,6 +49,7 @@ without a row here is a bug.
 | Options every connection takes: endpoint, token provider, lifetime cancellation, connection deadline, transport | `ConnectRelayOptions` (`url`, `getToken`, `signal`, `connectTimeoutMs`, `createTransport`) | the shared keyword arguments of both entry points (`url`, `get_token`, `cancellation`, `connect_timeout`, `create_transport`) |
 | A token with the time the relay stops honoring it, which a token provider may return | `RelayCredential` (`token`, `expiresAt`: a `Date`) | `RelayCredential` (`token`, `expires_at`: an aware `datetime`) |
 | When the relay will end a connection for its credential's expiry | `connection.expiresAt` (`Date \| undefined`) | `connection.expires_at` (`datetime \| None`) |
+| Which transport a connection runs on (TA-1): one word, `framing`, for the factory's field, the connection's member and client diagnostics | `connection.framing` on `RelayPublisher`, `RelaySubscriber` and `RelaySession` (`TransportFraming`: `'webtransport' \| 'native-quic' \| 'websocket'`, fixed for the connection); on `SupervisedPublisher`, `SupervisedSubscriber` and `SupervisedRelay` the serving connection's (`TransportFraming \| undefined`) | `connection.framing` on the same six (`Framing`, the same strings; `Framing \| None` on the supervised ones), exported from `caprid_relay` |
 | A subscriber's max age on its SUBSCRIBE (the MoQ Timestamp extension's MAX_AGE, `0x915C6`, in milliseconds), and whether the relay declared it so the SDK sends it | `parameters.maxAge` (`MessageParameters`); `subscriber.maxAgeSupported` (`boolean`) | `parameters.max_age` (`MessageParameters`); `subscriber.max_age_supported` (`bool`) |
 | Options only a subscriber connection takes | `ConnectRelaySubscriberOptions`: the shared options plus `requestTimeoutMs` | `connect_relay_subscriber`'s shared keyword arguments plus `request_timeout` |
 | Options only a publisher connection takes | `ConnectRelayPublisherOptions`: the shared options plus `namespace`; no request deadline | `connect_relay_publisher`'s shared keyword arguments plus `namespace`; no request deadline |
@@ -59,7 +60,7 @@ without a row here is a bug.
 | How many unidirectional streams the relay may keep open to a native QUIC connection at once (the MAX_STREAMS credit granted) | `nativeQuicTransport({ anticipatedConcurrentIncomingUnidirectionalStreams })` from `@caprid/relay-quic`: 1000 by default, an integer from 1 to 65535 | no option: `caprid_relay.quic` grants 1000, in place of aioquic's 128 |
 | Write a qlog trace per native QUIC connection | `nativeQuicTransport({ qlogDir })` from `@caprid/relay-quic`, or `RELAY_QUIC_QLOG_DIR` | not yet (TypeScript only) |
 | A transport factory that speaks QMux over WebSocket: subprotocols `qmux-01.moqt-22` then `qmux-01.moqt-20`, path and token in the upgrade URL, `framing: 'websocket'` | `createWebSocketTransport()` from `@caprid/relay-websocket` returns `WebSocketTransportFactory`; each call returns `WebSocketConnection` (`transport`, a `WebSocketMoqtTransport` with the selected `protocol`; `ready`; `framing: 'websocket'`) | not applicable: the Python SDK ships no WebSocket adapter (#321) |
-| WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`, called with the `WebSocketFallbackReport`); returns `FallbackTransportFactory`, each call returning `FallbackConnection` (`transport`, a `FallbackTransport`; `ready`; `framing`, a `FallbackCarrier`: `'webtransport'` until WebSocket wins; `fallback`, a `WebSocketFallbackReport` once the WebSocket dial started) | not applicable |
+| WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`, called with the `WebSocketFallbackReport`); returns `FallbackTransportFactory`, each call returning `FallbackConnection` (`transport`, a `FallbackTransport`; `ready`; `framing`, `'webtransport' \| 'websocket'`, `TransportFraming` narrowed to the two it dials: the winner's once `ready` resolves, `'webtransport'` before then; the transport's own `framing` is `undefined` until `ready`; `fallback`, a `WebSocketFallbackReport` once the WebSocket dial started) | not applicable |
 | Consume one subscription as an async iterator | `subscriber.subscribeEvents(options, buffer?)` (`buffer`: `SubscriptionEventOptions`) returns `SubscriptionEvents` | `subscriber.subscribe_events(namespace, track, ...)` returns `SubscriptionEvents` |
 | One event from the events iterator | `SubscriptionEvent`, discriminated by `type` | `SubscriptionEvent`, the union of `SubscribedEvent`, `ObjectEvent`, `PublisherDoneEvent`, `SubgroupEndEvent`, `SubgroupResetEvent`, `StateNotifyEvent`, `GoawayEvent` and `UpdateOkEvent`, each also carrying `type` |
 | Protocol types borrowed from the core | `Goaway`, `KeyValuePair`, `LocationFilter`, `MessageParameters`, `MoqTrackSource`, `MoqtObject`, `MoqtTransport`, `PublishDone`, `RequestError`, `SubscribeOk`, `Subscription`, `SubscriptionHandlers`, re-exported as types | the same names re-exported from `moq_core`, plus `Closed`; every other core name is imported from `moq_core` |
@@ -508,9 +509,12 @@ NAMESPACE entry was handed to the transport on a solicitation that covers the na
 about a round trip later, so a subscribe that races the announce is rejected (16 `unroutable` from
 moq-relay 0.15.8, 404 before) and the application retries it (see `behavior.md`); a process that
 owns both sides awaits `announced` before subscribing, which removes most of that race. It stays
-pending while no solicitation covers the namespace, where the first write's
-`NAMESPACE_NOT_SOLICITED` is the diagnostic, and the connection's closure terminates it if that
-comes first, as it does `subscribed`.
+pending while no solicitation covers the namespace. The diagnostic is then what a write reports at
+its deadline: `NAMESPACE_NOT_SOLICITED` when solicitations arrived and none covers the namespace,
+`WRITE_TIMEOUT` when none arrived at all. A token that grants no publishing (a `get` claim and no
+`put` claim) can never be solicited, so for it `announced` rejects at once with
+`NAMESPACE_NOT_SOLICITED` (#489). The connection's closure terminates it if that comes first, as it
+does `subscribed`.
 
 It is a property awaitable like `closed` and `subscribed`; in Python a `RelayAwaitable[None]`.
 Not adopted: `announce()` as an awaitable verb (announcing is part of connecting and registering,
@@ -552,6 +556,25 @@ internal name it had (it dials whatever `WebTransport` the runtime has, not only
 `createWebTransportTransport` (stutters); a `browserTransport` constant (unlike the other
 factories, it could not take options later). Python needs no counterpart:
 `caprid_relay.quic.connect_quic` is the default `create_transport` and is already public.
+
+## Which transport: `framing`
+
+`framing` is the one word for which transport a connection runs on: the transport adapter
+contract's word (TA-1), a factory result's field, the member every connection has, and the field
+in client diagnostics (#382, #381). `@caprid/relay-websocket` used `carrier` for the same thing, as
+the type `FallbackCarrier` and the getter `FallbackTransport.carrier`, and 0.6.0's client
+diagnostics wrote `carrier` on the `link` and `dial` events. Two words for one value meant an
+application learned both and which to read when, so `carrier` was removed with no alias. The
+WebSocket package spells its two values out rather than importing `TransportFraming`, because the
+SDK builds it first and depends on nothing but the core; a type test in the SDK pins the two
+together. moq-core's "announce carrier", the stream a namespace solicitation keeps open, is a
+different and internal term and stays.
+
+The supervised connections expose it as a getter that reads the serving connection, not as an
+observable or a status-callback argument: an application reads it inside `onStatus('live')`, as it
+reads `generation`. Not adopted: `transport` (the connection's `MoqtTransport` object, which the SDK
+does not expose), `carrier`, and a `RelayFraming` alias beside `TransportFraming` (a second name for
+the same type).
 
 ## Names considered and left alone
 

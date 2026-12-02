@@ -6,6 +6,21 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking**, `caprid-relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
+  solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
+  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write
+  raised `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
+  `put` claim, `announced` raises `NAMESPACE_NOT_SOLICITED` at once, in phase `connection`, and a write or
+  `open_group` that would wait for demand raises `NAMESPACE_NOT_SOLICITED` at once, in phase `waiting-for-demand`.
+  The message names the token's missing publish grant. This covers `connect_relay_publisher`, publications on
+  `connect_relay`, and every generation of `connect_supervised_publisher` and `connect_supervised_relay`, each checked
+  with its own token. Connecting and `register_track` still succeed, the connection and its tracks stay open, and a
+  supervisor does not reconnect for such a generation; its next rotation calls `get_token` again. The SDK reads the
+  `put` and `get` claims without verifying them, only for this check, and skips it for anything else: a token with
+  neither claim, a `put` of any kind other than an empty list (`""` grants everything under the root), a token that
+  is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
+  raises `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
+  `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
 - **Breaking**, `caprid-relay`: `ReplaceableTrack` raises `ValueError` for a `demand_wait` above 2147483.647 seconds or
   one that is infinite, such as `float("inf")` (#498). It used to accept both. This is the bound every SDK deadline
   takes, and the TypeScript SDK's `demandWaitMs` has the same one. To wait as long as possible for a replacement's
@@ -21,6 +36,20 @@ is in [docs/releasing.md](../docs/releasing.md).
   `PlayoutClock` take; and `position_us` on `Transcript.cut`. `Diagnostics.events` compares such a `seq` with the
   sequence numbers as it does any other, so `10**400` returns no events where it used to raise `OverflowError`. Nothing
   else changes: each check refuses NaN and infinity as before.
+- **Breaking**, `caprid-relay`: client diagnostics name the transport `framing`, not `carrier`, on the `link` and
+  `dial` events and in the `link` section, as in the TypeScript SDK (#382). A collector, dashboard or
+  `follow_diagnostics` reader that reads `carrier` from 0.6.0 clients has to read `framing` from this release on; while
+  both versions report, read `framing` and fall back to `carrier`. The `link` section now holds `framing` and `relay`
+  only while the status is `live`, and they are the connection serving then (#381). Before, it kept the last
+  connection's values while reconnecting and after closing.
+- `caprid-relay`: every connection says which transport it runs on, as a read-only `framing` typed `Framing`
+  (`"webtransport"`, `"native-quic"` or `"websocket"`), which `caprid_relay` now exports (#381). On `RelayPublisher`,
+  `RelaySubscriber` and `RelaySession` it is the transport factory's `framing` once the transport is ready, fixed for
+  the connection's life: `"native-quic"` with the default factory, and `"webtransport"` for a `ConnectingTransport`
+  that leaves it out. On `SupervisedPublisher`, `SupervisedSubscriber` and `SupervisedRelay` it is the current
+  connection's, `None` while none is up. It holds the new connection's value by the time `on_status("live")` runs,
+  and changes on a rotation, with `generation`, before `on_generation` runs. The first `on_status("live")` comes
+  before the connect call returns, so read the first value from the returned handle.
 - `caprid-moq-core`: the core contains every application callback it calls, so one that raises ends nothing and is never
   mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `track_status` and
   `subscribe_namespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to

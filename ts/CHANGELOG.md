@@ -7,6 +7,21 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
+  solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
+  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write failed
+  with `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
+  `put` claim, `announced` rejects at once with `NAMESPACE_NOT_SOLICITED` in phase `connection`, and a write or
+  `openGroup` that would wait for demand fails at once with `NAMESPACE_NOT_SOLICITED` in phase `waiting-for-demand`.
+  The message names the token's missing publish grant. This covers `connectRelayPublisher`, publications on
+  `connectRelay`, and every generation of `connectSupervisedPublisher` and `connectSupervisedRelay`, each checked with
+  its own token. Connecting and `registerTrack` still succeed, the connection and its tracks stay open, and a
+  supervisor does not reconnect for such a generation; its next rotation asks `getToken` again. The SDK reads the
+  `put` and `get` claims without verifying them, only for this check, and skips it for anything else: a token with
+  neither claim, a `put` of any kind other than an empty array (`""` grants everything under the root), a token that
+  is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
+  reports `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
+  `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
 - **Breaking**, `@caprid/relay/media`: argument checks now follow the shared rule, a wrong type is a `TypeError` and a
   value of the right type out of range is a `RangeError` (#498). This changes the error class that four calls throw,
   which matters to code that catches one class:
@@ -76,6 +91,28 @@ each section says what changed and what to do about it. How to cut a release is 
   instead; one that checked for `undefined` checks `report.reason === 'unavailable'`; one that matched
   `err.name === 'WebTransportOutpaced'` checks `report.reason === 'slow'`, and that error is gone. A callback that
   ignores its argument needs no change.
+- **Breaking**, `@caprid/relay-websocket`: `framing` is the one name for which transport a connection runs on
+  (#382). `FallbackCarrier` is removed, and `FallbackTransport.carrier` is now `FallbackTransport.framing`, still
+  `undefined` until `ready`. It and `FallbackConnection.framing` are typed `'webtransport' | 'websocket'`, the two
+  values of `@caprid/relay`'s `TransportFraming` the fallback dials. Read `transport.framing` where you read
+  `transport.carrier`, and use `TransportFraming` from `@caprid/relay` where you used `FallbackCarrier`. No alias is
+  kept. Most applications no longer need either: every connection now has its own `framing`.
+- **Breaking**, `@caprid/relay/diagnostics`: client diagnostics name the transport `framing`, not `carrier`, on the
+  `link` and `dial` events and in the `link` section (#382). A collector, dashboard or `followDiagnostics` reader that
+  reads `carrier` from 0.6.0 clients has to read `framing` from this release on; while both versions report, read
+  `framing` and fall back to `carrier`. The `link` section now holds `framing` and `relay` only while the status is
+  `live`, and they are the connection serving then (#381). Before, it kept the last connection's values while
+  reconnecting and after closing, and took a rotation's replacement's values while that replacement was still being
+  checked, even when the supervisor then discarded it.
+- `@caprid/relay`: every connection says which transport it runs on, as a read-only `framing` typed `TransportFraming`
+  (`'webtransport' | 'native-quic' | 'websocket'`) (#381). On `RelayPublisher`, `RelaySubscriber` and `RelaySession`
+  it is the transport factory's `framing` once the transport is ready, fixed for the connection's life, and
+  `'webtransport'` for a factory that names none; behind `withWebSocketFallback()` it names the dial that won. On
+  `SupervisedPublisher`, `SupervisedSubscriber` and `SupervisedRelay` it is the current connection's, `undefined` while
+  none is up. It holds the new connection's value by the time `onStatus('live')` runs, and changes on a rotation, with
+  `generation`, before `onGeneration` runs. The first `onStatus('live')` comes before the connect call returns, so read
+  the first value from the returned handle. `RelayTransportFactory`'s `framing` is now typed `TransportFraming`, the
+  same three values.
 - `@caprid/relay/diagnostics`: `publishCmcd(diagnostics, publication, options)` publishes CMCD v2 (CTA-5004-B) records
   on a third track, `diag.cmcd`, in the shape draft-wilaw-moq-cmcd-event-timeline-00 gives them (#435): one record
   per remote media track at each trigger (`t`, `ps`, `e`, `b`), `cid` the track's broadcast path and name, each

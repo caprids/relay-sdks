@@ -660,6 +660,8 @@ class TestOverTheRelayHub:
         subscriber = await asyncio.wait_for(
             connect_relay_subscriber(subscribers.url(), create_transport=subscribers.factory()), 10
         )
+        # The native QUIC factory names its framing, and each connection reports it.
+        assert (publisher.framing, subscriber.framing) == ("native-quic", "native-quic")
         closing = False
         problems: list[str] = []
 
