@@ -64,6 +64,7 @@ describe('public vocabulary', () => {
       trackSource: true,
       closed: true,
       expiresAt: true,
+      framing: true,
       maxAgeSupported: true,
       close: true,
     } satisfies Record<keyof RelaySubscriber, true>;
@@ -72,6 +73,7 @@ describe('public vocabulary', () => {
       announced: true,
       closed: true,
       expiresAt: true,
+      framing: true,
       close: true,
     } satisfies Record<keyof RelayPublisher, true>;
     const writer = {

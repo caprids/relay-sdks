@@ -106,7 +106,8 @@ const subscriber = await connectSupervisedSubscriber({
   getToken,
   createTransport: withWebSocketFallback({
     webSocketDelayMs: 250,
-    onFallback: () => console.log('connected over WebSocket'),
+    // reason: 'unavailable' | 'slow' | 'failed'
+    onFallback: ({ reason }) => console.log(`connected over WebSocket: WebTransport ${reason}`),
   }),
 });
 
@@ -118,6 +119,18 @@ const wsOnly = await connectSupervisedSubscriber({
 ```
 
 WebSocket runs over TCP, so all tracks share one ordered byte stream and one lost packet stalls all tracks until TCP retransmits it. See [Unreliable networks](../networks.md#retransmission). Python does not have a WebSocket transport.
+
+To show which transport a connection is on, read its `framing`: `'webtransport'`, `'native-quic'` or `'websocket'`. A supervised connection's `framing` is the current connection's, `undefined` (Python: `None`) while it reconnects, and already updated when `onStatus('live')` runs. The first `onStatus('live')` comes before the connect call returns, so read the first value from the returned handle:
+
+```ts
+let subscriber: SupervisedSubscriber | undefined;
+subscriber = await connectSupervisedSubscriber({
+  getToken,
+  createTransport: withWebSocketFallback(),
+  onStatus: () => showTransport(subscriber?.framing),
+});
+showTransport(subscriber.framing);
+```
 
 ### Custom CAs and pinned certificates
 

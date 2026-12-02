@@ -59,13 +59,13 @@ describe('a supervised subscriber with diagnostics', () => {
     return { diagnostics, subscriber, connections };
   }
 
-  it('reports each status change, with the carrier once live, and the error that ended a connection', async () => {
+  it('reports each status change, with the framing once live, and the error that ended a connection', async () => {
     const { diagnostics, connections } = await start();
     connections[0]?.end(new RelayError('TRANSPORT_ERROR', 'lost https://r/moq?jwt=abc.def.ghi', 'connection'));
     await until(() => connections.length === 2, 'reconnect');
     await until(() => recorded(diagnostics).filter((event) => event.kind === 'link').length === 3, 'live again');
     const links = recorded(diagnostics).filter((event) => event.kind === 'link');
-    expect(brief(links, 'status', 'carrier', 'error')).toEqual([
+    expect(brief(links, 'status', 'framing', 'error')).toEqual([
       ['roster/subscriber', 'link', 'live', 'websocket', undefined],
       [
         'roster/subscriber',
@@ -79,7 +79,7 @@ describe('a supervised subscriber with diagnostics', () => {
     expect(links[1]?.['code']).toBe('TRANSPORT_ERROR');
     expect(diagnostics.snapshot()['roster/subscriber.link']).toEqual({
       status: 'live',
-      carrier: 'websocket',
+      framing: 'websocket',
       relay: 'relay.example.com',
       connects: 2,
     });
@@ -263,7 +263,7 @@ describe('dial attempts', () => {
     return { diagnostics, connections };
   }
 
-  it('reports each attempt: its number, carrier, relay host, time and outcome, and a fallback first', async () => {
+  it('reports each attempt: its number, framing, relay host, time and outcome, and a fallback first', async () => {
     const endpoint = 'https://relay.example.com:4443/moq/room?jwt=abc.def.ghi';
     const slow: TransportFallback = { from: 'webtransport', to: 'websocket', reason: 'slow' };
     const { diagnostics, connections } = await supervise([
@@ -288,14 +288,14 @@ describe('dial attempts', () => {
     connections[0]?.end(new RelayError('TRANSPORT_ERROR', 'lost', 'connection'));
     await until(() => connections.length === 2, 'the fifth attempt');
     const dials = recorded(diagnostics).filter((event) => event.kind === 'dial' || event.kind === 'fallback');
-    expect(brief(dials, 'attempt', 'carrier', 'relay', 'outcome', 'reason', 'error')).toEqual([
+    expect(brief(dials, 'attempt', 'framing', 'relay', 'outcome', 'reason', 'error')).toEqual([
       ['subscriber', 'dial', 1, 'webtransport', 'relay.example.com:4443', 'ok', undefined, undefined],
       ['subscriber', 'fallback', 2, undefined, undefined, undefined, 'slow', undefined],
       [
         'subscriber',
         'dial',
         2,
-        // On a failure after a fallback, the carrier last dialed.
+        // On a failure after a fallback, the framing last dialed.
         'websocket',
         'relay.example.com:4443',
         'timeout',
@@ -474,7 +474,7 @@ describe('transport stats', () => {
 });
 
 describe('a supervised publisher with diagnostics', () => {
-  it('reports going live with its carrier, and each generation it serves', async () => {
+  it('reports going live with its framing, and each generation it serves', async () => {
     const diagnostics = createDiagnostics();
     const connections: FakePublisher[] = [];
     const publisher = await superviseRelayPublisher(
@@ -491,7 +491,7 @@ describe('a supervised publisher with diagnostics', () => {
     );
     cleanup.push(() => publisher.close());
     const generation = publisher.generation?.generation;
-    expect(brief(recorded(diagnostics), 'status', 'carrier', 'generation', 'what', 'namespace', 'outcome')).toEqual([
+    expect(brief(recorded(diagnostics), 'status', 'framing', 'generation', 'what', 'namespace', 'outcome')).toEqual([
       ['publisher', 'publication', undefined, undefined, undefined, 'published', 'room/p1', undefined],
       ['publisher', 'dial', undefined, undefined, undefined, undefined, undefined, 'ok'],
       ['publisher', 'link', 'live', 'webtransport', undefined, undefined, undefined, undefined],
@@ -499,7 +499,7 @@ describe('a supervised publisher with diagnostics', () => {
     ]);
     expect(diagnostics.snapshot()['publisher.link']).toEqual({
       status: 'live',
-      carrier: 'webtransport',
+      framing: 'webtransport',
       relay: 'relay.example.com',
       generation,
       connects: 1,
@@ -528,7 +528,7 @@ describe('a supervised relay with diagnostics', () => {
   }
   const of = (events: DiagnosticEvent[], kind: string) => events.filter((event) => event.kind === kind);
 
-  it('reports its link with the carrier, each generation, and a want’s life across a reconnect', async () => {
+  it('reports its link with the framing, each generation, and a want’s life across a reconnect', async () => {
     const { diagnostics, relay, connections } = await start();
     relay.publish(['room', 'p1']);
     const seen: string[] = [];
@@ -555,7 +555,7 @@ describe('a supervised relay with diagnostics', () => {
     expect(seen).toEqual(['restarted connection']);
 
     const events = recorded(diagnostics);
-    expect(brief(of(events, 'link'), 'status', 'carrier', 'error')).toEqual([
+    expect(brief(of(events, 'link'), 'status', 'framing', 'error')).toEqual([
       ['relay', 'link', 'live', 'native-quic', undefined],
       ['relay', 'link', 'reconnecting', undefined, 'TRANSPORT_ERROR (connection): lost'],
       ['relay', 'link', 'live', 'native-quic', undefined],
@@ -572,7 +572,7 @@ describe('a supervised relay with diagnostics', () => {
     ]);
     expect(diagnostics.snapshot()['relay.link']).toEqual({
       status: 'live',
-      carrier: 'native-quic',
+      framing: 'native-quic',
       relay: 'relay.example.com',
       generation: second,
       connects: 2,
@@ -600,6 +600,90 @@ describe('a supervised relay with diagnostics', () => {
     await relay.close();
     expect(diagnostics.snapshot()['relay.wants']).toEqual({});
     expect(of(recorded(diagnostics), 'link').at(-1)?.['status']).toBe('closed');
+  });
+
+  it('reports no dial for an attempt that comes up after close(), and leaves the link alone', async () => {
+    const diagnostics = createDiagnostics();
+    let attempts = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const relay = await superviseRelay(
+      async (options) => {
+        attempts++;
+        const endpoint = `https://relay${attempts}.example:4443/`;
+        const hooks = options as {
+          [reportEndpoint]?: (endpoint: string, framing: string) => void;
+          [reportDial]?: (report: DialReport) => void;
+        };
+        hooks[reportDial]?.({ endpoint, framing: 'native-quic' });
+        hooks[reportEndpoint]?.(endpoint, 'native-quic');
+        // The second attempt comes back only after close() cut it.
+        if (attempts > 1) await gate;
+        return fakeSession() as unknown as RelaySession;
+      },
+      { url, reconnect: fast, diagnostics },
+    );
+    cleanup.push(() => relay.close());
+    relay.rotate();
+    await until(() => attempts === 2, 'the second attempt');
+    const closing = relay.close();
+    release();
+    await closing;
+    // One dial, the first: the attempt close() cut is no dial, whatever it brought back.
+    expect(of(recorded(diagnostics), 'dial').map((event) => event['outcome'])).toEqual(['ok']);
+    expect(recorded(diagnostics).filter((event) => event['relay'] === 'relay2.example:4443')).toEqual([]);
+    // Closed, the link names no connection: neither the one close() closed nor the one it cut.
+    expect(diagnostics.snapshot()['relay.link']).toEqual({
+      status: 'closed',
+      connects: 1,
+      generation: expect.any(String),
+    });
+  });
+
+  it('shows the framing and relay of the connection serving now: none while reconnecting, the replacement after a rotation', async () => {
+    const diagnostics = createDiagnostics();
+    const framings = ['native-quic', 'websocket', 'webtransport'] as const;
+    const gates: (() => void)[] = [];
+    const connections: FakeSession[] = [];
+    const relay = await superviseRelay(
+      async (options) => {
+        const attempt = connections.length + gates.length;
+        const framing = framings[attempt] ?? 'webtransport';
+        const endpoint = `https://relay${attempt + 1}.example:4443/`;
+        const hooks = options as {
+          [reportEndpoint]?: (endpoint: string, framing: string) => void;
+          [reportDial]?: (report: DialReport) => void;
+        };
+        if (attempt > 0) await new Promise<void>((resolve) => gates.push(resolve));
+        hooks[reportDial]?.({ endpoint, framing });
+        hooks[reportEndpoint]?.(endpoint, framing);
+        const session = fakeSession(undefined, framing);
+        connections.push(session);
+        return session as unknown as RelaySession;
+      },
+      { url, reconnect: fast, diagnostics },
+    );
+    cleanup.push(() => relay.close());
+    const link = () => diagnostics.snapshot()['relay.link'];
+    expect(link()).toMatchObject({ status: 'live', framing: 'native-quic', relay: 'relay1.example:4443' });
+
+    connections[0]?.end(new RelayError('TRANSPORT_ERROR', 'lost', 'connection'));
+    await until(() => gates.length === 1, 'the reconnect attempt');
+    expect(relay.status).toBe('reconnecting');
+    expect(link()).toEqual({ status: 'reconnecting', connects: 1, generation: expect.any(String) });
+    gates.shift()?.();
+    await until(() => relay.status === 'live', 'reconnect');
+    expect(link()).toMatchObject({ status: 'live', framing: 'websocket', relay: 'relay2.example:4443' });
+
+    relay.rotate();
+    await until(() => gates.length === 1, 'the rotation attempt');
+    // The replacement is still connecting: the link is the connection serving.
+    expect(link()).toMatchObject({ status: 'live', framing: 'websocket', relay: 'relay2.example:4443' });
+    gates.shift()?.();
+    await until(() => connections.length === 3 && relay.framing === 'webtransport', 'rotation');
+    expect(link()).toMatchObject({ status: 'live', framing: 'webtransport', relay: 'relay3.example:4443' });
   });
 
   it('refuses a diagnostics option that is not a recorder', async () => {
@@ -696,6 +780,38 @@ describe('a frame writer with diagnostics', () => {
     ]);
     await writer.close();
   });
+
+  it.each(['frame', 'keyframe'] as const)(
+    'counts no input gap across a time without demand, under %s grouping',
+    async (grouping) => {
+      const diagnostics = createDiagnostics();
+      const track = slotTrack();
+      const writer = createFrameWriter(track.writer, { grouping, diagnostics: diagnostics.scope('video-hi') });
+      const at = (ms: number) => writer.write({ payload: Uint8Array.of(1), key: true, timestampUs: ms * 1000 });
+      for (let ms = 0; ms <= 400; ms += 40) await at(ms);
+      // Nobody wants the layer, so the encoder idles it; minutes later a viewer wants it again, before its next frame.
+      track.demand(false);
+      await settle();
+      track.demand(true);
+      await settle();
+      for (let ms = 729_316; ms <= 729_716; ms += 40) await at(ms);
+      // Frames handed over while nobody wants the track are not measured either, nor the jump to the next wanted one.
+      track.demand(false);
+      await settle();
+      await at(731_000);
+      await at(735_000);
+      track.demand(true);
+      await settle();
+      await at(800_000);
+      await at(800_040);
+      expect(recorded(diagnostics)).toEqual([]);
+      // A jump while the track is wanted is still frames lost before the writer.
+      await at(802_040);
+      expect(brief(recorded(diagnostics), 'ms')).toEqual([['video-hi', 'input-gap', 2_000]]);
+      expect(diagnostics.snapshot()['video-hi.send']).toMatchObject({ inputGaps: 1, longestInputGapMs: 2_000 });
+      await writer.close();
+    },
+  );
 
   it('counts each time it asks for a keyframe after its start', async () => {
     const diagnostics = createDiagnostics();

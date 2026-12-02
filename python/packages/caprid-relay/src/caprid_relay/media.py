@@ -41,6 +41,7 @@ from ._frame_reader import FrameReader, FrameReaderPoll, FrameReaderSequencer
 from ._latest_value_reader import LatestValueReader, LatestValueStats
 from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY, payload_bytes
 from ._write_slot import SUBGROUP_DELIVERY_TIMEOUT
+from .connect_session import MAX_TIMEOUT
 from .errors import RelayError
 
 if TYPE_CHECKING:
@@ -212,7 +213,8 @@ class FrameWriter(Generic[F]):
     ``objects``, their payload ``bytes``, ``groups`` and ``backlog``, how many frames ended each way (``outcomes``),
     ``slowWrites`` (writes that took over 100 ms), ``keyframeRequests`` (the times it came to need a keyframe after
     its start), and ``inputGaps`` and ``longestInputGapMs``, gaps in the media timestamps of the frames handed to it,
-    each also an ``input-gap`` event. A frame's media time is its ``timestamp_us`` attribute when it has one, else the
+    each also an ``input-gap`` event, counted only while the relay wants the track (the first frame after demand
+    returns is measured from nothing). A frame's media time is its ``timestamp_us`` attribute when it has one, else the
     LOC Timestamp among its properties. The section is removed when the writer closes.
     """
 
@@ -277,6 +279,9 @@ class FrameWriter(Generic[F]):
             if max_backlog < 1:
                 raise ValueError("max_backlog must be a positive integer")
 
+        if stale is not None and not callable(stale):
+            raise TypeError("stale must be callable")
+
         if on_keyframe_needed is not None and not callable(on_keyframe_needed):
             raise TypeError("on_keyframe_needed must be callable")
 
@@ -324,9 +329,11 @@ class FrameWriter(Generic[F]):
         self._busy = False
         self._idle = asyncio.Event()
         self._idle.set()
-        # Only GOPs care about demand changes; an independent frame needs nothing reset.
+        # GOPs care about demand changes, and so do input gaps; an independent frame needs nothing reset.
         self._watch: asyncio.Task[None] | None = (
-            loop.create_task(self._watch_demand(track.demand_changes())) if grouping == "keyframe" else None
+            loop.create_task(self._watch_demand(track.demand_changes()))
+            if grouping == "keyframe" or reporting is not None
+            else None
         )
 
     @property
@@ -395,7 +402,16 @@ class FrameWriter(Generic[F]):
         }
 
     def _watch_input(self, frame: F) -> None:
-        """A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder."""
+        """A jump in the media timestamps handed over: frames lost before the writer, such as at the encoder.
+
+        A gap counts only while the relay wants the track: an encoder may idle a track nobody subscribes to (a
+        simulcast layer), so the frame after demand returns starts afresh rather than counting the idle time as
+        frames lost.
+        """
+        if not self._track.has_demand:
+            self._input_gaps.forget()
+            return
+
         timestamp_us = getattr(frame, "timestamp_us", None)
 
         if isinstance(timestamp_us, int | float) and not isinstance(timestamp_us, bool) and math.isfinite(timestamp_us):
@@ -592,7 +608,14 @@ class FrameWriter(Generic[F]):
     async def _watch_demand(self, changes: AsyncIterator[bool]) -> None:
         first = True
 
-        async for _ in changes:
+        async for wanted in changes:
+            if not wanted:
+                # Demand ended: no frame is wanted until it returns, so a jump in media time across it is no input gap.
+                self._input_gaps.forget()
+
+            if self._grouping != "keyframe":
+                continue
+
             if first:
                 # The state the writer started in: it already needs a keyframe.
                 first = False
@@ -1117,7 +1140,8 @@ class ReplaceableTrack(Generic[F]):
     new catalog has reached it, about a round trip, and a frame writer skips what it is handed before
     then: the first words of the new reply. So frames written to a replacement before the relay
     subscribes wait, in order, and go out once it does; any still waiting after ``demand_wait`` seconds
-    go to the writer, which skips them. ``demand_wait=0`` waits for nothing. The first track never
+    go to the writer, which skips them. ``demand_wait`` is a number of seconds from 0 to 2147483.647,
+    the bound every SDK deadline shares; ``demand_wait=0`` waits for nothing. The first track never
     waits.
 
     Create one with an event loop running: the frame writers need it. The first track is registered at
@@ -1166,8 +1190,13 @@ class ReplaceableTrack(Generic[F]):
         if isinstance(demand_wait, bool) or not isinstance(demand_wait, int | float):
             raise TypeError("demand_wait must be a number of seconds")
 
-        if demand_wait != demand_wait or demand_wait < 0:
-            raise ValueError("demand_wait must be zero or more seconds")
+        # The same bound as every SDK deadline, which the TypeScript SDK's timers impose. The comparison alone refuses
+        # NaN and infinity, and unlike math.isfinite it cannot overflow on a huge int.
+        if not 0 <= demand_wait <= MAX_TIMEOUT:
+            raise ValueError(f"demand_wait must be between 0 and {MAX_TIMEOUT} seconds")
+
+        if writer_options is not None and not isinstance(writer_options, Mapping):
+            raise TypeError("writer_options must be a mapping")
 
         self._publisher = publisher
         self._name: Callable[[int], str] = (
@@ -1442,9 +1471,10 @@ def media_track_properties(
     video, lower being more urgent; ``publisher_priority``, an integer from 0 to 255, replaces it.
     moq-relay 0.17 passes it on to viewers in SUBSCRIBE_OK but orders delivery by subscriber
     priority alone, so on that relay it changes nothing yet.
-    No object timeout is set, in either SDK: through a frame writer it would never fire in a browser,
-    because a group's wait for settling room is not counted and, once its stream is open, the
-    browser's transport takes each object at once even during a stall.
+    No object timeout is set, in either SDK: through a frame writer in a browser it would count
+    only a group's wait for settling room, because the writer opens each group with its first frame
+    and, once the stream is open, the browser's transport takes each object at once even during a
+    stall. Whether the defaults should add one is undecided.
     """
     if not isinstance(kind, str):
         raise TypeError("kind must be 'audio' or 'video'")

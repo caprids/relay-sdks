@@ -3,11 +3,13 @@ import {
   encodeGoaway,
   encodePublishDone,
   encodeRequestError,
+  encodeRequestOk,
   encodeSetup,
   encodeSubscribeOk,
   PUBLISH_DONE_STATUS,
   REQUEST_ERROR_CODE,
 } from '../packages/moq-core/src/protocol/control-messages.js';
+import { MoqtProtocolError } from '../packages/moq-core/src/protocol/errors.js';
 import { openRelaySession } from '../src/connect-session.js';
 import {
   type ConnectRelaySubscriberOptions,
@@ -29,6 +31,7 @@ afterEach(() => {
   for (const connection of connections.splice(0)) connection.close();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 async function connectFake(options: Partial<ConnectRelaySubscriberOptions> = {}) {
@@ -227,6 +230,129 @@ describe('connectRelaySubscriber', () => {
     const other = fake.connection.subscribe({ namespace: ['room'], track: 'present' });
     await (await fake.nextRequestStream()).send(encodeSubscribeOk(11));
     await expect(other.subscribed).resolves.toMatchObject({ trackAlias: 11 });
+  });
+
+  it('contains a throwing onPublisherDone so later control frames on the request stream keep arriving (issue #509)', async () => {
+    // Regression: before per-consumer containment in deliver(), a synchronous throw from an
+    // application handler escaped into the core's request-stream read loop and ended it, so every
+    // later control frame (GOAWAY, REQUEST_OK, post-acceptance REQUEST_ERROR) was silently lost
+    // while the subscription appeared healthy. The fake transport drives the real core session.
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = await connectFake();
+    const onSubscribed = vi.fn();
+    const onPublisherDone = vi.fn(() => {
+      throw new Error('application onPublisherDone failed');
+    });
+    const onGoaway = vi.fn();
+    const onUpdateOk = vi.fn();
+    const onError = vi.fn();
+    const subscription = fake.connection.subscribe(
+      { namespace: ['live'], track: 'events' },
+      { onSubscribed, onPublisherDone, onGoaway, onUpdateOk, onError },
+    );
+    const request = await fake.nextRequestStream();
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    await vi.waitFor(() => expect(onSubscribed).toHaveBeenCalledOnce());
+    await expect(subscription.subscribed).resolves.toMatchObject({ trackAlias: 11 });
+    expect(onError).not.toHaveBeenCalled();
+
+    // PUBLISH_DONE: the handler throws. Without containment the read loop dies here.
+    await request.send(encodePublishDone(PUBLISH_DONE_STATUS.TRACK_ENDED, 0, 'track ended'));
+    await vi.waitFor(() => expect(onPublisherDone).toHaveBeenCalledOnce());
+    expect(diagnostic).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+
+    // GOAWAY on the same request stream afterwards: with the bug, onGoaway never fires.
+    await request.send(encodeGoaway(1000));
+    await vi.waitFor(() => expect(onGoaway).toHaveBeenCalledOnce());
+
+    // REQUEST_OK acknowledgement of a REQUEST_UPDATE: with the bug, onUpdateOk never fires.
+    subscription.update({ forward: 0 });
+    await request.send(encodeRequestOk());
+    await vi.waitFor(() => expect(onUpdateOk).toHaveBeenCalledOnce());
+
+    // Post-acceptance REQUEST_ERROR (issue #94): with the bug, the dead read loop could not deliver
+    // it, so the subscription would never end. With the fix it ends loudly as `terminated`.
+    await request.send(encodeRequestError(REQUEST_ERROR_CODE.INTERNAL_ERROR, 'gone'));
+    await expect(subscription.ended).resolves.toMatchObject({
+      kind: 'terminated',
+      cause: 'request-error',
+      accepted: true,
+    });
+    expect(onError).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ errorCode: REQUEST_ERROR_CODE.INTERNAL_ERROR }));
+    // The deferred-rejection's outer microtask containment did not log; the deliver() throw did,
+    // once. The post-acceptance REQUEST_ERROR's onError did not throw, so it added no log of its own.
+    expect(diagnostic).toHaveBeenCalledOnce();
+    expect(fake.getCloseInfo()).toBeUndefined();
+  });
+
+  it('logs a throwing onObject once, through the subscription, and delivers the next object (#575)', async () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = await connectFake();
+    const payloads: number[] = [];
+    const onSubgroupReset = vi.fn();
+    const subscription = fake.connection.subscribe(
+      { namespace: ['live'], track: 'events' },
+      {
+        onObject: (object) => {
+          payloads.push(object.payload[0]!);
+          if (payloads.length === 1) throw new Error('application onObject failed');
+        },
+        onSubgroupReset,
+      },
+    );
+    const request = await fake.nextRequestStream();
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    await subscription.subscribed;
+    fake.openDataStream(encodeSubgroup(11, 0, new Uint8Array([1])));
+    fake.openDataStream(encodeSubgroup(11, 1, new Uint8Array([2])));
+    await vi.waitFor(() => expect(payloads).toEqual([1, 2]));
+    expect(onSubgroupReset).not.toHaveBeenCalled();
+    // The subscription contains the throw before the core sees it, so the core logs nothing more.
+    expect(diagnostic).toHaveBeenCalledOnce();
+  });
+
+  it('contains handlers given to trackSource.subscribe in the core, with no wrapper of its own (#575)', async () => {
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fake = await connectFake();
+    const payloads: number[] = [];
+    const onSubgroupEnd = vi.fn();
+    const onSubgroupReset = vi.fn();
+    const onGoaway = vi.fn();
+    const onDone = vi.fn(() => {
+      throw new MoqtProtocolError('application onDone failed');
+    });
+    fake.connection.trackSource.subscribe(
+      { trackNamespace: ['live'], trackName: 'raw' },
+      {
+        onObject: (object) => {
+          payloads.push(object.payload[0]!);
+          if (payloads.length === 1) throw new Error('application onObject failed');
+        },
+        onSubgroupEnd,
+        onSubgroupReset,
+        onDone,
+        onGoaway,
+      },
+    );
+    const request = await fake.nextRequestStream();
+    await request.firstMessage;
+    await request.send(encodeSubscribeOk(11));
+    fake.openDataStream(encodeSubgroup(11, 0, new Uint8Array([1])));
+    await vi.waitFor(() => expect(onSubgroupEnd).toHaveBeenCalledOnce());
+    await request.send(encodePublishDone(PUBLISH_DONE_STATUS.TRACK_ENDED, 1, 'track ended'));
+    await vi.waitFor(() => expect(onDone).toHaveBeenCalledOnce());
+    // The request is still open: a cancel would have stopped its read before the GOAWAY.
+    await request.send(encodeGoaway(1000));
+    await vi.waitFor(() => expect(onGoaway).toHaveBeenCalledOnce());
+    fake.openDataStream(encodeSubgroup(11, 1, new Uint8Array([2])));
+    await vi.waitFor(() => expect(payloads).toEqual([1, 2]));
+    expect(onSubgroupReset).not.toHaveBeenCalled();
+    expect(fake.getCloseInfo()).toBeUndefined();
+    expect(diagnostic).toHaveBeenCalledTimes(2);
   });
 
   it('reports a transport drop before SUBSCRIBE_OK as a closure with the connection error, not as a rejection', async () => {

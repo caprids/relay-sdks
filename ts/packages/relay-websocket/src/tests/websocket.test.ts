@@ -169,7 +169,7 @@ describe('createWebSocketTransport', () => {
 /** A runtime WebTransport whose handshake fails, hangs, succeeds, or completes when the test calls `complete`. */
 function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
   const dialled: string[] = [];
-  const control = { dialled, closed: 0, complete: () => {} };
+  const control = { dialled, closed: 0, complete: () => {}, fail: () => {} };
   class FakeWebTransport {
     // On the prototype, as in a runtime whose WebTransport negotiates protocols.
     get protocol() {
@@ -192,6 +192,7 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
         };
         if (handshake === 'succeed') succeed();
         if (handshake === 'manual') control.complete = succeed;
+        if (handshake === 'manual') control.fail = () => reject(new Error('Opening handshake failed.'));
         if (handshake === 'fail') reject(new Error('Opening handshake failed.'));
       });
       this.ready.catch(() => {});
@@ -254,7 +255,8 @@ describe('withWebSocketFallback', () => {
     const connection = withWebSocketFallback({ onFallback })(`${origin}/`, ['moqt-22']);
     await connection.ready;
     expect(connection.framing).toBe('websocket');
-    expect(String(onFallback.mock.calls[0]?.[0])).toMatch(/refused by policy/);
+    expect(onFallback).toHaveBeenCalledOnce();
+    expect(onFallback.mock.calls[0]?.[0]).toBe(connection.fallback);
     expect(connection.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'unavailable' });
     expect(String(connection.fallback?.error)).toMatch(/refused by policy/);
     connection.transport.close();
@@ -293,8 +295,10 @@ describe('withWebSocketFallback', () => {
     const { dialled } = fakeWebTransport('succeed');
     const onFallback = vi.fn();
     const connection = withWebSocketFallback({ onFallback })(`${origin}/moq`, ['moqt-22']);
+    expect(connection.transport.framing).toBeUndefined();
     await connection.ready;
     expect(connection.framing).toBe('webtransport');
+    expect(connection.transport.framing).toBe('webtransport');
     expect(connection.transport.protocol).toBe('moqt-22');
     expect(dialled).toEqual([`${origin}/moq`]);
     expect(onFallback).not.toHaveBeenCalled();
@@ -310,12 +314,15 @@ describe('withWebSocketFallback', () => {
     fakeWebTransport('fail');
     const onFallback = vi.fn();
     const connection = withWebSocketFallback({ onFallback })(`${origin}/moq?jwt=t`, ['moqt-22']);
+    // While dialing, the connection says WebTransport and the transport says nothing yet.
     expect(connection.framing).toBe('webtransport');
+    expect(connection.transport.framing).toBeUndefined();
     await connection.ready;
     expect(connection.framing).toBe('websocket');
+    expect(connection.transport.framing).toBe('websocket');
     expect(connection.transport.protocol).toBe('moqt-22');
     expect(onFallback).toHaveBeenCalledOnce();
-    expect(String(onFallback.mock.calls[0]?.[0])).toMatch(/Opening handshake failed/);
+    expect(onFallback.mock.calls[0]?.[0]).toBe(connection.fallback);
     expect(connection.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
     expect(String(connection.fallback?.error)).toMatch(/Opening handshake failed/);
     // WebSocket keeps no stats, so the transport offers no getStats() to read.
@@ -342,10 +349,44 @@ describe('withWebSocketFallback', () => {
     expect(connection.framing).toBe('websocket');
     expect(webTransport.closed).toBe(1);
     expect(onFallback).toHaveBeenCalledOnce();
-    expect(String(onFallback.mock.calls[0]?.[0])).toMatch(/ready before the WebTransport handshake completed/);
+    expect(onFallback.mock.calls[0]?.[0]).toBe(connection.fallback);
+    // The losing WebTransport dial, closed, fails its handshake: the report stays `slow`.
     expect(connection.fallback).toEqual({ from: 'webtransport', to: 'websocket', reason: 'slow' });
     // The WebTransport dial that lost has getStats(), but the session runs on WebSocket.
     expect(connection.transport.getStats).toBeUndefined();
+    connection.transport.close();
+  });
+
+  it('reports unavailable to onFallback where the runtime has no WebTransport', async () => {
+    vi.stubGlobal('WebTransport', undefined);
+    const onFallback = vi.fn();
+    const connection = withWebSocketFallback({ onFallback })(`${origin}/`, ['moqt-22']);
+    await connection.ready;
+    expect(onFallback).toHaveBeenCalledOnce();
+    expect(onFallback.mock.calls[0]?.[0]).toBe(connection.fallback);
+    expect(connection.fallback).toEqual({ from: 'webtransport', to: 'websocket', reason: 'unavailable' });
+    connection.transport.close();
+  });
+
+  it('reports failed, not slow, when a slow WebTransport handshake fails before the WebSocket is ready', async () => {
+    const webTransport = fakeWebTransport('manual');
+    const onFallback = vi.fn();
+    const connection = withWebSocketFallback({ webSocketDelayMs: 0, onFallback })(`${origin}/`, ['moqt-22']);
+    // A timer set after the fallback's own runs straight after it: the WebSocket dial has started, as `slow`, and
+    // cannot be ready yet when the handshake fails.
+    const whenDialled = await new Promise((resolve) =>
+      setTimeout(() => {
+        resolve(connection.fallback);
+        webTransport.fail();
+      }, 0),
+    );
+    expect(whenDialled).toEqual({ from: 'webtransport', to: 'websocket', reason: 'slow' });
+    await connection.ready;
+    expect(connection.framing).toBe('websocket');
+    expect(onFallback).toHaveBeenCalledOnce();
+    expect(onFallback.mock.calls[0]?.[0]).toBe(connection.fallback);
+    expect(connection.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+    expect(String(connection.fallback?.error)).toMatch(/Opening handshake failed/);
     connection.transport.close();
   });
 

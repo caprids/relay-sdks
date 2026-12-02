@@ -73,6 +73,11 @@ def _encode_object(
     if len(payload) > MAX_OBJECT_PAYLOAD_LENGTH:
         raise MoqtProtocolError(f"object payload length {len(payload)} exceeds {MAX_OBJECT_PAYLOAD_LENGTH} bytes")
 
+    # Only an Object with status Normal can have properties (§11.1.2). The status is written only for
+    # an empty payload, so an object with a payload is Normal on the wire whatever ``status`` says.
+    if len(payload) == 0 and status != "normal" and properties:
+        raise MoqtProtocolError("object with non-Normal status carries properties")
+
     writer = ByteWriter()
 
     # First object carries its absolute ID; the rest are `delta + 1` (§11.3.1).

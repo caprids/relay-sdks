@@ -700,7 +700,9 @@ package, so the reader takes the sequencer as an argument.
   latency, because the missing frame is later than that one. A group that has not been seen may
   never come, since a failed group's ID is not reused, so the next keyframe waits for it only while
   it is not yet due. Past the deadline the sequencer skips to the next keyframe within the budget and
-  marks a `gap`, and the player resets its decoder there.
+  marks a `gap`, and the player resets its decoder there. One exception: when the waiting keyframe
+  is more than the target latency ahead of the position, the sequencer does not wait for the
+  deadline. It resyncs forward on that keyframe at once (below).
 - **Audio is not held.** No audio frame depends on another, so a frame more than the clock's
   `lateDropUs` behind the position is dropped at once, and nothing waits for a missing one. A budget
   of two GOPs for audio would keep almost all of a 2 s blackout's burst, and the player would
@@ -714,7 +716,11 @@ package, so the reader takes the sequencer as an argument.
 - **Resync forward.** A clock anchored on old frames, by a resync onto a delay that later
   recovered, sees fresher frames arrive more than the target latency ahead of its position. That is
   a resync too, forward, so the old delay does not become lasting latency. The player drops the
-  audio and video it had scheduled on the old anchor.
+  audio and video it had scheduled on the old anchor. Video resyncs forward on a keyframe, and a
+  wait for a missing frame does not hold it back: the sequencer passes over the group it was
+  waiting on, and any group below the keyframe's that started without its own, and delivers the
+  keyframe marked `resync` (#511). A video-only stream has no audio track to reset the shared
+  clock, so without this a gap during a backlog would keep the backlog as latency.
 - **Restart and Move.** A want's Restart or Move restarts the sequencer, since group IDs start over,
   and marks the next frame `restart`.
 
@@ -1353,7 +1359,10 @@ track is the conforming way. A supervised publisher's new generation would repla
 connection, so the track name it is. The listener subscribes to the new track once the new catalog
 reaches it, about a round trip, and a frame writer skips frames the relay has no subscription for,
 so frames written to a replacement wait, in order, for its first relay subscription (`demandWaitMs` /
-`demand_wait`, default 2 s), then go out.
+`demand_wait`, default 2 s), then go out. The wait is a number from 0 up to the deadline bound,
+2147483647 ms or 2147483.647 s. A value that is not a number is a `TypeError`, and one that is
+negative, NaN, infinite or above the bound is a `RangeError` / `ValueError`
+([behavior.md, Arguments](behavior.md#arguments)).
 
 **The listener** keeps the catalog subscription open. When a catalog no longer lists the track it
 plays and lists another of the same role, render group and namespace (`findReplacementTrack` /

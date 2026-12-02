@@ -64,6 +64,7 @@ from .control_messages import (
     Setup,
     Subscribe,
     SubscribeNamespace,
+    SubscribeTracks,
     TrackNamespace,
     TrackStatus,
     compare_locations,
@@ -160,7 +161,10 @@ class SubscribeFailed:
 
 @dataclass(slots=True, kw_only=True)
 class MoqtPublishSessionCallbacks:
-    """Synchronous callbacks a publish session calls as its state changes. Every one is optional."""
+    """Synchronous callbacks a publish session calls as its state changes. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and the session carries on.
+    """
 
     on_ready: Callable[[list[KeyValuePair]], None] | None = None
     """The server's SETUP arrived; the session is fully established."""
@@ -242,6 +246,11 @@ class MoqtPublishSessionConfig:
     other. :func:`moq_core.create_moqt_duplex_session` passes one.
     """
     callbacks: MoqtPublishSessionCallbacks = field(default_factory=MoqtPublishSessionCallbacks)
+    serves_after_goaway: bool = False
+    """Whether the application keeps this session serving after a GOAWAY, as a supervisor that moves to a new
+    session make-before-break does. A namespace whose announce carrier ends after the GOAWAY is then still
+    reported through ``on_announce_ended``: the session serves on, and the namespace is lost there. Default
+    ``False``: after a GOAWAY the peer's streams ending is the orderly drain, and is not reported."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -554,12 +563,35 @@ class MoqtPublishSession:
         try:
             control = await self._transport.create_unidirectional_stream()
             self._control_writer = control
+            # A control stream MUST stay open for the session's lifetime (§6.3) — a peer stopping
+            # it has ended the session, so fail now rather than on the next control write (which
+            # never comes — the publisher writes only SETUP) or the transport's own closure. The
+            # gap is long enough for a busy publisher to keep churning streams against a dead
+            # session. On a transport that reports acknowledgement, ``wait_acknowledged`` settles
+            # with the peer's STOP_SENDING/RESET the moment the stream is stopped, even when it is
+            # idle (which the control stream always is after SETUP); on one that cannot, this is a
+            # benign no-op (``_fatal`` no-ops once closing or destroyed).
+            spawn(self._watch_control_stream(control))
             options = [
                 KeyValuePair(SETUP_OPTION.MOQT_IMPLEMENTATION, utf8_encode(self._config.implementation_name)),
                 *self._config.setup_options,
             ]
             await control.write(encode_setup(options))
         except Exception as error:  # any failure to open the control stream ends the session
+            self._fatal(error)
+
+    async def _watch_control_stream(self, control: SendStream) -> None:
+        try:
+            await wait_acknowledged(control)
+        except Exception as error:  # a stop/reset of the control stream has ended the session (§6.3)
+            # A session-end error (TA-23) or a stream failure from an already-ended transport is
+            # the closure's doing, not a peer reset of the control stream — `_watch_transport`
+            # reports it, and `_fatal` no-ops once closing/destroyed. Mirrors `_report_announce_loss`
+            # (is_session_error / transport_ended): without this, the native transport fails the
+            # stream ahead of `wait_closed` (UDP release), so `_fatal` wins the race and reports a
+            # clean peer close as INTERNAL_ERROR.
+            if is_session_error(error) or transport_ended(self._transport):
+                return
             self._fatal(error)
 
     async def _watch_transport(self) -> None:
@@ -875,7 +907,8 @@ class MoqtPublishSession:
 
         Shared by the read-loop cleanup and the response-write failure path; ``cause`` is the stream
         failure that ended the carrier. Silent while closing, destroyed, or migrating (a GOAWAY makes
-        the peer's streams ending the orderly drain), and once the transport has ended: an ended
+        the peer's streams ending the orderly drain, unless the application keeps the session serving:
+        ``serves_after_goaway``), and once the transport has ended: an ended
         transport fails every stream before the session learns of it, and that is connection loss,
         which ``_handle_closed`` reports, not a withdrawal. A ``source="session"`` failure (TA-23) or the
         transport's own flag decides, not which of the two wakes first. It does not report a namespace
@@ -897,7 +930,7 @@ class MoqtPublishSession:
             _call(self._callbacks.on_announce_ended, AnnounceEnded(namespace=list(record.namespace), error=error))
 
     def _announce_loss_silenced(self) -> bool:
-        return self._destroyed or self._closing or self._received_goaway
+        return self._destroyed or self._closing or (self._received_goaway and not self._config.serves_after_goaway)
 
     def _still_lost(self, record: _AnnounceRecord) -> bool:
         """Whether ``record`` is still announced and no solicitation carries it."""
@@ -1201,7 +1234,9 @@ class MoqtPublishSession:
         # Reserve the request ID for EVERY request-initiating kind: the uniqueness invariant is
         # session-wide, so an ID burned on a rejected PUBLISH or FETCH must not be reusable by a later
         # SUBSCRIBE (whose alias it would become).
-        if isinstance(message, Subscribe | SubscribeNamespace | Publish | PublishNamespace | TrackStatus | Fetch):
+        if isinstance(
+            message, Subscribe | SubscribeNamespace | SubscribeTracks | Publish | PublishNamespace | TrackStatus | Fetch
+        ):
             self._claim_peer_request_id(message.request_id)
 
         if isinstance(message, Subscribe):

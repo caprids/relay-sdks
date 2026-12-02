@@ -372,6 +372,11 @@ async def test_publisher_checks_its_arguments_at_once() -> None:
         await _supervise_relay_publisher(
             p.connect, ["room"], reconnect=SupervisionBackoff(initial_delay=2, max_delay=1)
         )
+    # NaN, infinity and an int too large for a float are out of range, not an OverflowError.
+    for delay in (float("nan"), float("inf"), 10**400, -(10**400)):
+        for backoff in (SupervisionBackoff(initial_delay=delay), SupervisionBackoff(max_delay=delay)):
+            with pytest.raises(ValueError):
+                await _supervise_relay_publisher(p.connect, ["room"], reconnect=backoff)
     assert p.calls == 0
 
 
@@ -645,6 +650,9 @@ async def test_checks_a_want_at_once(cleanup: list[Callable[[], object]]) -> Non
         subscriber.want("k", ["room"], "")
     with pytest.raises(ValueError):
         subscriber.want("k", ["room"], "v", stale_after=-1)
+    for drain in (float("nan"), float("inf"), 10**400, -(10**400)):
+        with pytest.raises(ValueError):
+            subscriber.want("k", ["room"], "v", drain=drain)
 
     async def handler(_obj: object) -> None:
         pass

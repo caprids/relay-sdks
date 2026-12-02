@@ -6,13 +6,14 @@
  * connections".
  */
 import type { Diagnostics } from './client-diagnostics.js';
-import type { RelaySessionHooks } from './connect-session.js';
+import type { RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { diagnosticsOption } from './diagnostics-report.js';
 import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
 import { type ConnectRelaySessionOptions, connectRelay, type RelaySession } from './relay-session.js';
 import { createWantSurface, type WantSurface } from './supervised-subscriber.js';
 import {
   backoffOptions,
+  goawayHostOption,
   newGeneration,
   RECONNECT_BACKOFF,
   rotateBeforeOption,
@@ -31,6 +32,12 @@ export interface ConnectSupervisedRelayOptions extends ConnectRelaySessionOption
    * opened, make-before-break. Default 60 seconds; never earlier than halfway through the time left.
    */
   rotateBeforeMs?: number;
+  /**
+   * Whether a GOAWAY's New Session URI may move the connection to another host. A supervisor rotates when the relay
+   * sends GOAWAY, and dials the URI the relay names if it has the live connection's host; with this set, whatever its
+   * host. An empty URI dials the same endpoint again. Default false.
+   */
+  allowGoawayHostChange?: boolean;
   /**
    * Called once each connection is up and every publication's tracks are registered on it. On a rotation, once the
    * replacement is up; tracks and wants then move to it as described in `rotate()`. A throw stops the supervisor with
@@ -85,6 +92,14 @@ export interface SupervisedPublication {
 export interface SupervisedRelay extends WantSurface {
   /** The live connection's generation field, or `undefined` between connections and after closing. */
   readonly generation: string | undefined;
+  /**
+   * Which transport the live connection runs on, as its `RelaySession.framing` says, or `undefined` while no
+   * connection serves: before the first one, while reconnecting, and from `close()` on. It already holds the new
+   * connection's value when `onStatus('live')` is called, and it is `undefined` again before `onStatus` reports
+   * `reconnecting`. A rotation keeps the status `live`: this changes with `generation`, in the turn the replacement
+   * takes over and before `onGeneration` is called for it.
+   */
+  readonly framing: TransportFraming | undefined;
   /** Where the supervisor stands; see {@link SupervisedStatus}. */
   readonly status: SupervisedStatus;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
@@ -142,6 +157,7 @@ export async function superviseRelay(
   const {
     reconnect,
     rotateBeforeMs: rotateBefore,
+    allowGoawayHostChange,
     onGeneration,
     onStatus,
     signal,
@@ -151,6 +167,7 @@ export async function superviseRelay(
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
   const reporting = diagnosticsOption(diagnostics)?.scope('relay');
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
+  goawayHostOption(allowGoawayHostChange);
   signal?.throwIfAborted();
 
   const supervisor = createSupervisor<ConnectRelaySessionOptions>(
@@ -163,6 +180,7 @@ export async function superviseRelay(
         get expiresAt() {
           return session.expiresAt;
         },
+        framing: session.framing,
         close: () => session.close(),
       };
     },
@@ -172,6 +190,7 @@ export async function superviseRelay(
       signal,
       backoff,
       rotateBeforeMs,
+      allowGoawayHostChange,
       onStatus,
       onGeneration: onGeneration ? (generation) => onGeneration({ generation }) : undefined,
       diagnostics: reporting,
@@ -183,6 +202,9 @@ export async function superviseRelay(
   return {
     get generation() {
       return supervisor.generation;
+    },
+    get framing() {
+      return supervisor.framing;
     },
     get status() {
       return supervisor.status;

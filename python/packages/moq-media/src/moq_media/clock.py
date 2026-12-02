@@ -5,6 +5,7 @@ Neither clock touches a transport or an output device: both read an injected mon
 """
 
 import math
+import sys
 import time
 from collections import deque
 from collections.abc import Callable
@@ -33,7 +34,9 @@ def _monotonic_us() -> int:
 
 
 def _finite(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    # A JavaScript number's range: the comparison refuses NaN, infinity and an int too large for a float, which
+    # math.isfinite would raise OverflowError on.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not abs(value) <= sys.float_info.max:
         raise ValueError(f"{name} must be a finite number")
     return value
 

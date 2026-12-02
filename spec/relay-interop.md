@@ -434,6 +434,37 @@ server that granted until the token's `exp`), with the TypeScript SDK over nativ
 To reproduce, run moq-relay with `--auth-url` pointing at `moq auth serve --key ...`, and sign
 short-lived tokens with `moq auth sign --expires`.
 
+## Get-only publisher
+
+A publisher whose token grants subscribing and no publishing (a `get` claim and no `put` claim)
+connects, and the relay never tells it that it cannot publish. moq-relay sends a publisher one
+SUBSCRIBE_NAMESPACE per prefix of its token's publish grant, right after SETUP, and a session's
+grant cannot change. With no publish grant it sends none, and it has no per-namespace refusal to
+send instead: an unsolicited PUBLISH_NAMESPACE from a peer that declared SOLICIT is a protocol
+violation (`rs/moq-net/src/ietf/subscriber.rs` in 0.17.11), so a publisher must not send one to
+provoke a refusal. The SDKs therefore read the token and fail such a publisher at once
+([behavior.md](behavior.md#publishing), #489).
+
+- **Before #489.** Measured on 2026-11-08 on relay.mux.global (phx, moq-relay 0.17.11) with the
+  TypeScript SDK 0.3.0 over Node native QUIC, `moqt-22`, with a tap on every control message: a
+  get-only publisher received no solicitation. `announced` stayed pending until the connection
+  closed, and the first write failed with `WRITE_TIMEOUT` at +10.1 s. A viewer of the namespace
+  meanwhile got request error 16 `unroutable` (at +1.3, +3.3 and +5.3 s). A token whose `put`
+  granted another prefix was solicited for that prefix only, and its write failed with
+  `NAMESPACE_NOT_SOLICITED` at +10.2 s. One whose `put` covered the namespace was solicited and
+  settled `announced`.
+- **After #489.** Measured on 2026-12-02 on ord.relay.mux.global (the deployment manifest pins
+  moq-relay 0.17.17), with tokens Switchboard minted for one root: a get-only token (`get: [""]`, no
+  `put`) and one with `put: [""]` as well. With the get-only token, `announced` rejected with
+  `NAMESPACE_NOT_SOLICITED` within 3 ms of the connection opening and the first write failed with
+  it within 1 ms, in TypeScript over Node native QUIC and in Python over aioquic. The connection
+  stayed open, and 3 s later the Python session had still received no solicitation at all. With
+  the publishing token, `announced` settled within 4 ms of the connection opening, and with no
+  viewer the write failed with `WRITE_TIMEOUT` at its 10 s deadline, as before.
+- moq-dev `main` (moq-dev/moq#5282, unreleased when read) solicits a get-only session and silently
+  drops the namespace it announces, from reading the code, not run. A check based on solicitations
+  could not see that; the token check does.
+
 ## Relay demand
 
 A publisher's demand is the relay's one upstream subscription for a track, not a count of

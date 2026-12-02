@@ -24,13 +24,20 @@ from ._supervision import (
     SupervisedStatus,
     SupervisionBackoff,
     backoff_options,
+    goaway_host_option,
     new_generation,
     rotate_before_option,
 )
 from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
 from ._validation import namespace_fields
 from .cancellation import CancellationToken
-from .connect_session import DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RelayTransportFactory, TokenProvider
+from .connect_session import (
+    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_REQUEST_TIMEOUT,
+    Framing,
+    RelayTransportFactory,
+    TokenProvider,
+)
 from .publishing_roots import PublishingRoots, PublishingRootsHandlers
 from .relay_session import RelaySession, connect_relay
 from .supervised_subscriber import WantHandlers, _WantSurface
@@ -60,6 +67,17 @@ class SupervisedRelay:
     def generation(self) -> str | None:
         """The live connection's generation field, or ``None`` between connections and after closing."""
         return self._supervisor.generation
+
+    @property
+    def framing(self) -> Framing | None:
+        """Which transport the live connection runs on, as its :attr:`RelaySession.framing` says.
+
+        ``None`` while no connection serves: before the first one, while reconnecting, and from :meth:`close` on. It
+        already holds the new connection's value when ``on_status("live")`` is called, and it is ``None`` again before
+        ``on_status`` reports ``reconnecting``. A rotation keeps the status ``live``: this changes with
+        ``generation``, in the turn the replacement takes over and before ``on_generation`` is called for it.
+        """
+        return self._supervisor.framing
 
     @property
     def status(self) -> SupervisedStatus:
@@ -169,6 +187,7 @@ async def connect_supervised_relay(
     create_transport: RelayTransportFactory | None = None,
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
+    allow_goaway_host_change: bool = False,
     on_generation: Callable[[str], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
     diagnostics: Diagnostics | None = None,
@@ -186,8 +205,11 @@ async def connect_supervised_relay(
     with that error. ``rotate_before`` (seconds, default 60) is how long before the connection's credential expires
     (:attr:`RelaySession.expires_at`) a replacement connection is opened, make-before-break; never earlier
     than halfway through the time left. With no ``url``, every connection dials the endpoint the first one
-    rooted at its token's root. See ``spec/behavior.md``, "Supervised relay"; :func:`connect_relay` never
-    reconnects.
+    rooted at its token's root. When the relay sends GOAWAY the connection keeps serving and a replacement is
+    brought up make-before-break, with the same token while it lasts. ``allow_goaway_host_change`` lets a
+    GOAWAY's New Session URI move the connection to another host; by default only a URI on the live
+    connection's host is dialed, and an empty one dials the same endpoint again. See ``spec/behavior.md``,
+    "Supervised relay"; :func:`connect_relay` never reconnects.
     ``diagnostics`` is a recorder, or a scope of one, from :mod:`caprid_relay.diagnostics`. The connections
     report into its scope ``relay`` (spec/behavior.md, "Client diagnostics"): a ``link`` event on each status
     change and a ``link`` section, a ``dial`` event per connection attempt, a ``generation`` event per
@@ -215,6 +237,7 @@ async def connect_supervised_relay(
         cancellation=cancellation,
         reconnect=reconnect,
         rotate_before=rotate_before,
+        allow_goaway_host_change=allow_goaway_host_change,
         on_generation=on_generation,
         on_status=on_status,
         diagnostics=diagnostics,
@@ -231,6 +254,7 @@ async def _supervise_relay(
     cancellation: CancellationToken | None = None,
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
+    allow_goaway_host_change: bool = False,
     on_generation: Callable[[str], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
     diagnostics: Diagnostics | None = None,
@@ -239,6 +263,7 @@ async def _supervise_relay(
     reporting = diagnostics_option(diagnostics)
     backoff = backoff_options("reconnect", reconnect, RECONNECT_BACKOFF)
     rotate_margin = rotate_before_option(rotate_before)
+    allow_host_change = goaway_host_option(allow_goaway_host_change)
     if cancellation is not None:
         cancellation.throw_if_cancelled()
 
@@ -247,6 +272,7 @@ async def _supervise_relay(
         return SupervisedConnection(
             closed=session.closed,
             expires_at=session.expires_at,
+            framing=session.framing,
             close=session.close,
             subscriber=session,
             publish=session.publish,
@@ -260,6 +286,7 @@ async def _supervise_relay(
         cancellation=cancellation,
         on_status=on_status,
         on_generation=on_generation,
+        allow_goaway_host_change=allow_host_change,
         diagnostics=None if reporting is None else reporting.scope("relay"),
     )
     relay = SupervisedRelay(supervisor)

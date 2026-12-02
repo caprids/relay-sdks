@@ -412,6 +412,13 @@ def test_transcript_cut_errors(vector: dict[str, Any]) -> None:
         transcript_cut(media.Transcript(), vector)
 
 
+@pytest.mark.parametrize("position_us", [10**400, -(10**400)], ids=["huge", "negative-huge"])
+def test_transcript_cut_refuses_an_int_position_too_large_for_a_float(position_us: int) -> None:
+    # JSON vectors cannot carry one, so Python checks it here: a ValueError, not an OverflowError.
+    with pytest.raises(ValueError):
+        media.Transcript().cut(until_us=1_000, position_us=position_us)
+
+
 @pytest.mark.parametrize("vector", VECTORS["opusPacketDurations"], ids=lambda v: v["name"])
 def test_opus_packet_durations(vector: dict[str, Any]) -> None:
     expected = vector["durationUs"]

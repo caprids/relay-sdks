@@ -52,13 +52,13 @@ except RelayError as error:
 | `CONNECTION_TIMEOUT` | Connecting exceeded `connectTimeoutMs` / `connect_timeout`. Retry with backoff (supervised connections do this automatically). |
 | `TRANSPORT_ERROR` | Underlying QUIC/WebTransport/WebSocket failure. Inspect `error.cause` / `error.__cause__` and connection state. In browsers, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake; treat it like `CONNECTION_TIMEOUT`. |
 | `TRANSPORT_UNAVAILABLE` | No usable transport in this runtime. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed; in browsers without WebTransport protocol negotiation, use `@caprid/relay-websocket`. |
-| `GOAWAY` | The relay requested migration. Open a replacement connection (supervised connections handle this automatically). |
+| `GOAWAY` | The relay requested migration. Open a replacement connection. Supervised connections never report it for a connection that is up: they keep serving and move to a new connection make-before-break. A GOAWAY while a connection is still being set up fails that attempt, which the supervisor retries as any other failure: reported with the status while it reconnects, and not at all during a rotation, where the old connection serves on. |
 | `RECONNECTING` | A supervised publisher or relay had no live generation during the write. Nothing was replayed; write the next fresh object or keyframe once live. |
 | `WRITE_TIMEOUT` | A write or group open exceeded `writeTimeoutMs` / `write_timeout`. Inspect `phase` before deciding what to write next. |
 | `DELIVERY_TIMEOUT` | An object outlived its `0x02` delivery timeout before reaching the transport, resetting its group. Data is stale—write fresh data or the next keyframe. |
 | `WRITE_PENDING` | Another write or open group is already active on this track or group. Await or abort it first. |
 | `CLOSED` | The connection, track, or group is already closed. |
-| `NAMESPACE_NOT_SOLICITED` | The relay's solicitations do not cover this publisher's namespace. Verify the token grant and namespace prefix. |
+| `NAMESPACE_NOT_SOLICITED` | The relay's solicitations do not cover this publisher's namespace. Verify the token grant and namespace prefix. When it arrives at once, from `announced` or from a write before its deadline, the token grants no publishing at all (a `get` claim and no `put` claim), usually a viewer's token: connect with a token whose `put` claim covers the namespace. |
 | `NAMESPACE_ENDED` | The relay terminated the namespace announcement. Open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_CHANGED` | Upstream relay demand ended or changed mid-write. Start the next group at a fresh object or keyframe. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request was rejected. Inspect the preserved MOQT `RequestError`. |

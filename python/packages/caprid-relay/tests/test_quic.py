@@ -147,7 +147,8 @@ class TestDial:
         await peer.peer.prepare(select="none")
         session, created = peer.dial()
 
-        with pytest.raises(QuicTransportError, match="selected no application protocol"):
+        # aioquic refuses the handshake itself, with TLS's no_application_protocol alert (0x100 + 120).
+        with pytest.raises(QuicTransportError, match=r"No common ALPN protocols \(code 0x178\)"):
             await asyncio.wait_for(asyncio.ensure_future(created.ready), 5)
 
         with pytest.raises(QuicTransportError):
@@ -157,7 +158,7 @@ class TestDial:
         await peer.peer.prepare(select="unoffered")
         session, created = peer.dial()
 
-        with pytest.raises(QuicTransportError, match="unoffered application protocol 'moqt-unoffered'"):
+        with pytest.raises(QuicTransportError, match=r"No common ALPN protocols \(code 0x178\)"):
             await asyncio.wait_for(asyncio.ensure_future(created.ready), 5)
 
         assert session.protocol_id is None
@@ -508,13 +509,16 @@ class TestStreams:
         await peer.peer.prepare(maxStreams=2)
         session = await ready(*peer.dial())
         first = await session.create_unidirectional_stream()
-        await session.create_unidirectional_stream()
+        await first.write(b"x")
+        second = await session.create_unidirectional_stream()
+        # The peer must see both streams open: aioquic holds a MAX_STREAMS back while it believes the dialer
+        # still has as many streams left to open as the update would grant.
+        await second.write(b"y")
 
         with pytest.raises(QuicTransportError, match="unidirectional stream limit"):
             await asyncio.wait_for(session.create_unidirectional_stream(), 1)
         await asyncio.wait_for(session.create_bidirectional_stream(), 1)  # the other kind has its own credit
 
-        await first.write(b"x")
         await first.close()
         first_id = await peer.peer.acceptUni()
         await asyncio.wait_for(peer.peer.read(first_id), 5)  # read to its FIN: one stream of credit returns
@@ -524,9 +528,9 @@ class TestStreams:
         session.close()
 
     async def test_the_peer_may_keep_hundreds_of_unidirectional_streams_open_at_once(self, peer: Peer) -> None:
-        # The relay sends each object of a voice track on a stream of its own (P-06). aioquic starts the peer at 128
-        # streams and doubles the limit whenever more than half is used, open or not, so unlike quinn's fixed 100 (which
-        # @caprid/relay-quic raises to 1000) the credit keeps ahead of a stream per object without an option.
+        # The relay sends each object of a voice track on a stream of its own (P-06). aioquic grants the peer 128
+        # streams at once and returns credit only as they close, so the dial raises that to 1000, as
+        # @caprid/relay-quic does with quinn's 100.
         session = await ready(*peer.dial())
         count = 300
         await peer.peer.openUnis(count, [7])
@@ -656,6 +660,8 @@ class TestOverTheRelayHub:
         subscriber = await asyncio.wait_for(
             connect_relay_subscriber(subscribers.url(), create_transport=subscribers.factory()), 10
         )
+        # The native QUIC factory names its framing, and each connection reports it.
+        assert (publisher.framing, subscriber.framing) == ("native-quic", "native-quic")
         closing = False
         problems: list[str] = []
 

@@ -12,6 +12,7 @@ import {
   encodeSubscribe,
   encodeSubscribeNamespace,
   encodeSubscribeOk,
+  encodeSubscribeTracks,
   encodeTrackStatus,
   MOQT_PROTOCOL_IDS,
   type MoqtProtocolId,
@@ -152,6 +153,50 @@ describe('createMoqtPublishSession', () => {
     await expect(session.ready).resolves.toBeUndefined();
     await expect(subscriber.ready).resolves.toBeUndefined();
     session.destroy();
+    subscriber.destroy();
+  });
+
+  it('rejects incoming SUBSCRIBE_TRACKS with NOT_SUPPORTED and keeps the session open', async () => {
+    const { pair, session, subscriber } = makePublishHarness();
+
+    await session.ready;
+
+    // A draft-22 §9.18 SUBSCRIBE_TRACKS request this publish-only endpoint does not serve:
+    // it must be answered with REQUEST_ERROR NOT_SUPPORTED, not closed (spec/behavior.md).
+    const request = await openRawRequest(
+      pair.server,
+      encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'] })
+    );
+
+    await vi.waitFor(() => {
+      expect(request.received.map((m) => m.kind)).toEqual(['request-error']);
+      expect(request.ended()).toBe(true);
+    });
+    expect(request.received[0]).toMatchObject({ errorCode: REQUEST_ERROR_CODE.NOT_SUPPORTED });
+
+    session.destroy();
+    subscriber.destroy();
+  });
+
+  it('counts a rejected SUBSCRIBE_TRACKS as consuming its request id', async () => {
+    const closes: unknown[] = [];
+    const { pair, session, subscriber } = makePublishHarness({
+      onClosed: (info) => closes.push(info),
+    });
+
+    await session.ready;
+
+    await openRawRequest(pair.server, encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'] }));
+    // A second request reusing the id is session-fatal even though the first was refused.
+    await openRawRequest(pair.server, encodeSubscribeTracks({ requestId: 1, trackNamespacePrefix: ['live'] }));
+
+    await vi.waitFor(() => {
+      expect(closes).toHaveLength(1);
+    });
+    await expect(pair.client.closed).resolves.toEqual({
+      closeCode: SESSION_ERROR.INVALID_REQUEST_ID,
+      reason: 'peer reused request id 1',
+    });
     subscriber.destroy();
   });
 
@@ -1208,6 +1253,47 @@ describe('createMoqtPublishSession', () => {
     subscriber.destroy();
   });
 
+  // #575: the publish session contains its callbacks, so a throwing one changes nothing on the wire.
+  it('serves a subscription, its update and its end whatever its callbacks throw', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const thrown: string[] = [];
+    const closes: unknown[] = [];
+    const fail =
+      (name: string) =>
+      (...args: unknown[]) => {
+        thrown.push(name);
+        if (name === 'onTrackBinding') bindings.push((args[0] as { trackAlias?: number }).trackAlias);
+        throw new MoqtProtocolError(name);
+      };
+    const bindings: (number | undefined)[] = [];
+    const { pair, session, subscriber } = makePublishHarness({
+      onSubscribe: fail('onSubscribe'),
+      onTrackBinding: fail('onTrackBinding'),
+      onRequestUpdate: fail('onRequestUpdate'),
+      onSubscribeEnd: fail('onSubscribeEnd'),
+      onClosed: (info) => closes.push(info),
+    });
+
+    await session.ready;
+    const track = session.registerTrack({ trackNamespace: NAMESPACE, trackName: 'video' });
+    const sub = await rawSubscribe(pair.server, 'video', 111);
+
+    await vi.waitFor(() => expect(bindings).toEqual([111]));
+    await sub.send(encodeRequestUpdate(113, { subgroupDeliveryTimeout: 40 }));
+    await vi.waitFor(() => expect(sub.received.map((m) => m.kind)).toEqual(['subscribe-ok', 'request-ok']));
+    track.end();
+    await vi.waitFor(() => expect(sub.ended()).toBe(true));
+    expect(sub.failure()).toBeUndefined();
+    expect(sub.received.map((m) => m.kind)).toEqual(['subscribe-ok', 'request-ok', 'publish-done']);
+    expect(bindings).toEqual([111, undefined]);
+    expect(thrown).toEqual(['onSubscribe', 'onTrackBinding', 'onRequestUpdate', 'onSubscribeEnd', 'onTrackBinding']);
+    expect(closes).toEqual([]);
+    expect(logged.mock.calls.map(([error]) => ((error as Error).cause as Error).message)).toEqual(thrown);
+    logged.mockRestore();
+    session.destroy();
+    subscriber.destroy();
+  });
+
   it('treats announce-carrier loss after a GOAWAY as migration, not failure', async () => {
     const goaways: number[] = [];
     const endings: unknown[] = [];
@@ -1236,6 +1322,40 @@ describe('createMoqtPublishSession', () => {
     void solicitation.reset();
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(endings).toEqual([]);
+    session.destroy();
+    subscriber.destroy();
+  });
+
+  it('reports announce-carrier loss after a GOAWAY when the application keeps the session serving', async () => {
+    const goaways: number[] = [];
+    const endings: unknown[] = [];
+    const pair = createTransportPair();
+    const subscriber = createMoqtSession(pair.server, { perspective: 'server', unknownAliasTimeoutMs: 500 });
+    const session = createMoqtPublishSession(pair.client, {
+      servesAfterGoaway: true,
+      callbacks: {
+        onGoaway: (goaway) => goaways.push(goaway.timeout),
+        onAnnounceEnded: ({ error }) => endings.push(error),
+      },
+    });
+
+    await session.ready;
+    session.announce(NAMESPACE);
+    session.registerTrack({ trackNamespace: NAMESPACE, trackName: 'catalog' });
+    const solicitation = await solicitNamespace(pair.server, []);
+    await vi.waitFor(() => {
+      expect(solicitation.received).toHaveLength(2);
+    });
+
+    // The session serves on after the GOAWAY: its namespace's carrier ending is a loss, not the drain.
+    await solicitation.send(encodeGoaway(1500));
+    await vi.waitFor(() => {
+      expect(goaways).toEqual([1500]);
+    });
+    void solicitation.reset();
+    await vi.waitFor(() => {
+      expect(endings).toHaveLength(1);
+    });
     session.destroy();
     subscriber.destroy();
   });

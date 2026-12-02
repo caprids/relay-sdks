@@ -75,9 +75,27 @@ async def test_polls_again_when_a_wait_ends() -> None:
     handlers = reader.subscription_handlers()
     assert handlers.on_object is not None
     handlers.on_object(obj(0, 0, 0))
-    handlers.on_object(obj(1, 0, 60_000))
+    # Lead 40_000 µs is below the 50_000 µs target, so the cursor's gap-wait deadline fires before resync forward
+    # would, exercising the frame reader's poll-again-on-a-timer path.
+    handlers.on_object(obj(1, 0, 40_000))
     frames = await asyncio.wait_for(take(reader, 2), 1)
     assert ids(frames) == [(0, 0, None), (1, 0, "gap")]
+
+
+async def test_resyncs_forward_through_a_mid_group_hole_when_a_newer_keyframe_is_more_than_target_ahead() -> None:
+    # A fixed clock: the keyframe's lead over the position must not shrink while the event loop schedules the poll.
+    clock = PlayoutClock(now_us=lambda: 0, target_latency_us=50_000)
+    clock.due(0)
+    reader = FrameReader(FrameSequencer(clock))
+    handlers = reader.subscription_handlers()
+    assert handlers.on_object is not None
+    handlers.on_object(obj(0, 0, 0))
+    # A mid-group hole (object 1 of group 0 is missing) with a newer group's keyframe 60_000 µs ahead of the
+    # position—10_000 µs beyond the 50_000 µs target—resyncs forward; the keyframe is delivered in a poll of its
+    # own marked `resync`, so the stall does not become lasting latency.
+    handlers.on_object(obj(1, 0, 60_000))
+    frames = await asyncio.wait_for(take(reader, 2), 1)
+    assert ids(frames) == [(0, 0, None), (1, 0, "resync")]
 
 
 async def test_reads_timestamps_through_the_track_properties() -> None:

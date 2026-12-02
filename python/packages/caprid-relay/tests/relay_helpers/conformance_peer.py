@@ -111,32 +111,15 @@ class DialOptions:
     select: str = "first"
     """``first`` offered protocol, ``none``, or ``unoffered``."""
     max_streams: int | None = None
-    """Streams of each direction the dialer may open; credit then returns one stream at a time, as the peer reads one
-    to its FIN, instead of aioquic's doubling."""
+    """Streams of each direction the dialer may have open at once; aioquic returns one stream of credit as each
+    closes."""
 
 
 def _hold_stream_credit(quic: QuicConnection, streams: int) -> None:
-    """Grant the dialer ``streams`` of each kind beyond what HTTP/3 uses, and stop aioquic raising the limit itself."""
+    """Grant the dialer ``streams`` of each kind at once beyond what HTTP/3 uses, instead of aioquic's 128."""
     uni, bidi = quic._local_max_streams_uni, quic._local_max_streams_bidi
     uni.value = uni.sent = H3_UNI_STREAMS + streams
     bidi.value = bidi.sent = 1 + streams  # the CONNECT request stream is a bidirectional stream too
-    _hide_stream_use(quic)
-
-
-def _hide_stream_use(quic: QuicConnection) -> None:
-    """Credit returns only through ``grant_stream``: aioquic would otherwise double a limit once half of it is used."""
-    uni, bidi = quic._local_max_streams_uni, quic._local_max_streams_bidi
-    original = quic._write_connection_limits
-
-    def write_connection_limits(builder: Any, space: Any) -> None:
-        used = (uni.used, bidi.used)
-        uni.used = bidi.used = 0
-        try:
-            original(builder=builder, space=space)
-        finally:
-            uni.used, bidi.used = used
-
-    setattr(quic, "_write_connection_limits", write_connection_limits)  # noqa: B010 - replaces one connection's method
 
 
 class _Discard:
@@ -157,7 +140,6 @@ class ConformanceProtocol(WebTransportServerProtocol):
         self._peer = peer
         self._options = peer.next_options
         self._held: HeadersReceived | None = None
-        self.credit_held = self._options.max_streams is not None
         if self._options.max_streams is not None:
             _hold_stream_credit(quic, self._options.max_streams)
         peer.attach(self)
@@ -206,14 +188,6 @@ class ConformanceProtocol(WebTransportServerProtocol):
         path = headers.get(b":path", b"/").decode("utf-8", errors="replace")
         self._peer.accepted(WebTransportServerSession(self, event.stream_id, path, selected))
 
-    def grant_stream(self, bidirectional: bool) -> None:
-        """Return one stream of credit to the dialer (a MAX_STREAMS one higher)."""
-        if not self.credit_held:
-            return
-        limit = self._quic._local_max_streams_bidi if bidirectional else self._quic._local_max_streams_uni
-        limit.value += 1
-        self.transmit()
-
     def lose(self) -> None:
         """Vanish: drop everything in both directions, so the dialer sees only silence until its idle timeout."""
         self.impairment = Impairment(paused=True)
@@ -227,11 +201,10 @@ class ConformanceProtocol(WebTransportServerProtocol):
 
 
 def _hold_native_stream_credit(quic: QuicConnection, streams: int) -> None:
-    """Grant the dialer exactly ``streams`` of each kind, and stop aioquic raising the limit itself."""
+    """Grant the dialer exactly ``streams`` of each kind at once, instead of aioquic's 128."""
     uni, bidi = quic._local_max_streams_uni, quic._local_max_streams_bidi
     uni.value = uni.sent = streams
     bidi.value = bidi.sent = streams
-    _hide_stream_use(quic)
 
 
 def _select_protocol(quic: QuicConnection, peer: ConformancePeer, options: DialOptions) -> None:
@@ -288,7 +261,6 @@ class NativeQuicConformanceProtocol(QuicConnectionProtocol):
         self.terminated: events.ConnectionTerminated | None = None
         self._held: list[tuple[bytes | str, Any]] = []
         self.session = NativeQuicSession(self)
-        self.credit_held = self._options.max_streams is not None
         if self._options.max_streams is not None:
             _hold_native_stream_credit(quic, self._options.max_streams)
         _select_protocol(quic, peer, self._options)
@@ -314,14 +286,6 @@ class NativeQuicConformanceProtocol(QuicConnectionProtocol):
         elif isinstance(event, events.ConnectionTerminated):
             self.terminated = event
         self.session.on_event(event)
-
-    def grant_stream(self, bidirectional: bool) -> None:
-        """Return one stream of credit to the dialer (a MAX_STREAMS one higher)."""
-        if not self.credit_held:
-            return
-        limit = self._quic._local_max_streams_bidi if bidirectional else self._quic._local_max_streams_uni
-        limit.value += 1
-        self.transmit()
 
     def lose(self) -> None:
         """Vanish: drop everything in both directions, so the dialer sees only silence until its idle timeout."""
@@ -490,7 +454,7 @@ class ConformancePeer:
         return session
 
     async def read(self, stream: int, count: int | None = None, discard: bool = False) -> dict[str, Any]:
-        """Read until the FIN, a reset, or ``count`` bytes; a FIN on a dialer's stream returns one stream of credit."""
+        """Read until the FIN, a reset, or ``count`` bytes."""
         entry = self._stream(stream)
         session = await self._current()
         out = bytearray()
@@ -503,8 +467,6 @@ class ConformancePeer:
             while count is None or read < count:
                 chunk = await entry.receive.read()
                 if chunk is None:
-                    if entry.from_dialer:
-                        self._require_protocol().grant_stream(entry.bidirectional)
                     return result(True, None)
                 read += len(chunk)
                 if not discard:

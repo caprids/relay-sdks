@@ -130,6 +130,8 @@ async with subscriber.namespace_events(["room", "demo"]) as events:
 
 On an unsupervised connection, `namespaceEvents()` rejects any prefix that equals, contains, or falls under an already-active discovery prefix with `RelayError` code `PREFIX_OVERLAP`.
 
+To keep a list of who is publishing, use [`publishingRoots()` / `publishing_roots()`](discovery-presence.md) on a supervised subscriber. If you build that list from these raw events instead, do not report a publisher gone on its `unannounced`. When a supervised publisher rotates to its next generation, the relay can deliver the old generation's `unannounced` just before the new generation's `announced`. When a publisher's last namespace goes, wait 100 ms, and report the publisher gone only if the relay announces none of its namespaces in that time.
+
 ## Switchable subscriptions
 
 For make-before-break track switching on an unsupervised subscriber, use `subscribeSwitchable()` / `subscribe_switchable()` and `switchTo()` / `switch_to()`:
