@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import aclosing
@@ -91,6 +92,8 @@ from .transport import (
     wait_acknowledged,
 )
 
+_log = logging.getLogger("moq_core")
+
 # ============================================================================
 # Public session surface
 # ============================================================================
@@ -145,6 +148,7 @@ class SubscriptionHandlers:
 
     An async callback raises ``TypeError`` at subscribe time; a callback that returns an awaitable
     has it discarded with a ``RuntimeWarning``. Relay's ``subscribe_events()`` is the async way in.
+    A callback that raises is logged on the ``moq_core`` logger, and delivery carries on.
     """
 
     on_ok: Callable[[SubscribeOk], None] | None = None
@@ -173,7 +177,10 @@ class SubscriptionHandlers:
 
 @dataclass(slots=True, kw_only=True)
 class FetchHandlers:
-    """Callbacks for one fetch. Every one is optional."""
+    """Callbacks for one fetch. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and delivery carries on.
+    """
 
     on_ok: Callable[[FetchOk], None] | None = None
     """The publisher accepted the fetch."""
@@ -191,7 +198,10 @@ class FetchHandlers:
 
 @dataclass(slots=True, kw_only=True)
 class TrackStatusHandlers:
-    """Callbacks for one TRACK_STATUS request. Both are optional."""
+    """Callbacks for one TRACK_STATUS request. Both are optional.
+
+    A callback that raises is logged on the ``moq_core`` logger.
+    """
 
     on_ok: Callable[[TrackStatusOk], None] | None = None
     """The publisher answered with the track's status."""
@@ -204,7 +214,8 @@ class NamespaceSubscriptionHandlers:
     """Callbacks for :meth:`MoqtSession.subscribe_namespace`. Every one is optional.
 
     NAMESPACE and NAMESPACE_DONE entries name a namespace by its suffix relative to the requested
-    prefix; an empty suffix is the prefix itself.
+    prefix; an empty suffix is the prefix itself. A callback that raises is logged on the ``moq_core``
+    logger, and delivery carries on.
     """
 
     on_ok: Callable[[int | None], None] | None = None
@@ -276,7 +287,10 @@ class PublishResponder:
 
 @dataclass(slots=True, kw_only=True)
 class MoqtSessionCallbacks:
-    """Synchronous callbacks a subscribe-side session calls as its state changes. Every one is optional."""
+    """Synchronous callbacks a subscribe-side session calls as its state changes. Every one is optional.
+
+    A callback that raises is logged on the ``moq_core`` logger, and the session carries on.
+    """
 
     on_ready: Callable[[list[KeyValuePair]], None] | None = None
     """The server's SETUP arrived; the session is fully established."""
@@ -376,8 +390,20 @@ def _describe(error: BaseException, fallback: str) -> str:
 
 
 def _call(callback: Callable[..., None] | None, *args: object) -> None:
-    if callback is not None:
+    """Call the application's ``callback``, if given, and contain what it raises (spec/behavior.md, "Synchronous
+    callback policy").
+
+    A callback is the application's code, so its raise is never a stream reset, a protocol violation or a reason to
+    cancel the request: it is logged at error level, and the session carries on delivering, to the same callback as to
+    the rest. Only :class:`Exception` is contained; a cancellation passes.
+    """
+    if callback is None:
+        return
+
+    try:
         callback(*args)
+    except Exception:
+        _log.exception("A callback raised; the session carries on")
 
 
 def _synchronous_subscription_handlers(handlers: SubscriptionHandlers) -> SubscriptionHandlers:
@@ -1635,7 +1661,7 @@ class MoqtSession:
 
         if isinstance(message, Publish):
             if self._callbacks.on_incoming_publish is not None:
-                self._callbacks.on_incoming_publish(message, PublishResponder(lambda data: spawn(respond(data))))
+                _call(self._callbacks.on_incoming_publish, message, PublishResponder(lambda data: spawn(respond(data))))
                 return
 
             await respond(encode_request_error(REQUEST_ERROR_CODE.UNINTERESTED, "subscribe-only client"))

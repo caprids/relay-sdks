@@ -7,6 +7,23 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-core`: the core contains every application callback it calls, so one that throws ends nothing and is
+  never mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `trackStatus` and
+  `subscribeNamespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to
+  `subscriber.trackSource`, which reach the core unchanged. Before, a throw from `onObject` or `onSubgroupEnd` was
+  reported as `onSubgroupReset` carrying the application's own error, and the rest of that subgroup was dropped; a throw
+  from `onEntry` or `onEnd` was reported as a fetch `onReset` in the same way. A throw from a control-message handler
+  such as `onOk`, `onDone` or `onGoaway` cancelled the request on the wire with nothing logged, and no later callback
+  for it ran. A thrown `MoqtProtocolError` closed the session with `PROTOCOL_VIOLATION`. A throw from a session or
+  publish session callback could stop the work in progress: a throwing `onSubscribe` left a subscription accepted but
+  never bound; a throwing `onReady` stopped the session reading its control stream, so a later GOAWAY on it was lost;
+  and a throwing callback during teardown stopped the teardown before the rest of the pending requests and `onClosed`
+  heard of it. The core now logs the throw with `console.error`, with the thrown value as the error's `cause`, and
+  carries on delivering, to that callback and to the others. A throw that the subscription from `subscribe`,
+  `subscribeSwitchable` or a supervised `want` contains (#509) never reaches the core, so it is still logged once. This
+  is a behaviour change for an application that threw on purpose. To end a subscription or fetch from a handler, call
+  its `cancel()`. To close the session, call `close()` or `destroy()`. A `destroy()` whose `onClosed` throws no longer
+  throws itself.
 - `@caprid/moq-core` and `@caprid/relay`: an object whose status is not normal can no longer carry properties, in
   either direction (#514). MOQT draft-22 §11.1.2 allows properties only on an object with status Normal, and requires
   an endpoint that receives them on any other object to close the session.
@@ -38,8 +55,8 @@ each section says what changed and what to do about it. How to cut a release is 
   with nothing logged, and no later callback for the request stream ran. A throw from `onObject` was reported as a reset of the subgroup, and
   the rest of that subgroup was dropped. The SDK now logs the throw with `console.error`, with the thrown value as
   the error's `cause`, and keeps delivering to every handler. This covers `subscribe`, `subscribeSwitchable` and a
-  supervised subscriber's `want`. Handlers given to `subscriber.trackSource.subscribe` are not covered. Nothing to
-  change in an application.
+  supervised subscriber's `want`. Handlers given to `subscriber.trackSource.subscribe` are contained by the core
+  instead (#575). Nothing to change in an application.
 - **Breaking**, `@caprid/relay-websocket`: `withWebSocketFallback`'s `onFallback` is called with the
   `WebSocketFallbackReport` the connection's `fallback` holds, not with `undefined` or an error (#383). Branch on
   `report.reason`: `'unavailable'` (the runtime has no usable WebTransport, or refused the dial), `'slow'` (the
