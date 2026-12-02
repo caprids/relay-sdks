@@ -37,6 +37,7 @@
  * `publish/` behavior layer through the actor below. Lives in `publish/` rather than `network/moqt` so the parent-owned
  * wire layer keeps only additive sibling files.
  */
+
 import { StreamReader, utf8Encode } from './bytes.js';
 import {
   type ControlMessage,
@@ -69,6 +70,7 @@ import {
   type TrackNamespace,
 } from './control-messages.js';
 import { isMoqtProtocolError, MoqtProtocolError, SESSION_ERROR } from './errors.js';
+import { callHandler } from './handlers.js';
 import { encodeFetchHeader, isSubgroupHeaderType, STREAM_TYPE } from './object-stream.js';
 import { type BidirectionalStreamLike, readRequest } from './request-stream.js';
 import type { Goaway, MoqtSendStreamOptions, MoqtTransport } from './session.js';
@@ -101,7 +103,10 @@ export interface IncomingSubscribe {
   parameters: MessageParameters;
 }
 
-/** Event callbacks for {@link createMoqtPublishSession}. All are optional. */
+/**
+ * Event callbacks for {@link createMoqtPublishSession}. All are optional. A callback that throws is logged with
+ * `console.error`, and the session carries on.
+ */
 export interface MoqtPublishSessionCallbacks {
   /** The server's SETUP arrived; the session is fully established. */
   onReady?(serverOptions: KeyValuePair[]): void;
@@ -173,6 +178,13 @@ export interface MoqtPublishSessionConfig {
   implementationName?: string;
   /** Session event callbacks. */
   callbacks?: MoqtPublishSessionCallbacks;
+  /**
+   * Whether the application keeps this session serving after a GOAWAY, as a supervisor that moves to a new session
+   * make-before-break does. A namespace whose announce carrier ends after the GOAWAY is then still reported through
+   * `onAnnounceEnded`: the session serves on, and the namespace is lost there. Default false: after a GOAWAY the
+   * peer's streams ending is the orderly drain, and is not reported.
+   */
+  servesAfterGoaway?: boolean;
 }
 
 /**
@@ -1016,7 +1028,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       error ??
       (expected || this.#receivedServerSetup ? undefined : new MoqtProtocolError('session closed before server SETUP'));
 
-    this.#callbacks.onClosed?.(closeError === undefined ? {} : { error: closeError });
+    callHandler(this.#callbacks, 'onClosed', closeError === undefined ? {} : { error: closeError });
   }
 
   close(closeCode = SESSION_ERROR.NO_ERROR, reason = ''): void {
@@ -1133,7 +1145,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   /** The peer is migrating. A session already closing has nothing to move, so its application is not told. */
   #reportGoaway(goaway: Goaway): void {
     this.#receivedGoaway = true;
-    if (!this.#closing) this.#callbacks.onGoaway?.(goaway);
+    if (!this.#closing) callHandler(this.#callbacks, 'onGoaway', goaway);
   }
 
   /** Report `track`'s binding. An unbinding is an end, reported until `onClosed`; a binding is new work. */
@@ -1142,7 +1154,11 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     if (track.served) return;
     if (this.#destroyed || (trackAlias !== undefined && !this.#serving(track))) return;
 
-    this.#callbacks.onTrackBinding?.({ trackNamespace: track.namespace, trackName: track.trackName, trackAlias });
+    callHandler(this.#callbacks, 'onTrackBinding', {
+      trackNamespace: track.namespace,
+      trackName: track.trackName,
+      trackAlias,
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1220,7 +1236,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
         if (this.#announces.get(namespaceKey(namespace)) !== record) return;
 
         record.fired = true;
-        this.#callbacks.onAnnounced?.({ namespace });
+        callHandler(this.#callbacks, 'onAnnounced', { namespace });
       })
       .catch((error: unknown) => this.#dropCarrier(stream, error));
   }
@@ -1252,7 +1268,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   /**
    * Fire `onAnnounceEnded` for each of `lost` that no solicitation carries anymore — shared by the read-loop cleanup
    * and the response-write failure path; `cause` is the stream failure that ended the carrier. Silent while closing,
-   * destroyed, or migrating (a GOAWAY makes the peer's streams ending the orderly drain), and once the transport has
+   * destroyed, or migrating (a GOAWAY makes the peer's streams ending the orderly drain, unless the application keeps
+   * the session serving: `servesAfterGoaway`), and once the transport has
    * ended: an ended transport fails every stream as it settles `closed`, and that is connection loss, which
    * `#handleClosed` reports, not a withdrawal. A failure with `source` `'session'` (TA-23) or the settled `closed`
    * decides, not whether the `closed` handler happened to run first. A namespace withdrawn meanwhile is not reported.
@@ -1274,12 +1291,12 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       const { namespace } = record;
       const error = new MoqtProtocolError('the namespace solicitation carrying the announce ended');
       error.cause = cause;
-      this.#callbacks.onAnnounceEnded?.({ namespace, error });
+      callHandler(this.#callbacks, 'onAnnounceEnded', { namespace, error });
     }
   }
 
   #announceLossSilenced(): boolean {
-    return this.#destroyed || this.#closing || this.#receivedGoaway;
+    return this.#destroyed || this.#closing || (this.#receivedGoaway && this.#config.servesAfterGoaway !== true);
   }
 
   #announceCarried(namespace: TrackNamespace): boolean {
@@ -1669,7 +1686,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
         subscriber.reported = false;
         hadReported = true;
 
-        if (!this.#destroyed) this.#callbacks.onSubscribeEnd?.({ requestId: subscriber.requestId });
+        if (!this.#destroyed) callHandler(this.#callbacks, 'onSubscribeEnd', { requestId: subscriber.requestId });
       }
     }
 
@@ -2266,7 +2283,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     this.#receivedServerSetup = true;
     this.#resolveReady();
-    if (!this.#closing) this.#callbacks.onReady?.(setup.options);
+    if (!this.#closing) callHandler(this.#callbacks, 'onReady', setup.options);
 
     while (!(await reader.atEnd())) {
       const type = await reader.readVarint();
@@ -2554,7 +2571,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
           // and the request stream closes below — never session-fatal
           // (only the reused Request ID above is).
           if (!this.#closing) {
-            this.#callbacks.onRequestUpdate?.({
+            callHandler(this.#callbacks, 'onRequestUpdate', {
               requestId: subscribeNamespace.requestId,
               updateRequestId: message.requestId,
               parameters: message.parameters,
@@ -2697,7 +2714,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, 'could not encode SUBSCRIBE_OK');
 
       if (!this.#destroyed && !this.#closing) {
-        this.#callbacks.onSubscribeFailed?.({
+        callHandler(this.#callbacks, 'onSubscribeFailed', {
           requestId: subscribe.requestId,
           trackNamespace: track.namespace,
           trackName: track.trackName,
@@ -2764,7 +2781,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     // same flag, keeping subscriber counts balanced).
     if (!subscriber.finished && this.#serving(track)) {
       subscriber.reported = true;
-      this.#callbacks.onSubscribe?.(subscribe);
+      callHandler(this.#callbacks, 'onSubscribe', subscribe);
 
       // The newest subscription wins the binding, and every live
       // PREDECESSOR (arrival order — a successor may accept before an
@@ -2826,7 +2843,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
           }
 
           if (this.#serving(track)) {
-            this.#callbacks.onRequestUpdate?.({
+            callHandler(this.#callbacks, 'onRequestUpdate', {
               requestId: subscribe.requestId,
               updateRequestId: message.requestId,
               parameters: message.parameters,
@@ -2854,7 +2871,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
               if (subscriber.reported) {
                 subscriber.reported = false;
-                this.#callbacks.onSubscribeEnd?.({ requestId: subscribe.requestId });
+                callHandler(this.#callbacks, 'onSubscribeEnd', { requestId: subscribe.requestId });
                 const binding = track.subscribers.filter((s) => !s.finished && s.accepted && s.forwarding).at(-1);
 
                 this.#reportBinding(track, binding?.trackAlias);
@@ -2921,7 +2938,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       if (!alreadyEnding) void writer.close().catch(() => {});
 
       if (!this.#destroyed && subscriber.reported) {
-        this.#callbacks.onSubscribeEnd?.({ requestId: subscribe.requestId });
+        callHandler(this.#callbacks, 'onSubscribeEnd', { requestId: subscribe.requestId });
         // Only accepted, forwarding subscriptions may carry the binding:
         // one whose SUBSCRIBE_OK is still in flight could yet fail (its
         // removal would strand `trackBindings` on an alias the peer never

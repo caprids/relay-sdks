@@ -382,8 +382,8 @@ export function createSubscription(
         for (const parameters of queuedUpdates.splice(0)) core?.update(parameters);
       } catch (error) {
         // Enqueue-time validation encoded each update with this request's id, so a throw here is
-        // a core fault. Letting it escape into the core's request reader would disable the
-        // subscription silently; end it loudly instead. Readiness settled first, so a caller
+        // a core fault. Escaping into the core, it would only be logged and leave the update unsent;
+        // end the subscription loudly instead. Readiness settled first, so a caller
         // awaiting it sees the acceptance and then this ending.
         cancelWith(error);
         return;

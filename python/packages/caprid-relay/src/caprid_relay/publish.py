@@ -40,11 +40,12 @@ from moq_core import (
 from ._awaitable import RelayAwaitable
 from ._settling_groups import SettlingGroups
 from ._validation import namespace_fields, track_name, track_property_pairs
-from ._write_slot import RelayGroupWriter, RelayTrackWriter, WriteSlotDependencies, _observe
+from ._write_slot import RelayGroupWriter, RelayTrackWriter, WriteSlotDependencies, _observe, no_publish_grant_error
 from .cancellation import CancellationToken
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
     ConnectRelayOptions,
+    Framing,
     LifetimeCallbacks,
     RelaySessionLifetime,
     RelayTransportFactory,
@@ -108,6 +109,11 @@ class RelayPublication:
         self._announced: asyncio.Future[None] = loop.create_future()
         self._announced_awaitable: RelayAwaitable[None] = RelayAwaitable(self._announced)
         _observe(self._announced)
+
+        # A token that grants no publishing gets no solicitation, so the announce can never reach the wire. The
+        # connection and the tracks stay open, as for any namespace no solicitation covers.
+        if lifetime.no_publish_grant:
+            self._announced.set_exception(no_publish_grant_error("connection"))
 
         session.announce(namespace)
 
@@ -178,6 +184,7 @@ class RelayPublication:
                 end_track=registered.end,
                 write_timeout=write_timeout,
                 track_properties=properties,
+                no_publish_grant=self._lifetime.no_publish_grant,
             ),
         )
         self._tracks[name] = writer
@@ -437,6 +444,16 @@ class RelayPublisher:
         return self._lifetime.expires_at
 
     @property
+    def framing(self) -> Framing:
+        """Which transport this connection runs on: ``"webtransport"``, ``"native-quic"`` or ``"websocket"``.
+
+        It is the transport factory's ``framing``, read once the transport was ready: ``"native-quic"`` with the
+        default factory, :func:`caprid_relay.quic.connect_quic`. A :class:`ConnectingTransport` that leaves it out is
+        ``"webtransport"``, as the connection's SETUP takes it. Fixed for the connection's life.
+        """
+        return self._lifetime.framing
+
+    @property
     def namespace(self) -> list[str]:
         """The namespace every track on this connection is published under."""
         return self._publication.namespace
@@ -449,11 +466,14 @@ class RelayPublisher:
         publisher has: the relay acknowledges an announce with nothing and routes subscribes for the
         namespace about a round trip later, so a subscribe that races it is rejected (request error
         16 ``unroutable`` on moq-relay 0.15.8 and later; see ``spec/behavior.md``). It stays pending while no
-        solicitation covers the namespace. The first write then reports ``NAMESPACE_NOT_SOLICITED`` if
-        solicitations arrived and none covers it, or ``WRITE_TIMEOUT`` if none arrived at all, as for a
-        token that can't publish anywhere. The connection's closure terminates it if that comes first:
-        it raises the closure's error, or a ``CLOSED`` :class:`RelayError` after a clean shutdown.
-        Every waiter is isolated, as for ``closed``.
+        solicitation covers the namespace. A write waiting for demand then reports
+        ``NAMESPACE_NOT_SOLICITED`` at its deadline if solicitations arrived and none covers it, or
+        ``WRITE_TIMEOUT`` if none arrived at all. One exception: when the token grants no publishing at all
+        (a JWT with a ``get`` claim and no ``put`` claim, read without verifying it), no solicitation can
+        ever arrive, so this raises ``NAMESPACE_NOT_SOLICITED`` at once, and a write that would wait for
+        demand fails with it at once. The connection and its tracks stay open. The connection's closure
+        terminates it if that comes first: it raises the closure's error, or a ``CLOSED``
+        :class:`RelayError` after a clean shutdown. Every waiter is isolated, as for ``closed``.
         """
         return self._publication.announced
 
@@ -601,6 +621,7 @@ async def connect_relay_publisher(
                 implementation_name=IMPLEMENTATION_NAME,
                 setup_options=setup_options,
                 callbacks=host.session_callbacks(callbacks, on_namespace_ended),
+                serves_after_goaway=callbacks.serves_after_goaway,
             ),
         )
 

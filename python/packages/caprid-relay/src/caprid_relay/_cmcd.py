@@ -798,7 +798,8 @@ def _seconds_option(value: object, name: str) -> int:
     """A positive number of seconds, at most the TypeScript SDK's largest timer, as whole milliseconds."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise TypeError(f"{name} must be a positive number of seconds")
-    if not math.isfinite(value) or value <= 0 or value * 1000 > _MAX_MS:
+    # The comparison alone refuses NaN and infinity, and unlike math.isfinite it cannot overflow on a huge int.
+    if not 0 < value * 1000 <= _MAX_MS:
         raise ValueError(f"{name} must be a positive number of seconds, at most {_MAX_MS / 1000}")
     return max(1, js_round(value * 1000))
 

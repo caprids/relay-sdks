@@ -211,7 +211,7 @@ def on_changed(change: PublishingRootsChange) -> None:
             "presence",
             WantHandlers(
                 on_object=lambda obj, rid=root.id: on_presence(rid, obj),
-                on_subscribed=lambda _info, ns, rid=root.id: route.__setitem__(rid, ns[-1]),
+                on_subscribed=lambda _info, ns, *, rid=root.id: route.__setitem__(rid, ns[-1]),
                 on_switched=lambda info, rid=root.id: route.__setitem__(rid, info.to_namespace[-1]),
             ),
             generations=True,

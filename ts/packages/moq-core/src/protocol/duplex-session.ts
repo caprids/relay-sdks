@@ -21,6 +21,7 @@
  */
 
 import { encodeGoaway, encodeSetup, type KeyValuePair, MESSAGE_TYPE } from './control-messages.js';
+import { callHandler } from './handlers.js';
 import { createMoqtPublishSession, type MoqtPublishSession, type MoqtPublishSessionConfig } from './publish-session.js';
 import type { BidirectionalStreamLike } from './request-stream.js';
 import { createMoqtSession, type MoqtSession, type MoqtSessionConfig, type MoqtTransport } from './session.js';
@@ -250,7 +251,7 @@ export function createMoqtDuplexSession(
       ...callbacks,
       onReady: (serverOptions: KeyValuePair[]) => {
         toPublisherControl.enqueue(encodeSetup(serverOptions));
-        callbacks.onReady?.(serverOptions);
+        callHandler(callbacks, 'onReady', serverOptions);
       },
       onGoaway: (goaway) => {
         // After `destroy()` the publisher is draining, and a GOAWAY changes nothing for it.
@@ -260,7 +261,7 @@ export function createMoqtDuplexSession(
           } catch {
             // The publish driver's control stream is gone with the session.
           }
-        callbacks.onGoaway?.(goaway);
+        callHandler(callbacks, 'onGoaway', goaway);
       },
     },
   });
@@ -314,7 +315,8 @@ export function createMoqtDuplexSession(
     if (destroyed) return;
     destroyed = true;
     deferSubscriberClose = true;
-    // A throwing subscriber callback must not leave the publisher, and with it the transport, open.
+    // The subscriber contains its callbacks; should its teardown fail anyway, the publisher, and with it the
+    // transport, still ends.
     try {
       endSubscriber();
     } finally {

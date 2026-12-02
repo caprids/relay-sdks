@@ -340,6 +340,7 @@ describe('createMoqtDuplexSession', () => {
     expect(order).toEqual(['closed']);
   });
   it('still drains and closes the publisher when a subscriber callback throws during destroy', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
     const publisherClosed = vi.fn();
     const { pair, session } = await harness({
       subscriber: {
@@ -356,11 +357,14 @@ describe('createMoqtDuplexSession', () => {
     const solicitation = await solicitNamespace(pair.server, [], 1);
     await vi.waitFor(() => expect(solicitation.received).toHaveLength(2));
 
-    expect(() => session.destroy()).toThrow('application bug');
+    // The core contains the callback (#575): destroy() returns, and the throw is logged once.
+    session.destroy();
     await vi.waitFor(() => {
       expect(solicitation.received.map((m) => m.kind)).toContain('namespace-done');
       expect(publisherClosed).toHaveBeenCalled();
     });
+    expect(logged.mock.calls.map(([error]) => ((error as Error).cause as Error).message)).toEqual(['application bug']);
+    logged.mockRestore();
   });
   it('ends the publisher cleanly when the transport closes, before its synthetic streams end', async () => {
     const publisherClosed: { error?: unknown }[] = [];
