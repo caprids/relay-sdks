@@ -345,6 +345,8 @@ class TestKeyframeGrouping:
     def test_grouping_is_checked_as_an_argument(self) -> None:
         with pytest.raises(TypeError):
             FrameWriter(FakeTrackWriter(), grouping=3)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(TypeError):
+            FrameWriter(FakeTrackWriter(), grouping=True)  # ty: ignore[invalid-argument-type]
         with pytest.raises(ValueError, match="keyframe"):
             FrameWriter(FakeTrackWriter(), grouping="gop")  # ty: ignore[invalid-argument-type]
 
@@ -855,7 +857,14 @@ class TestBacklog:
 
     @pytest.mark.parametrize(
         ("value", "error"),
-        [(0, ValueError), (-1, ValueError), ("8", TypeError), (True, TypeError), (2.0, TypeError)],
+        [
+            (0, ValueError),
+            (-1, ValueError),
+            ("8", TypeError),
+            (True, TypeError),
+            (False, TypeError),
+            (2.0, TypeError),
+        ],
     )
     def test_max_backlog_is_checked_as_an_argument(self, value: object, error: type[Exception]) -> None:
         async def create() -> None:
@@ -863,6 +872,12 @@ class TestBacklog:
 
         with pytest.raises(error, match="max_backlog"):
             asyncio.run(create())
+
+    @pytest.mark.parametrize("value", [True, 3, "stale"])
+    def test_stale_must_be_callable(self, value: object) -> None:
+        # Checked before the event loop, as TypeScript checks it at creation: not at the first frame.
+        with pytest.raises(TypeError, match="stale"):
+            FrameWriter(FakeTrackWriter(), stale=value)  # ty: ignore[invalid-argument-type]
 
     def test_on_keyframe_needed_must_be_callable(self) -> None:
         async def create() -> None:

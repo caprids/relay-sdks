@@ -138,6 +138,9 @@ def test_numbers_events_from_0_stamps_them_and_keeps_the_recorders_own_fields(mo
     assert second == {"t": 1_500, "seq": 2, "kind": "app.joined", "who": "p1"}
     assert diagnostics.events() == [start, first, second]
     assert diagnostics.events(2) == [second]
+    # An int too large for a float is still a number to compare, not an OverflowError.
+    assert diagnostics.events(10**400) == []
+    assert diagnostics.events(-(10**400)) == [start, first, second]
     assert len(diagnostics.instance) == 12 and diagnostics.instance.isalnum()
 
 
@@ -204,6 +207,10 @@ def test_checks_its_arguments() -> None:
         create_diagnostics(keep=0)
     with pytest.raises(TypeError):
         create_diagnostics(keep="1")  # ty: ignore[invalid-argument-type]
+    # NaN, infinity and an int too large for a float are out of range, not an OverflowError.
+    for keep in (math.nan, math.inf, 10**400, -(10**400)):
+        with pytest.raises(ValueError):
+            create_diagnostics(keep=keep)
     with pytest.raises(ValueError):
         create_diagnostics(keep_events=0)
     with pytest.raises(TypeError):

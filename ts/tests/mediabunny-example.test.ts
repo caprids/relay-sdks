@@ -92,6 +92,7 @@ function recordingPublisher(
   const publisher: RelayPublisher = {
     announced: Promise.resolve(),
     expiresAt: undefined,
+    framing: 'webtransport',
     closed: connectionClosed,
     close: async () => {},
     registerStoredTrack() {

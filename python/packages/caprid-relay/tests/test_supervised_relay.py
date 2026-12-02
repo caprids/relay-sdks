@@ -29,6 +29,7 @@ from caprid_relay import (
     WantHandlers,
     connect_relay,
 )
+from caprid_relay.connect_session import _SESSION_HOOKS
 from caprid_relay.supervised_publisher import _supervise_relay_publisher
 from caprid_relay.supervised_relay import _supervise_relay
 from caprid_relay.supervised_subscriber import _supervise_relay_subscriber
@@ -696,9 +697,14 @@ async def test_a_close_from_on_status_reporting_closed_keeps_the_cancellation_re
 # ------------------------------------------------------------------ over connect_relay
 
 
-def real_connections() -> tuple[list[PairTransport], Callable[[CancellationToken], Awaitable[Any]]]:
+def real_connections(
+    *, end_on_goaway: bool = False
+) -> tuple[list[PairTransport], Callable[[CancellationToken], Awaitable[Any]]]:
     """``connect_relay`` over in-memory transports, each to a scripted relay: the relay ends of every connection
-    made, and the connect function."""
+    made, and the connect function.
+
+    A supervisor tells its connections to keep serving after a GOAWAY and replaces them. With ``end_on_goaway``
+    they are opened as the primitives open them instead, so that a GOAWAY ends the connection."""
     servers: list[PairTransport] = []
 
     async def connect(attempt: CancellationToken) -> Any:
@@ -707,11 +713,16 @@ def real_connections() -> tuple[list[PairTransport], Callable[[CancellationToken
         servers.append(pair.server)
         ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         ready.set_result(None)
-        return await connect_relay(
-            "https://relay.example.com/room",
-            cancellation=attempt,
-            create_transport=lambda url, protocols: ConnectingTransport(transport=pair.client, ready=ready),
-        )
+        marker = _SESSION_HOOKS.set(None) if end_on_goaway else None
+        try:
+            return await connect_relay(
+                "https://relay.example.com/room",
+                cancellation=attempt,
+                create_transport=lambda url, protocols: ConnectingTransport(transport=pair.client, ready=ready),
+            )
+        finally:
+            if marker is not None:
+                _SESSION_HOOKS.reset(marker)
 
     return servers, connect
 
@@ -752,7 +763,7 @@ async def test_over_real_connections_a_lost_root_replaces_the_connection_and_eve
 
 
 async def test_over_real_connections_a_close_after_a_goaway_waits_for_the_ended_connection_to_drain() -> None:
-    servers, connect = real_connections()
+    servers, connect = real_connections(end_on_goaway=True)
     relay = await _supervise_relay(connect, reconnect=SLOW)
     try:
         publication = relay.publish(["room", "p", "alice"])
@@ -775,6 +786,26 @@ async def test_over_real_connections_a_close_after_a_goaway_waits_for_the_ended_
         await upstream.fin()
         await asyncio.wait_for(closing, 1)
         assert servers[0].ended
+    finally:
+        await relay.close()
+
+
+async def test_over_real_connections_a_goaway_replaces_the_connection_make_before_break() -> None:
+    servers, connect = real_connections()
+    statuses: list[str] = []
+    relay = await _supervise_relay(connect, reconnect=SLOW, on_status=lambda status, _error: statuses.append(status))
+    try:
+        publication = relay.publish(["room", "p", "alice"])
+        publication.register_track("video")
+        first = relay.generation
+        solicitation = await solicit_namespace(servers[0], ["room"], 1)
+        await wait_for(lambda: solicitation.kinds() == ["request-ok", "namespace"])
+
+        await solicitation.send(encode_goaway(10))
+        await wait_for(lambda: len(servers) == 2 and relay.generation != first)
+        # The relay told the connection to serve on, and it was replaced without going through reconnecting.
+        assert statuses == ["live"]
+        assert relay.status == "live"
     finally:
         await relay.close()
 

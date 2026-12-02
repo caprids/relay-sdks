@@ -9,7 +9,14 @@ import {
   type StoredObject as StoredWireObject,
   type SubgroupWriter,
 } from '@caprid/moq-core';
-import { assertTimeoutMs, type ConnectRelayOptions, openRelaySession } from './connect-session.js';
+import {
+  assertTimeoutMs,
+  type ConnectRelayOptions,
+  onSessionGoaway,
+  openRelaySession,
+  type RelaySessionHooks,
+  type TransportFraming,
+} from './connect-session.js';
 import {
   type DeliveryTimeouts,
   NO_DELIVERY_TIMEOUTS,
@@ -20,7 +27,7 @@ import { RelayError } from './errors.js';
 import { trackSendOptions } from './send-order.js';
 import { createSettlingGroups, type SettlingGroups } from './settling-groups.js';
 import { namespaceFields, objectPropertyPairs, payloadBytes, trackName, trackPropertyPairs } from './validation.js';
-import { createWriteSlot, type WriteSlot } from './write-slot.js';
+import { createWriteSlot, noPublishGrantError, type WriteSlot } from './write-slot.js';
 
 /**
  * A subgroup writer that tells the core of every object the transport took, so the core answers the
@@ -292,11 +299,14 @@ export interface RelayPublisher {
    * has: the relay acknowledges an announce with nothing and routes subscribes for the namespace
    * about a round trip later, so a subscribe that races it is rejected (request error 16
    * `unroutable` on moq-relay 0.15.8 and later; see spec/behavior.md). It stays pending while no
-   * solicitation covers the namespace. The first write then reports `NAMESPACE_NOT_SOLICITED` if
-   * solicitations arrived and none covers it, or `WRITE_TIMEOUT` if none arrived at all, as for a
-   * token that can't publish anywhere. The connection's closure terminates it if that comes first:
-   * the closure's error, or a `CLOSED` RelayError after a clean shutdown. Pre-handled, so nobody has
-   * to await it.
+   * solicitation covers the namespace. A write waiting for demand then reports
+   * `NAMESPACE_NOT_SOLICITED` at its deadline if solicitations arrived and none covers it, or
+   * `WRITE_TIMEOUT` if none arrived at all. One exception: when the token grants no publishing at
+   * all (a JWT with a `get` claim and no `put` claim, read without verifying it), no solicitation
+   * can ever arrive, so this rejects at once with `NAMESPACE_NOT_SOLICITED`, and a write that would
+   * wait for demand fails with it at once. The connection and its tracks stay open. The
+   * connection's closure terminates it if that comes first: the closure's error, or a `CLOSED`
+   * RelayError after a clean shutdown. Pre-handled, so nobody has to await it.
    */
   readonly announced: Promise<void>;
   /** Ends when the connection shuts down. Errors are returned as data; this never rejects. */
@@ -310,6 +320,13 @@ export interface RelayPublisher {
    * with `UNAUTHORIZED` in phase `connection`; open a replacement before it. Supervised connections do.
    */
   readonly expiresAt: Date | undefined;
+  /**
+   * Which transport this connection runs on: `'webtransport'`, `'native-quic'` or `'websocket'`, as the transport
+   * factory named it once the transport was ready. A factory that names none is WebTransport, as the connection's
+   * SETUP takes it. With `withWebSocketFallback` (`@caprid/relay-websocket`) it says which dial won. Fixed for the
+   * connection's life.
+   */
+  readonly framing: TransportFraming;
   /**
    * End all tracks, retract the namespace, and wait for transport shutdown. First waits, for up to
    * the largest writeTimeoutMs among the tracks, for completed groups the relay has not yet
@@ -358,7 +375,10 @@ interface PublishHost {
     'onAnnounced' | 'onAnnounceEnded' | 'onSubscribe' | 'onRequestUpdate' | 'onSubscribeEnd' | 'onTrackBinding'
   >;
   /** Bind the session once it is up. Before this, `publish()` throws. */
-  bind(session: MoqtPublishSession, lifetime: { assertOpen(): void; closed: Promise<{ error?: unknown }> }): void;
+  bind(
+    session: MoqtPublishSession,
+    lifetime: { assertOpen(): void; closed: Promise<{ error?: unknown }>; noPublishGrant: boolean },
+  ): void;
   /** Announce `namespace` and serve tracks in it. A namespace published once on a connection stays taken. */
   publish(namespace: string[]): RelayPublication;
   /** End every publication's tracks and wait for their groups to settle, for a connection about to close. */
@@ -392,13 +412,20 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
   const settlingGroups = createSettlingGroups();
   /** Set once the connection starts closing: no publication may start after `endAll()` took its snapshot. */
   let shuttingDown = false;
-  let bound: { session: MoqtPublishSession; assertOpen(): void; closed: Promise<{ error?: unknown }> } | undefined;
+  let bound:
+    | {
+        session: MoqtPublishSession;
+        assertOpen(): void;
+        closed: Promise<{ error?: unknown }>;
+        noPublishGrant: boolean;
+      }
+    | undefined;
   let ended = false;
   const key = (namespace: readonly string[]) => JSON.stringify(namespace);
 
   const create = (
     namespace: string[],
-    { session, assertOpen, closed: connectionClosed }: NonNullable<typeof bound>,
+    { session, assertOpen, closed: connectionClosed, noPublishGrant }: NonNullable<typeof bound>,
   ): Publication => {
     const tracks = new Map<string, WriteSlot>();
     // Stored tracks have no write slot; their names share the publication's track names with the written ones.
@@ -441,6 +468,9 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
     });
     // Nobody may await readiness; a rejection must not surface as an unhandled rejection.
     void announced.catch(() => {});
+    // A token that grants no publishing gets no solicitation, so the announce can never reach the wire. The connection
+    // and the tracks stay open, as for any namespace no solicitation covers.
+    if (noPublishGrant) abandonAnnounce(noPublishGrantError('connection'));
 
     const endTracks = async (atLeastMs = 0) => {
       closing = true;
@@ -511,6 +541,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
               ),
             settlingGroups: groups,
             namespaceSolicited: () => session.isSolicited(namespace),
+            noPublishGrant,
             assertOpen: assertPublished,
             endTrack: () => registered.end(),
             writeTimeoutMs,
@@ -597,7 +628,12 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
         publications.get(key(trackNamespace))?.tracks.get(trackName)?.bind(trackAlias),
     },
     bind(session, lifetime) {
-      bound = { session, assertOpen: lifetime.assertOpen, closed: lifetime.closed };
+      bound = {
+        session,
+        assertOpen: lifetime.assertOpen,
+        closed: lifetime.closed,
+        noPublishGrant: lifetime.noPublishGrant,
+      };
       void lifetime.closed.then(({ error }) => {
         ended = true;
         for (const publication of publications.values()) publication.disconnect(error);
@@ -651,6 +687,8 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       implementationName: '@caprid/relay publisher',
       setupOptions,
       callbacks: { ...callbacks, ...host.callbacks },
+      // A supervisor that keeps the connection serving after GOAWAY still hears the namespace's loss.
+      servesAfterGoaway: (options as RelaySessionHooks)[onSessionGoaway] !== undefined,
     });
   });
   host.bind(lifetime.session, lifetime);
@@ -666,6 +704,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
     announced: publication.announced,
     closed,
     expiresAt: lifetime.expiresAt === undefined ? undefined : new Date(lifetime.expiresAt.getTime()),
+    framing: lifetime.framing,
     registerTrack: (options) => publication.registerTrack(options),
     registerStoredTrack: (options) => publication.registerStoredTrack(options),
     close() {

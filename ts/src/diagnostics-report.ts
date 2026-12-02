@@ -92,17 +92,18 @@ export function transportStats(raw: unknown): Record<string, number | boolean> {
 }
 
 /**
- * What a supervisor reports, under the scope it is given: a `link` event on each status change (with what carries the
- * connection and the relay's host when it goes live, and the error that ended the last one), a `dial` event per
+ * What a supervisor reports, under the scope it is given: a `link` event on each status change (with the connection's
+ * framing and the relay's host when it goes live, and the error that ended the last one), a `dial` event per
  * connection attempt and a `fallback` event when its factory fell back, a `publication` event per root it publishes, a
- * `link` section, and while a connection whose transport has `getStats()` is live, a `transport` section.
+ * `link` section, and while a connection whose transport has `getStats()` is live, a `transport` section. The `link`
+ * section holds `framing` and `relay` only while the status is `live`: the connection serving now, never the last one.
  */
 export function linkDiagnostics(diagnostics: Diagnostics) {
   let attempts = 0;
   let stopWatching: (() => void) | undefined;
   const state: {
     status: SupervisedStatus;
-    carrier?: TransportFraming;
+    framing?: TransportFraming;
     relay?: string;
     generation?: string;
     connects: number;
@@ -112,16 +113,24 @@ export function linkDiagnostics(diagnostics: Diagnostics) {
     status(status: SupervisedStatus, error?: unknown) {
       state.status = status;
       if (status === 'live') state.connects++;
+      else {
+        // What carried the last connection is not what carries the next: the section shows neither until one is live.
+        delete state.framing;
+        delete state.relay;
+      }
       diagnostics.event('link', {
         status,
-        ...(status === 'live' && state.carrier ? { carrier: state.carrier } : {}),
+        ...(status === 'live' && state.framing ? { framing: state.framing } : {}),
         ...(status === 'live' && state.relay ? { relay: state.relay } : {}),
         ...(error === undefined ? {} : { error: describeFailure(error), code: failureCode(error) }),
       });
     },
-    /** The connection that is about to go live: what carries it, and the endpoint it reached. */
-    carrier(framing: TransportFraming, endpoint?: string) {
-      state.carrier = framing;
+    /**
+     * The connection that is about to serve, as the supervisor takes it: its framing and the endpoint it reached. Called
+     * before the status goes `live`, and again when a rotation's replacement takes over while the status stays `live`.
+     */
+    serving(framing: TransportFraming, endpoint?: string) {
+      state.framing = framing;
       const relay = endpoint === undefined ? undefined : endpointHost(endpoint);
       if (relay === undefined) delete state.relay;
       else state.relay = relay;
@@ -131,7 +140,7 @@ export function linkDiagnostics(diagnostics: Diagnostics) {
       diagnostics.event('generation', { generation });
     },
     /**
-     * A connection attempt ended: a `dial` event with its number, the carrier and relay host it reached, how long it
+     * A connection attempt ended: a `dial` event with its number, the framing and relay host it reached, how long it
      * took from its start, and how it ended; and a `fallback` event first when the factory fell back.
      */
     dial(startedAt: number, report: DialReport | undefined, error?: unknown) {
@@ -148,11 +157,11 @@ export function linkDiagnostics(diagnostics: Diagnostics) {
           ...(fallback.error === undefined ? {} : { error: describeFailure(fallback.error) }),
         });
       }
-      // On a failure after a fallback, the carrier last dialed.
-      const carrier = error === undefined ? report?.framing : (fallback?.to ?? report?.framing);
+      // On a failure after a fallback, the framing last dialed.
+      const framing = error === undefined ? report?.framing : (fallback?.to ?? report?.framing);
       diagnostics.event('dial', {
         attempt,
-        ...(carrier === undefined ? {} : { carrier }),
+        ...(framing === undefined ? {} : { framing }),
         ...(relay === undefined ? {} : { relay }),
         ms,
         outcome: error === undefined ? 'ok' : dialOutcome(error),

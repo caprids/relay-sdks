@@ -1,3 +1,4 @@
+import { MAX_TIMEOUT_MS } from './connect-session.js';
 import {
   createFrameWriter,
   type Frame,
@@ -44,8 +45,8 @@ export interface ReplaceableTrackOptions<F extends Frame = Frame> {
    * How long frames written to a replacement wait for its first relay subscription, in milliseconds. A listener
    * subscribes to a replacement only once the new catalog has reached it, about a round trip, and a frame writer
    * skips what it is handed before then: the first words of the new reply. The frames wait, in order, and go out once
-   * the relay subscribes; any still waiting when this runs out go to the writer, which skips them. 0 waits for
-   * nothing. Default 2000.
+   * the relay subscribes; any still waiting when this runs out go to the writer, which skips them. A number from 0 to
+   * 2147483647, the longest delay a timer holds; 0 waits for nothing. Default 2000.
    */
   demandWaitMs?: number;
 }
@@ -147,8 +148,11 @@ export function createReplaceableTrack<F extends Frame = Frame>(
     throw new TypeError('catalog must have a service with update() and a build function');
   }
   const demandWaitMs = options.demandWaitMs ?? 2000;
-  if (typeof demandWaitMs !== 'number' || !(demandWaitMs >= 0 && demandWaitMs <= 2147483647))
-    throw new RangeError('demandWaitMs must be from 0 to 2147483647');
+  if (typeof demandWaitMs !== 'number') throw new TypeError('demandWaitMs must be a number of milliseconds');
+  // A timer holds at most MAX_TIMEOUT_MS; a larger delay would fire at once.
+  if (!Number.isFinite(demandWaitMs) || demandWaitMs < 0 || demandWaitMs > MAX_TIMEOUT_MS)
+    throw new RangeError(`demandWaitMs must be between 0 and ${MAX_TIMEOUT_MS} milliseconds`);
+  if (options.writer != null && typeof options.writer !== 'object') throw new TypeError('writer must be an object');
   const writerOptions: FrameWriterOptions<F> = { grouping: 'frame', ...options.writer };
   let closed = false;
   let closing: Promise<void> | undefined;

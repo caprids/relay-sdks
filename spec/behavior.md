@@ -34,16 +34,19 @@ against that file.
 - Connecting has one deadline that covers token resolution and both handshakes, transport and
   MOQT setup.
 - A session's control stream stays open for the session's lifetime (draft-22 §6.3). When the peer
-  stops or resets the control stream a publish session opened, the session fails at once in both
-  SDKs: it closes the transport with session termination code `INTERNAL_ERROR` (0x1), and the
-  connection reports `TRANSPORT_ERROR` in phase `connection` with the stream's error as its cause.
+  stops or resets the control stream a session opened, the session fails at once in both SDKs,
+  whether it publishes or subscribes: it closes the transport with session termination code
+  `INTERNAL_ERROR` (0x1), and the connection reports `TRANSPORT_ERROR` in phase `connection` with
+  the stream's error as its cause. A subscription still waiting for its first response fails with
+  the connection. A connection that publishes and subscribes has one control stream, which its
+  subscribe session watches.
   A control stream that fails because the session ended is not such a stop: the connection reports
   how the session ended, with the peer's close code when it sent one. A relay's `UNAUTHORIZED`
   close at [credential expiry](#credential-lifetime) is reported that way, apart from the Chromium
   publisher exception described there
-  ([#279](https://github.com/muxinc/relay-sdks/issues/279)). The TypeScript subscribe session fails
-  the same way when its control stream is stopped. The Python subscribe session does not watch its
-  control stream yet ([#577](https://github.com/muxinc/relay-sdks/issues/577)).
+  ([#279](https://github.com/muxinc/relay-sdks/issues/279)). A local close is not a stop either,
+  and is still reported as a clean close
+  ([#577](https://github.com/muxinc/relay-sdks/issues/577)).
 - The browser transport may end a silent connection after about 5 s while data is outstanding.
   The SDK reports it as `TRANSPORT_ERROR` in phase `connection` and cannot tell it apart from other
   losses. See [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits).
@@ -80,11 +83,23 @@ against that file.
 - The application can give the SDK a cancellation primitive, such as an abort signal or a
   cancellation token, that governs the connection's entire lifetime rather than only setup.
 - Every connection exposes a way to observe its closure and the error that caused it, if any.
+- Every connection says which transport it runs on, as `framing`: `webtransport`, `native-quic` or
+  `websocket` ([TA-1](transport-adapter.md)), typed `TransportFraming` in TypeScript and `Framing` in
+  Python ([#381](https://github.com/muxinc/relay-sdks/issues/381)). It is the transport factory's
+  `framing`, read once the transport is ready, the same value the connection's CLIENT_SETUP was
+  built for. A factory that leaves `framing` out is WebTransport, as SETUP takes it. On
+  `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the connection's life. A
+  `withWebSocketFallback()` connection reports the dial that won, never `webtransport` while both are
+  dialing, because the connection reads the factory only once `ready` has resolved. Python's default
+  factory gives `native-quic`; Python has no WebSocket transport, so `websocket` appears there only
+  from an application's own factory. The supervised connections' `framing` follows the connection
+  that serves ([supervised connections](#supervised-connections)).
 - A GOAWAY from the relay ends the connection with an error. The application opens a replacement.
   Subscriptions still awaiting their first response end as terminated by the closure (see
   "Subscription lifecycle"). Accepted or cancelled requests do not receive a second initial
   response. The core's own track source still fails pending requests through their error callback.
-  Opt-in [supervised connections](#supervised-connections) reconnect. The primitives never do.
+  Opt-in [supervised connections](#supervised-connections) keep serving and move to a new connection
+  make-before-break ([rotation](#rotation)). The primitives never do.
 
 ### Credential lifetime
 
@@ -125,7 +140,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `DELIVERY_TIMEOUT` | An object outlived its [delivery timeout](#delivery-timeouts) before it reached the transport. The data is stale: do not retry it as it is; choose fresh data or the next random-access point. |
 | `CLOSED` | The handle is closed; use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation or finish/abort the open group before starting another. |
-| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher; check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher; check the namespace and token configuration. A later matching solicitation can restore demand. Reported at once, and final for the connection, when the token grants no publishing at all (a `get` claim and no `put` claim): connect with a token whose `put` covers the namespace ([publishing](#publishing)). |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement; open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed; inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled; the subscription was cancelled. Choose a suitable capacity or faster consumption before subscribing again. |
@@ -133,7 +148,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `UPDATE_QUEUE_FULL` | More than eight updates were issued before the subscription was accepted; await acceptance (`onSubscribed` / `on_subscribed`) before updating again. Nothing was sent for the refused update. |
 | `SUBSCRIPTION_CHANGED` | Upstream demand ended or changed during an operation; choose fresh data or a new random-access point. It can be group-level: the relay may stop one group's stream while its subscription continues, so check `hasDemand` / `has_demand` rather than assume demand ended. |
 | `RECONNECTING` | A [supervised publisher](#supervised-publisher) had no live generation for the operation, or the connection under it ended (phase `connection`). Nothing is replayed: write the next object once the publisher is live again. |
-| `GOAWAY` | The relay requested migration; open a replacement connection. |
+| `GOAWAY` | The relay requested migration; open a replacement connection. A supervised connection never reports it for a connection that is up: it rotates instead ([rotation](#rotation)). A GOAWAY before the relay's SETUP fails that attempt, retried as any other failure: reported with the status while reconnecting, and not at all during a rotation, where the old connection serves on. |
 | `TRANSPORT_ERROR` | Inspect the original cause and connection state before deciding whether to reconnect or publish again. In TypeScript, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake, so a retry policy should treat it like `CONNECTION_TIMEOUT` (see [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits)). |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without a WebTransport that can negotiate protocols; in Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed (TypeScript). |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. In phase `connection`, the relay ended a live session because its credential expired or its grant was revoked ([credential lifetime](#credential-lifetime)); connect again with a fresh token. TypeScript reports it in browsers and over native QUIC (`@caprid/relay/node`); against relays before moq-relay 0.17.0 a browser does not see the close, so there it arrives as `TRANSPORT_ERROR`. |
@@ -219,6 +234,8 @@ connection state, because it depends on the connection's registry.
 | Media track timing | A media kind, `'audio'` or `'video'`; every duration a positive integer number of microseconds (a safe integer in TypeScript, an `int` other than a boolean in Python) of at most 2147483647000, the deadline bound in whole milliseconds. Video needs a keyframe interval, and a target latency is at least the keyframe interval. A publisher priority, when given, is an integer from 0 to 255. | a kind that is not a string; video without a keyframe interval; a duration or publisher priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a target latency below the keyframe interval; a duration that is zero, negative or above the bound, and in TypeScript also fractional, NaN or infinite; a publisher priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaTrackProperties` / `media_track_properties` |
 | Media subscribe parameters | A media kind, `'audio'` or `'video'`; overrides that are message parameters (an object in TypeScript, `MessageParameters` in Python); a subscriber priority in them, when given, is an integer from 0 to 255. | a kind that is not a string; overrides that are not an object (TypeScript) or not `MessageParameters` (Python); a subscriber priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a subscriber priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaSubscribeParameters` / `media_subscribe_parameters` |
 | Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. The status is sent only with an empty payload, where it marks the end of the group or track; an object with a payload is sent as `normal`. An object sent with another status carries no properties ([draft-22 protocol boundaries](#draft-22-protocol-boundaries)). | not a string | any other string; `end-of-group` or `end-of-track` with an empty payload and a non-empty property list | `write`, `writeText`, `writeJSON` on a group writer |
+| Frame writer options | `grouping` is `'keyframe'` (the default) or `'frame'`. `maxBacklog` / `max_backlog`, when given, is a positive integer: a safe integer in TypeScript, an `int` other than a boolean in Python, so Python refuses `2.0` where TypeScript takes it. `stale` and `onKeyframeNeeded` / `on_keyframe_needed`, when given, are callable. | a `grouping` that is not a string; a `maxBacklog` that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python); a `stale` or `onKeyframeNeeded` that is not callable | another `grouping` string; a `maxBacklog` below 1, and in TypeScript also fractional, NaN or infinite | `createFrameWriter` / `FrameWriter`, before the track is touched |
+| Replaceable track demand wait | `demandWaitMs` / `demand_wait`: a number from 0 to 2147483647 milliseconds in TypeScript, 0 to 2147483.647 seconds in Python, the Deadline bound; default 2 s. Frame writer options, when given, are an object (`writer`, TypeScript) or a mapping (`writer_options`, Python); the frame writer checks what they hold when the first track is registered. | a demand wait that is not a number, including a boolean; frame writer options that are not an object or a mapping | a demand wait that is negative, NaN, infinite, or above the bound | `createReplaceableTrack` / `ReplaceableTrack`, before the first track is registered |
 | Event capacity | A positive integer (a safe integer in TypeScript); defaults to 64. | not a number, including a boolean | zero, negative, fractional, NaN, or infinite | `subscribeEvents` / `subscribe_events`, `namespaceEvents` / `namespace_events` |
 | Payload | A byte sequence: any `ArrayBufferView` in TypeScript; any object supporting the buffer protocol in Python (`bytes`, `bytearray`, `memoryview`, ...). Copied once. At most `limits.maxObjectPayloadBytes`. | a string, an `ArrayBuffer`, a list of integers, anything else | longer than the object payload limit | `write`, `writeText`, `writeJSON` on a track or group writer |
 
@@ -561,16 +578,25 @@ promise's rejection. JS promises cannot be cancelled, so already-started work ma
 Delivery never awaits these results, and such callbacks are unsupported. Ordinary synchronous
 return values remain ignored.
 
-A callback that throws or raises synchronously does not end the subscription. Both SDKs contain the
-exception, report it, and keep delivering to that handler and to the others. This covers the
-callbacks of `subscribe`, `subscribeSwitchable` and a supervised `want` in TypeScript, and of
-`subscribe`, `subscribe_switchable` and a supervised `want` in Python. TypeScript reports to
-`console.error`, with the thrown value as the error's cause. Python logs the exception and its
-traceback at error level on the `caprid_relay` logger. Python contains `Exception` only, so a
-cancellation still propagates. Handlers given to the generic core or to
-`subscriber.trackSource.subscribe` (`subscriber.track_source.subscribe` in Python) are not
-contained: there the core reports a raising object callback as a reset of the subgroup and drops
-the rest of it, and a raising control-message callback cancels the subscription without ending it
+A callback that throws or raises synchronously ends nothing. It is the application's code, so the
+SDKs never read its exception as a reset of a subgroup or fetch stream, never as the peer's protocol
+violation (even when it is a `MoqtProtocolError`), and never as a reason to cancel the request. Both
+SDKs contain the exception, report it, and keep delivering to that handler and to the others. The
+rule holds for every callback an application gives either SDK: those of `subscribe`,
+`subscribeSwitchable` / `subscribe_switchable` and a supervised `want`; those given to the borrowed
+track source, `subscriber.trackSource` (`subscriber.track_source` in Python); and those given to the
+generic core directly, for subscribe, fetch, track status, namespace subscriptions, the session
+callbacks and the publish session callbacks. A callback that raises while the session tears down is
+contained the same way, and teardown goes on to its end.
+
+The generic core contains each call it makes into a handler. The product subscription also contains
+each of its consumers, so that with several consumers on one subscription, one that raises keeps
+the event from none of the others. An exception is reported once, by the layer that caught it.
+TypeScript reports to `console.error`, with the thrown value as the error's cause. Python logs the
+exception and its traceback at error level, on the `caprid_relay` logger when the product
+subscription caught it and on the `moq_core` logger when the core did. Python contains `Exception`
+only, so a cancellation still propagates. To end a subscription from inside a handler, call its
+`cancel()`; raising does not end it
 ([issue #575](https://github.com/muxinc/relay-sdks/issues/575)).
 
 Use the iterator for awaited work. If starting independent work deliberately, use a synchronous
@@ -763,8 +789,8 @@ Every supervisor:
   failure is retried with backoff, bounded only by the cancellation primitive, whose abort rejects
   with its reason. After the first connection, every ending is retried, `UNAUTHORIZED` included,
   since the token provider runs again on each attempt.
-- Reconnect whenever the connection ends without the application closing it: error, GOAWAY, or a
-  clean close by the relay. The delay starts at 500 ms and doubles up to 10 s. Each delay is drawn
+- Reconnect whenever the connection ends without the application closing it: an error, or a clean
+  close by the relay. The delay starts at 500 ms and doubles up to 10 s. Each delay is drawn
   from the upper half of its ceiling (jitter), and the backoff starts over after a connection that
   stayed up longer than the longest delay. Both bounds are options.
 - Report `connecting`, `live`, `reconnecting` and `closed` through a status callback, with the
@@ -773,6 +799,22 @@ Every supervisor:
   attempt that is not retried (that failure). It never rejects. A [rotation](#rotation) reports
   nothing: the status stays `live`.
 - Replace their connection before its credential expires, make-before-break ([rotation](#rotation)).
+- Treat a GOAWAY from the relay as a request to rotate, not as the connection ending: the connection
+  keeps serving, and a [rotation](#rotation) replaces it, with no `reconnecting` status (draft-22
+  §6.6.1). The status stays `live`. A GOAWAY that arrives with the relay's SETUP, before the
+  connection is handed back, counts as one on a connection that is up: a replacement the relay
+  drains at once rotates again, paced, while the connection it replaces serves on. Only a GOAWAY
+  before the relay's SETUP fails the attempt, which is retried as any other failure.
+- Say which transport the connection that serves runs on, as a read-only `framing`: that
+  connection's own `framing` ([connection](#transport-fallback)), or `undefined` / `None` while no
+  connection serves: before the first, while reconnecting, and from `close()` on. There is no
+  callback argument or observable for it. It already holds the new connection's value when the
+  status callback reports `live`, and it is `undefined` / `None` again before the status callback
+  reports `reconnecting`. A [rotation](#rotation) keeps the status `live` and changes `framing` in the
+  turn the replacement takes over, together with `generation`, before `onGeneration` /
+  `on_generation` runs for it. A supervised subscriber has no generation and no callback marks its
+  rotation, so an application that shows the transport reads `framing` when it renders, not once per
+  `live` ([#381](https://github.com/muxinc/relay-sdks/issues/381)).
 - Given no endpoint, dial the [token-rooted endpoint](#token-rooted-endpoint) their first connection
   dialed, once it is up, for every later connection, so a later token whose grant does not cover it
   fails `UNAUTHORIZED` instead of moving to another room.
@@ -788,13 +830,43 @@ taken over.
   `expiresAt` / `expires_at`, but never earlier than halfway through the time left when it
   connected, so a credential shorter than the margin still serves half its life. A connection whose
   expiry is unknown never rotates on its own. `rotate()` rotates now, for an application that
-  revokes credentials or wants a fresh token. It is a no-op while no connection is up.
+  revokes credentials or wants a fresh token. It is a no-op while no connection is up. A GOAWAY
+  from the relay rotates too, as below.
+- **GOAWAY.** The relay sends GOAWAY when it drains: it serves its
+  sessions on for a while and asks them to move. The supervisor rotates:
+  - **Pacing.** The first GOAWAY rotates at once. A GOAWAY on a connection that was up for less
+    than the reconnection backoff's longest delay continues a streak, since its connection landed on
+    the draining relay again before anything steered new connections away from it. The first two in
+    a streak rotate at once; from the third, the rotation waits out the reconnection backoff first,
+    so the supervisor does not redial a draining relay in a loop while its connection still serves.
+    A GOAWAY that reaches a replacement before it has taken over rotates it once it has.
+  - **Spread.** Before dialing, it waits a random share of 1 s, or of a tenth of the GOAWAY's
+    timeout when that is shorter, so the clients of a draining relay do not all redial in the same
+    instant. The old connection serves meanwhile.
+  - **Token.** It reuses the live connection's token while its expiry is unknown or more than the
+    overlap (10 s) away, so a drain does not send every client to its token provider at once. Close
+    to the expiry, for a replacement that dials another host than the live connection's, after a
+    failed attempt, or for a `rotate()` that arrived first, the provider runs as for any rotation.
+    Another host is a URI on another host, or an empty URI on a connection an earlier GOAWAY moved
+    to another host, since that dials the configured endpoint. A `rotate()` made while the reused token is dialing is not answered by that
+    replacement: it rotates again, with a fresh token, once it has taken over.
+  - **New Session URI.** An empty URI, which moq-relay sends, dials the configured endpoint. A
+    non-empty one (draft-22 §6.6.1) is dialed for the replacement when it is a valid relay endpoint
+    with the live connection's host and port. It carries the endpoint's `jwt`, if it has none of its
+    own, only when it names the same path: a token granted for one path is sent nowhere else. A URI
+    on another host is ignored unless `allowGoawayHostChange` / `allow_goaway_host_change` is set,
+    and then gets the provider's token. If the attempt fails, the retries dial the configured
+    endpoint, as do later connections.
+  - The replacement is always taken, whatever its credential: the live connection is draining.
+  - The live connection serves on until the replacement has taken over, so a published namespace
+    the relay stops soliciting after the GOAWAY is still lost there: the connection is given up as
+    after any other lost root, rather than kept serving nothing.
 - **The replacement** connects with the same options, so the token provider runs again. A failed
   attempt is retried with the reconnection backoff while the old connection lives. If the old one
   ends first, the supervisor reconnects as after any other ending. When a rotation the supervisor
   started on its own gets a credential that expires no later than the live one, it discards the
   replacement and lets the live connection run to its end: two connections the relay ends together
-  replace nothing. `rotate()` always takes the replacement.
+  replace nothing. `rotate()` and a GOAWAY's rotation always take the replacement.
 - **Overlap.** The old connection closes once everything has moved to the new one, after 10 s at
   most, or sooner if it ends on its own.
 - **Publisher.** The replacement is the next generation. Every registered track is registered on it,
@@ -866,6 +938,15 @@ taken over.
 - `demandChanges()` spans generations. It reports the current state first, `false` when a
   generation that had demand is lost, and the next generation's changes after it. It ends when
   the track closes.
+- **A generation whose token grants no publishing stays up.** The supervisor checks each
+  generation's own token, since the provider can return a different one per connection. A
+  generation whose token grants no publishing ([publishing](#publishing)) serves nothing: its
+  writes that would wait for demand fail with `NAMESPACE_NOT_SOLICITED` (after the 250 ms
+  closure grace that tells a failed operation from the connection's end), not `RECONNECTING`.
+  The supervisor does not reconnect for it, since the session has not ended, so a token that cannot
+  publish never drives a reconnect loop. The next rotation, at the credential's expiry or on
+  `rotate()`, asks the provider again and checks the new token. A supervised relay's publications
+  behave the same.
 - `close()` stops reconnecting and closes the live generation, as the primitive's `close()` does.
 
 ### Supervised subscriber
@@ -958,7 +1039,8 @@ taken over.
   newest group. `onRestarted` reports `catch-up`. The replacement opens without delay when the
   cancelled subscription had progressed (delivered an object from a later group than its first),
   and otherwise after the retry backoff, so a link too slow for the track cannot make it spin. It
-  is ignored for an unknown key and while no subscription is accepted. During a move it ends both
+  is ignored for an unknown key and while no subscription is accepted. A key that is not a string
+  is a `TypeError` in both languages. During a move it ends both
   subscriptions, and the replacement is made for whatever the want asks for then. It exists
   because moq-relay 0.17.5 (measured) and 0.17.7 (read in source) drop nothing for a late
   subscriber, whatever delivery timeout the subscriber sends
@@ -1156,6 +1238,7 @@ and every publishing-roots view.
   the demand deadline expires, the write reports a namespace coverage error instead of an ordinary
   demand timeout. Check the token and namespace before retrying. This does not prove authorization
   was denied: solicitations can arrive independently, and a later matching prefix permits writes.
+  The one exception is a token that grants no publishing at all, below.
 - `publisher.announced` settles once the namespace has been handed to the transport on a
   solicitation that covers it, no earlier than the first registered track. It is the strongest fact
   the publisher has: the relay acknowledges an announce with nothing and routes subscribes about a
@@ -1163,7 +1246,38 @@ and every publishing-roots view.
   connection's closure terminates it if that comes first, with the closure's error or `CLOSED`
   after a clean shutdown. What a write waiting for demand reports at its deadline meanwhile depends
   on whether any solicitation arrived: `NAMESPACE_NOT_SOLICITED` when some did and none covers the
-  namespace, `WRITE_TIMEOUT` when none arrived at all, as with a token that grants no publishing.
+  namespace, `WRITE_TIMEOUT` when none arrived at all.
+- **A token that grants no publishing fails at once.** moq-relay solicits a publisher's namespaces
+  from its token's publish grant, so a token that grants subscribing and nothing to publish gets no
+  solicitation and no refusal at all ([get-only publisher](relay-interop.md#get-only-publisher)). On
+  the wire that silence looks like a solicitation that has not arrived yet, so the SDKs read the
+  token instead (#489). When the connection's token is a JWT with a `get` claim and no `put` claim,
+  read without verifying it, every publication on that connection fails with
+  `NAMESPACE_NOT_SOLICITED` and a message that names the token's missing publish grant:
+  `announced` rejects at once, in phase `connection`, and a write or group that would wait for
+  demand fails at once, in phase `waiting-for-demand`, instead of at its deadline. Connecting and
+  `registerTrack` / `register_track` still succeed, the connection and its tracks stay open, and
+  demand that arrives anyway is served. Unlike the general case above, this error is final for the
+  connection: a session's grant cannot change, so no later solicitation will come. There is no
+  timer on `announced`, and the SDK never sends PUBLISH_NAMESPACE to provoke a refusal.
+  The rule is narrow. Anything it does not match skips the check and leaves the relay the
+  authority:
+  - `get` is a string or a non-empty array of strings. A token without one, including a token with
+    neither claim, is skipped.
+  - `put` is absent, which is how Switchboard writes an empty publish grant, or an empty array. A
+    `put` string (`""` grants everything under the root), a non-empty array, `null` or any other
+    type is skipped.
+  - A token with `publish` or `subscribe` claims uses moq-auth's pattern encoding, which never mixes
+    with `put` and `get`, and is skipped. So are a token that is not a JWT with a JSON object
+    payload and a connection with no token.
+  - The SDKs do not match `put` prefixes against the namespace. A `put` that grants some other
+    namespace gets solicitations for that prefix, and its writes report `NAMESPACE_NOT_SOLICITED`
+    at the deadline, as above.
+  This check is the only use the SDKs make of `put` and `get`. With `exp`
+  ([credential lifetime](#credential-lifetime)) and `root`
+  ([token-rooted endpoint](#token-rooted-endpoint)), they are the only claims the SDKs read, and
+  they never verify them. Code that matched `WRITE_TIMEOUT` for a get-only token now sees
+  `NAMESPACE_NOT_SOLICITED`.
 - Two publishers may announce the same namespace, and nothing warns either one or any subscriber.
   On moq-relay 0.17.0 the relay picks one of the two announcing connections for new subscribers,
   effectively at random (a hash of the namespace and each connection's random hop id ranks the
@@ -1304,8 +1418,8 @@ whatever the session sends in SETUP, and routes its subscriptions as for any sub
   announce, then closes the connection and every request on it. In Python it is a coroutine, while
   `RelaySubscriber.close()` returns at once. So a Python `RelaySession` has every `RelaySubscriber`
   method and property but is not a `RelaySubscriber` instance.
-- **Supervision.** `connectSupervisedRelay` reconnects and rotates such a connection
-  ([supervised relay](#supervised-relay)). Python has no supervised counterpart yet.
+- **Supervision.** `connectSupervisedRelay` / `connect_supervised_relay` reconnects and rotates
+  such a connection ([supervised relay](#supervised-relay)).
 
 Measured on 2026-11-18 against ord.relay.mux.global, TypeScript SDK on Node over native QUIC
 (`ts/scripts/probe-relay-session.mjs`), 3 of 3 runs: two peers each opened one connection, announced
@@ -1533,6 +1647,7 @@ unless stated otherwise.
 | Phase | Interruption | Reported to the caller | Wire effect | Track afterwards | Source |
 | --- | --- | --- | --- | --- | --- |
 | waiting-for-demand | write deadline expires | `WRITE_TIMEOUT`, or `NAMESPACE_NOT_SOLICITED` when solicitations arrived but none covers the namespace; phase `waiting-for-demand` | nothing sent | open; the next write waits for demand again | SDK policy: the protocol has no timer for awaiting a subscription (§15.6 only warns of idle timeout) |
+| waiting-for-demand | the operation starts with no demand, on a connection whose token grants no publishing | `NAMESPACE_NOT_SOLICITED` at once, phase `waiting-for-demand` | nothing sent | open; every later write that would wait for demand fails the same way | SDK policy: a session's grant cannot change, so no solicitation will come ([publishing](#publishing)) |
 | waiting-for-demand | object timeout expires: the publisher's value, the only one that applies before the group's value is fixed | `DELIVERY_TIMEOUT`, phase `waiting-for-demand` | nothing sent | open; the next write waits for demand again | §5.2: an object's age counts from when the application provided it, and is checked before it reaches the transport |
 | waiting-for-demand | relay subscription ends while waiting | the wait continues until the deadline | nothing sent | open | SDK policy |
 | waiting-for-demand | caller cancels | the caller's reason, unwrapped; phase `waiting-for-demand` | nothing sent | open | SDK policy |
@@ -1861,7 +1976,8 @@ object properties and a catalog is bytes. Implemented in both SDKs.
 - Writes on one writer are served one at a time, in the order they were called, so an encoder whose
   output callback cannot await may call `write` without waiting for the previous one. Frames waiting
   behind the one being written are the writer's backlog, bounded by `maxBacklog` / `max_backlog` (a
-  positive integer, default 8 under keyframe grouping). Under frame grouping there is no bound unless
+  positive integer, default 8 under keyframe grouping; a value that is not a number is a
+  `TypeError` and one below 1 is a `RangeError` / `ValueError`, as [Arguments](#arguments) lists). Under frame grouping there is no bound unless
   one is given, so no frame is dropped for the backlog, and memory is then unbounded while delivery is
   blocked (open). A caller that awaits every
   write never has a backlog. A waiting write that is cancelled (in Python only, because a TypeScript
@@ -2317,22 +2433,28 @@ fallback factory.
   CMCD's `ec` carries.
   - A supervised publisher, under its scope `publisher`, a supervised subscriber, under
     `subscriber`, and a supervised relay, under `relay`: a `link` event on each status change
-    (`status`; `carrier`, the transport's framing, and `relay`, the endpoint's host and port, when it
-    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `carrier`,
-    `relay`, `connects`, and the `generation` of a publisher or relay). `relay` is never the path or
+    (`status`; `framing`, the transport's framing, and `relay`, the endpoint's host and port, when it
+    goes live; `error`, what ended the last connection, with `code`), and a `link` section (`status`, `framing`,
+    `relay`, `connects`, and the `generation` of a publisher or relay). The section holds `framing` and
+    `relay` only while the status is `live`, and they are the connection serving then: a rotation's
+    replacement once it takes over, never an attempt still connecting or one the supervisor discarded,
+    and neither while reconnecting or closed. Before
+    [#382](https://github.com/muxinc/relay-sdks/issues/382), 0.6.0 named the field `carrier` on the
+    `link` and `dial` events and in the `link` section, and kept the last connection's values in
+    the section while reconnecting. `relay` is never the path or
     the query, which can carry the token; it joins a client's lines with that relay's logs. The publisher and the relay add a `generation` event for each generation
     they serve, a reconnect's or a rotation's; a subscriber's connections serve no namespace, so it
     reports none.
   - Each of them also reports a `dial` event for every connection attempt, its first and each
-    reconnect's or rotation's, as it ends: `attempt` (from 1), `carrier` (the transport's framing:
+    reconnect's or rotation's, as it ends: `attempt` (from 1), `framing` (the transport's framing:
     the one that came up, or on a failure the last one dialed), `relay` (the host and port, as
     above), `ms` (from the attempt's start, the token's fetch included, to its outcome) and
     `outcome`: `ok`, `timeout` (`CONNECTION_TIMEOUT`), `refused` (`UNAUTHORIZED`) or `error`, each but
     `ok` with `error` as above. An attempt the client's own `close()` cut short is not reported. A
-    field the attempt never reached is absent: no `relay` when the token never came, no `carrier`
-    before a transport was made. When the transport factory fell back to a second carrier
+    field the attempt never reached is absent: no `relay` when the token never came, no `framing`
+    before a transport was made. When the transport factory fell back to a second transport
     (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`; TypeScript only,
-    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the carriers), and `reason`: `unavailable` (no
+    since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the framings), and `reason`: `unavailable` (no
     usable `WebTransport`, or the runtime refused the dial, with `error`), `slow` (its handshake had
     not completed within the WebSocket delay, 250 ms by default) or `failed` (with `error`). It is
     reported whichever dial then won, and whether the attempt succeeded: a WebSocket dial stuck
@@ -2401,7 +2523,11 @@ fallback factory.
     `keyframeRequests`, the times it came to need a keyframe after its start (each call of
     `onKeyframeNeeded`, Python `on_keyframe_needed`), and `inputGaps` and `longestInputGapMs`, gaps in the media timestamps of the
     frames handed to it, judged by the arrival-gap rule below: frames lost before the writer, at the
-    encoder, while everything after it looks healthy. Each is an `input-gap` event (`ms`). A frame's
+    encoder, while everything after it looks healthy. Each is an `input-gap` event (`ms`). A gap counts
+    only while the relay wants the track: a frame handed over without demand is not measured, and the
+    end of demand (a `false` from the track's demand changes) forgets the latest media time, so the
+    first frame after demand returns is measured from nothing. An encoder may idle a track nobody
+    subscribes to (a simulcast layer), and that idle time is not frames lost. A frame's
     media time is its `timestampUs` (Python: a `timestamp_us` attribute), else the LOC Timestamp (`0x10`) among its properties in the
     Timescale (`0x08`) beside it, microseconds without one; a frame with neither is skipped. An interval
     is measured from the latest media time so far, so frames in decode order (B-frames) are no gap; a
