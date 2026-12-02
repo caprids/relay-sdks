@@ -10,7 +10,7 @@ import {
   type RelaySessionHooks,
   reportEndpoint,
 } from '../src/connect-session.js';
-import type { ConnectRelaySubscriberOptions } from '../src/index.js';
+import type { ConnectRelaySubscriberOptions, SupervisedPublisher, TransportFraming } from '../src/index.js';
 import type { ConnectRelayPublisherOptions } from '../src/publish.js';
 import { superviseRelayPublisher } from '../src/supervised-publisher.js';
 import { superviseRelaySubscriber } from '../src/supervised-subscriber.js';
@@ -70,17 +70,23 @@ async function publishers(
     url?: string;
     /** Run before each attempt connects; a throw fails it. */
     before?: (attempt: number) => Promise<void> | void;
+    /** Each connection's framing, by attempt; WebTransport past the end. */
+    framings?: TransportFraming[];
   } = {},
 ) {
   const connections: FakePublisher[] = [];
   const attempts: Attempt[] = [];
   const statuses: string[] = [];
   const generations: string[] = [];
+  const framings: (TransportFraming | undefined)[] = [];
+  // Assigned once the connect call returns: the first generation is reported before that.
+  let handle: SupervisedPublisher | undefined;
   const publisher = await superviseRelayPublisher(
     async (connection) => {
       await options.before?.(attempts.length);
+      const framing = options.framings?.[attempts.length];
       const expiresAt = await dial(connection, attempts, options.expiry);
-      const fake = fakePublisher([...connection.namespace], expiresAt);
+      const fake = fakePublisher([...connection.namespace], expiresAt, framing);
       connections.push(fake);
       return fake;
     },
@@ -91,11 +97,15 @@ async function publishers(
       ...(options.getToken ? { getToken: options.getToken } : {}),
       ...(options.allowGoawayHostChange === undefined ? {} : { allowGoawayHostChange: options.allowGoawayHostChange }),
       onStatus: (status) => statuses.push(status),
-      onGeneration: ({ generation }) => generations.push(generation),
+      onGeneration: ({ generation }) => {
+        generations.push(generation);
+        framings.push(handle?.framing);
+      },
     },
   );
+  handle = publisher;
   cleanup.push(() => publisher.close());
-  return { publisher, connections, attempts, statuses, generations };
+  return { publisher, connections, attempts, statuses, generations, framings };
 }
 
 describe('a supervised publisher on GOAWAY', () => {
@@ -132,6 +142,19 @@ describe('a supervised publisher on GOAWAY', () => {
     expect(connections[1]!.closeCalls).toBe(0);
     expect(publisher.generation?.generation).toBe(generations[1]);
     expect(publisher.generation?.namespace).toEqual(connections[1]!.namespace);
+  });
+
+  it('changes framing to the replacement’s with its generation, before onGeneration runs for it', async () => {
+    const { publisher, connections, attempts, statuses, framings } = await publishers({
+      framings: ['native-quic', 'websocket'],
+    });
+    expect(publisher.framing).toBe('native-quic');
+    attempts[0]!.goaway();
+    await until(() => connections[0]!.closeCalls === 1, 'old generation closed');
+    expect(publisher.framing).toBe('websocket');
+    // The first generation is reported before the connect call returns the handle.
+    expect(framings).toEqual([undefined, 'websocket']);
+    expect(statuses).toEqual(['live']);
   });
 
   it('rotates once for a GOAWAY told twice, as a duplex connection tells it', async () => {

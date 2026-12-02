@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -21,6 +21,7 @@ from relay_helpers.supervision_fakes import FakePublisher, FakeSubscriber, until
 
 from caprid_relay import (
     CancellationToken,
+    Framing,
     RelayCredential,
     SupervisedPublisher,
     SupervisedSubscriber,
@@ -125,15 +126,26 @@ class Script:
 
 
 class Publishers(Script):
-    def __init__(self, **options: Any) -> None:
+    def __init__(self, *, framings: Sequence[Framing] = (), **options: Any) -> None:
         super().__init__(**options)
+        self.framings = framings
+        """Each connection's framing, by attempt; WebTransport past the end."""
         self.connections: list[FakePublisher] = []
         self.statuses: list[str] = []
         self.generations: list[tuple[str, ...]] = []
+        self.handle: SupervisedPublisher | None = None
+        """Set once the connect call returns: the first generation is reported before that."""
+        self.generation_framings: list[Framing | None] = []
+
+    def on_generation(self, namespace: tuple[str, ...]) -> None:
+        self.generations.append(namespace)
+        self.generation_framings.append(None if self.handle is None else self.handle.framing)
 
     async def connect(self, namespace: tuple[str, ...], _attempt: CancellationToken) -> Any:
+        index = len(self.attempts)
+        framing = self.framings[index] if index < len(self.framings) else "webtransport"
         expires_at = await self.dial()
-        fake = FakePublisher(namespace, expires_at)
+        fake = FakePublisher(namespace, expires_at, framing)
         self.connections.append(fake)
         return fake
 
@@ -154,9 +166,10 @@ async def publishers(
         ["room"],
         reconnect=reconnect,
         on_status=lambda status, _error: p.statuses.append(status),
-        on_generation=lambda info: p.generations.append(info.namespace),
+        on_generation=lambda info: p.on_generation(info.namespace),
         **extra,
     )
+    p.handle = publisher
     cleanup.append(publisher.close)
     return publisher, p
 
@@ -197,6 +210,19 @@ async def test_takes_the_replacement_even_when_its_credential_expires_no_later_t
     assert publisher.generation is not None
     assert publisher.generation.namespace == p.connections[1].namespace
     assert publisher.generation.generation == p.generations[1][-1]
+
+
+async def test_changes_framing_to_the_replacements_with_its_generation_before_on_generation_runs(
+    cleanup: Cleanup,
+) -> None:
+    publisher, p = await publishers(cleanup, framings=["native-quic", "websocket"])
+    assert publisher.framing == "native-quic"
+    p.attempts[0].goaway()
+    await until(lambda: p.connections[0].close_calls == 1, "old generation closed")
+    assert publisher.framing == "websocket"
+    # The first generation is reported before the connect call returns the handle.
+    assert p.generation_framings == [None, "websocket"]
+    assert p.statuses == ["live"]
 
 
 async def test_rotates_once_for_a_goaway_told_twice_as_a_duplex_connection_tells_it(cleanup: Cleanup) -> None:
