@@ -1190,8 +1190,9 @@ class ReplaceableTrack(Generic[F]):
         if isinstance(demand_wait, bool) or not isinstance(demand_wait, int | float):
             raise TypeError("demand_wait must be a number of seconds")
 
-        # The same bound as every SDK deadline, which the TypeScript SDK's timers impose.
-        if not math.isfinite(demand_wait) or not 0 <= demand_wait <= MAX_TIMEOUT:
+        # The same bound as every SDK deadline, which the TypeScript SDK's timers impose. The comparison alone refuses
+        # NaN and infinity, and unlike math.isfinite it cannot overflow on a huge int.
+        if not 0 <= demand_wait <= MAX_TIMEOUT:
             raise ValueError(f"demand_wait must be between 0 and {MAX_TIMEOUT} seconds")
 
         if writer_options is not None and not isinstance(writer_options, Mapping):

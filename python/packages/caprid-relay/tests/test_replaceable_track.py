@@ -131,6 +131,8 @@ class TestCreation:
             ({"demand_wait": float("nan")}, ValueError),
             ({"demand_wait": float("inf")}, ValueError),
             ({"demand_wait": 2_147_483.648}, ValueError),
+            ({"demand_wait": 10**400}, ValueError),
+            ({"demand_wait": -(10**400)}, ValueError),
             ({"writer_options": "frame"}, TypeError),
             ({"writer_options": ["grouping"]}, TypeError),
         ]:
