@@ -21,6 +21,13 @@ is in [docs/releasing.md](../docs/releasing.md).
   is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
   raises `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
   `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
+- **Breaking**, `caprid-relay`: `ReplaceableTrack` raises `ValueError` for a `demand_wait` above 2147483.647 seconds or
+  one that is infinite, such as `float("inf")` (#498). It used to accept both. This is the bound every SDK deadline
+  takes, and the TypeScript SDK's `demandWaitMs` has the same one. To wait as long as possible for a replacement's
+  first subscription, pass `2147483.647`, about 24.8 days; to not wait at all, pass `0`.
+- `caprid-relay`: `FrameWriter` raises `TypeError` when `stale` is given and is not callable, as the TypeScript SDK
+  does (#498). It used to accept it and fail at the first frame it checked. `ReplaceableTrack` raises `TypeError` for
+  any `writer_options` that are not a mapping. A falsy one, such as `""`, used to be taken as no options.
 - `caprid-moq-core`: the core contains every application callback it calls, so one that raises ends nothing and is never
   mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `track_status` and
   `subscribe_namespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to

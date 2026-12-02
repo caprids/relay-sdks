@@ -41,6 +41,7 @@ from ._frame_reader import FrameReader, FrameReaderPoll, FrameReaderSequencer
 from ._latest_value_reader import LatestValueReader, LatestValueStats
 from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY, payload_bytes
 from ._write_slot import SUBGROUP_DELIVERY_TIMEOUT
+from .connect_session import MAX_TIMEOUT
 from .errors import RelayError
 
 if TYPE_CHECKING:
@@ -277,6 +278,9 @@ class FrameWriter(Generic[F]):
 
             if max_backlog < 1:
                 raise ValueError("max_backlog must be a positive integer")
+
+        if stale is not None and not callable(stale):
+            raise TypeError("stale must be callable")
 
         if on_keyframe_needed is not None and not callable(on_keyframe_needed):
             raise TypeError("on_keyframe_needed must be callable")
@@ -1136,7 +1140,8 @@ class ReplaceableTrack(Generic[F]):
     new catalog has reached it, about a round trip, and a frame writer skips what it is handed before
     then: the first words of the new reply. So frames written to a replacement before the relay
     subscribes wait, in order, and go out once it does; any still waiting after ``demand_wait`` seconds
-    go to the writer, which skips them. ``demand_wait=0`` waits for nothing. The first track never
+    go to the writer, which skips them. ``demand_wait`` is a number of seconds from 0 to 2147483.647,
+    the bound every SDK deadline shares; ``demand_wait=0`` waits for nothing. The first track never
     waits.
 
     Create one with an event loop running: the frame writers need it. The first track is registered at
@@ -1185,8 +1190,13 @@ class ReplaceableTrack(Generic[F]):
         if isinstance(demand_wait, bool) or not isinstance(demand_wait, int | float):
             raise TypeError("demand_wait must be a number of seconds")
 
-        if demand_wait != demand_wait or demand_wait < 0:
-            raise ValueError("demand_wait must be zero or more seconds")
+        # The same bound as every SDK deadline, which the TypeScript SDK's timers impose. The comparison alone refuses
+        # NaN and infinity, and unlike math.isfinite it cannot overflow on a huge int.
+        if not 0 <= demand_wait <= MAX_TIMEOUT:
+            raise ValueError(f"demand_wait must be between 0 and {MAX_TIMEOUT} seconds")
+
+        if writer_options is not None and not isinstance(writer_options, Mapping):
+            raise TypeError("writer_options must be a mapping")
 
         self._publisher = publisher
         self._name: Callable[[int], str] = (

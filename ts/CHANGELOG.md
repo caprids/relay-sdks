@@ -22,6 +22,17 @@ each section says what changed and what to do about it. How to cut a release is 
   is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
   reports `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
   `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
+- **Breaking**, `@caprid/relay/media`: argument checks now follow the shared rule, a wrong type is a `TypeError` and a
+  value of the right type out of range is a `RangeError` (#498). This changes the error class that four calls throw,
+  which matters to code that catches one class:
+  - `createFrameWriter` throws `TypeError`, not `RangeError`, for a `maxBacklog` that is not a number, such as `'8'`
+    or `true`. A fractional `maxBacklog` or one below 1 is still a `RangeError`.
+  - `createFrameWriter` throws `RangeError`, not `TypeError`, for a `grouping` string other than `'keyframe'` or
+    `'frame'`, such as `'gop'`. A `grouping` that is not a string is still a `TypeError`.
+  - `createReplaceableTrack` throws `TypeError`, not `RangeError`, for a `demandWaitMs` that is not a number, such as
+    `'1'` or `true`. A negative, NaN or infinite value, or one above 2147483647, is still a `RangeError`.
+  - `createReplaceableTrack` throws `TypeError` for a `writer` that is not an object. It used to spread a string's
+    characters into the frame writer options, or ignore a number, and carry on.
 - `@caprid/moq-core`: the core contains every application callback it calls, so one that throws ends nothing and is
   never mistaken for something the peer did (#575). This covers the handlers of `subscribe`, `fetch`, `trackStatus` and
   `subscribeNamespace`, the session callbacks, the publish session callbacks, and the handlers an integration gives to
