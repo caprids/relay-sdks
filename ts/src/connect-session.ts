@@ -143,6 +143,11 @@ interface RelaySessionLifetime<T extends Session> {
   protocol: MoqtProtocolId;
   /** When the relay ends the session for the credential's expiry, if known. */
   expiresAt: Date | undefined;
+  /**
+   * Whether the session's token grants no publishing at all, read from its claims without verifying it (see
+   * {@link grantsNoPublishing}). A session's grant cannot change, so the relay will never solicit any namespace.
+   */
+  noPublishGrant: boolean;
   /** Throws the closing error once the connection has ended. */
   assertOpen(): void;
   /** Close the connection. Idempotent. */
@@ -360,6 +365,7 @@ export async function openRelaySession<T extends Session>(
   /** What the attempt reached, for {@link reportDial}. */
   const dial: { endpoint?: string; created?: ReturnType<RelayTransportFactory> } = {};
   let expiresAt: Date | undefined;
+  let noPublishGrant = false;
   let peerClose: unknown;
   // Set in the turn server SETUP arrives, ahead of `established`: a failure in between is no credentials refusal.
   let setupReceived = false;
@@ -378,8 +384,10 @@ export async function openRelaySession<T extends Session>(
       assertOpen();
       issued = credential(resolved);
     }
-    const { url, endpoint, expiresAt: expiry } = dialTarget(given, issued);
-    expiresAt = expiry;
+    const target = dialTarget(given, issued);
+    const { url, endpoint } = target;
+    expiresAt = target.expiresAt;
+    noPublishGrant = target.noPublishGrant;
     dial.endpoint = endpoint;
 
     let createTransport = options.createTransport ?? dialWebTransport;
@@ -486,6 +494,7 @@ export async function openRelaySession<T extends Session>(
     // assertNegotiatedProtocol admitted it before the session started.
     protocol: connected.transport.protocol as MoqtProtocolId,
     expiresAt,
+    noPublishGrant,
     assertOpen,
     close: () => finish(),
   };
@@ -552,13 +561,18 @@ function credential(resolved: unknown): Issued {
 function dialTarget(
   given: URL | undefined,
   issued: Issued | undefined,
-): { url: URL; endpoint: string; expiresAt: Date | undefined } {
+): { url: URL; endpoint: string; expiresAt: Date | undefined; noPublishGrant: boolean } {
   const token = issued ? issued.token : (given?.searchParams.get('jwt') ?? '');
   const claims = jwtClaims(token);
   const url = given ?? tokenRootedEndpoint(token, claims);
   const endpoint = url.href;
   if (issued && token.length > 0) url.searchParams.set('jwt', token);
-  return { url, endpoint, expiresAt: issued?.expiresAt ?? claimsExpiry(claims) };
+  return {
+    url,
+    endpoint,
+    expiresAt: issued?.expiresAt ?? claimsExpiry(claims),
+    noPublishGrant: grantsNoPublishing(claims),
+  };
 }
 
 /** Why a connection given no endpoint has none to dial, and what to do instead. */
@@ -591,11 +605,17 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
 interface JwtClaims {
   exp?: unknown;
   root?: unknown;
+  put?: unknown;
+  get?: unknown;
+  publish?: unknown;
+  subscribe?: unknown;
 }
 
 /**
- * A JWT's claims, read without verifying the token: the relay verifies it, and the SDK only reads when the session will
- * end and, with no endpoint, where to dial. Anything that is not a JWT with a JSON object payload has none.
+ * A JWT's claims, read without verifying the token: the relay verifies it and stays the authority. The SDK reads only
+ * when the session will end (`exp`), with no endpoint where to dial (`root`), and whether the token grants no
+ * publishing at all (`put` and `get`, see {@link grantsNoPublishing}). Anything that is not a JWT with a JSON object
+ * payload has none.
  */
 function jwtClaims(token: string): JwtClaims | undefined {
   const parts = token.split('.');
@@ -613,6 +633,32 @@ function jwtClaims(token: string): JwtClaims | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether the token grants subscribing and no publishing: a `get` claim and no `put` claim ("Publishing" in
+ * spec/behavior.md). Switchboard omits `put` when it is empty, so a get-only token has no `put` at all. The check is
+ * narrow, so that only a token that certainly cannot publish fails early:
+ *
+ * - `get` must be a string or a non-empty array of strings. A token with no usable `get` is skipped.
+ * - `put` must be absent or an empty array. A string (`""` is everything under the root), a non-empty array, `null`
+ *   or any other type is skipped.
+ * - A token with `publish` or `subscribe` claims uses moq-auth's pattern encoding, which a token never mixes with
+ *   `put` and `get`. It is skipped.
+ *
+ * The SDK never matches `put` prefixes against a namespace: a grant that covers some other namespace is the relay's
+ * to report.
+ */
+function grantsNoPublishing(claims: JwtClaims | undefined): boolean {
+  if (!claims) return false;
+  const has = (name: keyof JwtClaims) => Object.hasOwn(claims, name);
+  if (has('publish') || has('subscribe')) return false;
+  const { get, put } = claims;
+  const subscribes =
+    typeof get === 'string' ||
+    (Array.isArray(get) && get.length > 0 && get.every((prefix) => typeof prefix === 'string'));
+  if (!subscribes) return false;
+  return !has('put') || (Array.isArray(put) && put.length === 0);
 }
 
 /** When the token expires: its numeric `exp` claim. Anything else has no known expiry. */

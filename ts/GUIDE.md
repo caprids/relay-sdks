@@ -1075,6 +1075,15 @@ not close it. `announced` stays pending while no solicitation covers the namespa
 connection's closure rejects it if that comes first. The SDK handles its rejection in advance, so
 you do not have to await it.
 
+A token that grants no publishing at all never gets a solicitation, so the SDK fails it early. When
+the connection's token is a JWT with a `get` claim and no `put` claim, `announced` rejects at once
+with `NAMESPACE_NOT_SOLICITED`, and a write that would wait for demand fails with it at once instead
+of timing out. This usually means the page connected with a viewer's token. The connection and the
+tracks stay open, but nothing will publish until you connect with a token whose `put` claim covers
+the namespace. The SDK reads the claims without verifying them and checks nothing else: a token
+whose `put` grants some other namespace still reports `NAMESPACE_NOT_SOLICITED` at the write
+deadline.
+
 Each write copies its bytes and sends one independent group containing one object. The payload is a
 `Uint8Array`. The SDK accepts any other `ArrayBufferView` and copies the raw bytes it spans. A
 string, an `ArrayBuffer`, or an array throws a `TypeError` before the write starts, so the track stays
@@ -2014,7 +2023,7 @@ Branch on `code` and `phase`, not on message wording. SDK lifecycle errors use t
 | `DELIVERY_TIMEOUT` | An object outlived its delivery timeout before it reached the transport. The data is stale. Do not retry it as it is. Choose fresh data or the next random-access point. See [delivery timeouts](../spec/behavior.md#delivery-timeouts). |
 | `CLOSED` | The handle is closed. Use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation, or finish or abort the open group, before you start another. |
-| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | Received namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. Reported at once, from `announced` and from a write waiting for demand, when the token grants no publishing at all (a `get` claim and no `put` claim). No solicitation will ever come then: connect with a token whose `put` claim covers the namespace. |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement. Open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed. Inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled, and the SDK cancelled the subscription. Choose a suitable capacity or consume faster before you subscribe again. |
