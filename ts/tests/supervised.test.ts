@@ -2943,6 +2943,39 @@ describe('rotation before the credential expires (#261)', () => {
       return { subscriber, connections, seen };
     }
 
+    it('keeps a catch-up whose backoff ends while the rotation waits for the new connection to find the generation', async () => {
+      const { subscriber, connections } = await subscribers();
+      const seen: string[] = [];
+      subscriber.want(
+        'v',
+        { namespace: ['room'], track: 'v', generations: true, retry: { initialDelayMs: 100, maxDelayMs: 100 } },
+        {
+          onObject: (object) => seen.push(`object ${object.groupId}`),
+          onRestarted: ({ reason }) => seen.push(`restarted ${reason}`),
+        },
+      );
+      await until(() => connections[0]!.discoveries.length === 1, 'discovery');
+      const generation = newGeneration(1_000);
+      connections[0]!.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+      const first = connections[0]!.subscriptions[0]!;
+      first.accept();
+      first.object(3);
+      // Still in its first group: the catch-up waits out the backoff (50-100 ms).
+      subscriber.catchUp('v');
+      subscriber.rotate();
+      await until(() => connections[1]?.discoveries.length === 1, 'discovery on the new connection');
+      // The backoff ends while the new connection has found no generation yet.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(connections[0]!.subscriptions).toHaveLength(1);
+      connections[1]!.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => connections[1]!.subscriptions.length === 1, 'replacement');
+      const replacement = connections[1]!.subscriptions[0]!;
+      replacement.accept();
+      replacement.object(9);
+      expect(seen).toEqual(['object 3', 'restarted catch-up', 'object 9']);
+    });
+
     it('moves a followed generation to the new connection silently', async () => {
       const { subscriber, connections, seen } = await following();
       const generation = newGeneration(1_000);

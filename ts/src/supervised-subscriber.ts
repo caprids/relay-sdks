@@ -1555,7 +1555,17 @@ async function follow(
   /** Open a catch-up's replacement beside the late subscription, unless something else replaces it already. */
   const openCatchUp = () => {
     catchUpTimer = undefined;
-    if (over() || !accepted() || active.ended || pending || retryMove || rotationTo) return;
+    if (over() || !accepted() || active.ended) return;
+    // A rotation under way replaces the late subscription at the live edge already: its replacement, open or still to
+    // be opened (the new connection's discovery has not found the generation yet, or its retry waits), owes the
+    // catch-up, so its cutover reports it.
+    if (rotationTo || (retryMove && retryMove.connection !== active.connection) || pending) {
+      if (pending && pending.connection !== active.connection && pending.key === active.key) pending.catchUp = true;
+      else if (!pending && rotationTo) catchUpOwed = true;
+      else if (!pending && retryMove && retryMove.key === active.key) catchUpOwed = true;
+      return;
+    }
+    if (retryMove) return;
     try {
       const replacement = open(active.namespace, active.generation, active.connection);
       replacement.catchUp = true;

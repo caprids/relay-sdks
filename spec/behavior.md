@@ -1090,7 +1090,8 @@ taken over.
   each of those opens a replacement at the live edge already. A rotation that starts during a
   catch-up, whether its replacement is open or it is still waiting out its backoff, takes the
   catch-up over: its cutover reports `catch-up`, and so does the cutover of its retry if the relay
-  refuses its replacement. Through relay-sdks 0.2.0 it was break-before-make:
+  refuses its replacement. So does a catch-up whose backoff ends while a rotation is under way,
+  before the new connection has found the generation to subscribe to. Through relay-sdks 0.2.0 it was break-before-make:
   with no subscriber left, moq-dev main dropped its subscription upstream at once, the publisher
   reset the group in flight, and the relay then refused to FETCH that group (`unsupported`) in
   relay-dev's voice benchmark (findings A-17, C-8 and C-FETCH; reproduced locally with 0 refusals
