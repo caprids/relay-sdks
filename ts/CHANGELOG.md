@@ -7,6 +7,21 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
+  solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
+  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write failed
+  with `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
+  `put` claim, `announced` rejects at once with `NAMESPACE_NOT_SOLICITED` in phase `connection`, and a write or
+  `openGroup` that would wait for demand fails at once with `NAMESPACE_NOT_SOLICITED` in phase `waiting-for-demand`.
+  The message names the token's missing publish grant. This covers `connectRelayPublisher`, publications on
+  `connectRelay`, and every generation of `connectSupervisedPublisher` and `connectSupervisedRelay`, each checked with
+  its own token. Connecting and `registerTrack` still succeed, the connection and its tracks stay open, and a
+  supervisor does not reconnect for such a generation; its next rotation asks `getToken` again. The SDK reads the
+  `put` and `get` claims without verifying them, only for this check, and skips it for anything else: a token with
+  neither claim, a `put` of any kind other than an empty array (`""` grants everything under the root), a token that
+  is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
+  reports `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
+  `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
 - **Breaking**, `@caprid/relay/media`: argument checks now follow the shared rule, a wrong type is a `TypeError` and a
   value of the right type out of range is a `RangeError` (#498). This changes the error class that four calls throw,
   which matters to code that catches one class:

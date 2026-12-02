@@ -58,7 +58,7 @@ except RelayError as error:
 | `DELIVERY_TIMEOUT` | An object outlived its `0x02` delivery timeout before reaching the transport, resetting its group. Data is stale—write fresh data or the next keyframe. |
 | `WRITE_PENDING` | Another write or open group is already active on this track or group. Await or abort it first. |
 | `CLOSED` | The connection, track, or group is already closed. |
-| `NAMESPACE_NOT_SOLICITED` | The relay's solicitations do not cover this publisher's namespace. Verify the token grant and namespace prefix. |
+| `NAMESPACE_NOT_SOLICITED` | The relay's solicitations do not cover this publisher's namespace. Verify the token grant and namespace prefix. When it arrives at once, from `announced` or from a write before its deadline, the token grants no publishing at all (a `get` claim and no `put` claim), usually a viewer's token: connect with a token whose `put` claim covers the namespace. |
 | `NAMESPACE_ENDED` | The relay terminated the namespace announcement. Open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_CHANGED` | Upstream relay demand ended or changed mid-write. Start the next group at a fresh object or keyframe. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request was rejected. Inspect the preserved MOQT `RequestError`. |

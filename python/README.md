@@ -995,6 +995,14 @@ Check the token and namespace rather than retrying blindly. The track stays open
 matching solicitation can let it continue. An ordinary absence of subscribers still raises
 `WRITE_TIMEOUT`.
 
+A token that grants no publishing at all never gets a solicitation, so the SDK fails it early. When
+the connection's token is a JWT with a `get` claim and no `put` claim, a write that would wait for
+demand raises `NAMESPACE_NOT_SOLICITED` at once instead of timing out, and so does `announced`. This
+usually means the publisher connected with a viewer's token. The connection and the tracks stay open,
+but nothing will publish until you connect with a token whose `put` claim covers the namespace. The
+SDK reads the claims without verifying them and checks nothing else: a token whose `put` grants some
+other namespace still raises `NAMESPACE_NOT_SOLICITED` at the write deadline.
+
 A failed or cancelled write resets its stream and leaves `track.closed` false while the publisher
 connection stays open. A change in the relay's subscription raises `SUBSCRIPTION_CHANGED`, and a
 transport deadline raises `WRITE_TIMEOUT`. The next write uses a new group ID. Choose fresh data or
@@ -1020,7 +1028,8 @@ every time on another relay ([measurements](../spec/relay-interop.md#announce-pr
 discovery, a later `unroutable` means the namespace has gone since. Wait for its next `announced`
 instead of retrying on a timer ([discovery contract](../spec/behavior.md#discovery)). `announced`
 stays pending while no solicitation covers the namespace, and the connection's closure ends it if
-that comes first.
+that comes first. For a token that grants no publishing at all, it raises `NAMESPACE_NOT_SOLICITED`
+at once, as described above.
 
 Each write copies its bytes and sends one independent group that holds one object. Await each write.
 A concurrent call raises `WRITE_PENDING` instead of growing a queue. Completion means the transport
@@ -1536,7 +1545,7 @@ Branch on `code` and `phase`, not on message wording. SDK errors use these stabl
 | `DELIVERY_TIMEOUT` | The object outlived its delivery timeout (property `0x02`) before reaching the transport, and its group was reset. The data is stale. Write fresh data, at the next random-access point for a group, instead of retrying it as-is. |
 | `CLOSED` | The handle is closed. Use an open connection, track, or group. |
 | `WRITE_PENDING` | Await the outstanding operation, or finish or abort the open group, before starting another. |
-| `NAMESPACE_NOT_SOLICITED` | The relay's namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. |
+| `NAMESPACE_NOT_SOLICITED` | The relay's namespace solicitations do not cover this publisher. Check the namespace and token configuration. A later matching solicitation can restore demand. Raised at once, by `announced` and by a write waiting for demand, when the token grants no publishing at all (a `get` claim and no `put` claim). No solicitation will ever come then: connect with a token whose `put` claim covers the namespace. |
 | `NAMESPACE_ENDED` | The relay ended the namespace announcement. Open a replacement publisher if appropriate. |
 | `SUBSCRIPTION_REQUEST_FAILED` | An async subscription request failed. Inspect its preserved MOQT request error and the connection state. |
 | `SUBSCRIPTION_OVERFLOW` | The event buffer filled and the subscription was cancelled. Choose a larger capacity or consume faster before subscribing again. |

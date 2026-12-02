@@ -6,6 +6,21 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking**, `caprid-relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
+  solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
+  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write
+  raised `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
+  `put` claim, `announced` raises `NAMESPACE_NOT_SOLICITED` at once, in phase `connection`, and a write or
+  `open_group` that would wait for demand raises `NAMESPACE_NOT_SOLICITED` at once, in phase `waiting-for-demand`.
+  The message names the token's missing publish grant. This covers `connect_relay_publisher`, publications on
+  `connect_relay`, and every generation of `connect_supervised_publisher` and `connect_supervised_relay`, each checked
+  with its own token. Connecting and `register_track` still succeed, the connection and its tracks stay open, and a
+  supervisor does not reconnect for such a generation; its next rotation calls `get_token` again. The SDK reads the
+  `put` and `get` claims without verifying them, only for this check, and skips it for anything else: a token with
+  neither claim, a `put` of any kind other than an empty list (`""` grants everything under the root), a token that
+  is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
+  raises `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
+  `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
 - **Breaking**, `caprid-relay`: `ReplaceableTrack` raises `ValueError` for a `demand_wait` above 2147483.647 seconds or
   one that is infinite, such as `float("inf")` (#498). It used to accept both. This is the bound every SDK deadline
   takes, and the TypeScript SDK's `demandWaitMs` has the same one. To wait as long as possible for a replacement's
