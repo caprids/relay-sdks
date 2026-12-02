@@ -3487,6 +3487,37 @@ describe('SupervisedSubscriber.catchUp', () => {
     expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'object 5', 'object 6']);
   });
 
+  it('cancels a replacement no longer needed even when onObject throws at the object that shows it', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want(
+      'video',
+      { namespace: ['room'], track: 'video', retry: slow },
+      {
+        ...handlers,
+        onObject: (object) => {
+          handlers.onObject?.(object);
+          if (object.groupId === 7) throw new Error('the application failed');
+        },
+      },
+    );
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    first.object(4);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    first.object(5);
+    first.object(6);
+    second.accept();
+    second.object(6);
+    expect(() => first.object(7)).toThrow('the application failed');
+    expect(second.cancelled).toBe(true);
+    expect(first.cancelled).toBe(false);
+    expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'object 5', 'object 6', 'object 7']);
+  });
+
   it('cancels the replacement, with no restart, when the late subscription has caught up by itself', async () => {
     const { subscriber, connections, seen, handlers } = await start();
     subscriber.want(

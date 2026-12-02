@@ -1252,9 +1252,10 @@ async function follow(
       else if (isProgress(object, slot.firstGroup)) slot.progressed = true;
       if (slot.largestGroup === undefined || object.groupId > slot.largestGroup) slot.largestGroup = object.groupId;
       delivered(slot, object);
-      handlers().onObject?.(object);
-      // Past the group a catch-up's replacement started in, the late subscription has caught up by itself.
+      // Past the group a catch-up's replacement started in, the late subscription has caught up by itself. Settled
+      // before the application's handler runs, so a handler that throws cannot leave the replacement pending.
       if (pending?.catchUpFrom !== undefined && object.groupId > pending.catchUpFrom) caughtUpByItself(pending);
+      handlers().onObject?.(object);
       return;
     }
     if (draining.has(slot)) {
