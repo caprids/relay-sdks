@@ -8,7 +8,6 @@ facts. The counterpart of ``ts/src/supervision.ts``.
 from __future__ import annotations
 
 import asyncio
-import math
 import random
 import secrets
 import time
@@ -77,7 +76,8 @@ def backoff_options(name: str, given: SupervisionBackoff | None, defaults: _Back
 def _check_delay(name: str, value: object) -> None:
     if not isinstance(value, int | float) or isinstance(value, bool):
         raise TypeError(f"{name} must be a number of seconds")
-    if not (math.isfinite(value) and 0 <= value <= _MAX_DELAY):
+    # The comparison alone refuses NaN and infinity, and unlike math.isfinite it cannot overflow on a huge int.
+    if not 0 <= value <= _MAX_DELAY:
         raise ValueError(f"{name} must be between 0 and {_MAX_DELAY} seconds")
 
 
