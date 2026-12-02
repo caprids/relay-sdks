@@ -3489,7 +3489,11 @@ describe('SupervisedSubscriber.catchUp', () => {
 
   it('cancels the replacement, with no restart, when the late subscription has caught up by itself', async () => {
     const { subscriber, connections, seen, handlers } = await start();
-    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    subscriber.want(
+      'video',
+      { namespace: ['room'], track: 'video', retry: { initialDelayMs: 300, maxDelayMs: 300 } },
+      handlers,
+    );
     await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
     const first = connections[0]!.subscriptions[0]!;
     first.accept();
@@ -3510,9 +3514,12 @@ describe('SupervisedSubscriber.catchUp', () => {
     expect(second.cancelled).toBe(true);
     expect(first.cancelled).toBe(false);
     expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'object 5', 'object 6', 'object 7']);
-    // Nothing is left under way, so a later catch-up opens a replacement again, at once.
+    // What made it late is downstream of the relay, where a replacement cannot skip it: the next catch-up waits out
+    // the backoff rather than doubling the traffic on that link again at once.
     subscriber.catchUp('video');
-    await until(() => connections[0]!.subscriptions.length === 3, 'another replacement');
+    await pause(100);
+    expect(connections[0]!.subscriptions).toHaveLength(2);
+    await until(() => connections[0]!.subscriptions.length === 3, 'another replacement after the backoff', 2_000);
   });
 
   it('keeps catching up at once while each subscription progresses, so the backoff never builds', async () => {

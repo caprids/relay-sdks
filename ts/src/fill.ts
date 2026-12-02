@@ -230,7 +230,7 @@ export interface FillRun {
  * Ask for a fill's range one FETCH per group, ascending, with at most `maxInFlight` open at once, from `start()`;
  * `onDone` hears how it ended once every group has finished or failed, and never after `stop()`.
  *
- * This is the fill's only strategy, because moq-relay through 0.17.11 serves one group per FETCH and refuses a
+ * This is the fill's only strategy, because moq-relay through 0.17.18 serves one group per FETCH and refuses a
  * longer range on purpose. A relay that serves a range in one request (moq-dev main's multi-group FETCH,
  * moq-dev/moq#6724, or FILL_PARAMETERS on the subscription, #6815) could get one range request first, falling back to
  * this on its refusal: a second strategy behind the same `FillRun`, with no change to the public API.

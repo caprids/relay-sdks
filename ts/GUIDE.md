@@ -1796,7 +1796,7 @@ subscriber.want('words', { namespace, track: 'audio' }, {
 ```
 
 A fill sends one standalone FETCH per group, with at most `maxInFlight` open at once (default 8; a
-finished group starts the next), at priority 255, the lowest, by default. moq-relay 0.17.11 serves one
+finished group starts the next), at priority 255, the lowest, by default. moq-relay 0.17.18 serves one
 group per FETCH and refuses a wider range, so the SDK never asks for one. See spec/relay-interop.md,
 "Fills: FETCH".
 

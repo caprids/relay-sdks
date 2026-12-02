@@ -971,8 +971,17 @@ async function follow(
   let moveFailures = 0;
   /** A catch-up waiting out its backoff before its replacement opens. */
   let catchUpTimer: ReturnType<typeof setTimeout> | undefined;
-  /** Catch-ups in a row whose late subscription never left its first group, or whose replacement failed. */
+  /**
+   * Catch-ups in a row whose late subscription never left its first group, whose replacement failed, or whose
+   * replacement was not needed (the late one caught up by itself).
+   */
   let catchUpFailures = 0;
+  /**
+   * The latest catch-up's replacement was not needed: what made the subscription late is downstream of the relay (the
+   * link's own queue), which a replacement on the same link cannot skip. The next catch-up waits out the backoff, so a
+   * reader that keeps asking does not keep doubling the traffic on that link.
+   */
+  let catchUpFutile = false;
   /** A rotation took a catch-up over and its replacement failed: the rotation's retry still owes the catch-up. */
   let catchUpOwed = false;
   /** The target of the latest move, whose failures `moveFailures` counts. */
@@ -1133,6 +1142,7 @@ async function follow(
     clearTimeout(catchUpTimer);
     catchUpTimer = undefined;
     catchUpOwed = false;
+    catchUpFutile = false;
     moveFailures = 0;
     active = slot;
     want.namespace = slot.namespace;
@@ -1308,7 +1318,7 @@ async function follow(
     if (pending !== slot) return;
     pending = undefined;
     slot.subscription.cancel();
-    catchUpFailures = 0;
+    catchUpFutile = true;
   };
 
   /** One subscription's ending; safe to run again for the same slot. */
@@ -1558,7 +1568,7 @@ async function follow(
     // A move, a rotation or another catch-up under way replaces the late subscription already, at the live edge.
     if (over() || !accepted() || active.ended || pending || retryMove || rotationTo || catchUpTimer !== undefined)
       return;
-    if (active.progressed) {
+    if (active.progressed && !catchUpFutile) {
       catchUpFailures = 0;
       openCatchUp();
       return;

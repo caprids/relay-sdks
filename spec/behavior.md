@@ -342,8 +342,8 @@ Messages are not a compatibility contract. The class and the point of rejection 
   FETCH has an absolute Location filter for its one group, `priority` as its SUBSCRIBER_PRIORITY (default 255, the
   lowest, so a relay that ranks FETCH streams against live ones by priority sends live first) and `fillTimeoutMs`
   as FILL_TIMEOUT. `via` accepts only `'fetch'`; anything else throws a `TypeError`. The subscription is untouched,
-  and a FETCH needs no acceptance, so a fill works before the subscription is accepted. moq-relay through 0.17.11
-  serves one group per FETCH and refuses a wider range on purpose, so the SDK never asks for one
+  and a FETCH needs no acceptance, so a fill works before the subscription is accepted. moq-relay through 0.17.18
+  serves one group per FETCH and refuses a wider range, so the SDK never asks for one
   ([relay-interop.md](relay-interop.md#fills-fetch)). A fill's objects reach `onFillObject` (the `fillObject`
   event), never `onObject`: each group's objects in order, but groups fetched at once can interleave, and they can
   repeat objects the subscription delivered. FETCH objects from moq-relay 0.17.x carry no properties, so no LOC
@@ -1075,7 +1075,9 @@ taken over.
   is the same make-before-break). Once the late subscription delivers from a later group than the
   replacement's first repeat, or that repeat is from a group the late one already left, the late
   one has caught up by itself: the replacement is cancelled, with no restart, and the late one
-  carries on. If the late subscription ends first (`stale`, `terminated`), nothing else is
+  carries on. Whatever made it late is then downstream of the relay, in the link's own queue, which
+  a replacement on the same link cannot skip, so the next catch-up waits out the retry backoff
+  instead of opening another replacement at once and doubling the traffic on that link. If the late subscription ends first (`stale`, `terminated`), nothing else is
   delivering, so the replacement takes over at its first object even then, and a repeat is not
   delivered again. At that cutover `onRestarted` reports `catch-up` (or the late
   subscription's own ending, if it ended meanwhile), then `onSubscribed` the replacement's

@@ -765,9 +765,9 @@ How the relays answer the ways to ask for missed groups, and why a `fill()` ([be
 sends one standalone FETCH per group. Read in source on 2026-10-30 at the tag `moq-relay-v0.17.9` (`30fd9d450`), at
 moq-dev main `6298cbcdf` (2026-10-26, the main relay-dev's voice benchmark ran its FETCH stage on) and at main
 `1c5493d17` (2026-10-29), under `rs/moq-net/src/ietf/`, and the FETCH row again at the tag `moq-relay-v0.17.11` on
-2026-11-05; nothing here was measured except where a row says so.
+2026-11-05; nothing here was measured except where a row says so and the 0.17.18 run below.
 
-| request | moq-relay through 0.17.11 | moq-dev main |
+| request | moq-relay through 0.17.18 | moq-dev main |
 | --- | --- | --- |
 | standalone FETCH (draft-22 §3.2), the SDK's only way | one group per FETCH, on purpose: `publisher.rs` says "a range costs a serial upstream fetch per missing group, all buffered until FETCH_OK". A longer range is refused with REQUEST_ERROR 3 `FETCH spanning several groups not supported` (measured on 0.17.5, [above](#voice-delivery-on-0175-deadlines-fetch-and-group-order)); the subscription is untouched | ranges served ([moq-dev/moq#6724](https://github.com/moq-dev/moq/pull/6724)), with timestamps (measured on a Sprite for relay-dev's voice benchmark, finding C-FETCH). A cached group with a gap in its objects is not fetchable: a range skips it, a single-group FETCH is refused `unsupported` (`publisher.rs` `read_fetch`) |
 | REQUEST_UPDATE with FILL_PARAMETERS (§9.5.1), not used by the SDK | 0.17.9 refuses: `request_stream.rs` marks any update carrying a fill (or a filter, a timeout, a token, `FORWARD` 0) unsupported, and the relay answers REQUEST_ERROR `REQUEST_UPDATE parameters not supported` and ends the subscription with PUBLISH_DONE `UPDATE_FAILED`. **The live subscription ends** | at `6298cbcdf`: refused the same way, ending the subscription. From [moq-dev/moq#6815](https://github.com/moq-dev/moq/pull/6815) (`f23b4107ba`, 2026-10-27; in `1c5493d17`): served on draft-22, on a fill fetch stream keyed by the update's Request ID, answered REQUEST_OK with LARGEST_OBJECT; groups it cannot serve are skipped, and a fill it cannot serve at all is a reset fill stream (`publisher.rs` `apply_subscription_update`, `run_fill`). A fill update waits for the subscription's previous fill to finish |
@@ -784,6 +784,13 @@ A fill's priority is the SUBSCRIBER_PRIORITY of its FETCHes, 255 by default so l
 relay that ranks FETCH streams against live ones by subscriber priority, which [moq-dev/moq#5470](https://github.com/moq-dev/moq/pull/5470)
 does and no release carries, so on 0.17.11 the priority probably has no effect and a fill's FETCHes compete with the
 live objects.
+
+Measured on 2026-12-02 through `relay.mux.global` on moq-relay 0.17.18, with Switchboard tokens, Node over native
+QUIC, three runs: a publisher wrote 40 one-object groups 20 ms apart with LOC track properties and a LOC Timestamp on
+every object, and a live subscription saw them all, each with its Timestamp (`0x10`). A `fill()` of 10 of those
+groups, one FETCH each, ended `complete` with all 10 objects, and none of them carried a property: fetched objects
+still arrive with no Timestamp, as on 0.17.5. A FETCH of two groups was refused with REQUEST_ERROR 3 `FETCH spanning
+several groups not supported`, as on 0.17.5.
 
 In the voice benchmark's FETCH stage (relay-dev, run `run-20261029-100256-525ae3`, moq-dev main `6298cbcdf`), 182 of
 580 back-fill FETCHes were refused `unsupported`, all of them single groups, and 162 of them the group just below the
