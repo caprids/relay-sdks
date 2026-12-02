@@ -5,7 +5,7 @@ The TypeScript packages release together at one version: `@caprid/relay`, `@capr
 each section says what changed and what to do about it. How to cut a release is in
 [docs/releasing.md](../docs/releasing.md).
 
-## Unreleased
+## 0.7.0
 
 - **Breaking**, `@caprid/relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
   solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,

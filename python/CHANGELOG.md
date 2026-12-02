@@ -4,7 +4,7 @@ The Python packages release together at one version: `caprid-relay`, `caprid-moq
 1.0, a minor version can break the API; each section says what changed and what to do about it. How to cut a release
 is in [docs/releasing.md](../docs/releasing.md).
 
-## Unreleased
+## 0.7.0
 
 - `caprid-relay`: supervised connections (`connect_supervised_publisher`, `connect_supervised_subscriber`,
   `connect_supervised_relay`) now treat a relay's GOAWAY as a request to rotate, as in the TypeScript SDK. The
