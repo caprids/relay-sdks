@@ -10,7 +10,9 @@ import {
 import {
   assertTimeoutMs,
   type ConnectRelayOptions,
+  onSessionGoaway,
   openRelaySession,
+  type RelaySessionHooks,
   type TransportFraming,
 } from './connect-session.js';
 import {
@@ -553,6 +555,8 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       implementationName: '@caprid/relay publisher',
       setupOptions,
       callbacks: { ...callbacks, ...host.callbacks },
+      // A supervisor that keeps the connection serving after GOAWAY still hears the namespace's loss.
+      servesAfterGoaway: (options as RelaySessionHooks)[onSessionGoaway] !== undefined,
     });
   });
   host.bind(lifetime.session, lifetime);

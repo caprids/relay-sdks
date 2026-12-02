@@ -5,7 +5,13 @@
  */
 import { createMoqtDuplexSession } from '@caprid/moq-core';
 import { type RelaySubscriber, relaySubscriberOf, SESSION_SETUP_OPTIONS } from './connect.js';
-import { assertTimeoutMs, type ConnectRelaySubscriberOptions, openRelaySession } from './connect-session.js';
+import {
+  assertTimeoutMs,
+  type ConnectRelaySubscriberOptions,
+  onSessionGoaway,
+  openRelaySession,
+  type RelaySessionHooks,
+} from './connect-session.js';
 import { RelayError } from './errors.js';
 import { createPublishHost, type RelayPublication } from './publish.js';
 import { namespaceFields } from './validation.js';
@@ -57,6 +63,8 @@ export async function connectRelay(options: ConnectRelaySessionOptions): Promise
       },
       // A protocol failure on the publishing side ends the connection like one on the subscribing side.
       publisher: {
+        // A supervisor that keeps the connection serving after GOAWAY still hears a namespace's loss.
+        servesAfterGoaway: (options as RelaySessionHooks)[onSessionGoaway] !== undefined,
         // A GOAWAY on one of the relay's requests to it ends the connection, as on a publisher connection.
         callbacks: {
           ...host.callbacks,

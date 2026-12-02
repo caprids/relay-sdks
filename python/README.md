@@ -624,6 +624,13 @@ move. When the want's target is unchanged, the cutover is invisible: no callback
 lost or repeated. Call `rotate()` to rotate now, for example after you revoke a token. See
 [rotation](../spec/behavior.md#rotation).
 
+They rotate the same way when the relay sends **GOAWAY**, as a relay does when it drains: the
+connection keeps serving until the replacement has taken over, and the status stays `live`. The
+replacement reuses the live token while more than 10 s of it is left, so a drain doesn't send every
+client to your token endpoint at once, and it dials after a random wait of up to a second, so they
+don't all redial in the same instant. If the relay names a new URI on the same host, the replacement
+dials it; pass `allow_goaway_host_change=True` to follow a URI on another host.
+
 For video, viewers keep the old generation's picture until the new generation's first keyframe. A
 `FrameWriter` asks for that keyframe through `on_keyframe_needed` as soon as viewers subscribe to the
 new generation, so honor it. In a live test that honored the request, video switched 46 to 206 ms
@@ -1552,7 +1559,7 @@ Branch on `code` and `phase`, not on message wording. SDK errors use these stabl
 | `SUBSCRIPTION_CHANGED` | Upstream demand ended or changed during an operation. Choose fresh data or a new random-access point. |
 | `UPDATE_QUEUE_FULL` | Eight updates already wait for the relay to accept the subscription. Wait for `subscribed` before updating again. |
 | `PREFIX_OVERLAP` | `namespace_events` refused a prefix that equals, contains, or falls under one this connection already discovers. Nothing was sent. Widen one iterator's prefix and filter, or use a second connection. |
-| `GOAWAY` | The relay asked the client to migrate. Open a replacement connection. |
+| `GOAWAY` | The relay asked the client to migrate. Open a replacement connection. A supervised connection never raises it for a connection that is up: it keeps serving and moves to a new connection make-before-break. A GOAWAY before the relay's SETUP fails that attempt, which the supervisor retries as any other failure: `on_status` reports it while reconnecting, and nothing does during a rotation, where the old connection serves on. |
 | `RECONNECTING` | A supervised publisher or relay had no generation up, or the connection ended under the operation. Nothing was replayed. Write the next object, or the next keyframe, once the publisher is live. |
 | `TRANSPORT_ERROR` | Inspect the original cause and the connection state before deciding whether to reconnect or publish again. |
 | `TRANSPORT_UNAVAILABLE` | No transport is available in this runtime. In TypeScript, supply a transport where browser WebTransport is missing. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed. |
@@ -1769,7 +1776,8 @@ The SDK does not refresh the token of a live session, receive datagrams, or disc
 namespace. A GOAWAY ends the connection with a `RelayError` of code `GOAWAY`. Subscriptions still
 waiting for their first response end with it, never through `on_error`: `subscribed` raises
 `SubscriptionConnectionClosedError` and `ended` resolves with `terminated`. Callers can open a
-replacement connection.
+replacement connection. A supervised connection keeps serving instead, and moves to a new connection
+make-before-break, as it does before its token expires.
 
 ## Development
 

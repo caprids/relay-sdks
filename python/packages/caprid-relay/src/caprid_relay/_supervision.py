@@ -127,6 +127,68 @@ async def rotation_due(deadline: float | None, manual: asyncio.Future[None]) -> 
     await wait_any(settles=(manual,), limit=limit)
 
 
+def goaway_pacer(backoff: _Backoff) -> Callable[[float, Callable[[], None], CancellationToken], None]:
+    """Make the pacer for the rotations a relay's GOAWAY asks for.
+
+    A GOAWAY on a connection that was up for less than the backoff's longest delay continues a streak: its
+    connection was a replacement that landed on the draining relay again, before anything steered new
+    connections away from it. Any other GOAWAY starts a streak. The first two in a streak rotate at once; from
+    the third, the rotation waits out the reconnection backoff first, so a supervisor does not redial a
+    draining relay in a loop while the connection it has still serves.
+
+    The pacer takes when the connection went up (on the event loop's clock), the rotation to run, and the token
+    whose cancellation drops a rotation still waiting.
+    """
+    streak = 0
+    waiting: set[asyncio.Task[None]] = set()
+
+    def pace(up_at: float, rotate: Callable[[], None], lifetime: CancellationToken) -> None:
+        nonlocal streak
+        loop = asyncio.get_running_loop()
+        streak = streak + 1 if streak > 0 and loop.time() - up_at < backoff.max_delay else 1
+        if streak < 3:
+            rotate()
+            return
+
+        # Drawn now: the streak may grow while this rotation waits.
+        delay = backoff_delay(streak - 3, backoff)
+
+        async def later() -> None:
+            await wait_any([lifetime], limit=delay)
+            if not lifetime.cancelled:
+                rotate()
+
+        task = asyncio.ensure_future(later())
+        waiting.add(task)
+        task.add_done_callback(waiting.discard)
+
+    return pace
+
+
+def goaway_host_option(value: object) -> bool:
+    """Check ``allow_goaway_host_change``: a ``bool``. ``None`` is ``False``, the default."""
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise TypeError("allow_goaway_host_change must be a bool")
+    return value
+
+
+GOAWAY_SPREAD = 1.0
+"""The longest a GOAWAY's rotation waits before dialing its replacement, in seconds."""
+
+
+def goaway_spread_delay(timeout_ms: int) -> float:
+    """How long a GOAWAY's rotation waits before dialing, in seconds.
+
+    A random share of a second, or of a tenth of the GOAWAY's timeout when it gives one (``timeout_ms`` is in
+    milliseconds, as on the wire), so that every client of a draining relay does not redial, and call its token
+    provider, in the same instant. The old connection serves meanwhile.
+    """
+    ceiling = min(GOAWAY_SPREAD, timeout_ms / 10 / 1000) if timeout_ms > 0 else GOAWAY_SPREAD
+    return random.random() * ceiling
+
+
 def backoff_delay(attempt: int, backoff: _Backoff) -> float:
     """The delay before retry ``attempt`` (0 first): the doubled delay, capped, then drawn from its
     upper half, so that many clients that lost the same relay do not come back in step."""
@@ -280,6 +342,7 @@ def supervisor_closed(name: str) -> RelayError:
 
 __all__ = [
     "CLOSURE_GRACE",
+    "GOAWAY_SPREAD",
     "RECONNECT_BACKOFF",
     "RESUBSCRIBE_BACKOFF",
     "ROTATE_BEFORE",
@@ -288,6 +351,9 @@ __all__ = [
     "SupervisionBackoff",
     "backoff_delay",
     "backoff_options",
+    "goaway_host_option",
+    "goaway_pacer",
+    "goaway_spread_delay",
     "is_fresh_namespace_rejection",
     "is_permanent_request_error",
     "is_setup_failure",

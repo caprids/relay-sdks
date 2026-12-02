@@ -161,6 +161,13 @@ export interface MoqtPublishSessionConfig {
   implementationName?: string;
   /** Session event callbacks. */
   callbacks?: MoqtPublishSessionCallbacks;
+  /**
+   * Whether the application keeps this session serving after a GOAWAY, as a supervisor that moves to a new session
+   * make-before-break does. A namespace whose announce carrier ends after the GOAWAY is then still reported through
+   * `onAnnounceEnded`: the session serves on, and the namespace is lost there. Default false: after a GOAWAY the
+   * peer's streams ending is the orderly drain, and is not reported.
+   */
+  servesAfterGoaway?: boolean;
 }
 
 /**
@@ -875,7 +882,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   /**
    * Fire `onAnnounceEnded` for each of `lost` that no solicitation carries anymore — shared by the read-loop cleanup
    * and the response-write failure path; `cause` is the stream failure that ended the carrier. Silent while closing,
-   * destroyed, or migrating (a GOAWAY makes the peer's streams ending the orderly drain), and once the transport has
+   * destroyed, or migrating (a GOAWAY makes the peer's streams ending the orderly drain, unless the application keeps
+   * the session serving: `servesAfterGoaway`), and once the transport has
    * ended: an ended transport fails every stream as it settles `closed`, and that is connection loss, which
    * `#handleClosed` reports, not a withdrawal. A failure with `source` `'session'` (TA-23) or the settled `closed`
    * decides, not whether the `closed` handler happened to run first. A namespace withdrawn meanwhile is not reported.
@@ -902,7 +910,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   }
 
   #announceLossSilenced(): boolean {
-    return this.#destroyed || this.#closing || this.#receivedGoaway;
+    return this.#destroyed || this.#closing || (this.#receivedGoaway && this.#config.servesAfterGoaway !== true);
   }
 
   #announceCarried(namespace: TrackNamespace): boolean {

@@ -15,6 +15,7 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Generic, Literal, NamedTuple, Protocol, TypeAlias, TypeVar
@@ -292,10 +293,47 @@ class _Connecting(Generic[T]):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LifetimeCallbacks:
-    """The session callbacks the lifetime owns: closure and GOAWAY both end the connection."""
+    """The session callbacks the lifetime owns.
+
+    Closure ends the connection. So does GOAWAY, unless a supervisor asked to hear it (:class:`_SessionHooks`)
+    and the connection is established: then the connection keeps serving, and the supervisor replaces it.
+    """
 
     on_closed: Callable[[Closed], None]
     on_goaway: Callable[[Goaway], None]
+    serves_after_goaway: bool = False
+    """Whether the connection keeps serving after a GOAWAY, because a supervisor asked to hear it. A publishing
+    half then still reports a namespace its relay stops soliciting after the GOAWAY, which ends its
+    publication: the supervisor must hear that loss."""
+
+
+@dataclass(slots=True, kw_only=True)
+class _SessionHooks:
+    """What only the supervisors pass to a connection they open, never part of the public options.
+
+    The supervisor's connect callback takes no options, so the hooks travel in :data:`_SESSION_HOOKS`, which
+    :func:`open_relay_session` reads once as it starts.
+    """
+
+    on_goaway: Callable[[Goaway], None] | None = None
+    """Told a GOAWAY on a connection whose SETUP the relay has sent, even one read with the SETUP before the
+    connect call returns, which then keeps serving until the relay closes it or the supervisor does (draft-22
+    §6.6.1). It can be told more than once for one connection: a duplex connection hears the GOAWAY on both its
+    halves. Without it, a GOAWAY ends the connection with ``GOAWAY``, as the primitives document. A GOAWAY before
+    the relay's SETUP fails the attempt either way."""
+    url: str | None = None
+    """Dial this endpoint instead of ``options.url``: a GOAWAY's New Session URI."""
+    token: tuple[str | RelayCredential | None] | None = None
+    """Use this provider result instead of calling ``get_token``. A one-tuple, so that a provider that returned
+    ``None`` can be reused too."""
+    on_token: Callable[[str | RelayCredential | None], None] | None = None
+    """Told what ``get_token`` returned, or the reused result, whenever the provider's turn came."""
+    on_endpoint: Callable[[str], None] | None = None
+    """Told the endpoint the connection dialed, before the provider's token was added, once it is established."""
+
+
+_SESSION_HOOKS: ContextVar[_SessionHooks | None] = ContextVar("caprid_relay_session_hooks", default=None)
+"""The hooks for the connection being opened in this context, set by a supervisor around its connect callback."""
 
 
 class RelaySessionLifetime(Generic[T]):
@@ -452,9 +490,15 @@ async def open_relay_session(
     create_session: Callable[[MoqtTransport, LifetimeCallbacks, Sequence[KeyValuePair]], T],
 ) -> RelaySessionLifetime[T]:
     """Resolve the token, connect the transport, run SETUP, and bind the session to the lifetime."""
+    hooks = _SESSION_HOOKS.get()
+    if hooks is not None:
+        # Kept here for this connection only. The tasks this connection starts, and the application callbacks they
+        # run, copy the context: a connection one of them opens must not take this one's GOAWAY, URL or token.
+        _SESSION_HOOKS.set(None)
     # A supervisor with client diagnostics hears what this attempt reached (spec/behavior.md, "Client diagnostics").
     dial_report = DIAL_REPORT.get()
-    url, has_jwt = (None, False) if options.url is None else _parse_endpoint(options.url)
+    given = options.url if hooks is None or hooks.url is None else hooks.url
+    url, has_jwt = (None, False) if given is None else _parse_endpoint(given)
     if url is None and options.get_token is None:
         raise TypeError(_no_root("there is no get_token"))
     validate_timeout("connect_timeout", options.connect_timeout)
@@ -557,15 +601,48 @@ async def open_relay_session(
 
         return remove
 
+    def setup_received() -> bool:
+        """Whether the relay's SETUP has arrived: the session's ``ready`` settled without failing."""
+        if established:
+            return True
+        session = state.session
+        if session is None or not session.ready.done() or session.ready.cancelled():
+            return False
+        return session.ready.exception() is None
+
+    def on_goaway(goaway: Goaway) -> None:
+        migrate = None if hooks is None else hooks.on_goaway
+
+        # From the relay's SETUP on, the session serves: a GOAWAY read with it, before this call returns, is the
+        # supervisor's to rotate on, as one after it is. Only a GOAWAY before SETUP fails the attempt.
+        if setup_received() and migrate is not None:
+            if not stopped:
+                migrate(goaway)
+
+            return
+
+        finish(
+            Closed(
+                RelayError(
+                    "Relay requested session migration; open a new connection",
+                    code="GOAWAY",
+                    phase="connection" if established else "connecting",
+                )
+            )
+        )
+
     async def establish() -> T:
         nonlocal using_transport, target
         issued: _Issued | None = None
 
         if not has_jwt and options.get_token is not None:
-            resolved = options.get_token()
+            if hooks is not None and hooks.token is not None:
+                resolved = hooks.token[0]
+            else:
+                resolved = options.get_token()
 
-            if inspect.isawaitable(resolved):
-                resolved = await resolved
+                if inspect.isawaitable(resolved):
+                    resolved = await resolved
 
             assert_open()
 
@@ -575,6 +652,9 @@ async def open_relay_session(
                 issued = _Issued(resolved or "", None)
             else:
                 raise TypeError("get_token must return a string, a RelayCredential or None")
+
+            if hooks is not None and hooks.on_token is not None:
+                hooks.on_token(resolved)
 
         target = _dial_target(url, issued)
         if dial_report is not None:
@@ -610,15 +690,8 @@ async def open_relay_session(
             transport,
             LifetimeCallbacks(
                 on_closed=lambda info: finish(closure(info, "connection" if established else "connecting")),
-                on_goaway=lambda goaway: finish(
-                    Closed(
-                        RelayError(
-                            "Relay requested session migration; open a new connection",
-                            code="GOAWAY",
-                            phase="connection" if established else "connecting",
-                        )
-                    )
-                ),
+                on_goaway=on_goaway,
+                serves_after_goaway=hooks is not None and hooks.on_goaway is not None,
             ),
             setup_options,
         )
@@ -656,6 +729,9 @@ async def open_relay_session(
     assert target is not None
     if dial_report is not None:
         dial_report.transport = state.transport
+
+    if hooks is not None and hooks.on_endpoint is not None:
+        hooks.on_endpoint(target.endpoint)
 
     return RelaySessionLifetime(
         connected,

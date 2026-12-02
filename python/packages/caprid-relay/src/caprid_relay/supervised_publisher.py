@@ -25,6 +25,7 @@ from ._supervision import (
     SupervisedStatus,
     SupervisionBackoff,
     backoff_options,
+    goaway_host_option,
     new_generation,
     rotate_before_option,
 )
@@ -146,6 +147,7 @@ async def connect_supervised_publisher(
     create_transport: RelayTransportFactory | None = None,
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
+    allow_goaway_host_change: bool = False,
     on_generation: Callable[[PublisherGeneration], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
     diagnostics: Diagnostics | None = None,
@@ -162,8 +164,12 @@ async def connect_supervised_publisher(
     connection or failed the last attempt. ``rotate_before`` (seconds, default 60) is how long before
     the connection's credential expires (:attr:`RelayPublisher.expires_at`) the next generation is
     brought up to replace it, make-before-break; never earlier than halfway through the time left.
-    With no ``url``, every generation dials the endpoint the first one rooted at its token's root. See
-    ``spec/behavior.md``, "Supervised connections"; :func:`connect_relay_publisher` never reconnects.
+    With no ``url``, every generation dials the endpoint the first one rooted at its token's root. When the
+    relay sends GOAWAY the connection keeps serving and a replacement is brought up make-before-break, with
+    the same token while it lasts. ``allow_goaway_host_change`` lets a GOAWAY's New Session URI move the
+    connection to another host; by default only a URI on the live connection's host is dialed, and an empty one
+    dials the same endpoint again. See ``spec/behavior.md``, "Supervised connections";
+    :func:`connect_relay_publisher` never reconnects.
     ``diagnostics`` is a recorder, or a scope of one, from :mod:`caprid_relay.diagnostics`. The connections
     report into its scope ``publisher`` (spec/behavior.md, "Client diagnostics"): a ``link`` event on each
     status change and a ``link`` section, a ``dial`` event per connection attempt, a ``generation`` event per
@@ -191,6 +197,7 @@ async def connect_supervised_publisher(
         cancellation=cancellation,
         reconnect=reconnect,
         rotate_before=rotate_before,
+        allow_goaway_host_change=allow_goaway_host_change,
         on_generation=on_generation,
         on_status=on_status,
         diagnostics=diagnostics,
@@ -204,6 +211,7 @@ async def _supervise_relay_publisher(
     cancellation: CancellationToken | None = None,
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
+    allow_goaway_host_change: bool = False,
     on_generation: Callable[[PublisherGeneration], None] | None = None,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
     diagnostics: Diagnostics | None = None,
@@ -215,6 +223,7 @@ async def _supervise_relay_publisher(
     namespace_fields((*root, new_generation()))
     backoff = backoff_options("reconnect", reconnect, RECONNECT_BACKOFF)
     rotate_margin = rotate_before_option(rotate_before)
+    allow_host_change = goaway_host_option(allow_goaway_host_change)
     if cancellation is not None:
         cancellation.throw_if_cancelled()
 
@@ -248,6 +257,7 @@ async def _supervise_relay_publisher(
         cancellation=cancellation,
         on_status=on_status,
         on_generation=report,
+        allow_goaway_host_change=allow_host_change,
         diagnostics=None if reporting is None else reporting.scope("publisher"),
     )
     publication = supervisor.publish(root)

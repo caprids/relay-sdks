@@ -1232,6 +1232,40 @@ class TestCreateMoqtPublishSession:
         assert endings == []
         harness.destroy()
 
+    async def test_reports_announce_carrier_loss_after_a_goaway_when_the_application_keeps_the_session_serving(
+        self,
+    ) -> None:
+        goaways: list[int] = []
+        endings: list[BaseException | None] = []
+        pair = create_transport_pair()
+        subscriber = create_moqt_session(
+            with_server_request_ids(pair.server), MoqtSessionConfig(unknown_alias_timeout=0.5)
+        )
+        session = create_moqt_publish_session(
+            pair.client,
+            MoqtPublishSessionConfig(
+                serves_after_goaway=True,
+                callbacks=MoqtPublishSessionCallbacks(
+                    on_goaway=lambda goaway: goaways.append(goaway.timeout),
+                    on_announce_ended=lambda ended: endings.append(ended.error),
+                ),
+            ),
+        )
+
+        await session.ready
+        session.announce(NAMESPACE)
+        register(session, "catalog")
+        solicitation = await solicit_namespace(pair.server, [])
+        await wait_for(lambda: len(solicitation.received) == 2)
+
+        # The session serves on after the GOAWAY: its namespace's carrier ending is a loss, not the drain.
+        await solicitation.send(encode_goaway(1500))
+        await wait_for(lambda: goaways == [1500])
+        solicitation.reset()
+        await wait_for(lambda: len(endings) == 1)
+        session.destroy()
+        subscriber.destroy()
+
     async def test_clears_the_binding_when_the_only_subscription_ends(self) -> None:
         bindings: list[int | None] = []
         harness = Harness(

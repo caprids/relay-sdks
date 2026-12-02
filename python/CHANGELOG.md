@@ -6,21 +6,40 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: supervised connections (`connect_supervised_publisher`, `connect_supervised_subscriber`,
+  `connect_supervised_relay`) now treat a relay's GOAWAY as a request to rotate, as in the TypeScript SDK. The
+  connection keeps serving, and the supervisor moves to a new one make-before-break, through the same rotation that
+  replaces a connection before its token expires, with no `reconnecting` status. Before, a GOAWAY ended the connection
+  and the supervisor reconnected after its 0.5-10 s backoff. The rotation always takes the replacement, whatever its
+  credential. It waits a random share of 1 s (or of a tenth of the GOAWAY's timeout) before dialing, reuses the live
+  token while more than 10 s of it is left instead of calling `get_token`, and dials a non-empty New Session URI that
+  has the live connection's host. The new keyword `allow_goaway_host_change` lets the URI name another host, which
+  gets a token from `get_token`; an endpoint's own `jwt` goes only to a URI with the same host and path. A namespace
+  the relay stops soliciting after the GOAWAY, while the connection still serves, is still a lost root.
+  Repeated GOAWAYs from replacements that landed on the draining relay again are paced with the reconnection backoff
+  from the third. The primitives still end with `GOAWAY`. In the same drain test as the TypeScript SDK's
+  (`scripts/probe_goaway_drain.py`), nothing was lost and the longest gap between objects was 24-38 ms in 4 runs.
+  Nothing to change in an application.
+- `caprid-moq-core`: `MoqtPublishSessionConfig` takes `serves_after_goaway`. With it, a namespace whose announce
+  carrier ends after a GOAWAY is reported through `on_announce_ended`, for an application that keeps the session
+  serving after the GOAWAY. Without it, nothing changes.
 - **Breaking**, `caprid-relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
   solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
   so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write
   raised `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
   `put` claim, `announced` raises `NAMESPACE_NOT_SOLICITED` at once, in phase `connection`, and a write or
-  `open_group` that would wait for demand raises `NAMESPACE_NOT_SOLICITED` at once, in phase `waiting-for-demand`.
-  The message names the token's missing publish grant. This covers `connect_relay_publisher`, publications on
+  `open_group` that would wait for demand raises `NAMESPACE_NOT_SOLICITED` at once, in phase `waiting-for-demand`. The
+  message names the token's missing publish grant. This covers `connect_relay_publisher`, publications on
   `connect_relay`, and every generation of `connect_supervised_publisher` and `connect_supervised_relay`, each checked
   with its own token. Connecting and `register_track` still succeed, the connection and its tracks stay open, and a
-  supervisor does not reconnect for such a generation; its next rotation calls `get_token` again. The SDK reads the
-  `put` and `get` claims without verifying them, only for this check, and skips it for anything else: a token with
-  neither claim, a `put` of any kind other than an empty list (`""` grants everything under the root), a token that
-  is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
-  raises `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
-  `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
+  supervisor does not reconnect for such a generation; its next rotation, at the credential's expiry or on `rotate()`,
+  calls `get_token` again. A rotation on a relay's GOAWAY reuses the live token while more than 10 s of it is left, so
+  it does not. The SDK reads the `put` and `get` claims without verifying them, only for this check, and skips it for
+  anything else: a token with neither claim, a `put` of any kind other than an empty list (`""` grants everything
+  under the root), a token that is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that
+  grants another namespace still raises `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched
+  `WRITE_TIMEOUT` for this case now sees `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the
+  namespace.
 - **Breaking**, `caprid-relay`: `ReplaceableTrack` raises `ValueError` for a `demand_wait` above 2147483.647 seconds or
   one that is infinite, such as `float("inf")` (#498). It used to accept both. This is the bound every SDK deadline
   takes, and the TypeScript SDK's `demandWaitMs` has the same one. To wait as long as possible for a replacement's

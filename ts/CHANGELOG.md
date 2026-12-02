@@ -9,19 +9,21 @@ each section says what changed and what to do about it. How to cut a release is 
 
 - **Breaking**, `@caprid/relay`: a publisher whose token grants no publishing fails at once (#489). The relay never
   solicits a namespace from a session whose token has a `get` claim and no `put` claim, and sends no refusal either,
-  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write failed
-  with `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim and no
-  `put` claim, `announced` rejects at once with `NAMESPACE_NOT_SOLICITED` in phase `connection`, and a write or
+  so such a publisher used to look like a healthy one with no viewers: `announced` never settled, and each write
+  failed with `WRITE_TIMEOUT` after its 10 s deadline. Now, when the connection's token is a JWT with a `get` claim
+  and no `put` claim, `announced` rejects at once with `NAMESPACE_NOT_SOLICITED` in phase `connection`, and a write or
   `openGroup` that would wait for demand fails at once with `NAMESPACE_NOT_SOLICITED` in phase `waiting-for-demand`.
   The message names the token's missing publish grant. This covers `connectRelayPublisher`, publications on
   `connectRelay`, and every generation of `connectSupervisedPublisher` and `connectSupervisedRelay`, each checked with
   its own token. Connecting and `registerTrack` still succeed, the connection and its tracks stay open, and a
-  supervisor does not reconnect for such a generation; its next rotation asks `getToken` again. The SDK reads the
-  `put` and `get` claims without verifying them, only for this check, and skips it for anything else: a token with
-  neither claim, a `put` of any kind other than an empty array (`""` grants everything under the root), a token that
-  is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that grants another namespace still
-  reports `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched `WRITE_TIMEOUT` for this case now sees
-  `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the namespace.
+  supervisor does not reconnect for such a generation; its next rotation, at the credential's expiry or on `rotate()`,
+  asks `getToken` again. A rotation on a relay's GOAWAY reuses the live token while more than 10 s of it is left, so
+  it does not. The SDK reads the `put` and `get` claims without verifying them, only for this check, and skips it for
+  anything else: a token with neither claim, a `put` of any kind other than an empty array (`""` grants everything
+  under the root), a token that is not a JWT, and no token at all. It does not match `put` prefixes, so a `put` that
+  grants another namespace still reports `NAMESPACE_NOT_SOLICITED` at the write deadline. Code that matched
+  `WRITE_TIMEOUT` for this case now sees `NAMESPACE_NOT_SOLICITED`: connect with a token whose `put` claim covers the
+  namespace.
 - **Breaking**, `@caprid/relay/media`: argument checks now follow the shared rule, a wrong type is a `TypeError` and a
   value of the right type out of range is a `RangeError` (#498). This changes the error class that four calls throw,
   which matters to code that catches one class:
@@ -91,6 +93,25 @@ each section says what changed and what to do about it. How to cut a release is 
   instead; one that checked for `undefined` checks `report.reason === 'unavailable'`; one that matched
   `err.name === 'WebTransportOutpaced'` checks `report.reason === 'slow'`, and that error is gone. A callback that
   ignores its argument needs no change.
+- `@caprid/relay`: supervised connections (`connectSupervisedPublisher`, `connectSupervisedSubscriber`,
+  `connectSupervisedRelay`) now treat a relay's GOAWAY as a request to rotate. The connection keeps serving, and the
+  supervisor moves to a new one make-before-break, through the same rotation that replaces a connection before its
+  token expires, with no `reconnecting` status. Before, a GOAWAY ended the connection and the supervisor reconnected
+  after its 0.5-10 s backoff, so a draining relay meant about half a second of silence or more. The rotation always
+  takes the replacement, whatever its credential. It waits a random share of 1 s (or of a tenth of the GOAWAY's
+  timeout) before dialing, reuses the live token while more than 10 s of it is left instead of calling `getToken`,
+  and dials a non-empty New Session URI that has the live connection's host. The new option
+  `allowGoawayHostChange` lets the URI name another host, which gets a token from `getToken`; an endpoint's own
+  `jwt` goes only to a URI with the same host and path. A namespace the relay stops soliciting after the GOAWAY,
+  while the connection still serves, is still a lost root. Repeated GOAWAYs from replacements that landed on the
+  draining relay again are paced with the reconnection backoff from the third. The primitives still end with
+  `GOAWAY`. Against two moq-relay 0.17.18 relays on loopback, with new connections steered to the second relay half
+  a second before the first was stopped with `--drain-timeout 10s`, a supervised publisher and subscriber lost no
+  object and the longest gap between objects was 32-44 ms in 9 runs, against 401-482 ms and 19-23 objects lost with
+  0.5.0 (`scripts/probe-goaway-drain.mjs`, one object every 20 ms). Nothing to change in an application.
+- `@caprid/moq-core`: `createMoqtPublishSession` takes `servesAfterGoaway`. With it, a namespace whose announce carrier
+  ends after a GOAWAY is reported through `onAnnounceEnded`, for an application that keeps the session serving after
+  the GOAWAY. Without it, nothing changes: after a GOAWAY that ending is the orderly drain and is not reported.
 - **Breaking**, `@caprid/relay-websocket`: `framing` is the one name for which transport a connection runs on
   (#382). `FallbackCarrier` is removed, and `FallbackTransport.carrier` is now `FallbackTransport.framing`, still
   `undefined` until `ready`. It and `FallbackConnection.framing` are typed `'webtransport' | 'websocket'`, the two

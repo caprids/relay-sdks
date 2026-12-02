@@ -13,6 +13,7 @@ import { type ConnectRelaySessionOptions, connectRelay, type RelaySession } from
 import { createWantSurface, type WantSurface } from './supervised-subscriber.js';
 import {
   backoffOptions,
+  goawayHostOption,
   newGeneration,
   RECONNECT_BACKOFF,
   rotateBeforeOption,
@@ -31,6 +32,12 @@ export interface ConnectSupervisedRelayOptions extends ConnectRelaySessionOption
    * opened, make-before-break. Default 60 seconds; never earlier than halfway through the time left.
    */
   rotateBeforeMs?: number;
+  /**
+   * Whether a GOAWAY's New Session URI may move the connection to another host. A supervisor rotates when the relay
+   * sends GOAWAY, and dials the URI the relay names if it has the live connection's host; with this set, whatever its
+   * host. An empty URI dials the same endpoint again. Default false.
+   */
+  allowGoawayHostChange?: boolean;
   /**
    * Called once each connection is up and every publication's tracks are registered on it. On a rotation, once the
    * replacement is up; tracks and wants then move to it as described in `rotate()`. A throw stops the supervisor with
@@ -150,6 +157,7 @@ export async function superviseRelay(
   const {
     reconnect,
     rotateBeforeMs: rotateBefore,
+    allowGoawayHostChange,
     onGeneration,
     onStatus,
     signal,
@@ -159,6 +167,7 @@ export async function superviseRelay(
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
   const reporting = diagnosticsOption(diagnostics)?.scope('relay');
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
+  goawayHostOption(allowGoawayHostChange);
   signal?.throwIfAborted();
 
   const supervisor = createSupervisor<ConnectRelaySessionOptions>(
@@ -181,6 +190,7 @@ export async function superviseRelay(
       signal,
       backoff,
       rotateBeforeMs,
+      allowGoawayHostChange,
       onStatus,
       onGeneration: onGeneration ? (generation) => onGeneration({ generation }) : undefined,
       diagnostics: reporting,

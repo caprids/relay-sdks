@@ -621,6 +621,7 @@ async def connect_relay_publisher(
                 implementation_name=IMPLEMENTATION_NAME,
                 setup_options=setup_options,
                 callbacks=host.session_callbacks(callbacks, on_namespace_ended),
+                serves_after_goaway=callbacks.serves_after_goaway,
             ),
         )
 

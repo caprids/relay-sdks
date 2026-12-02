@@ -1326,6 +1326,40 @@ describe('createMoqtPublishSession', () => {
     subscriber.destroy();
   });
 
+  it('reports announce-carrier loss after a GOAWAY when the application keeps the session serving', async () => {
+    const goaways: number[] = [];
+    const endings: unknown[] = [];
+    const pair = createTransportPair();
+    const subscriber = createMoqtSession(pair.server, { perspective: 'server', unknownAliasTimeoutMs: 500 });
+    const session = createMoqtPublishSession(pair.client, {
+      servesAfterGoaway: true,
+      callbacks: {
+        onGoaway: (goaway) => goaways.push(goaway.timeout),
+        onAnnounceEnded: ({ error }) => endings.push(error),
+      },
+    });
+
+    await session.ready;
+    session.announce(NAMESPACE);
+    session.registerTrack({ trackNamespace: NAMESPACE, trackName: 'catalog' });
+    const solicitation = await solicitNamespace(pair.server, []);
+    await vi.waitFor(() => {
+      expect(solicitation.received).toHaveLength(2);
+    });
+
+    // The session serves on after the GOAWAY: its namespace's carrier ending is a loss, not the drain.
+    await solicitation.send(encodeGoaway(1500));
+    await vi.waitFor(() => {
+      expect(goaways).toEqual([1500]);
+    });
+    void solicitation.reset();
+    await vi.waitFor(() => {
+      expect(endings).toHaveLength(1);
+    });
+    session.destroy();
+    subscriber.destroy();
+  });
+
   it('clears the binding when the only subscription ends', async () => {
     const bindings: (number | undefined)[] = [];
     const { pair, session, subscriber } = makePublishHarness({

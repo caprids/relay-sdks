@@ -67,6 +67,7 @@ from ._supervision import (
     _Backoff,
     backoff_delay,
     backoff_options,
+    goaway_host_option,
     is_fresh_namespace_rejection,
     is_permanent_request_error,
     on_cancel,
@@ -552,6 +553,7 @@ async def connect_supervised_subscriber(
     create_transport: RelayTransportFactory | None = None,
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
+    allow_goaway_host_change: bool = False,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
     diagnostics: Diagnostics | None = None,
 ) -> SupervisedSubscriber:
@@ -566,8 +568,11 @@ async def connect_supervised_subscriber(
     is how long before the connection's credential expires (:attr:`RelaySubscriber.expires_at`) a
     replacement connection is opened, make-before-break; never earlier than halfway through the time
     left. With no ``url``, every connection dials the endpoint the first one rooted at its token's
-    root. See ``spec/behavior.md``, "Supervised connections"; :func:`connect_relay_subscriber` never
-    reconnects or resubscribes.
+    root. When the relay sends GOAWAY the connection keeps serving and a replacement is brought up
+    make-before-break, with the same token while it lasts. ``allow_goaway_host_change`` lets a GOAWAY's
+    New Session URI move the connection to another host; by default only a URI on the live connection's
+    host is dialed, and an empty one dials the same endpoint again. See ``spec/behavior.md``,
+    "Supervised connections"; :func:`connect_relay_subscriber` never reconnects or resubscribes.
     ``diagnostics`` is a recorder, or a scope of one, from :mod:`caprid_relay.diagnostics`. The connections
     report into its scope ``subscriber`` (spec/behavior.md, "Client diagnostics"): a ``link`` event on each
     status change and a ``link`` section, a ``dial`` event per connection attempt, and while a connection is
@@ -594,6 +599,7 @@ async def connect_supervised_subscriber(
         cancellation=cancellation,
         reconnect=reconnect,
         rotate_before=rotate_before,
+        allow_goaway_host_change=allow_goaway_host_change,
         on_status=on_status,
         diagnostics=diagnostics,
     )
@@ -609,6 +615,7 @@ async def _supervise_relay_subscriber(
     cancellation: CancellationToken | None = None,
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
+    allow_goaway_host_change: bool = False,
     on_status: Callable[[SupervisedStatus, BaseException | None], None] | None = None,
     diagnostics: Diagnostics | None = None,
 ) -> SupervisedSubscriber:
@@ -616,6 +623,7 @@ async def _supervise_relay_subscriber(
     reporting = diagnostics_option(diagnostics)
     backoff = backoff_options("reconnect", reconnect, RECONNECT_BACKOFF)
     rotate_margin = rotate_before_option(rotate_before)
+    allow_host_change = goaway_host_option(allow_goaway_host_change)
     if cancellation is not None:
         cancellation.throw_if_cancelled()
 
@@ -636,6 +644,7 @@ async def _supervise_relay_subscriber(
         rotate_before=rotate_margin,
         cancellation=cancellation,
         on_status=on_status,
+        allow_goaway_host_change=allow_host_change,
         diagnostics=None if reporting is None else reporting.scope("subscriber"),
     )
     subscriber = SupervisedSubscriber(supervisor)

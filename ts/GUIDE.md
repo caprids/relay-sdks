@@ -760,6 +760,15 @@ and nothing is lost or repeated. Call `rotate()` to rotate now, for example afte
 In a local test with 12 s tokens, 989 objects written every 40 ms over 9 rotations all arrived, with
 no gap longer than 42 ms. See [rotation](../spec/behavior.md#rotation).
 
+They rotate the same way when the relay sends **GOAWAY**, as a relay does when it drains: the
+connection keeps serving until the replacement has taken over, and the status stays `live`. The
+replacement reuses the live token while more than 10 s of it is left, so a drain doesn't send every
+client to your token endpoint at once, and it dials after a random wait of up to a second, so they
+don't all redial in the same instant. If the relay names a new URI on the same host, the replacement
+dials it; set `allowGoawayHostChange: true` to follow a URI on another host. In a local test where
+new connections went to a second relay half a second before the first was stopped with a 10 s
+drain, a supervised publisher and subscriber lost no object, with no gap longer than 44 ms.
+
 For video, viewers keep the old generation's picture until the new generation's first keyframe. A
 frame writer asks for that keyframe through `onKeyframeNeeded` as soon as viewers subscribe to the
 new generation, so honor it. In a test on ORD with 30 fps video and `rotate()` every 5 s, no viewer
@@ -2058,7 +2067,7 @@ Branch on `code` and `phase`, not on message wording. SDK lifecycle errors use t
 | `UPDATE_QUEUE_FULL` | Eight updates already wait for the subscription's acceptance. Wait for `subscribed` before you update again. |
 | `PREFIX_OVERLAP` | The prefix equals, contains, or falls under one this connection already discovers. Widen one iterator's prefix and filter, or use a second connection. |
 | `RECONNECTING` | A supervised publisher had no live generation for the write. Write the next object, or the next keyframe, once it is live again. |
-| `GOAWAY` | The relay requested migration. Open a replacement connection. |
+| `GOAWAY` | The relay requested migration. Open a replacement connection. A supervised connection never reports it for a connection that is up: it keeps serving and moves to a new connection make-before-break. A GOAWAY before the relay's SETUP fails that attempt, which the supervisor retries as any other failure: `onStatus` reports it while reconnecting, and nothing does during a rotation, where the old connection serves on. |
 | `TRANSPORT_ERROR` | Inspect the original cause and the connection state before you decide whether to reconnect or publish again. |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without browser WebTransport. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed. |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before you connect again. In phase `connection`, the credential of a live session expired or its grant was revoked ([token expiry](#token-expiry)). Browsers and native QUIC (`@caprid/relay/node`) report it. Against relays before moq-relay 0.17.0, a browser does not see the refusal, so it arrives as `TRANSPORT_ERROR`. |
@@ -2153,8 +2162,9 @@ fallback, and speaks whichever the relay selects.
 The SDK does not implement datagram reception, discovery of tracks within a namespace, or a Video.js
 adapter. On a plain connection, a GOAWAY ends the connection with an error. Subscriptions still
 waiting for their first response end with it, never through `onError`: `subscribed` rejects with
-`SubscriptionConnectionClosedError`, and `ended` resolves `terminated`. You can open a replacement,
-and a supervisor does that for you.
+`SubscriptionConnectionClosedError`, and `ended` resolves `terminated`. You can open a replacement.
+A supervised connection keeps serving instead, and moves to a new connection make-before-break,
+as it does before its token expires.
 
 A custom `createTransport` factory supports tests, and runtimes with a compatible transport. The
 default uses browser WebTransport. A factory whose transport carries MOQT directly on QUIC, rather
