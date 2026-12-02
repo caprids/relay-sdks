@@ -490,6 +490,19 @@ describe('the New Session URI', () => {
     expect(getToken).toHaveBeenCalledTimes(2);
   });
 
+  it('calls the provider when an empty URI sends a connection on another host back to the endpoint', async () => {
+    const getToken = vi.fn(() => ({ token: `tok-${getToken.mock.calls.length}`, expiresAt: later(3_600_000) }));
+    const { connections, attempts } = await publishers({ getToken, allowGoawayHostChange: true });
+    attempts[0]!.goaway(goaway('https://elsewhere.example.net/moq'));
+    await until(() => connections[0]!.closeCalls === 1, 'moved to the other host');
+    // The other host drains in turn: its empty URI dials the configured endpoint, which its token was not issued for.
+    attempts[1]!.goaway();
+    await until(() => connections[1]!.closeCalls === 1, 'moved back');
+    expect(attempts[2]!.url).toBe(URL_);
+    expect(getToken).toHaveBeenCalledTimes(3);
+    expect(attempts[2]!.token).not.toEqual(attempts[1]!.token);
+  });
+
   it('reuses the live token for a URI on the same host', async () => {
     const getToken = vi.fn(() => ({ token: 'tok', expiresAt: later(3_600_000) }));
     const { connections, attempts } = await publishers({ getToken, allowGoawayHostChange: true });

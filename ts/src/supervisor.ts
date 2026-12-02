@@ -632,8 +632,10 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     const dial: Dial = {};
     const url = sessionUri(goaway.newSessionUri, live.endpoint, allowGoawayHostChange === true);
     if (url !== undefined) dial.url = url;
-    // The live token goes only to the host it was issued for: another host gets the provider's.
-    if (!manual && live.credential && (url === undefined || sameHost(url, live.endpoint))) {
+    // The live token goes only to the host it was issued for: another host gets the provider's. Without a URI the
+    // replacement dials the configured endpoint, which is another host for a connection an earlier GOAWAY moved.
+    const destination = url ?? connection.url;
+    if (!manual && live.credential && destination !== undefined && sameHost(destination, live.endpoint)) {
       const expiresAt = live.session.expiresAt?.getTime();
       if (expiresAt === undefined || expiresAt - Date.now() > ROTATION_OVERLAP_MS) dial.credential = live.credential;
     }

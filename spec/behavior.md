@@ -148,7 +148,7 @@ Branch on `code` and `phase`, not message wording. SDK lifecycle errors use thes
 | `UPDATE_QUEUE_FULL` | More than eight updates were issued before the subscription was accepted; await acceptance (`onSubscribed` / `on_subscribed`) before updating again. Nothing was sent for the refused update. |
 | `SUBSCRIPTION_CHANGED` | Upstream demand ended or changed during an operation; choose fresh data or a new random-access point. It can be group-level: the relay may stop one group's stream while its subscription continues, so check `hasDemand` / `has_demand` rather than assume demand ended. |
 | `RECONNECTING` | A [supervised publisher](#supervised-publisher) had no live generation for the operation, or the connection under it ended (phase `connection`). Nothing is replayed: write the next object once the publisher is live again. |
-| `GOAWAY` | The relay requested migration; open a replacement connection. A supervised connection never reports it: it rotates instead ([rotation](#rotation)). |
+| `GOAWAY` | The relay requested migration; open a replacement connection. A supervised connection never reports it for a connection that is up: it rotates instead ([rotation](#rotation)). A GOAWAY while a connection is still being set up fails that attempt, reported with the status and retried as any other failure. |
 | `TRANSPORT_ERROR` | Inspect the original cause and connection state before deciding whether to reconnect or publish again. In TypeScript, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake, so a retry policy should treat it like `CONNECTION_TIMEOUT` (see [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits)). |
 | `TRANSPORT_UNAVAILABLE` | Supply a transport implementation in a runtime without a WebTransport that can negotiate protocols; in Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed (TypeScript). |
 | `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. In phase `connection`, the relay ended a live session because its credential expired or its grant was revoked ([credential lifetime](#credential-lifetime)); connect again with a fresh token. TypeScript reports it in browsers and over native QUIC (`@caprid/relay/node`); against relays before moq-relay 0.17.0 a browser does not see the close, so there it arrives as `TRANSPORT_ERROR`. |
@@ -843,10 +843,12 @@ taken over.
     instant. The old connection serves meanwhile.
   - **Token.** It reuses the live connection's token while its expiry is unknown or more than the
     overlap (10 s) away, so a drain does not send every client to its token provider at once. Close
-    to the expiry, for a URI on another host, after a failed attempt, or for a `rotate()` that
-    arrived first, the provider runs as for any rotation. A `rotate()` made while the reused token is dialing is not answered by that
+    to the expiry, for a replacement that dials another host than the live connection's, after a
+    failed attempt, or for a `rotate()` that arrived first, the provider runs as for any rotation.
+    Another host is a URI on another host, or an empty URI on a connection an earlier GOAWAY moved
+    to another host, since that dials the configured endpoint. A `rotate()` made while the reused token is dialing is not answered by that
     replacement: it rotates again, with a fresh token, once it has taken over.
-  - **New Session URI.** An empty URI, which moq-relay sends, dials the same endpoint again. A
+  - **New Session URI.** An empty URI, which moq-relay sends, dials the configured endpoint. A
     non-empty one (draft-22 §6.6.1) is dialed for the replacement when it is a valid relay endpoint
     with the live connection's host and port. It carries the endpoint's `jwt`, if it has none of its
     own, only when it names the same path: a token granted for one path is sent nowhere else. A URI

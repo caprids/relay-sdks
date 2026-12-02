@@ -273,6 +273,9 @@ class Supervisor:
         self._connect = connect
         self._backoff = backoff
         self._allow_goaway_host_change = allow_goaway_host_change
+        self._endpoint: str | None = None
+        """The endpoint the last connection dialed without a New Session URI reported: where a GOAWAY's rotation
+        with none dials."""
         self._pace_goaway = goaway_pacer(backoff)
         self._rotate_before = rotate_before
         self._cancellation = cancellation
@@ -684,6 +687,9 @@ class Supervisor:
         def on_endpoint(value: str) -> None:
             nonlocal endpoint
             endpoint = value
+            # Dialed with no New Session URI: the configured endpoint, as later connections dial it.
+            if dial.url is None:
+                self._endpoint = value
 
         hooks = _SessionHooks(
             on_goaway=on_goaway, url=dial.url, token=dial.credential, on_token=on_token, on_endpoint=on_endpoint
@@ -795,8 +801,16 @@ class Supervisor:
         """
         url = _session_uri(goaway.new_session_uri, live.endpoint, self._allow_goaway_host_change)
         credential = None
-        # The live token goes only to the host it was issued for: another host gets the provider's.
-        if not manual and live.credential is not None and (url is None or _same_host(url, live.endpoint)):
+        # The live token goes only to the host it was issued for: another host gets the provider's. Without a URI
+        # the replacement dials the configured endpoint, which is another host for a connection an earlier GOAWAY
+        # moved.
+        destination = url if url is not None else self._endpoint
+        if (
+            not manual
+            and live.credential is not None
+            and destination is not None
+            and _same_host(destination, live.endpoint)
+        ):
             expires_at = live.session.expires_at
             if expires_at is None or expires_at.timestamp() - time.time() > ROTATION_OVERLAP:
                 credential = live.credential

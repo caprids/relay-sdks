@@ -590,6 +590,26 @@ async def test_calls_the_provider_for_a_uri_on_another_host_instead_of_reusing_t
     assert get_token.call_count == 2
 
 
+async def test_calls_the_provider_when_an_empty_uri_sends_a_connection_on_another_host_back_to_the_endpoint(
+    cleanup: Cleanup,
+) -> None:
+    issued: list[RelayCredential] = []
+
+    def get_token() -> RelayCredential:
+        issued.append(RelayCredential(f"tok-{len(issued)}", later(3600)))
+        return issued[-1]
+
+    _, p = await publishers(cleanup, get_token=get_token, allow_goaway_host_change=True)
+    p.attempts[0].goaway(goaway("https://elsewhere.example.net/moq"))
+    await until(lambda: p.connections[0].close_calls == 1, "moved to the other host")
+    # The other host drains in turn: its empty URI dials the configured endpoint, which its token was not issued for.
+    p.attempts[1].goaway()
+    await until(lambda: p.connections[1].close_calls == 1, "moved back")
+    assert p.attempts[2].url is None
+    assert len(issued) == 3
+    assert p.attempts[2].token is not p.attempts[1].token
+
+
 async def test_reuses_the_live_token_for_a_uri_on_the_same_host(cleanup: Cleanup) -> None:
     get_token = Mock(return_value=RelayCredential("tok", later(3600)))
     _, p = await publishers(cleanup, get_token=get_token, allow_goaway_host_change=True)
