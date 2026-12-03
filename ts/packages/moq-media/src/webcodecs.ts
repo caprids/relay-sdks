@@ -14,6 +14,21 @@ function copyDescription(description: AllowSharedBufferSource | undefined): Uint
     : new Uint8Array(description).slice();
 }
 
+/**
+ * The orientation a decoder config carries (WebCodecs' `rotation` and `flip`, newer than the DOM typings), as the
+ * catalog's fields: a rotation of whole quarter turns, normalized to 0, 90, 180 or 270, and a flip. Nothing when the
+ * config says neither.
+ */
+function orientationOf(config: VideoDecoderConfig): Pick<VideoTrackInfo, 'rotation' | 'flip'> {
+  const { rotation = 0, flip = false } = config as { rotation?: unknown; flip?: unknown };
+  if (typeof rotation !== 'number' || !Number.isInteger(rotation) || rotation % 90 !== 0) {
+    throw new Error(`decoderConfig.rotation ${String(rotation)} is not a whole number of quarter turns`);
+  }
+  if (typeof flip !== 'boolean') throw new Error('decoderConfig.flip must be a boolean');
+  const turned = (((rotation % 360) + 360) % 360) as 0 | 90 | 180 | 270;
+  return { ...(turned ? { rotation: turned } : {}), ...(flip ? { flip } : {}) };
+}
+
 /** Options for {@link videoTrackFromDecoderConfig}: what a WebCodecs decoder config does not say. */
 export interface VideoTrackFromDecoderConfigOptions {
   /**
@@ -39,7 +54,7 @@ function avcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderConf
   const sampleEntry = options.sampleEntry ?? config.codec.slice(0, 4);
   if (sampleEntry !== 'avc1' && sampleEntry !== 'avc3') throw new Error(`AVC cannot come from a ${sampleEntry} entry`);
   const codec = sampleEntry + avcCodecString(initData).slice(4);
-  return { codec, ...positiveDimensions(config, 'AVC'), initData };
+  return { codec, ...positiveDimensions(config, 'AVC'), initData, ...orientationOf(config) };
 }
 
 function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderConfigOptions): VideoTrackInfo {
@@ -62,6 +77,7 @@ function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderCon
     ...positiveDimensions(config, 'HEVC'),
     ...(framerate ? { framerate } : {}),
     initData,
+    ...orientationOf(config),
   };
 }
 
@@ -70,7 +86,7 @@ function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderCon
  * description, an avcC or hvcC with four-byte NAL lengths, is copied as the init data and the codec string is derived
  * from it; encoded packets must already be length-prefixed, since nothing converts Annex B. For HEVC the framerate
  * comes from the hvcC's average frame rate when it states one; otherwise, as for AVC, the result has none, and a caller
- * that knows it spreads it in. An HEVC stream with Dolby Vision metadata maps as plain HEVC: the Dolby Vision
+ * that knows it spreads it in. The config's `rotation` and `flip`, when set, are kept. An HEVC stream with Dolby Vision metadata maps as plain HEVC: the Dolby Vision
  * configuration box is not read, and its RPU NAL units stay in the payloads for a decoder to skip.
  */
 export function videoTrackFromDecoderConfig(
@@ -137,18 +153,27 @@ export function audioDecoderConfigFromTrack(track: MsfCatalogTrack): AudioDecode
 }
 
 /**
- * The decoder config for a catalog's video track: its codec, its init data as the description (an AVC track's avcC),
- * and its width and height as the coded size when it declares both. It sets `optimizeForLatency`, because a live
- * player needs each frame as soon as it decodes.
+ * The decoder config for a catalog's video track: its codec, its init data as the description (an AVC track's avcC or
+ * an HEVC track's hvcC), its width and height as the coded size when it declares both, and its orientation (`rotation`
+ * and `flip`) when it declares one. WebCodecs puts those two on every decoded frame, and a browser that implements them
+ * turns and mirrors the frame when it draws it, so a portrait phone clip shows upright: `displayWidth` and
+ * `displayHeight` are then the turned size. It sets `optimizeForLatency`, because a live player needs each frame as
+ * soon as it decodes.
  */
 export function videoDecoderConfigFromTrack(track: MsfCatalogTrack): VideoDecoderConfig {
   if (!track.codec) throw new Error(`Track ${track.name} declares no codec`);
+  // `rotation` and `flip` are newer than the DOM typings; a browser without them ignores them.
+  const orientation: { rotation?: number; flip?: boolean } = {
+    ...(track.rotation ? { rotation: track.rotation } : {}),
+    ...(track.flip ? { flip: true } : {}),
+  };
   return {
     codec: track.codec,
     ...(track.initData ? { description: track.initData } : {}),
     ...(track.width !== undefined && track.height !== undefined
       ? { codedWidth: track.width, codedHeight: track.height }
       : {}),
+    ...orientation,
     optimizeForLatency: true,
   };
 }

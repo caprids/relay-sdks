@@ -61,6 +61,36 @@ ffmpeg -hide_banner -loglevel error -y $IN $V -flags:a +bitexact -c:a ac3 -b:a 3
   $OUT/ac3-audio.mp4
 ```
 
+### `vod-folder/orientation/`
+
+One stream, seven files, for the mapper's video orientation (`rotation` and `flip` in the catalog): `upright.mp4` is a
+64×36 FFmpeg test pattern, AVC High, 10 fps, 2 seconds (20 frames), two B-frames between reference frames and a keyframe
+every 10 frames, video only. The others are the same stream copied with a display matrix in the track header. Their
+names give the catalog's clockwise rotation; FFmpeg's `-display_rotation` counts counterclockwise, hence the signs.
+
+- `rotate-90.mp4` (`rotation: 90`, as an iPhone portrait clip), `rotate-180.mp4`, `rotate-270.mp4`.
+- `mirror.mp4` (`flip: true`) and `mirror-rotate-90.mp4` (`rotation: 90, flip: true`).
+- `rotate-45.mp4`: a 45° turn, which the mapper refuses.
+
+Regenerate from the repository root with FFmpeg 7 or later (for `-display_rotation`) and libx264 installed:
+
+```sh
+OUT=ts/tests/fixtures/vod-folder/orientation
+mkdir -p $OUT
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=64x36:rate=10 -t 2 \
+  -c:v libx264 -profile:v high -pix_fmt yuv420p -b:v 40k \
+  -x264-params bframes=2:keyint=10:min-keyint=10:scenecut=0:b-adapt=0 \
+  -fflags +bitexact -flags:v +bitexact -map_metadata -1 -movflags +faststart $OUT/upright.mp4
+turn() { out=$1; shift; ffmpeg -hide_banner -loglevel error -y "$@" -i $OUT/upright.mp4 -c copy \
+  -fflags +bitexact -map_metadata -1 -movflags +faststart $OUT/$out; }
+turn rotate-90.mp4 -display_rotation -90
+turn rotate-180.mp4 -display_rotation 180
+turn rotate-270.mp4 -display_rotation 90
+turn mirror.mp4 -display_hflip
+turn mirror-rotate-90.mp4 -display_rotation -90 -display_hflip
+turn rotate-45.mp4 -display_rotation -45
+```
+
 ## `hevc/`
 
 Four tiny original HEVC MP4s for the HEVC and AAC mappers (`tests/hevc-aac.test.ts`) and the `vod-folder` example

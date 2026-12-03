@@ -6,7 +6,7 @@ import {
   LOC_VIDEO_CONFIG,
   videoTrackFromDecoderConfig,
 } from '@caprid/moq-media';
-import { expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 const avcc = Uint8Array.from(Buffer.from('0142c014ffe1000a6742c014da05067e784001000468ce3c80', 'hex'));
 const config = { codec: 'avc1.42001F', codedWidth: 320, codedHeight: 180, description: avcc };
@@ -31,6 +31,73 @@ it('rejects Annex B, unsupported codecs, and non-four-byte NAL framing before ad
   const shortLengths = avcc.slice();
   shortLengths[4] = 0xfd;
   expect(() => videoTrackFromDecoderConfig({ ...config, description: shortLengths })).toThrow(/four-byte/);
+});
+
+describe('video orientation from a decoder config', () => {
+  // The DOM typings lack rotation and flip.
+  const withFields = (fields: Record<string, unknown>) => ({ ...config, ...fields }) as VideoDecoderConfig;
+
+  it('leaves rotation and flip out of a config without them', () => {
+    const video = videoTrackFromDecoderConfig(config);
+    expect('rotation' in video).toBe(false);
+    expect('flip' in video).toBe(false);
+    expect(video.width).toBe(320);
+    expect(video.height).toBe(180);
+  });
+
+  it.each([90, 180, 270])('keeps rotation %i', (rotation) => {
+    const video = videoTrackFromDecoderConfig(withFields({ rotation }));
+    expect(video.rotation).toBe(rotation);
+    expect('flip' in video).toBe(false);
+    expect(video.width).toBe(320);
+    expect(video.height).toBe(180);
+  });
+
+  it('leaves out rotation 0 and flip false', () => {
+    for (const fields of [{ rotation: 0 }, { flip: false }, { rotation: 0, flip: false }, { rotation: 360 }]) {
+      const video = videoTrackFromDecoderConfig(withFields(fields));
+      expect('rotation' in video).toBe(false);
+      expect('flip' in video).toBe(false);
+    }
+  });
+
+  it('keeps flip true, alone or with a rotation', () => {
+    const alone = videoTrackFromDecoderConfig(withFields({ flip: true }));
+    expect(alone.flip).toBe(true);
+    expect('rotation' in alone).toBe(false);
+    const both = videoTrackFromDecoderConfig(withFields({ rotation: 90, flip: true }));
+    expect(both.rotation).toBe(90);
+    expect(both.flip).toBe(true);
+  });
+
+  it.each([
+    [-90, 270],
+    [-180, 180],
+    [-270, 90],
+    [450, 90],
+    [360, undefined],
+    [-360, undefined],
+    [720, undefined],
+    [540, 180],
+  ])('normalizes rotation %i to %s', (rotation, expected) => {
+    expect(videoTrackFromDecoderConfig(withFields({ rotation })).rotation).toBe(expected);
+  });
+
+  it('does not report a negative zero as a rotation', () => {
+    expect('rotation' in videoTrackFromDecoderConfig(withFields({ rotation: -0 }))).toBe(false);
+  });
+
+  it.each([45, 90.5, -45, 91, Number.NaN, Number.POSITIVE_INFINITY, '90', null])('rejects rotation %j', (rotation) => {
+    expect(() => videoTrackFromDecoderConfig(withFields({ rotation }))).toThrow(/rotation/);
+  });
+
+  it.each(['yes', 1, 0, null, 'true'])('rejects flip %j', (flip) => {
+    expect(() => videoTrackFromDecoderConfig(withFields({ flip }))).toThrow(/flip/);
+  });
+
+  it('copies the decoder description whatever the orientation', () => {
+    expect(videoTrackFromDecoderConfig(withFields({ rotation: 270, flip: true })).initData).toEqual(avcc);
+  });
 });
 
 it('maps mono Opus decoder configuration', () => {

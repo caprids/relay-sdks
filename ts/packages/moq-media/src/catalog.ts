@@ -22,6 +22,18 @@ export interface VideoTrackInfo {
   /** Bits per second. */
   bitrate?: number;
   /**
+   * How a player turns the decoded frame to display it: clockwise degrees, applied before {@link flip}. Emitted as the
+   * catalog field `rotation` (a custom field: msf-01 has none; see spec/media-layer.md, "Video orientation"), with
+   * WebCodecs' `VideoDecoderConfig.rotation` meaning. `width` and `height` stay the coded size. Default 0, which the
+   * catalog leaves out.
+   */
+  rotation?: 0 | 90 | 180 | 270;
+  /**
+   * Whether a player mirrors the frame horizontally, after {@link rotation}: the catalog field `flip`, with WebCodecs'
+   * `VideoDecoderConfig.flip` meaning. Default false, which the catalog leaves out.
+   */
+  flip?: boolean;
+  /**
    * Decoder init data (WebCodecs `decoderConfig.description`, e.g. avcC for `avc`-format H.264, hvcC for HEVC) —
    * emitted as an inline `initDataList` entry referenced by the track's `initRef`.
    */
@@ -166,6 +178,9 @@ function registerInitData(entries: MsfInitDataEntry[], name: string, initData: U
  */
 const MEDIA_RENDER_GROUP = 1;
 
+/** The clockwise rotations a video entry may declare: the four a display matrix of whole quarter turns gives. */
+const VIDEO_ROTATIONS: ReadonlySet<number> = new Set([0, 90, 180, 270]);
+
 const isGroupNumber = (value: number | undefined) => value === undefined || (Number.isSafeInteger(value) && value >= 0);
 
 /**
@@ -205,6 +220,15 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
     throw new Error('media tracks must have the role video or audio');
   if (media.some((track) => !isGroupNumber(track.renderGroup) || !isGroupNumber(track.altGroup)))
     throw new Error('render and alternate groups must be non-negative safe integers');
+  if (
+    media.some(
+      (track) =>
+        track.role === 'video' &&
+        ((track.rotation !== undefined && !VIDEO_ROTATIONS.has(track.rotation)) ||
+          (track.flip !== undefined && typeof track.flip !== 'boolean'))
+    )
+  )
+    throw new Error('video rotation must be 0, 90, 180 or 270 and flip a boolean');
   const alternates = new Map<number, { role: string; renderGroup: number }>();
   for (const { altGroup, role, renderGroup = MEDIA_RENDER_GROUP } of media) {
     if (altGroup === undefined) continue;
@@ -247,6 +271,9 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
           height: track.height,
           framerate: track.framerate,
           bitrate: track.bitrate,
+          // Custom fields (msf-01 §5): left out when they say nothing, so an upright track's entry is unchanged.
+          rotation: track.rotation || undefined,
+          flip: track.flip || undefined,
         })
       );
     } else {

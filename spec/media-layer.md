@@ -1711,6 +1711,71 @@ anything else, a §7.4 template array among them, is skipped. Whether the payloa
 incremental is the caller's to know from the object's position in its group. MSF_COMPRESSION
 payloads are not decompressed.
 
+## Video orientation
+
+A phone records portrait video as landscape
+frames plus a display matrix in the MP4 track header (`tkhd`) that says to turn them. A catalog without it
+makes every consumer show or process the clip sideways, as the operator's renditions did. The
+catalog carries it instead.
+
+msf-01 has no field for it. Its `displayWidth` and `displayHeight` (§5.2.30, §5.2.31) give a display
+size, not a turn, and a player that stretched a 1920×1080 frame into a 1080×1920 box would squash it.
+msf-01 §5 lets a producer add fields whose names do not collide with the draft's, and a parser
+ignores fields it does not understand. So a video entry carries two custom fields, named and defined
+as WebCodecs' `VideoDecoderConfig.rotation` and `.flip`:
+
+- **`rotation`**: clockwise degrees to turn the decoded frame by for display, 0, 90, 180 or 270.
+- **`flip`**: `true` to mirror the frame horizontally (about its vertical axis) after the turn.
+  WebCodecs: "Rotation applies before flip."
+
+Both are left out when they say nothing (0, `false`), so an upright track's entry is byte for byte
+what it was. `width` and `height` stay the coded size: a portrait clip from a phone is
+`width: 1920, height: 1080, rotation: 90`, displayed 1080 wide and 1920 tall. These eight combinations
+are every way to show a frame turned by quarter turns, mirrored or not: a vertical mirror is
+`rotation: 180, flip: true`.
+
+**What a consumer does.** A WebCodecs player passes both fields to `VideoDecoderConfig`, where the
+browser supports them, and the decoded `VideoFrame`s carry them for drawing. Otherwise it draws each
+frame turned clockwise by `rotation` about its centre, then mirrored if `flip`, in a box of
+`height` × `width` at 90 and 270. An operator that makes renditions turns the pixels the same way (in
+FFmpeg, `transpose=clock` for 90, `hflip,vflip` for 180, `transpose=cclock` for 270, then `hflip` if
+`flip`) and lists its output upright, or keeps the frames as they are and copies both fields to its
+own catalog. A consumer that ignores the fields shows the coded frame, which is what every consumer
+did before.
+
+**Rules.** `buildMsfCatalog` takes `rotation` and `flip` on `VideoTrackInfo` and refuses any other
+rotation and a non-boolean flip. `parseMsfCatalog` returns them on `MsfCatalogTrack`, reading
+`rotation` only when it is one of the four values and `flip` only when it is a boolean, and ignoring
+them otherwise as it ignores any field of the wrong type. `videoTrackFromDecoderConfig` keeps a
+WebCodecs decoder config's `rotation` and `flip`, and `videoDecoderConfigFromTrack` puts a catalog
+track's back on the decoder config it builds, so `createVideoPlayer` and `canvasRenderer` show the
+clip upright where the browser supports the fields. A track's orientation does not change: msf-01 §5.3
+fixes a track's attributes to its name, so a publisher whose source turns starts a new track.
+
+The names are WebCodecs' own, not a reverse-domain name such as `com.example-billing-code` in msf-01's
+example §5.6.6, because a WebCodecs player can then copy them into its decoder config unchanged. The
+risk is a later MSF draft defining `rotation` or `flip` with another meaning. The catalog's `version`
+(`draft-01`) pins the meaning used here, and moving to a newer draft means checking these two names.
+
+**The folder mapper** reads the display matrix through Mediabunny's
+`InputVideoTrack.getTransformationMatrix()`, the track header's matrix times the movie header's
+(`mvhd`). It ignores the translation, which only places the frame. It accepts the eight quarter-turn
+matrices, mirrored or not, and refuses any other matrix (a 45° turn, a scale, a shear, a perspective
+term). A refused file fails to open, so its requests fail rather than being served in the wrong
+orientation, and the mapper's `file evicted` event carries the reason. Through moq-relay 0.17.9 a
+subscriber sees request error 0 without it. It does not use Mediabunny's `getRotation()`, which rounds any angle to the
+nearest quarter turn and would serve a 45° file turned by 90°. `irot` and `imir` (HEIF, ISO/IEC
+23008-12) are properties of image items, not of tracks. A file whose pictures are items has no video
+track, and the mapper refuses it already. Mediabunny does not read them, and FFmpeg cannot write them
+into an MP4 video track, so no test file has them. FFmpeg's own "rotation" (`ffprobe`'s side data,
+`-display_rotation`) counts counterclockwise: an iPhone portrait clip that `ffprobe` shows as −90 is
+`rotation: 90` here. The test files were checked pixel for pixel: each catalog's `rotation` and `flip`
+applied to the coded frame give FFmpeg's auto-rotated frame.
+
+**Python** does not have the fields yet. `parse_msf_catalog` ignores them (msf-01 §5), so a Python
+reader sees a turned track's coded frames, and `build_msf_catalog` cannot write them. `vectors/media.json`
+holds no vector with them until it can.
+
 ## VOD index track (folder mapper)
 
 The `vod-folder` example's mapper serves
