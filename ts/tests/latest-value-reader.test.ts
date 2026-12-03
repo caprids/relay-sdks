@@ -163,7 +163,7 @@ describe('createLatestValueReader', () => {
 });
 
 describe('createLatestValueReader on a supervised want', () => {
-  it('restarts with the want, so a caught-up subscription starts numbering over', async () => {
+  it('restarts with the want at a catch-up, and after a restart takes a publisher that numbers over', async () => {
     const connections: FakeSubscriber[] = [];
     const subscriber = await superviseRelaySubscriber(
       async () => {
@@ -180,20 +180,32 @@ describe('createLatestValueReader on a supervised want', () => {
         late: (o) => o.groupId === 6,
         onCatchUp: () => subscriber.catchUp('telemetry'),
       });
-      subscriber.want('telemetry', { namespace: ['room'], track: 'telemetry' }, { ...reader, onError() {} });
+      subscriber.want(
+        'telemetry',
+        { namespace: ['room'], track: 'telemetry', retry: { initialDelayMs: 0, maxDelayMs: 0 } },
+        { ...reader, onError() {} },
+      );
       await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
       const first = connections[0]!.subscriptions[0]!;
       first.accept();
       first.object(4);
       first.object(5);
       first.object(6);
-      await until(() => connections[0]!.subscriptions.length === 2, 'resubscribe after the catch-up');
+      // The catch-up's replacement opens beside the late subscription and cuts over at its first new group.
+      await until(() => connections[0]!.subscriptions.length === 2, 'the catch-up replacement');
       const second = connections[0]!.subscriptions[1]!;
       second.accept();
-      second.object(0);
-      second.object(1);
-      expect(values).toEqual([4, 5, 0, 1]);
-      expect(reader.stats).toEqual({ delivered: 4, superseded: 0, late: 1, catchUps: 1 });
+      second.object(9);
+      expect(first.cancelled).toBe(true);
+      // The publisher ends the track; a new one numbers from 0 again, which the restarted reader takes.
+      second.done();
+      await until(() => connections[0]!.subscriptions.length === 3, 'resubscribe after the done');
+      const third = connections[0]!.subscriptions[2]!;
+      third.accept();
+      third.object(0);
+      third.object(1);
+      expect(values).toEqual([4, 5, 9, 0, 1]);
+      expect(reader.stats).toEqual({ delivered: 5, superseded: 0, late: 1, catchUps: 1 });
     } finally {
       await subscriber.close();
     }

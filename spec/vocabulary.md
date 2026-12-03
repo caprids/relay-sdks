@@ -27,6 +27,11 @@ without a row here is a bug.
 | A subgroup stream ended cleanly or was reset | `onSubgroupEnd(info)`, `onSubgroupReset(info)` | `on_subgroup_end(info)`, `on_subgroup_reset(info)` |
 | The publisher said it is finished with the track | `onPublisherDone(info)` | `on_publisher_done(info)` |
 | Protocol notifications on the request stream | `onUpdateOk()`, `onStateNotify(parameters)`, `onGoaway(goaway)` | `on_update_ok()`, `on_state_notify(parameters)`, `on_goaway(goaway)` |
+| Ask again for whole groups a subscription missed, while it keeps delivering, one FETCH per group | `subscription.fill(range, options)` with `FillRange` (`startGroup`, `endGroup`) and `FillOptions` (`via`, `priority`, `fillTimeoutMs`, `maxInFlight`) returns `RelayFill` | not yet (TypeScript only) |
+| How a fill asks: standalone FETCHes, the only way | `FillVia`: `'fetch'` | not yet (TypeScript only) |
+| A fill in progress, and how it ended | `RelayFill` (`via`, `range`, `ended` resolving `FillEnd`, `cancel()`); `FillEnd` (`kind` `complete` \| `failed` \| `cancelled`, `cause` `groups` \| `subscription-ended` on `failed`, `end` or `error`, `objects`, `failedGroups`) | not yet (TypeScript only) |
+| A group of a fill that failed | `FillGroupFailure` (`group`, `cause` `request-error` \| `reset` \| `not-sent`, `error`), listed in `FillEnd.failedGroups` | not yet (TypeScript only) |
+| An object a fill delivered | `onFillObject(object)`; the `fillObject` event | not yet (TypeScript only) |
 | Subscribe through a handle that can move to another track make-before-break | `subscriber.subscribeSwitchable(options, SwitchableHandlers)` returns `SwitchableSubscription` | `subscriber.subscribe_switchable(namespace, track, SwitchableHandlers, parameters=...)` returns `SwitchableSubscription` |
 | Move it, and learn of the cutover | `switchable.switchTo(track, SwitchOptions)` (`parameters`, `until`, `drainMs`, `signal`) resolves `SwitchedInfo` (`from`, `to`, `subscribed`); `onSwitched(info)`; `switchable.track`, `switchable.pending` | `switchable.switch_to(track, parameters=..., until=..., drain=..., cancellation=...)` returns `RelayAwaitable[SwitchedInfo]` (`from_track`, `to_track`, `subscribed`); `on_switched(info)`; `switchable.track`, `switchable.pending` |
 | Learn which namespaces under a prefix are announced | `subscriber.namespaceEvents({ prefix })` (`NamespaceEventOptions`) returns `NamespaceEvents`, yielding `NamespaceEvent` | `subscriber.namespace_events(prefix)` returns `NamespaceEvents`, yielding `NamespaceEvent` |
@@ -81,6 +86,7 @@ without a row here is a bug.
 | A publishing-roots view loaded, or roots were added or removed | `onChanged(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `onError(error)` | `on_changed(change)` with `PublishingRootsChange` (`added`, `removed`, `present`, `initial`); `on_error(error)` |
 | Resubscribe a track that went silent | `staleAfterMs` | `stale_after` (seconds) |
 | Replace a want's subscription at the live edge because it delivers too late | `subscriber.catchUp(key)`; `onRestarted` reason `'catch-up'` | `subscriber.catch_up(key)`; `on_restarted` reason `"catch-up"` |
+| Ask again for groups a want's current subscription missed | `subscriber.fill(key, FillRange, FillOptions)` returns `RelayFill \| undefined`; `onFillObject(object)` on `WantHandlers` | not yet (TypeScript only) |
 | A want replaced its subscription; drop state that assumed continuity | `onRestarted({ reason, namespace })`, `RestartReason`; `onSubscribed(info, { namespace, track })` (a `WantTarget`) | `on_restarted(reason, namespace)`, `RestartReason`; `on_subscribed(info, namespace)`, or `on_subscribed(info, namespace, track)` for a callback that takes a third argument |
 | A want moved make-before-break (a newer generation, or another track or parameters) | `until` and `drainMs` on `WantOptions`; `onSwitched(info)` with `WantSwitchedInfo` (`from`, `to`, each a `WantTarget` of `namespace` and `track`; `subscribed`) | `until=` and `drain=` (seconds) on `want`; `on_switched(info)` with `WantSwitchedInfo` (`from_namespace`, `from_track`, `to_namespace`, `to_track`, `subscribed`) |
 | Replace a supervisor's connection make-before-break before its credential expires | `rotateBeforeMs` (default 60 000); `publisher.rotate()`, `subscriber.rotate()` | `rotate_before` (seconds, default 60); `publisher.rotate()`, `subscriber.rotate()` |
@@ -552,6 +558,23 @@ agree); `closed`, `done`, `drained` or `complete` for termination (`closed` coll
 connection's word for a different scope, `done` with publisher completion, and the last two claim a
 delivery property the protocol does not give); an `ended` that rejects (an ending is data about the
 subscription, not a failure of the caller's await, and the connection's `closed` set the precedent).
+
+## Fills: `fill`, `RelayFill`, `FillEnd`, `onFillObject`
+
+A **fill** asks the relay again for groups a subscription missed while the subscription keeps delivering. The word is
+the draft's: draft-22 replaced the joining FETCH with "fill fetch streams" (§3.4), and FILL_PARAMETERS and FILL_TIMEOUT
+name the same act. The SDK uses it because the application wants the groups, and a FETCH is how they are asked for. It
+hangs off the subscription, not the connection, because its group numbers are that track's and it ends with the
+subscription. Not adopted: `fetch` (the mechanism, and the core's verb), `backfill` (the benchmark's word for the
+agent's whole policy, not one request), `refetch`, `recover`, `join` (the draft's word for starting a subscription at
+a past group).
+
+Its objects go to `onFillObject`, not `onObject`: they come late, with groups possibly interleaved, and may repeat what
+`onObject` delivered, and a decoder fed both on one callback could not tell. `RelayFill` carries `ended` and
+`cancel()` with the meanings they have on a subscription: `ended` settles once and never rejects, its `FillEnd` is
+data. `complete` says every group's FETCH finished, not that every object arrived, which a relay that skips objects it
+no longer holds cannot promise. `failedGroups` lists every group that failed, not one, because a fill keeps going past
+a failed group and each group is its own request.
 
 ## Announce readiness: `announced`
 

@@ -226,6 +226,18 @@ export interface FakeSubscription {
   done(): void;
   /** The relay ends the accepted subscription with REQUEST_ERROR. */
   terminate(error: RequestError): void;
+  /** Each `fill()` made on it: the test delivers its objects and ends it. */
+  fills: FakeFill[];
+}
+
+export interface FakeFill {
+  range: { startGroup: number; endGroup: number };
+  options: { via?: string; priority?: number; maxInFlight?: number } | undefined;
+  cancelled: boolean;
+  /** Deliver one filled object in `groupId`. */
+  object(groupId: number): void;
+  /** Settle the fill's `ended` with this value. */
+  end(value: unknown): void;
 }
 
 export interface FakeSubscriber extends RelaySubscriber {
@@ -282,6 +294,7 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
         options,
         handlers,
         cancelled: false,
+        fills: [],
         accept(info = {}) {
           accepted = true;
           const ok = { trackAlias: 1, parameters: {}, trackProperties: [], ...info } as SubscribeOk;
@@ -322,6 +335,39 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
           finish({ kind: 'cancelled', cause: 'cancelled', accepted, error: reason });
         },
         update() {},
+        fill(range: { startGroup: number; endGroup: number }, fillOptions?: FakeFill['options']) {
+          if (over) throw new RelayError('CLOSED', 'Subscription has ended', 'subscription');
+          const fillEnded = deferred<unknown>();
+          const fill = {
+            range,
+            options: fillOptions,
+            cancelled: false,
+            object(groupId: number) {
+              handlers.onFillObject?.({
+                groupId,
+                objectId: 0,
+                status: 'normal',
+                payload: new Uint8Array([groupId]),
+              } as MoqtObject);
+            },
+            end(value: unknown) {
+              fillEnded.resolve(value);
+            },
+          };
+          record.fills.push(fill);
+          void endedSub.promise.then((end) =>
+            fillEnded.resolve({ kind: 'failed', cause: 'subscription-ended', end, objects: 0, failedGroups: [] }),
+          );
+          return {
+            via: fillOptions?.via ?? 'fetch',
+            range,
+            ended: fillEnded.promise,
+            cancel() {
+              fill.cancelled = true;
+              fillEnded.resolve({ kind: 'cancelled', error: undefined, objects: 0, failedGroups: [] });
+            },
+          };
+        },
       } as unknown as RelaySubscription;
       return subscription;
     },

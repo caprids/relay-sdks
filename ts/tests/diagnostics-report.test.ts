@@ -202,6 +202,17 @@ describe('a supervised subscriber with diagnostics', () => {
       vi.advanceTimersByTime(i < 2 ? 20 : 520);
     }
     subscriber.catchUp('p2/audio');
+    // The catch-up is made before the break: it restarts the want at the replacement's first new object.
+    await until(() => connections[0]?.subscriptions.length === 2, 'the catch-up replacement');
+    const replacement = connections[0]?.subscriptions[1];
+    replacement?.accept({ trackProperties: [{ type: 0x08, value: 1_000_000 }] });
+    replacement?.handlers.onObject?.({
+      groupId: 9,
+      objectId: 0,
+      status: 'normal',
+      payload: new Uint8Array(1),
+      properties: [{ type: 0x10, value: 180_000 }],
+    } as MoqtObject);
     await until(() => recorded(diagnostics).some((event) => event['what'] === 'restarted'), 'catch-up');
     const restarted = recorded(diagnostics).find((event) => event['what'] === 'restarted');
     expect(restarted).toMatchObject({ reason: 'catch-up', behindMs: 1_500 });
