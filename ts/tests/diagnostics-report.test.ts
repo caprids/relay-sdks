@@ -233,6 +233,54 @@ describe('a supervised subscriber with diagnostics', () => {
     });
   });
 
+  it('counts no arrival gap between one want and a later one on the same reader, and still one within a want', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    const { diagnostics, subscriber, connections } = await start();
+    const sequencer = {
+      trackProperties: [],
+      object() {},
+      groupEnded() {},
+      groupReset() {},
+      restart() {},
+      poll: () => ({ frames: [], waitUs: undefined }),
+    };
+    // One reader per media kind, handed to each want in turn, as Huddle keeps it.
+    const reader = createFrameReader(sequencer, { onFrame() {}, diagnostics: diagnostics.scope('p2/video') });
+    const options = { namespace: ['room', 'p2'], track: 'video', retry: fast };
+    const gaps = () => recorded(diagnostics).filter((event) => event.kind === 'arrival-gap');
+    subscriber.want('p2/video', options, reader);
+    await until(() => connections[0]?.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]?.subscriptions[0];
+    first?.accept();
+    for (let group = 0; group < 10; group++) {
+      first?.object(group);
+      vi.advanceTimersByTime(33);
+    }
+    // The viewer's layer goes to none, and comes back four minutes later: that time no want held the track.
+    subscriber.unwant('p2/video');
+    vi.advanceTimersByTime(240_000);
+    subscriber.want('p2/video', options, reader);
+    await until(() => connections[0]?.subscriptions.length === 2, 'subscribe again');
+    const second = connections[0]?.subscriptions[1];
+    vi.advanceTimersByTime(130);
+    second?.accept();
+    for (let group = 0; group < 10; group++) {
+      second?.object(group);
+      vi.advanceTimersByTime(33);
+    }
+    expect(gaps()).toEqual([]);
+    // A stall within the want is still a gap.
+    vi.advanceTimersByTime(1_000);
+    second?.object(10);
+    expect(brief(gaps(), 'ms')).toEqual([['p2/video', 'arrival-gap', 1_033]]);
+    expect(diagnostics.snapshot()['p2/video.receive']).toMatchObject({
+      objects: 21,
+      arrivalGaps: 1,
+      longestGapMs: 1_033,
+    });
+    reader.close();
+  });
+
   it('refuses a diagnostics option that is not a recorder', async () => {
     await expect(
       superviseRelaySubscriber(async () => fakeSubscriber(), { url, diagnostics: {} as never }),

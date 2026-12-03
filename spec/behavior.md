@@ -2570,7 +2570,9 @@ fallback factory.
     none, because an event is not superseded and a lost one is gone until the next replay.
   - An event or a section value JSON cannot encode (a BigInt, a cycle; in Python also any value of no
     JSON type, such as a set or bytes) is sent as `{ "error": "not encodable as JSON" }` in its place,
-    an event keeping `t`, `seq`, `kind` and `source`; the rest of the object is sent as it is. A
+    an event keeping `t`, `seq`, `kind` and `source` (a `source` only when JSON can encode it: the
+    root recorder keeps whatever `source` the application gives); the rest of the object is sent as
+    it is. A
     float that is not finite is sent as `null`, as `JSON.stringify` writes it, in both SDKs.
 - Demand is the relay's own subscription, shared by every follower, so a follower that subscribes
   while another already does gets live events but no replay from the client; a location filter on
@@ -2701,8 +2703,11 @@ fallback factory.
     `arrival-gap` event (`ms`) when the silence before an object is longer than 250 ms and than eight
     times the moving average of the ordinary intervals. That average starts from the median of the
     first four intervals, before which no gap is judged, so a slow cadence is learned rather than
-    reported. The silence around a Restart or Move is not a gap, and a Restart or Move starts the
-    reorder count's order and the delay spread over. `delaySpreadMs` is `{ p50, p95, max }`, by
+    reported. A gap counts only within one subscription's delivery: the silence around a Restart or
+    Move is not a gap, nor is the silence before an accepted subscription's first object (each
+    `onSubscribed` starts the measure over), so a reader the application keeps across wants counts
+    no gap for the time between one want ending and a later want's first object. A Restart or Move
+    starts the reorder count's order and the delay spread over. `delaySpreadMs` is `{ p50, p95, max }`, by
     nearest rank, over the objects of the last five seconds that carry a LOC Timestamp: each one's
     arrival time less its media time (in the Timescale the object or the track declares,
     microseconds without one), less the least of them in the window, so the two clocks need no

@@ -51,7 +51,9 @@ export interface FrameReaderOptions<F> {
    * `track` of a want's current subscription), the objects it read and their payload bytes, how long since the latest, its arrival gaps and the longest, the objects that arrived after a later one and the longest such
    * wait, the spread of arrival delays over the last five seconds, and the sequencer's `stats`, and an `arrival-gap`
    * event when objects stop for longer than 250 ms, or eight times their usual interval if that is longer. The usual
-   * interval is learned from the first four before any gap is judged. Give each reader its own scope.
+   * interval is learned from the first four before any gap is judged. A gap counts only within one subscription: the
+   * silence before an accepted subscription's first object (a later want handed the same reader) and around a Restart
+   * or a Move is not one. Give each reader its own scope.
    */
   diagnostics?: Diagnostics;
 }
@@ -161,6 +163,7 @@ export function createFrameReader<F>(sequencer: FrameReaderSequencer<F>, options
     onSubscribed(info, context) {
       if (closed) return;
       sequencer.trackProperties = info.trackProperties;
+      arrivals?.subscribed();
       if (context) arrivals?.target(context);
     },
     onObject(object) {
@@ -252,6 +255,14 @@ function arrivalDiagnostics(sequencer: FrameReaderSequencer<unknown>, diagnostic
       if (Array.isArray(target.namespace) && typeof target.track === 'string') {
         reading = { namespace: target.namespace.join('/'), track: target.track };
       }
+    },
+    /**
+     * An accepted subscription: its arrivals are measured from its own first object, so the silence before it (no want
+     * held the track, or the want waited for the relay) is not a gap. A move's acceptance comes as `onSwitched` instead,
+     * which calls `restarted`.
+     */
+    subscribed() {
+      lastAt = undefined;
     },
     /** A replaced subscription: the silence around it is the restart, which the want reports, and its timeline is new. */
     restarted() {

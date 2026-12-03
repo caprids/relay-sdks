@@ -70,6 +70,15 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/moq-core`: the publish session finds a subscription by its alias, and counts a served namespace's kept
   tracks, instead of scanning every track it holds; a busy folder mapper spent about 19% of its main thread on those
   scans. Behaviour is unchanged.
+- `@caprid/relay`: a frame reader's diagnostics count an arrival gap only within one subscription's delivery. Each
+  accepted subscription (`onSubscribed`) measures from its own first object, so a reader the application keeps across
+  wants (one per media kind, as Huddle does) no longer reports the time between one want ending and a later want's
+  first object as an `arrival-gap`: a video layer that went to none and came back four minutes later logged a
+  240-second gap. A stall within a want is still a gap. Nothing to change in an application.
+- `@caprid/relay`: `publishDiagnostics` keeps an event's `source` in its stand-in for an event JSON cannot encode only
+  when JSON can encode the `source` too, as Python's SDK does. The root recorder keeps whatever `source` the
+  application gives, and one JSON cannot encode (a BigInt) made the stand-in throw, which stopped the `diag.events`
+  replay for good. Nothing to change in an application.
 
 ## 0.7.0
 
