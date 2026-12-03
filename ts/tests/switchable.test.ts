@@ -55,8 +55,9 @@ function harness(handlers: SwitchableHandlers = {}, initial = 'video-mid', param
             subscribe(core) {
               const cancel = vi.fn();
               opened.push({ track, parameters: params, core, cancel });
-              return { requestId: opened.length, cancel, update: vi.fn() };
+              return { requestId: opened.length, cancel, update: vi.fn(), requestFill: vi.fn() };
             },
+            fetch: vi.fn(),
             protocol: 'moqt-22' as never,
             observeClosed(observer) {
               closers.add(observer);

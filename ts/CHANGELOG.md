@@ -7,6 +7,26 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
+  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
+  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
+  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
+  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
+  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
+  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.18 serves one
+  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
+  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
+  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
+  `fillObject` case.
+- `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
+  late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
+  objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
+  the cancel. Cancelling first left the relay with no subscriber, so moq-dev main dropped its own subscription
+  upstream, the publisher reset the group in flight, and FETCHes of that group were refused (`unsupported`) in
+  relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
+  carries on, as it does when it moves past the group the replacement started in, having caught up by itself. Nothing
+  to change in an application.
+
 ## 0.7.0
 
 - **Breaking**, `@caprid/relay`: a publisher whose token grants no publishing fails at once (#489). The relay never

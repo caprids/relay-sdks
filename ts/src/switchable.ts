@@ -171,6 +171,8 @@ const EVENT_HANDLERS = {
   stateNotify: 'onStateNotify',
   goaway: 'onGoaway',
   updateOk: undefined,
+  // A switchable makes no fills.
+  fillObject: undefined,
 } as const;
 
 /** One subscription the switchable holds, active or pending. */
