@@ -43,6 +43,15 @@ each section says what changed and what to do about it. How to cut a release is 
   core, `MoqtPublishSession.serveNamespace` does the same one level down. Registered tracks answer exactly as before.
   New example `examples/vod-folder`, a mapper that serves every MP4 in a folder without registering anything per file.
   Python follows.
+- `@caprid/moq-media`, `@caprid/moq-mediabunny`: HEVC and AAC. `videoTrackFromDecoderConfig` maps HEVC (`hvc1`,
+  `hev1`) as it maps AVC: the hvcC, with four-byte NAL lengths, is copied as the init data, and the codec string is
+  derived from it (`hvc1.2.4.L153.B0`). It takes a second argument, `{ sampleEntry? }`, and takes HEVC's frame rate
+  from the hvcC when it states one. A Dolby Vision file with an HEVC base layer maps as plain HEVC. `audioTrackFromDecoderConfig` maps AAC (`mp4a.40.*`)
+  with its AudioSpecificConfig as the init data. New `hevcCodecString` and `aacCodecString`, and in the adapter
+  `videoTrackFromInputTrack` and `audioTrackFromInputTrack`, which name an `hvc1` file's sample entry that
+  Mediabunny's decoder config calls `hev1`. AVC and Opus map as before. The `vod-folder` example now serves HEVC
+  video and AAC audio (it left AAC out), lists the frame rate in its catalog, puts the audio config on each audio
+  group's first object. Python follows.
 
 ## 0.7.0
 

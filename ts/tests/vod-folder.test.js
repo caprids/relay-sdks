@@ -6,6 +6,7 @@
 import { copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { LOC_AUDIO_CONFIG, LOC_VIDEO_CONFIG, parseMsfCatalog } from '@caprid/moq-media';
 import { ALL_FORMATS, BufferSource, EncodedPacketSink, Input } from 'mediabunny';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -20,9 +21,22 @@ import {
 import { fileRangeSource, versionOf } from '../examples/vod-folder/range-source.js';
 
 const FIXTURES = new URL('./fixtures/vod-folder/', import.meta.url);
+const HEVC_FIXTURES = new URL('./fixtures/hevc/', import.meta.url);
 const NAMES = ['header-start.mp4', 'header-end.mp4', 'frag-mfra.mp4', 'frag-nomfra.mp4'];
 const OPUS = 'header-start.mp4';
 const AAC = NAMES.filter((name) => name !== OPUS);
+/** AVC with AC-3 audio, a codec the mapper does not map: copied on its own, so the cases over NAMES stay as they are. */
+const AC3 = 'ac3-audio.mp4';
+/** The HEVC files, copied under `hevc/`: relative path, codec string the catalog should carry, and luma bit depth. */
+const HEVC = [
+  { name: 'main-hvc1.mp4', codec: 'hvc1.1.6.L30.90' },
+  { name: 'main10-hlg-hev1.mp4', codec: 'hev1.2.4.L30.90' },
+  { name: 'main10-hlg-hvc1.mp4', codec: 'hvc1.2.4.L30.90' },
+  { name: 'main10-hlg-dv84.mp4', codec: 'hvc1.2.4.L30.90' },
+].map((entry) => ({ ...entry, path: `hevc/${entry.name}` }));
+/** AAC-LC at 48 kHz: the vod-folder fixtures' tone is mono, the HEVC fixtures' is stereo. */
+const MONO_ASC = new Uint8Array(Buffer.from('118856e500', 'hex'));
+const STEREO_ASC = new Uint8Array(Buffer.from('119056e500', 'hex'));
 const GROUPS = 3;
 const FRAMES = 30;
 const decoder = new TextDecoder();
@@ -36,10 +50,12 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'vod-folder-test-'));
   source = fileRangeSource(dir);
   await mkdir(join(dir, 'sub'));
-  for (const name of NAMES) await copyFile(new URL(name, FIXTURES), join(dir, name));
+  await mkdir(join(dir, 'hevc'));
+  for (const name of [...NAMES, AC3]) await copyFile(new URL(name, FIXTURES), join(dir, name));
+  for (const { name, path } of HEVC) await copyFile(new URL(name, HEVC_FIXTURES), join(dir, path));
   // Fixed mtimes, the same on every run.
   const time = new Date('2024-05-06T07:08:09.000Z');
-  for (const name of NAMES) await utimes(join(dir, name), time, time);
+  for (const name of [...NAMES, AC3, ...HEVC.map(({ path }) => path)]) await utimes(join(dir, name), time, time);
 });
 
 afterEach(async () => {
@@ -90,6 +106,12 @@ async function packetsOf(name, kind) {
 }
 
 const sum = (values) => values.reduce((total, value) => total + value, 0);
+
+/** The value of the LOC property of `type` on an object, or undefined. */
+const property = (object, type) => object.properties.find((entry) => entry.type === type)?.value;
+
+/** The catalog of an opened file, as a player reads it. */
+const parsedCatalog = (media) => parseMsfCatalog(media.catalogBytes, { catalogNamespace: ['test'] });
 
 describe('addresses', () => {
   it('carries the version in the last field, truncating the mtime', () => {
@@ -210,24 +232,114 @@ describe('audio', () => {
     expect(next).toBe(packets.length);
   });
 
-  it.each(AAC)('leaves AAC out of %s and says why', async (name) => {
+  it('reads the Opus groups with the OpusHead on the first object of each group only', async () => {
+    const media = await open(OPUS);
+    const description = media.audioInitData;
+    expect(Buffer.from(description).subarray(0, 8).toString()).toBe('OpusHead');
+    for (const group of media.map.audio.groups.keys()) {
+      const objects = await readMediaGroup(media, 'audio', group);
+      expect(property(objects[0], LOC_AUDIO_CONFIG)).toEqual(description);
+      for (const object of objects.slice(1)) expect(property(object, LOC_AUDIO_CONFIG)).toBeUndefined();
+      expect(objects.map((object) => property(object, LOC_VIDEO_CONFIG))).toEqual(objects.map(() => undefined));
+    }
+  });
+
+  it.each(AAC)('serves the AAC of %s: mapped, not left out', async (name) => {
     const media = await open(name);
+    expect(media.audioLeftOut).toBeUndefined();
+    expect(media.map.audio).toBeDefined();
+    expect(media.audioSink).toBeDefined();
+    expect(media.audioInitData).toEqual(MONO_ASC);
+    // The encoder delay puts the first AAC frame before the first video frame; one offset shifts both tracks.
+    const earliest = Math.min(
+      ...(await packetsOf(name, 'audio')).map((packet) => packet.microsecondTimestamp),
+      ...(await packetsOf(name, 'video')).map((packet) => packet.microsecondTimestamp),
+    );
+    expect(media.offsetUs).toBe(earliest < 0 ? -earliest : 0);
+    expect(Math.min(...media.map.audio.pts)).toBeGreaterThanOrEqual(0);
+    expect(Math.min(...media.map.video.pts)).toBeGreaterThanOrEqual(0);
+    expect(media.summary.tracks.audio.starts).toHaveLength(GROUPS);
+    expect(media.summary.tracks.audio.frames.every((frames) => frames > 0)).toBe(true);
+    const catalog = JSON.parse(decoder.decode(media.catalogBytes));
+    const audio = catalog.tracks.find((track) => track.name === 'audio');
+    expect(audio).toMatchObject({ role: 'audio', codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '1' });
+  });
+
+  it.each(AAC)('reads the AAC groups of %s as Mediabunny’s packets, with the config on object 0', async (name) => {
+    const media = await open(name);
+    const packets = await packetsOf(name, 'audio');
+    const { groups } = media.map.audio;
+    expect(sum(groups.map((group) => group.frames))).toBe(packets.length);
+    let next = 0;
+    for (const [group, entry] of groups.entries()) {
+      const objects = await readMediaGroup(media, 'audio', group);
+      expect(objects).toHaveLength(entry.frames);
+      expect(objects.map((object) => object.objectId)).toEqual(objects.map((_, i) => i));
+      // Only the first object of each group carries the AudioSpecificConfig.
+      expect(property(objects[0], LOC_AUDIO_CONFIG)).toEqual(MONO_ASC);
+      expect(objects[0].properties).toHaveLength(3);
+      for (const object of objects.slice(1)) {
+        expect(property(object, LOC_AUDIO_CONFIG)).toBeUndefined();
+        expect(object.properties).toHaveLength(2);
+      }
+      for (const object of objects) {
+        const packet = packets[next++];
+        expect(object.payload).toEqual(packet.data);
+        expect(object.properties[0].value).toBe(packet.microsecondTimestamp + media.offsetUs);
+      }
+    }
+    expect(next).toBe(packets.length);
+  });
+
+  it('leaves AC-3 out of the file and says why', async () => {
+    const media = await open(AC3);
     expect(media.map.audio).toBeUndefined();
     expect(media.audioSink).toBeUndefined();
-    expect(media.audioLeftOut).toMatch(/mp4a/);
+    expect(media.audioInitData).toBeUndefined();
+    expect(media.audioLeftOut).toMatch(/ac-3/);
     expect(media.offsetUs).toBe(0);
     expect(media.summary.tracks.audio).toBeUndefined();
     expect(await readMediaGroup(media, 'audio', 0)).toEqual([]);
+    // The video is served as before.
+    expect(media.map.video.groups).toHaveLength(GROUPS);
+    expect((await readMediaGroup(media, 'video', 0)).length).toBe(media.map.video.groups[0].frames);
+    const catalog = JSON.parse(decoder.decode(media.catalogBytes));
+    expect(catalog.tracks.map((track) => track.name)).toEqual(['video', 'index']);
+    expect(catalog.tracks.every((track) => track.isLive === false)).toBe(true);
+    expect(catalog.tracks[0].codec).toMatch(/^avc1/);
   });
 
-  it.each(NAMES)('writes a catalog for %s that is not live and lists the index', async (name) => {
+  it('resolves the audio track of the AC-3 file to null, and serves its other tracks', async () => {
+    const { folder, events } = mapper();
+    expect(await folder.resolve(await request(AC3, 'audio'))).toBeNull();
+    expect(events.filter((event) => event.event === 'not found')).toHaveLength(1);
+    expect(events.find((event) => event.event === 'file opened')?.audioLeftOut).toMatch(/ac-3/);
+    for (const track of ['catalog', 'video', 'index']) {
+      expect(await folder.resolve(await request(AC3, track)), track).not.toBeNull();
+    }
+    const index = await folder.resolve(await request(AC3, 'index'));
+    expect(index.largestObject).toEqual({ group: GROUPS, object: 0 });
+    expect(await read(index, 1)).toHaveLength(1);
+  });
+
+  it.each(NAMES)('writes a catalog for %s that is not live and lists the audio and the index', async (name) => {
     const media = await open(name);
     const catalog = JSON.parse(decoder.decode(media.catalogBytes));
     const byName = Object.fromEntries(catalog.tracks.map((track) => [track.name, track]));
-    expect(Object.keys(byName)).toEqual(name === OPUS ? ['video', 'audio', 'index'] : ['video', 'index']);
+    expect(Object.keys(byName)).toEqual(['video', 'audio', 'index']);
     expect(catalog.tracks.every((track) => track.isLive === false)).toBe(true);
     expect(byName.video.codec).toMatch(/^avc1/);
-    if (name === OPUS) expect(byName.audio.codec).toBe('opus');
+    expect(byName.video).toMatchObject({ width: 64, height: 64, framerate: 10 });
+    expect(byName.audio.codec).toBe(name === OPUS ? 'opus' : 'mp4a.40.2');
+    expect(byName.audio.samplerate).toBe(48000);
+    expect(byName.audio.channelConfig).toBe('1');
+    expect(byName.index.role).toBe('metadata');
+    // The init data round-trips through the catalog's initDataList.
+    const parsed = Object.fromEntries(parsedCatalog(media).tracks.map((track) => [track.name, track]));
+    expect(parsed.video.initData).toEqual(media.videoInitData);
+    expect(parsed.audio.initData).toEqual(media.audioInitData);
+    if (name !== OPUS) expect(parsed.audio.initData).toEqual(MONO_ASC);
+    expect(parsed.video.framerate).toBe(10);
   });
 });
 
@@ -243,6 +355,8 @@ describe('what a mapper refuses', () => {
   it('resolves to null for a wrong version, a missing file, a non-address and an unmapped track', async () => {
     const { folder, events } = mapper();
     const version = await versionFor('header-end.mp4');
+    // AC-3 audio is a codec the mapper leaves out, so its audio track is one that does not exist.
+    const ac3Version = await versionFor(AC3);
     const resolveNull = async (path, track) =>
       expect(await folder.resolve({ path, track, kind: 'subscribe' })).toBeNull();
     await resolveNull(addressOf('header-end.mp4', { ...version, size: version.size + 1 }), 'video');
@@ -251,14 +365,14 @@ describe('what a mapper refuses', () => {
     await resolveNull(['header-end.mp4'], 'video');
     await resolveNull([], 'catalog');
     await resolveNull(addressOf('header-end.mp4', version), 'subtitles');
-    await resolveNull(addressOf('header-end.mp4', version), 'audio');
+    await resolveNull(addressOf(AC3, ac3Version), 'audio');
     expect(events.filter((event) => event.event === 'not found')).toHaveLength(7);
     expect(await folder.resolve(await request('header-end.mp4', 'video'))).not.toBeNull();
   });
 
-  it('serves audio for the Opus file', async () => {
+  it.each(NAMES)('serves audio for %s', async (name) => {
     const { folder } = mapper();
-    expect(await folder.resolve(await request(OPUS, 'audio'))).not.toBeNull();
+    expect(await folder.resolve(await request(name, 'audio'))).not.toBeNull();
   });
 
   it('fails the reads of a file that changed after it was opened', async () => {
@@ -588,11 +702,30 @@ describe.each(NAMES)('the tracks %s serves', (name) => {
     expect(await read(definition, 1, 2, 3)).toHaveLength(2);
   });
 
+  it('serves audio groups with the last group as Largest Object and the config on each first object', async () => {
+    const { folder } = mapper();
+    const definition = await folder.resolve(await request(name, 'audio'));
+    const media = await folder.media((await request(name, 'audio')).path);
+    const lastFrames = media.map.audio.groups.at(-1).frames;
+    expect(definition.largestObject).toEqual({ group: GROUPS - 1, object: lastFrames - 1 });
+    expect(definition.trackProperties).toBeDefined();
+    for (let group = 0; group < GROUPS; group += 1) {
+      const objects = await read(definition, group);
+      expect(objects).toHaveLength(media.map.audio.groups[group].frames);
+      expect(property(objects[0], LOC_AUDIO_CONFIG)).toEqual(media.audioInitData);
+      expect(objects.slice(1).some((object) => property(object, LOC_AUDIO_CONFIG) !== undefined)).toBe(false);
+    }
+    // A range that starts after object 0 carries no config.
+    const later = await read(definition, 1, 2, 3);
+    expect(later.map((object) => object.objectId)).toEqual([2, 3]);
+    expect(later.every((object) => property(object, LOC_AUDIO_CONFIG) === undefined)).toBe(true);
+  });
+
   it('serves the index: a summary, then per-group timestamps', async () => {
     const { folder } = mapper();
     const definition = await folder.resolve(await request(name, 'index'));
     const media = await folder.media((await request(name, 'index')).path);
-    expect(definition.largestObject).toEqual({ group: GROUPS, object: name === OPUS ? 1 : 0 });
+    expect(definition.largestObject).toEqual({ group: GROUPS, object: 1 });
 
     const [summaryObject, ...rest] = await read(definition, 0);
     expect(rest).toEqual([]);
@@ -602,29 +735,29 @@ describe.each(NAMES)('the tracks %s serves', (name) => {
     const { video } = summary.tracks;
     for (const column of ['starts', 'durations', 'frames', 'bytes']) expect(video[column]).toHaveLength(GROUPS);
     expect(sum(video.frames)).toBe(FRAMES);
-    expect(Object.keys(summary.tracks)).toEqual(name === OPUS ? ['video', 'audio'] : ['video']);
+    expect(Object.keys(summary.tracks)).toEqual(['video', 'audio']);
+    expect(sum(summary.tracks.audio.frames)).toBe(media.map.audio.pts.length);
     expect(summary.durationUs).toBeGreaterThan(2_900_000);
 
     for (let i = 0; i < GROUPS; i += 1) {
       const objects = await read(definition, 1 + i);
-      expect(objects).toHaveLength(name === OPUS ? 2 : 1);
+      expect(objects).toHaveLength(2);
       const { firstFrame, frames } = media.map.video.groups[i];
       expect(json(objects[0])).toEqual({
         track: 'video',
         group: i,
         pts: Array.from(media.map.video.pts.subarray(firstFrame, firstFrame + frames)),
       });
-      if (name === OPUS) {
-        const entry = media.map.audio.groups[i];
-        expect(json(objects[1])).toEqual({
-          track: 'audio',
-          group: i,
-          pts: Array.from(media.map.audio.pts.subarray(entry.firstFrame, entry.firstFrame + entry.frames)),
-        });
-      }
+      const entry = media.map.audio.groups[i];
+      expect(json(objects[1])).toEqual({
+        track: 'audio',
+        group: i,
+        pts: Array.from(media.map.audio.pts.subarray(entry.firstFrame, entry.firstFrame + entry.frames)),
+      });
     }
     // A reader's object range applies within the group.
-    expect(await read(definition, 1, 1)).toHaveLength(name === OPUS ? 1 : 0);
+    expect(await read(definition, 1, 1)).toHaveLength(1);
+    expect(await read(definition, 1, 2)).toEqual([]);
   });
 });
 
@@ -697,6 +830,174 @@ describe('time range to groups with an audio group that has no frames', () => {
     expect(groupsForRange(summary, 100_000, 200_000, 'audio')).toEqual({ first: 0, last: 0 });
     expect(groupsForRange(summary, 1_100_000, 1_200_000, 'audio')).toEqual({ first: 1, last: 1 });
     expect(groupsForRange(summary, 2_100_000, 2_200_000, 'audio')).toBeUndefined();
+  });
+});
+
+/** The payload of the first `hvcC` box in an MP4's bytes, read straight from the file. */
+async function hvccOfFile(name) {
+  const bytes = await readFile(join(dir, name));
+  const at = bytes.indexOf('hvcC');
+  expect(at).toBeGreaterThanOrEqual(4);
+  const size = bytes.readUInt32BE(at - 4);
+  return new Uint8Array(bytes.subarray(at + 4, at - 4 + size));
+}
+
+describe.each(HEVC)('HEVC file $name', ({ path, codec }) => {
+  it('lists HEVC video and AAC audio in a catalog that is not live', async () => {
+    const media = await open(path);
+    expect(media.audioLeftOut).toBeUndefined();
+    const { tracks } = parsedCatalog(media);
+    expect(tracks.map((track) => track.name)).toEqual(['video', 'audio', 'index']);
+    expect(tracks.every((track) => track.isLive === false)).toBe(true);
+    const [video, audio] = tracks;
+    expect(video).toMatchObject({ role: 'video', codec, width: 64, height: 64, framerate: 10 });
+    expect(video.initData).toEqual(await hvccOfFile(path));
+    expect(video.initData).toEqual(media.videoInitData);
+    expect(audio).toMatchObject({ role: 'audio', codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2' });
+    expect(audio.initData).toEqual(STEREO_ASC);
+    // msf-01 has no field for bit depth or colour: the catalog says neither.
+    const text = decoder.decode(media.catalogBytes);
+    expect(text).not.toContain('bitDepth');
+    expect(text).not.toContain('colorSpace');
+    expect(JSON.parse(text).tracks.every((track) => track.isLive === false)).toBe(true);
+  });
+
+  it('finds three keyframe-led groups with B-frame reordering', async () => {
+    const media = await open(path);
+    const { groups, pts } = media.map.video;
+    expect(groups).toHaveLength(GROUPS);
+    expect(groups.map((group) => group.frames)).toEqual([10, 10, 10]);
+    // The AAC encoder delay (1024 samples at 48 kHz) puts the first audio frame at -21333 µs: every track shifts by it.
+    expect(media.offsetUs).toBe(21333);
+    expect(media.summary.offsetUs).toBe(21333);
+    expect(Array.from(pts.subarray(0, 10), (value) => value - media.offsetUs)).toEqual([
+      0, 300000, 200000, 100000, 600000, 500000, 400000, 900000, 800000, 700000,
+    ]);
+    expect(Math.min(...media.map.audio.pts)).toBe(0);
+  });
+
+  it('reads every video group as Mediabunny’s packets, with the hvcC on each keyframe', async () => {
+    const media = await open(path);
+    const hvcc = await hvccOfFile(path);
+    const packets = await packetsOf(path, 'video');
+    expect(packets).toHaveLength(FRAMES);
+    let next = 0;
+    for (const [group, entry] of media.map.video.groups.entries()) {
+      const objects = await readMediaGroup(media, 'video', group);
+      expect(objects).toHaveLength(entry.frames);
+      expect(objects.map((object) => object.objectId)).toEqual(objects.map((_, i) => i));
+      expect(packets[next].type).toBe('key');
+      expect(property(objects[0], LOC_VIDEO_CONFIG)).toEqual(hvcc);
+      for (const object of objects.slice(1)) expect(property(object, LOC_VIDEO_CONFIG)).toBeUndefined();
+      for (const object of objects) {
+        const packet = packets[next++];
+        expect(object.payload).toEqual(packet.data);
+        expect(object.properties[0].value).toBe(packet.microsecondTimestamp + media.offsetUs);
+      }
+    }
+    expect(next).toBe(FRAMES);
+  });
+
+  it('reads every audio group as Mediabunny’s packets, with the AudioSpecificConfig on object 0', async () => {
+    const media = await open(path);
+    const packets = await packetsOf(path, 'audio');
+    const { groups } = media.map.audio;
+    expect(groups).toHaveLength(GROUPS);
+    expect(sum(groups.map((group) => group.frames))).toBe(packets.length);
+    let next = 0;
+    for (const [group, entry] of groups.entries()) {
+      const objects = await readMediaGroup(media, 'audio', group);
+      expect(objects).toHaveLength(entry.frames);
+      expect(property(objects[0], LOC_AUDIO_CONFIG)).toEqual(STEREO_ASC);
+      for (const object of objects.slice(1)) expect(property(object, LOC_AUDIO_CONFIG)).toBeUndefined();
+      for (const object of objects) {
+        const packet = packets[next++];
+        expect(object.payload).toEqual(packet.data);
+        expect(object.properties[0].value).toBe(packet.microsecondTimestamp + media.offsetUs);
+      }
+    }
+    expect(next).toBe(packets.length);
+  });
+
+  it('serves the same groups through the mapper’s resolve', async () => {
+    const { folder } = mapper();
+    const media = await folder.media((await request(path, 'video')).path);
+    for (const track of ['video', 'audio']) {
+      const definition = await folder.resolve(await request(path, track));
+      expect(definition).not.toBeNull();
+      expect(definition.largestObject).toEqual({
+        group: GROUPS - 1,
+        object: media.map[track].groups.at(-1).frames - 1,
+      });
+      for (let group = 0; group < GROUPS; group += 1) {
+        const served = await read(definition, group);
+        const direct = await readMediaGroup(media, track, group);
+        expect(served.map((object) => object.payload)).toEqual(direct.map((object) => object.payload));
+        expect(served.map((object) => object.properties)).toEqual(direct.map((object) => object.properties));
+      }
+    }
+  });
+
+  it('serves an index whose timestamps are the packets’, in decode order', async () => {
+    const { folder } = mapper();
+    const definition = await folder.resolve(await request(path, 'index'));
+    const media = await folder.media((await request(path, 'index')).path);
+    expect(definition.largestObject).toEqual({ group: GROUPS, object: 1 });
+    const [summaryObject] = await read(definition, 0);
+    const summary = json(summaryObject);
+    expect(summary.format).toBe(INDEX_FORMAT);
+    expect(summary.format).toBe('caprid-vod-index/1');
+    expect(summary.groups).toBe(GROUPS);
+    expect(Object.keys(summary.tracks)).toEqual(['video', 'audio']);
+    expect(summary.tracks.video.frames).toEqual([10, 10, 10]);
+    expect(summary.tracks.audio.starts).toHaveLength(GROUPS);
+    expect(summary.durationUs).toBeGreaterThan(2_900_000);
+    const video = await packetsOf(path, 'video');
+    const audio = await packetsOf(path, 'audio');
+    let nextVideo = 0;
+    let nextAudio = 0;
+    for (let group = 0; group < GROUPS; group += 1) {
+      const [videoObject, audioObject] = await read(definition, 1 + group);
+      const videoIndex = json(videoObject);
+      expect(videoIndex).toMatchObject({ track: 'video', group });
+      expect(videoIndex.pts).toEqual(
+        video.slice(nextVideo, nextVideo + 10).map((packet) => packet.microsecondTimestamp + media.offsetUs),
+      );
+      nextVideo += 10;
+      // B-frames: the first group's timestamps are not ascending.
+      if (group === 0) {
+        expect(videoIndex.pts.map((value) => value - media.offsetUs)).toEqual([
+          0, 300000, 200000, 100000, 600000, 500000, 400000, 900000, 800000, 700000,
+        ]);
+      }
+      const audioIndex = json(audioObject);
+      expect(audioIndex).toMatchObject({ track: 'audio', group });
+      expect(audioIndex.pts).toEqual(
+        audio
+          .slice(nextAudio, nextAudio + audioIndex.pts.length)
+          .map((packet) => packet.microsecondTimestamp + media.offsetUs),
+      );
+      nextAudio += audioIndex.pts.length;
+    }
+    expect(nextVideo).toBe(FRAMES);
+    expect(nextAudio).toBe(audio.length);
+  });
+});
+
+describe('HEVC with Dolby Vision metadata', () => {
+  it('serves the same catalog, index and group bytes as the file without it', async () => {
+    const plain = await open('hevc/main10-hlg-hvc1.mp4');
+    const dv = await open('hevc/main10-hlg-dv84.mp4');
+    expect(decoder.decode(dv.catalogBytes)).toBe(decoder.decode(plain.catalogBytes));
+    expect(parsedCatalog(dv)).toEqual(parsedCatalog(plain));
+    expect(decoder.decode(dv.summaryBytes)).toBe(decoder.decode(plain.summaryBytes));
+    for (const track of ['video', 'audio']) {
+      for (let group = 0; group < GROUPS; group += 1) {
+        const fromDv = await readMediaGroup(dv, track, group);
+        const fromPlain = await readMediaGroup(plain, track, group);
+        expect(fromDv).toEqual(fromPlain);
+      }
+    }
   });
 });
 

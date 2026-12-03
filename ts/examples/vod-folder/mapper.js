@@ -10,10 +10,12 @@
  *
  * Tracks per file, all stored, all ending with End of Track:
  * - `catalog`: one group, one object, the MSF catalog built from the file header (decoder config from the header).
- * - `video`: group N is the frames from the Nth keyframe up to the next one, in decode order, one frame per object,
- *   each with its LOC properties (Timestamp, and the decoder config on the keyframe).
- * - `audio`: only when `@caprid/moq-media` maps the codec (Opus today); otherwise the catalog leaves audio out. Group N
- *   holds the audio frames whose presentation time falls in video group N's span, one frame per object.
+ * - `video`: AVC or HEVC (`hvc1` or `hev1`, Dolby Vision metadata ignored). Group N is the frames from the Nth keyframe
+ *   up to the next one, in decode order, one frame per object, each with its LOC properties (Timestamp, and the decoder
+ *   config on the keyframe).
+ * - `audio`: only when `@caprid/moq-media` maps the codec (Opus and AAC); otherwise the catalog leaves audio out. Group
+ *   N holds the audio frames whose presentation time falls in video group N's span, one frame per object, the decoder
+ *   config (an AAC AudioSpecificConfig) on the first.
  * - `index`: maps time to groups and carries every frame's presentation timestamp (FETCH answers from moq-relay 0.17.9
  *   carry no object properties). Layout `caprid-vod-index/1`, documented in spec/media-layer.md and indexLayout below.
  *
@@ -22,13 +24,8 @@
  * packet metadata, without payloads; a group read asks Mediabunny for that group's packets, which reads their bytes.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import {
-  audioTrackFromDecoderConfig,
-  buildMsfCatalog,
-  locTrackProperties,
-  videoTrackFromDecoderConfig,
-} from '@caprid/moq-media';
-import { packetToLocFrame } from '@caprid/moq-mediabunny';
+import { buildMsfCatalog, locTrackProperties } from '@caprid/moq-media';
+import { audioTrackFromInputTrack, packetToLocFrame, videoTrackFromInputTrack } from '@caprid/moq-mediabunny';
 import { ALL_FORMATS, CustomSource, EncodedPacketSink, Input } from 'mediabunny';
 
 export const INDEX_FORMAT = 'caprid-vod-index/1';
@@ -178,8 +175,9 @@ export function indexSummary(map, offsetUs = 0) {
 }
 
 /**
- * Shift a file's maps so no timestamp is negative (an Opus track's pre-skip puts its first frame before zero), the same
- * for every track so they stay in sync. Returns the offset added, in microseconds; 0 for most files.
+ * Shift a file's maps so no timestamp is negative (an Opus track's pre-skip or an AAC track's priming frame puts its
+ * first frame before zero), the same for every track so they stay in sync. Returns the offset added, in microseconds;
+ * 0 for a file without such audio.
  */
 export function shiftToNonnegative(map) {
   const tracks = [map.video, map.audio].filter(Boolean);
@@ -321,22 +319,23 @@ export async function openMediaFile(source, relPath, version, { namespace, maxCa
   try {
     const videoTrack = await input.getPrimaryVideoTrack();
     if (!videoTrack) throw new Error(`${relPath} has no video track`);
-    const videoConfig = await videoTrack.getDecoderConfig();
-    if (!videoConfig) throw new Error(`${relPath}: its video codec has no decoder config`);
-    const video = videoTrackFromDecoderConfig(videoConfig);
+    // Refuse an unmapped codec before reading the sample tables.
+    let video = await videoTrackFromInputTrack(videoTrack);
     const videoSink = new EncodedPacketSink(videoTrack);
     const map = { video: await videoGopMap(videoSink) };
+    // Frames per second over the file: frame count over presentation span, to a thousandth (29.97, 23.976).
+    const spanUs = map.video.groups.at(-1).endUs - map.video.groups[0].startUs;
+    if (spanUs > 0) video = { ...video, framerate: Math.round((map.video.pts.length * 1e9) / spanUs) / 1000 };
 
     const audioTrack = await input.getPrimaryAudioTrack();
     let audio;
     let audioSink;
     let audioLeftOut;
     if (audioTrack) {
-      const audioConfig = await audioTrack.getDecoderConfig();
       try {
-        audio = audioConfig ? audioTrackFromDecoderConfig(audioConfig) : undefined;
+        audio = await audioTrackFromInputTrack(audioTrack);
       } catch (error) {
-        audioLeftOut = `${audioConfig?.codec ?? audioTrack.codec}: ${error.message}`;
+        audioLeftOut = `${(await audioTrack.getDecoderConfig().catch(() => null))?.codec ?? audioTrack.codec}: ${error.message}`;
       }
       if (audio) {
         audioSink = new EncodedPacketSink(audioTrack);
@@ -344,7 +343,8 @@ export async function openMediaFile(source, relPath, version, { namespace, maxCa
       }
     }
 
-    // LOC timestamps are nonnegative, and an Opus track's pre-skip starts before zero: shift every track by one offset.
+    // LOC timestamps are nonnegative, and an Opus pre-skip or AAC priming starts before zero: shift every track by one
+    // offset.
     const offsetUs = shiftToNonnegative(map);
     const summary = indexSummary(map, offsetUs);
     // From here on, reads are group reads: widen each to an average group's span (see countedSource).
@@ -375,6 +375,7 @@ export async function openMediaFile(source, relPath, version, { namespace, maxCa
       videoSink,
       audioSink,
       videoInitData: video.initData,
+      audioInitData: audio?.initData,
       audioLeftOut,
       catalogBytes: encoder.encode(JSON.stringify(catalog)),
       summaryBytes: encoder.encode(JSON.stringify(summary)),
@@ -410,9 +411,11 @@ export async function readMediaGroup(media, trackName, group, startObject = 0, e
       );
     }
     if (objectId < startObject) continue;
+    // The decoder config rides on each group's first object: the video keyframe, and the first audio frame.
     const frame = packetToLocFrame(packet, {
       timestampOffsetUs: media.offsetUs,
       ...(isVideo && media.videoInitData ? { videoConfig: media.videoInitData } : {}),
+      ...(!isVideo && objectId === 0 && media.audioInitData ? { audioConfig: media.audioInitData } : {}),
     });
     objects.push({ objectId, payload: frame.payload, properties: frame.properties });
   }

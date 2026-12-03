@@ -1940,15 +1940,21 @@ to both languages.
   rejected until their SPS-derived chroma/bit-depth extension fields are implemented. Encoder-generated
   avcC records of other profiles can still be passed to the catalog builder. The extension requirement
   is reflected in [FFmpeg's avcC writer](https://patches.ffmpeg.org/doxygen/4.4/avc_8c_source.html).
-- TypeScript consumes encoder/demuxer-provided avcC and length-prefixed packets, and exposes only
-  `avcCodecString` for header inspection. It does not expose Annex B parsing or construction APIs.
-  `@caprid/moq-media` maps standard WebCodecs decoder configs for four-byte-length AVC and Opus,
-  copying the exact description buffer/view range. `chunkToLocFrame` accepts native encoded video
+- TypeScript consumes encoder/demuxer-provided avcC or hvcC and length-prefixed packets, and exposes
+  only `avcCodecString`, `hevcCodecString` and `aacCodecString` for header inspection. It does not
+  expose Annex B parsing or construction APIs. `@caprid/moq-media` maps standard WebCodecs decoder
+  configs for four-byte-length AVC and HEVC, Opus, and AAC, copying the exact description buffer/view
+  range. HEVC derives its codec string from the hvcC with the sample entry the caller names (else the
+  config's prefix), refuses `lengthSizeMinusOne` other than 3, and refuses an `hvc1` record without a
+  VPS, SPS and PPS; `hev1` records are copied whatever arrays they hold. It returns the luma bit depth
+  and the config's colour fields, which the catalog builder does not emit. AAC requires the
+  AudioSpecificConfig as the description (ADTS is refused) and derives `mp4a.40.<object type>`. `chunkToLocFrame` accepts native encoded video
   or audio chunks, copies their payload bytes unchanged, preserves microsecond presentation
   timestamps, and attaches supplied configs only to key chunks. Callers preserve encoder output
   order. These helpers require no browser globals at import time.
   The optional `@caprid/moq-mediabunny` file-input adapter borrows public packet payloads and rejects
-  metadata-only packets. Both chunk and packet helpers accept a shared integer timestamp offset
+  metadata-only packets. Its `videoTrackFromInputTrack` passes the file's sample entry to the HEVC
+  mapper, since Mediabunny's decoder config names every HEVC track `hev1`. Both chunk and packet helpers accept a shared integer timestamp offset
   to normalize negative timestamps. Input timestamps must be safe integers and the final timestamp
   follows the LOC nonnegative safe-integer contract. The adapter retains compatibility re-exports
   of the config mappers and `LocFrame` type from the media package.

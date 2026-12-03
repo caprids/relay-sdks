@@ -704,6 +704,8 @@ language-specific names of the original examples, and the table maps them.
 | Extract SPS/PPS | — (Python only) | `extract_parameter_sets` |
 | Build avcC | — (Python only) | `build_avcc` |
 | Codec string from avcC header | `avcCodecString` | `avc_codec_string` |
+| Codec string from hvcC header | `hevcCodecString(hvcc, sampleEntry?)` | — (TypeScript only) |
+| Codec string from AudioSpecificConfig | `aacCodecString` | — (TypeScript only) |
 | Convert Annex B access unit | — (Python only) | `annexb_to_avcc` |
 
 Constants use the same spelling in both languages: `LOC_DOCUMENT`, `MSF_DOCUMENT`,
@@ -724,11 +726,12 @@ packaging, and live status the builder fixes. The TypeScript parser was internal
 `parseIndependentCatalog` (with `MoqCatalog` / `MoqCatalogTrack` from Video.js); those names are gone,
 with no alias. The one-call media publishing handle was never built, so it has no name.
 
-The TypeScript-only WebCodecs helpers in `@caprid/moq-media` are `videoTrackFromDecoderConfig`,
+The TypeScript-only WebCodecs helpers in `@caprid/moq-media` are `videoTrackFromDecoderConfig`
+(with `VideoTrackFromDecoderConfigOptions`: `sampleEntry`),
 `audioTrackFromDecoderConfig`, `chunkToLocFrame`, `LocFrame`, and `ChunkToLocFrameOptions`.
-They consume standard decoder configs and native encoded video/audio chunks. The optional
-`@caprid/moq-mediabunny` file-input integration exports `packetToLocFrame` and
-`PacketToLocFrameOptions`; it retains compatibility re-exports of the config mappers and `LocFrame`.
+They consume standard decoder configs and native encoded video/audio chunks. The optional `@caprid/moq-mediabunny` file-input integration exports
+`packetToLocFrame`, `PacketToLocFrameOptions`, `videoTrackFromInputTrack` and `audioTrackFromInputTrack`; it retains compatibility
+re-exports of the config mappers and `LocFrame`.
 Python keeps its PyAV Annex B conversion helpers.
 
 ## Shared timeline and playout clock

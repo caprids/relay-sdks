@@ -52,11 +52,20 @@ may not leave the folder, through a symbolic link either.
 Each file is a broadcast of four stored tracks, all ending with End of Track:
 
 - `catalog`: one object, the MSF catalog, built from the file header with Mediabunny and `@caprid/moq-media`'s
-  decoder-config mappers. Every track says `isLive: false`.
+  decoder-config mappers (through `@caprid/moq-mediabunny`'s `videoTrackFromInputTrack` and
+  `audioTrackFromInputTrack`). Every track says `isLive: false`; the video entry has the file's frame rate (frames over
+  its presentation span).
 - `video`: group N is the frames from the Nth keyframe to the next one, in decode order, one frame per object, each
-  with its LOC Timestamp (and the decoder config on the keyframe). H.264 only, as the mappers are.
-- `audio`: only when the mappers support the codec, which today is Opus. Group N holds the audio frames presented
-  during video group N, so the tracks share group numbers. For another codec, such as AAC, the catalog leaves audio out.
+  with its LOC Timestamp (and the decoder config on the keyframe). AVC or HEVC, as the mappers are: an iPhone's HEVC
+  Main or Main 10 HLG file is served as it is, `hvc1` or `hev1`, with its hvcC as the init data. A Dolby Vision file
+  with an HEVC base layer (profile 8.4) is served as plain HEVC: its Dolby Vision box is ignored, and its metadata NAL
+  units stay in the frames, which an HEVC decoder skips. Colour (HLG, BT.2020) and bit depth have no MSF catalog
+  field; they reach the decoder in the hvcC's SPS.
+- `audio`: only when the mappers support the codec: Opus or AAC (the AudioSpecificConfig from the `esds` is the init
+  data, `mp4a.40.2` for AAC-LC). Group N holds the audio frames presented during video group N, so the tracks share
+  group numbers; the decoder config rides on each group's first frame. For another codec, such as AC-3, the catalog
+  leaves audio out. When an AAC track's priming starts before zero, every track is shifted by the same offset, as for
+  Opus pre-skip, and the index's `offsetUs` records it (21333 µs for the FFmpeg test files: 1024 samples at 48 kHz).
 - `index`: maps time to groups and carries every frame's presentation timestamp, which a FETCH through moq-relay 0.17.9
   drops with the object properties. Layout `caprid-vod-index/1`, described in
   [the media layer notes](../../../spec/media-layer.md#vod-index-track-folder-mapper): group 0 is a summary of every

@@ -11,7 +11,7 @@ export const MSF_CATALOG_VERSION = 'draft-01';
 export interface VideoTrackInfo {
   /** Track name. Default {@link VIDEO_TRACK}. */
   name?: string;
-  /** WebCodecs registry codec string, e.g. `'avc1.42E01F'` or `'vp8'`. */
+  /** WebCodecs registry codec string, e.g. `'avc1.42E01F'`, `'hvc1.2.4.L153.B0'` or `'vp8'`. */
   codec: string;
   /** Coded width in pixels. */
   width?: number;
@@ -22,8 +22,8 @@ export interface VideoTrackInfo {
   /** Bits per second. */
   bitrate?: number;
   /**
-   * Decoder init data (WebCodecs `decoderConfig.description`, e.g. avcC for `avc`-format H.264) — emitted as an inline
-   * `initDataList` entry referenced by the track's `initRef`.
+   * Decoder init data (WebCodecs `decoderConfig.description`, e.g. avcC for `avc`-format H.264, hvcC for HEVC) —
+   * emitted as an inline `initDataList` entry referenced by the track's `initRef`.
    */
   initData?: Uint8Array;
   /**
@@ -42,7 +42,7 @@ export interface VideoTrackInfo {
 export interface AudioTrackInfo {
   /** Track name. Default {@link AUDIO_TRACK}. */
   name?: string;
-  /** WebCodecs registry codec string, e.g. `'opus'`. */
+  /** WebCodecs registry codec string, e.g. `'opus'` or `'mp4a.40.2'` (AAC-LC). */
   codec?: string;
   /** Output sample rate (§5.2.20). Always 48000 for Opus. */
   samplerate?: number;

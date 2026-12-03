@@ -5,22 +5,21 @@ frames. Install it alongside `@caprid/moq-media` and Mediabunny 1.58.1 or later.
 `@caprid/relay`, nor `@caprid/moq-media` needs Mediabunny.
 
 Mediabunny parses the file, and this adapter maps its encoded packets. The decoder config mappers in
-`@caprid/moq-media` support length-prefixed AVC (H.264) with four-byte NAL lengths, and Opus. The adapter uses only
+`@caprid/moq-media` support length-prefixed AVC (H.264) and HEVC (H.265) with four-byte NAL lengths, Opus, and AAC. The adapter uses only
 public Mediabunny APIs. It never rebuilds SPS or PPS, converts Annex B, decodes, or re-encodes media. For other codecs,
 use `@caprid/moq-media` directly. For live capture, `@caprid/moq-media` also provides the
 [direct WebCodecs publishing path](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md).
 
 ```ts
-import { packetToLocFrame } from '@caprid/moq-mediabunny';
-import { buildMsfCatalog, videoTrackFromDecoderConfig } from '@caprid/moq-media';
+import { packetToLocFrame, videoTrackFromInputTrack } from '@caprid/moq-mediabunny';
+import { buildMsfCatalog } from '@caprid/moq-media';
 import { BlobSource, EncodedPacketSink, Input, MP4 } from 'mediabunny';
 
 const input = new Input({ source: new BlobSource(file), formats: [MP4] });
 try {
   const track = await input.getPrimaryVideoTrack();
-  const config = await track?.getDecoderConfig();
-  if (!track || !config) throw new Error('Missing video track or decoder config');
-  const video = videoTrackFromDecoderConfig(config);
+  if (!track) throw new Error('Missing video track');
+  const video = await videoTrackFromInputTrack(track);
   const catalog = buildMsfCatalog({ namespace, video });
   // Serve catalog with createCatalogService from @caprid/relay/media.
   for await (const packet of new EncodedPacketSink(track).packets()) {
@@ -41,7 +40,13 @@ The config mappers and the `LocFrame` type belong to `@caprid/moq-media`. This p
 `videoTrackFromDecoderConfig`, `audioTrackFromDecoderConfig`, and `LocFrame` for compatibility. Import them from
 `@caprid/moq-media` in new code.
 
-See the [media package](https://github.com/caprids/relay-sdks/blob/main/ts/packages/moq-media/README.md) for the AVC/Opus config-mapper contract.
+See the [media package](https://github.com/caprids/relay-sdks/blob/main/ts/packages/moq-media/README.md) for the config-mapper contract.
+
+- `videoTrackFromInputTrack(track)` and `audioTrackFromInputTrack(track)` read a Mediabunny track's
+  decoder config and map it with `videoTrackFromDecoderConfig` and `audioTrackFromDecoderConfig`. Mediabunny's decoder
+  config names every HEVC track `hev1`; `videoTrackFromInputTrack` passes the file's own sample entry
+  (`getInternalCodecId()`), so an `hvc1` file keeps `hvc1` in its codec string. They throw when the track has no
+  decoder config or its codec is not mapped.
 
 - `packetToLocFrame(packet, options?)` returns `{ payload, timestampUs, key, properties }`. The payload borrows the
   packet's bytes unchanged, so keep them stable until the write completes. A metadata-only packet throws. The timestamp

@@ -1,3 +1,4 @@
+export { aacCodecString } from './aac.js';
 export {
   type AudioCutRange,
   type AudioInputClock,
@@ -56,6 +57,7 @@ export {
 } from './echo-loopback.js';
 export { createFrameHold, type FrameHold, type FrameHoldStats } from './frame-hold.js';
 export { avcCodecString } from './h264.js';
+export { hevcCodecString } from './h265.js';
 export { buildInterrupt, INTERRUPT_TRACK, type Interrupt, type InterruptInput, parseInterrupt } from './interrupt.js';
 export {
   AUDIO_TRACK,
@@ -140,6 +142,7 @@ export {
   type ChunkToLocFrameOptions,
   chunkToLocFrame,
   type LocFrame,
+  type VideoTrackFromDecoderConfigOptions,
   videoDecoderConfigFromTrack,
   videoTrackFromDecoderConfig,
 } from './webcodecs.js';
