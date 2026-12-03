@@ -3,7 +3,7 @@
  * this workspace publishes moves at one version, and nothing here names a package: the names come from the
  * manifests, so a rename touches only them.
  *
- *     node scripts/release.mjs version <x.y.z>    set every package's version, for the release PR
+ *     node scripts/release.mjs version <x.y.z>    set every package's version and cut CHANGELOG.md's section
  *     node scripts/release.mjs check <x.y.z>      fail unless every package is at <x.y.z> and CHANGELOG.md has it
  *     node scripts/release.mjs notes <x.y.z>      print that version's CHANGELOG.md section
  *     node scripts/release.mjs pack <dir>         pack each package whose tarball is not in <dir> yet
@@ -86,6 +86,20 @@ function changelogSection(version) {
     .trim();
 }
 
+/**
+ * Turns `## Unreleased` into `## <version>` and leaves an empty `## Unreleased` above it, so the release PR itself gives
+ * the next entry a place. Returns false when there is no `## Unreleased` heading to cut.
+ */
+function cutChangelog(version) {
+  const path = resolve(root, 'CHANGELOG.md');
+  const lines = readFileSync(path, 'utf8').split('\n');
+  const heading = lines.indexOf('## Unreleased');
+  if (heading === -1) return false;
+  lines.splice(heading, 1, '## Unreleased', '', `## ${version}`);
+  writeFileSync(path, lines.join('\n'));
+  return true;
+}
+
 const [command, argument, ...flags] = process.argv.slice(2);
 
 if (command === 'version') {
@@ -99,7 +113,13 @@ if (command === 'version') {
     versionSource,
     readFileSync(versionSource, 'utf8').replace(/SDK_VERSION = '[^']*'/, `SDK_VERSION = '${version}'`),
   );
-  process.stdout.write(`every package is now ${version}; add a "## ${version}" section to CHANGELOG.md\n`);
+  if (changelogSection(version) !== undefined) {
+    process.stdout.write(`every package is now ${version}; CHANGELOG.md already has a "## ${version}" section\n`);
+  } else if (cutChangelog(version)) {
+    process.stdout.write(`every package is now ${version}, and CHANGELOG.md's Unreleased section is "## ${version}"\n`);
+  } else {
+    process.stdout.write(`every package is now ${version}; add a "## ${version}" section to CHANGELOG.md\n`);
+  }
 } else if (command === 'check') {
   const version = requireVersion(argument);
   const wrong = packages().filter(({ manifest }) => manifest.version !== version);
@@ -107,7 +127,7 @@ if (command === 'version') {
     const list = wrong.map(({ manifest }) => `${manifest.name}@${manifest.version}`).join(', ');
     throw new Error(`not at ${version}: ${list}; run \`node scripts/release.mjs version ${version}\``);
   }
-  if (!changelogSection(version)) throw new Error(`CHANGELOG.md has no "## ${version}" section`);
+  if (!changelogSection(version)) throw new Error(`CHANGELOG.md has no "## ${version}" section with entries`);
   process.stdout.write(`every package is at ${version}, and CHANGELOG.md has its section\n`);
 } else if (command === 'notes') {
   const notes = changelogSection(requireVersion(argument));

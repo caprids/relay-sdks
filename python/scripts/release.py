@@ -4,7 +4,7 @@
 Every package under ``packages/`` moves at one version, and each pins the others it depends on exactly. Nothing here
 names a package: the names come from the ``pyproject.toml`` files, so a rename touches only them.
 
-    uv run python scripts/release.py version <x.y.z>   set every version and exact pin, then relock
+    uv run python scripts/release.py version <x.y.z>   set versions and exact pins, relock, cut the CHANGELOG.md section
     uv run python scripts/release.py check <x.y.z>     fail unless every package is at <x.y.z> and CHANGELOG.md has it
     uv run python scripts/release.py notes <x.y.z>     print that version's CHANGELOG.md section
     uv run python scripts/release.py smoke <dist dir>  install the built wheels into a fresh venv and import them
@@ -48,6 +48,21 @@ def changelog_section(version: str) -> str | None:
     return "\n".join(lines[start + 1 : end]).strip()
 
 
+def cut_changelog(version: str) -> bool:
+    """Turns ``## Unreleased`` into ``## <version>`` and leaves an empty ``## Unreleased`` above it.
+
+    The release PR itself then gives the next entry a place. Returns False when there is no ``## Unreleased`` heading.
+    """
+    path = ROOT / "CHANGELOG.md"
+    lines = path.read_text().split("\n")
+    if "## Unreleased" not in lines:
+        return False
+    heading = lines.index("## Unreleased")
+    lines[heading : heading + 1] = ["## Unreleased", "", f"## {version}"]
+    path.write_text("\n".join(lines))
+    return True
+
+
 def set_version(version: str) -> None:
     names = [project["name"] for _, project in packages()]
     for path, _ in packages():
@@ -57,7 +72,12 @@ def set_version(version: str) -> None:
             text = re.sub(rf'"{re.escape(name)}==[^"]*"', f'"{name}=={version}"', text)
         path.write_text(text)
     subprocess.run(["uv", "lock"], cwd=ROOT, check=True)
-    print(f'every package is now {version}; add a "## {version}" section to CHANGELOG.md')
+    if changelog_section(version) is not None:
+        print(f'every package is now {version}; CHANGELOG.md already has a "## {version}" section')
+    elif cut_changelog(version):
+        print(f'every package is now {version}, and CHANGELOG.md\'s Unreleased section is "## {version}"')
+    else:
+        print(f'every package is now {version}; add a "## {version}" section to CHANGELOG.md')
 
 
 def check(version: str) -> None:
@@ -70,8 +90,8 @@ def check(version: str) -> None:
             name = re.split(r"[<>=!~ ;\[]", requirement, maxsplit=1)[0]
             if name in names and requirement != f"{name}=={version}":
                 raise SystemExit(f"{project['name']} must pin {name}=={version}, not {requirement}")
-    if changelog_section(version) is None:
-        raise SystemExit(f'CHANGELOG.md has no "## {version}" section')
+    if not changelog_section(version):
+        raise SystemExit(f'CHANGELOG.md has no "## {version}" section with entries')
     print(f"every package is at {version} with exact pins, and CHANGELOG.md has its section")
 
 
