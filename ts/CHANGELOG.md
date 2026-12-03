@@ -14,8 +14,20 @@ each section says what changed and what to do about it. How to cut a release is 
   supervised subscriber on a local moq-relay 0.17.18 killed with SIGKILL went `reconnecting` 14.0 s after the kill and
   lost 500 of 50 objects a second, and now 4.0 s after it, losing about 220. The relay uses the 3 s too: a killed Node
   publisher's PUBLISH_DONE reached its subscriber 3.0 s after the kill, against 13.0 s before. A path that drops every packet for more than 3 s now ends the connection, where the relay's
-  10 s used to; a supervised connection redials. Browsers cannot set the WebTransport idle timeout and keep 10 s.
+  10 s used to; a supervised connection redials. Browsers cannot set the WebTransport idle timeout (Chromium's is 9 s against moq-relay 0.17.x).
   Nothing to change in an application.
+- `@caprid/relay`: a WebTransport session now keeps its path alive while it carries nothing, through the new `keepAlive`
+  connection option, on by default every 1000 ms. Once a session has neither sent nor received any MoQT data for the
+  interval, the SDK opens one MoQT PADDING unidirectional stream (type 0x132B3E28, draft-22 Section 11.5.1: the
+  receiver discards it; it holds only its type and FIN), and another every interval while the session stays silent
+  ([Keep-alive](../spec/behavior.md#keep-alive)). A browser page that only listens sends nothing, and Chrome's own
+  keep-alive does not fire before its 9 s idle timeout, so after a network change moq-relay 0.17.x never learned the new
+  address: the session died at 9 s and the supervised subscriber reconnected 0.4 s later, gaps of 9.4-9.6 s (R-45-01).
+  A client with something to send migrated in about 48 ms. moq-relay 0.17.9 and 0.17.10 read the padding stream and
+  drop it. Native QUIC (`@caprid/relay-quic`) and WebSocket are unchanged. Most apps need to do nothing: it adds one tiny
+  unidirectional stream a second on an idle session and none on one that carries media. Pass
+  `keepAlive: { intervalMs }` to change the interval, or `keepAlive: false` for the old behavior, for example in a test
+  that counts the streams a connection opens.
 - `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
   `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
   opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
@@ -79,6 +91,15 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/moq-core`: the publish session finds a subscription by its alias, and counts a served namespace's kept
   tracks, instead of scanning every track it holds; a busy folder mapper spent about 19% of its main thread on those
   scans. Behaviour is unchanged.
+- `@caprid/relay`: a frame reader's diagnostics count an arrival gap only within one subscription's delivery. Each
+  accepted subscription (`onSubscribed`) measures from its own first object, so a reader the application keeps across
+  wants (one per media kind, as Huddle does) no longer reports the time between one want ending and a later want's
+  first object as an `arrival-gap`: a video layer that went to none and came back four minutes later logged a
+  240-second gap. A stall within a want is still a gap. Nothing to change in an application.
+- `@caprid/relay`: `publishDiagnostics` keeps an event's `source` in its stand-in for an event JSON cannot encode only
+  when JSON can encode the `source` too, as Python's SDK does. The root recorder keeps whatever `source` the
+  application gives, and one JSON cannot encode (a BigInt) made the stand-in throw, which stopped the `diag.events`
+  replay for good. Nothing to change in an application.
 
 ## 0.7.0
 

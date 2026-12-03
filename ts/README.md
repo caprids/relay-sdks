@@ -148,6 +148,19 @@ once a mapper is busy. `serveNamespace` raises the connection's stream credit to
 QUIC. See
 [served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
 
+## Keep-alive
+
+A WebTransport session that carries nothing, such as a page that only listens, sends a tiny MoQT PADDING stream
+after 1 second of silence, and again every second while it stays silent. It keeps the path alive, so the relay learns a
+new address after a network change. A session that sends or receives media sends none. Native QUIC and WebSocket
+connections send none. Change the interval or turn it off
+([keep-alive](https://github.com/caprids/relay-sdks/blob/main/ts/GUIDE.md#keep-alive)):
+
+```ts
+await connectRelaySubscriber({ getToken, keepAlive: { intervalMs: 2000 } });
+await connectRelaySubscriber({ getToken, keepAlive: false });
+```
+
 ## Node
 
 `@caprid/relay/node` exports everything `@caprid/relay` does. Its `connectRelayPublisher`,

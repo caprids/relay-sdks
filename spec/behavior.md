@@ -129,6 +129,73 @@ against that file.
 - [Supervised connections](#supervised-connections) replace their connection make-before-break
   before the credential expires. See [rotation](#rotation).
 
+### Keep-alive
+
+- A connection whose client sends nothing cannot survive an address change or a NAT rebinding.
+  Only the client can start a migration
+  ([RFC 9000 Section 9](https://www.rfc-editor.org/rfc/rfc9000#section-9)), and surviving a
+  rebinding needs the peer behind the new address to send after it
+  ([RFC 9308 Section 3.2](https://www.rfc-editor.org/rfc/rfc9308#section-3.2)). The relay's own
+  pings go to the old address and cannot help. The SDK schedules no application-level keep-alive
+  except the PADDING stream below. Keeping a connection open is otherwise left to peer traffic and
+  the transport's own keep-alive, the first of the options
+  [draft-22 Section 15.6.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-15.6.1)
+  lists for keeping an idle session open.
+- Native QUIC uses the QUIC stack's keep-alive. `@caprid/relay-quic` has quinn send one once it
+  has sent nothing for 1 second, and Python's native QUIC transport sends a QUIC PING once it has
+  sent nothing for 1 second. A WebSocket runs over TCP, and sends no keep-alive of the SDK's.
+- Both native transports offer a 3-second QUIC idle timeout (Python's only when the caller's
+  `QuicConfiguration` left aioquic's 60-second default). Both ends use the lower of the two offers
+  (RFC 9000 §10.1) and moq-relay offers 10 seconds, so the 3 seconds decide how soon a relay that
+  dies without a CONNECTION_CLOSE or a GOAWAY is noticed: 3 to 4 seconds after the last packet heard
+  on a low-latency path, since a PING sent after it restarts the timer. The timer is never shorter
+  than three probe timeouts (RFC 9000 §10.1), so on a path with a long or variable round trip it
+  runs longer, and a stalled Python event loop reports it late. With 30 seconds (TypeScript) and 60
+  (Python) it was the relay's 10 seconds plus up to one keep-alive interval: a subscriber on a local
+  moq-relay 0.17.18 killed with SIGKILL went `reconnecting` 14.0 s (TypeScript) and 15.0 s (Python)
+  after the kill, and 3.99-4.02 s with 3 seconds. The relay notices the SDK's own death as soon. A
+  browser cannot set its WebTransport idle timeout (Chromium's is 9 seconds against moq-relay
+  0.17.x, below). The replacement subscription starts live, as after any restart; `fill()` asks for
+  the gap.
+- A browser's WebTransport gives the page no QUIC PING. Against moq-relay 0.17.x, Chromium's own
+  keep-alive does not fire before its 9-second idle timeout. So a page that only listens sends
+  nothing. After an address change its session ended at that timeout and a supervised subscriber
+  reconnected about 0.4 s later, while a page with anything to send migrated in about 48 ms
+  (voice benchmark finding R-45-01).
+- So on a WebTransport session (the transport factory's `'webtransport'` framing, the default)
+  the TypeScript SDK sends its own keep-alive. Once the session has neither sent nor received any
+  MoQT data for the keep-alive interval, it opens one unidirectional PADDING stream and another
+  every interval while that stays true. MoQT data is a stream the peer opens, or a chunk, FIN or
+  reset in either direction; the SDK's sessions carry no datagrams. The PADDING stream holds
+  only its stream type, `0x132B3E28`, and FIN. The receiver must discard it
+  ([draft-22 Section 11.5.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.5.1)),
+  and moq-relay 0.17.9 and 0.17.10 read it to its end and drop it, on `moqt-20` and `moqt-22`. A
+  session that sends or receives media sends none.
+- The interval is 1000 ms by default, for every WebTransport session: publisher, subscriber, or
+  one connection that does both (`connectRelay`), supervised or not, and through `withWebSocketFallback()` when WebTransport wins.
+  `keepAlive: { intervalMs }` sets it, from 0 (exclusive) to 2147483647, and `keepAlive: false`
+  turns it off. Any other value is an argument error, raised before anything connects. The
+  keep-alive starts once SETUP has completed, counts silence from the last data, and stops at the first sign
+  the connection is ending: the transport's closure settling, the peer's incoming streams ending or
+  failing, or the connection closing. It never asks an ending transport for a stream (Chromium has
+  crashed when asked for one on a torn-down WebTransport). A PADDING stream that cannot be opened
+  or written is skipped and never ends the connection. At most one open is pending at a time. One the transport holds
+  back (no stream credit) is written only if the session has carried nothing for an interval when
+  it opens, and reset otherwise; the next one is due an interval after the later of that write and
+  the last traffic.
+- A PADDING stream is data outstanding until the relay acknowledges it. So in Chromium a listener
+  whose path hears nothing at all is closed by blackhole detection, about 5 s after the first
+  unanswered PADDING stream ([browser QUIC limits](relay-interop.md#browser-quic-limits)), rather
+  than at the 9 s idle timeout. A supervised connection reconnects sooner; an outage of 6-9 s that
+  a silent listener used to outlast now ends its session. Inferred from the two Chromium limits,
+  not measured.
+- Never PADDING datagrams. Draft-22 Section 11.5.2 has the receiver discard them, but moq-relay
+  0.17.x reads every datagram as an OBJECT and ends the session on one that is not.
+- The keep-alive keeps the path alive, so the relay learns a new address. It does not detect a dead
+  path ([issue #403](https://github.com/muxinc/relay-sdks/issues/403)). A browser can run timers
+  less often in a hidden tab, and the keep-alive with them.
+- TypeScript only: the Python SDK dials no WebTransport.
+
 ## Error identities and operation phases
 
 Branch on `code` and `phase`, not message wording. SDK lifecycle errors use these stable codes:
@@ -310,25 +377,10 @@ Messages are not a compatibility contract. The class and the point of rejection 
   main declares it and enforces the budget per subscription; moq-relay 0.17.x does neither
   ([subscriber max age](relay-interop.md#subscriber-max-age-max_age)). Implemented in both SDKs.
 - The request timeout bounds only the subscription's initial response. An accepted subscription
-  has no application inactivity deadline. The SDK schedules no application-level keepalive: keeping
-  the transport connected is left to peer traffic and the transport's own keepalive, which
-  [draft-22 Section 15.6.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-15.6.1)
-  names as one way to keep an idle session open. In a browser that is the browser's own QUIC PING,
-  and `@caprid/relay-quic` has quinn send a keep-alive once it has sent nothing for 1 second.
-  Python's native QUIC transport sends a QUIC PING once it has sent nothing for 1 second. That PING
-  also lets a receive-only connection survive a NAT rebinding: the relay learns the new address from
-  it. Both native transports offer a 3-second QUIC idle timeout (Python's only when the caller's
-  `QuicConfiguration` left aioquic's 60-second default). Both ends use the lower of the two offers
-  (RFC 9000 §10.1) and moq-relay offers 10 seconds, so the 3 seconds decide how soon a relay that
-  dies without a CONNECTION_CLOSE or a GOAWAY is noticed: 3 to 4 seconds after the last packet heard
-  on a low-latency path, since a PING sent after it restarts the timer. The timer is never shorter
-  than three probe timeouts (RFC 9000 §10.1), so on a path with a long or variable round trip it
-  runs longer, and a stalled Python event loop reports it late. With 30 seconds (TypeScript) and 60 (Python) it was
-  the relay's 10 seconds plus up to one keep-alive interval: a subscriber on a local moq-relay 0.17.18
-  killed with SIGKILL went `reconnecting` 14.0 s (TypeScript) and 15.0 s (Python) after the kill, and
-  3.99-4.02 s with 3 seconds. The relay notices the SDK's own death as soon. A browser cannot set its
-  WebTransport idle timeout and keeps the relay's 10 seconds. The replacement subscription starts
-  live, as after any restart; `fill()` asks for the gap.
+  has no application inactivity deadline. Keeping the connection open is left to peer traffic and
+  the connection's [keep-alive](#keep-alive): a PADDING stream on a WebTransport session, the QUIC
+  stack's keep-alive on native QUIC. Either also lets a receive-only connection survive a NAT
+  rebinding: the relay learns the new address from it.
 - `update()` sends REQUEST_UPDATE, which the draft allows only on an accepted subscription
   ([draft-22 Section 3.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.1)).
   An update issued before acceptance is queued in order and sent when SUBSCRIBE_OK arrives. At most
@@ -2585,7 +2637,9 @@ fallback factory.
     none, because an event is not superseded and a lost one is gone until the next replay.
   - An event or a section value JSON cannot encode (a BigInt, a cycle; in Python also any value of no
     JSON type, such as a set or bytes) is sent as `{ "error": "not encodable as JSON" }` in its place,
-    an event keeping `t`, `seq`, `kind` and `source`; the rest of the object is sent as it is. A
+    an event keeping `t`, `seq`, `kind` and `source` (a `source` only when JSON can encode it: the
+    root recorder keeps whatever `source` the application gives); the rest of the object is sent as
+    it is. A
     float that is not finite is sent as `null`, as `JSON.stringify` writes it, in both SDKs.
 - Demand is the relay's own subscription, shared by every follower, so a follower that subscribes
   while another already does gets live events but no replay from the client; a location filter on
@@ -2716,8 +2770,11 @@ fallback factory.
     `arrival-gap` event (`ms`) when the silence before an object is longer than 250 ms and than eight
     times the moving average of the ordinary intervals. That average starts from the median of the
     first four intervals, before which no gap is judged, so a slow cadence is learned rather than
-    reported. The silence around a Restart or Move is not a gap, and a Restart or Move starts the
-    reorder count's order and the delay spread over. `delaySpreadMs` is `{ p50, p95, max }`, by
+    reported. A gap counts only within one subscription's delivery: the silence around a Restart or
+    Move is not a gap, nor is the silence before an accepted subscription's first object (each
+    `onSubscribed` starts the measure over), so a reader the application keeps across wants counts
+    no gap for the time between one want ending and a later want's first object. A Restart or Move
+    starts the reorder count's order and the delay spread over. `delaySpreadMs` is `{ p50, p95, max }`, by
     nearest rank, over the objects of the last five seconds that carry a LOC Timestamp: each one's
     arrival time less its media time (in the Timescale the object or the track declares,
     microseconds without one), less the least of them in the window, so the two clocks need no

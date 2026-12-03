@@ -14,6 +14,10 @@ is in [docs/releasing.md](../docs/releasing.md).
   the kill and lost 483 of 50 objects a second, and now 4.0 s after it, losing 206. The relay uses the 3 s for
   the connection too, so it notices a crashed Python publisher sooner (about 3 s for a Node one, measured). A `QuicConfiguration` passed to `connect_quic` keeps any `idle_timeout` other
   than aioquic's 60 s default; set one to keep a connection open across a longer silence.
+- `caprid-relay`: a frame reader's diagnostics count an arrival gap only within one subscription's delivery, as in the
+  TypeScript SDK. Each accepted subscription (`on_subscribed`) measures from its own first object, so a reader the
+  application keeps across wants no longer reports the time between one want ending and a later want's first object
+  as an `arrival-gap`. A stall within a want is still a gap. Nothing to change in an application.
 
 ## 0.7.0
 

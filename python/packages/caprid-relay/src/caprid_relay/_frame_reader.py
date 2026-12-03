@@ -70,7 +70,9 @@ class FrameReader(Generic[F]):
     latest (``sinceObjectMs``), its arrival gaps and the longest, the objects that arrived after a later one and the
     longest such wait, the spread of arrival delays over the last five seconds, and the sequencer's counters
     (``sequencer``, under the TypeScript SDK's names), and an ``arrival-gap`` event when objects stop for longer than
-    250 ms, or eight times their usual interval if that is longer. Give each reader its own scope.
+    250 ms, or eight times their usual interval if that is longer. A gap counts only within one subscription: the
+    silence before an accepted subscription's first object (a later want handed the same reader) and around a Restart
+    or a Move is not one. Give each reader its own scope.
     """
 
     def __init__(self, sequencer: FrameReaderSequencer[F], *, diagnostics: Diagnostics | None = None) -> None:
@@ -183,6 +185,8 @@ class FrameReader(Generic[F]):
     def _subscribed(self, info: SubscribeOk) -> None:
         if not self._closed:
             self._sequencer.track_properties = info.track_properties
+            if self._arrivals is not None:
+                self._arrivals.subscribed()
 
     def _object(self, obj: MoqtObject) -> None:
         if self._arrivals is not None and not self._closed:

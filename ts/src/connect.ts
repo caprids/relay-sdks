@@ -44,6 +44,7 @@ export type {
   ConnectRelayOptions,
   ConnectRelaySubscriberOptions,
   RelayCredential,
+  RelayKeepAliveOptions,
   RelayTransportFactory,
   TransportFallback,
   TransportFraming,

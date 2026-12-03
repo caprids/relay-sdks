@@ -707,6 +707,12 @@ class ArrivalReport:
         if isinstance(track, str) and not isinstance(namespace, str):
             self._reading = {"namespace": "/".join(namespace), "track": track}
 
+    def subscribed(self) -> None:
+        """An accepted subscription: its arrivals are measured from its own first object, so the silence before it (no
+        want held the track, or the want waited for the relay) is not a gap. A move's acceptance comes as
+        ``on_switched`` instead, which calls :meth:`restarted`."""
+        self._last_at = None
+
     def restarted(self) -> None:
         """A replaced subscription: the silence around it is the restart, which the want reports, and its timeline is
         new."""
