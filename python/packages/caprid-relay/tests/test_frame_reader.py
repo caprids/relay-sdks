@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
+from unittest.mock import patch
 
 import pytest
 from core_helpers.waiting import wait_for
@@ -125,6 +126,56 @@ async def test_a_restart_and_a_move_start_over_and_reach_the_application() -> No
     assert ids(frames) == [(7, 0, None), (2, 0, "restart"), (0, 0, "restart")]
     assert frames[2].timestamp_us == 1000
     assert seen == ["stale", "moved"]
+
+
+async def test_a_later_subscription_after_reading_one_starts_over_so_the_new_track_is_not_judged_behind() -> None:
+    # A want handed the same reader again, for another track (one simulcast layer, then another): group IDs count per
+    # track, so the new one's may sit far below the old one's.
+    sequencer = FrameSequencer(PlayoutClock())
+    reader = FrameReader(sequencer)
+    handlers = reader.want_handlers()
+    assert handlers.on_subscribed is not None and handlers.on_object is not None
+    assert handlers.on_subgroup_end is not None
+
+    def read_groups(groups: list[int], start_us: int) -> None:
+        assert handlers.on_object is not None and handlers.on_subgroup_end is not None
+        for index, group in enumerate(groups):
+            handlers.on_object(obj(group, 0, start_us + index * 1_000_000))
+            handlers.on_object(obj(group, 1, start_us + index * 1_000_000 + 33_333))
+            handlers.on_subgroup_end(SubgroupEnd(group_id=group, subgroup_id=0, end_of_group=True))
+
+    handlers.on_subscribed(ok([]), ("a",), "video-mid")
+    read_groups([300, 301], 0)
+    assert len(await asyncio.wait_for(take(reader, 4), 1)) == 4
+    handlers.on_subscribed(ok([]), ("a",), "video-hi")
+    read_groups([140, 141, 142], 600_000_000)
+    assert sequencer.stats.behind == 0
+    assert ids(await asyncio.wait_for(take(reader, 6), 1)) == [
+        (140, 0, "restart"),
+        (140, 1, None),
+        (141, 0, None),
+        (141, 1, None),
+        (142, 0, None),
+        (142, 1, None),
+    ]
+
+
+def test_does_not_start_over_at_the_first_subscription_or_at_one_right_after_a_restart() -> None:
+    sequencer = FrameSequencer(PlayoutClock())
+    reader = FrameReader(sequencer)
+    handlers = reader.want_handlers()
+    assert handlers.on_subscribed is not None and handlers.on_object is not None
+    assert handlers.on_restarted is not None
+    with patch.object(sequencer, "restart", wraps=sequencer.restart) as restart:
+        handlers.on_subscribed(ok([]), ("a",), "video")
+        assert restart.call_count == 0
+        handlers.on_object(obj(0, 0, 0))
+        handlers.on_restarted("stale", ("a",))
+        handlers.on_subscribed(ok([]), ("a",), "video")
+        assert restart.call_count == 1
+        handlers.on_object(obj(5, 0, 0))
+        handlers.on_subscribed(ok([]), ("a",), "video")
+        assert restart.call_count == 2
 
 
 async def test_a_reset_group_is_passed_over() -> None:

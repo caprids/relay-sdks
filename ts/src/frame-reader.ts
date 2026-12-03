@@ -67,7 +67,8 @@ export interface FrameReaderOptions<F> {
 export interface FrameReader {
   /**
    * Takes the track properties, which may declare the Timescale, and from a want where the subscription was made, for
-   * diagnostics.
+   * diagnostics. A later subscription accepted after the reader read objects (a new want handed the same reader) starts
+   * the sequencer over and marks the next frame, as a Restart does: its group IDs are its own track's.
    */
   onSubscribed(info: SubscribeOk, context?: WantTarget): void;
   /** Feeds the object to the sequencer and delivers what is ready. */
@@ -107,6 +108,9 @@ export function createFrameReader<F>(sequencer: FrameReaderSequencer<F>, options
   let draining = false;
   let again = false;
   let generation = 0;
+  // An object arrived since the sequencer last started over: a subscription accepted now is a later one on this reader
+  // (an application reuses it for a new want, or a want's next track), whose group IDs are its own, not the old floor's.
+  let read = false;
 
   const drain = () => {
     if (closed) return;
@@ -156,18 +160,32 @@ export function createFrameReader<F>(sequencer: FrameReaderSequencer<F>, options
   const restart = (apply: () => void) =>
     event(() => {
       generation++;
+      read = false;
       apply();
     });
 
   return {
     onSubscribed(info, context) {
       if (closed) return;
-      sequencer.trackProperties = info.trackProperties;
-      arrivals?.subscribed();
+      if (read) {
+        // A later subscription on a reader that already read one: start over, as at a Restart, so its frames are not
+        // judged behind the old track's groups. The first, and one right after a Restart (a want's retry), need not.
+        arrivals?.restarted();
+        restart(() => {
+          sequencer.restart();
+          sequencer.trackProperties = info.trackProperties;
+        });
+      } else {
+        sequencer.trackProperties = info.trackProperties;
+        arrivals?.subscribed();
+      }
       if (context) arrivals?.target(context);
     },
     onObject(object) {
-      if (!closed) arrivals?.arrived(object);
+      if (!closed) {
+        read = true;
+        arrivals?.arrived(object);
+      }
       event(() => sequencer.object(object));
     },
     onSubgroupEnd({ groupId }) {

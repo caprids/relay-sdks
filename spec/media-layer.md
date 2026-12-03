@@ -722,7 +722,11 @@ package, so the reader takes the sequencer as an argument.
   keyframe marked `resync` (#511). A video-only stream has no audio track to reset the shared
   clock, so without this a gap during a backlog would keep the backlog as latency.
 - **Restart and Move.** A want's Restart or Move restarts the sequencer, since group IDs start over,
-  and marks the next frame `restart`.
+  and marks the next frame `restart`. So does a later subscription accepted on a reader that already
+  read one, since its group IDs are its own track's: a Huddle listener that kept its video reader
+  across a layer change through none (video-mid, unwanted, then video-hi wanted) judged video-hi's
+  groups, about 150 below video-mid's, as behind, and dropped all 8,427 of its frames for 5 min
+  until they passed (call wxj-qbcb-amj, 2026-12-03).
 
 Measured live on 2026-10-15: the A/V test (`mise run ts:test:av-sync`) in Chromium 147 against
 `sjc.relay.mux.global`, through a UDP impairment proxy that, 4 s into playback, either blacked out

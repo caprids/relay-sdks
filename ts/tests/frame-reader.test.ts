@@ -33,12 +33,13 @@ function setup() {
   let nowUs = 0;
   const clock = createPlayoutClock({ now: () => nowUs });
   const frames: SequencedFrame[] = [];
-  const reader = createFrameReader(createFrameSequencer({ clock }), { onFrame: (frame) => frames.push(frame) });
+  const sequencer = createFrameSequencer({ clock });
+  const reader = createFrameReader(sequencer, { onFrame: (frame) => frames.push(frame) });
   const advance = (us: number) => {
     nowUs += us;
     vi.advanceTimersByTime(us / 1000);
   };
-  return { clock, frames, reader, advance };
+  return { clock, frames, sequencer, reader, advance };
 }
 
 afterEach(() => {
@@ -130,6 +131,49 @@ describe('createFrameReader', () => {
       [0, 0, 'restart'],
     ]);
     expect(frames[2]?.timestampUs).toBe(1000);
+  });
+
+  it('starts over when a later subscription is accepted after it read one, so the new track is not judged behind', () => {
+    // A want handed the same reader again, for another track (one simulcast layer, then another): group IDs count per
+    // track, so the new one's may sit far below the old one's.
+    const { frames, sequencer, reader } = setup();
+    const subscribed = { trackAlias: 1, parameters: {} as never, trackProperties: [] };
+    const readGroups = (groups: number[], startUs: number) => {
+      for (const [index, groupId] of groups.entries()) {
+        reader.onObject(object(groupId, 0, startUs + index * 1_000_000));
+        reader.onObject(object(groupId, 1, startUs + index * 1_000_000 + 33_333));
+        reader.onSubgroupEnd({ groupId });
+      }
+    };
+    reader.onSubscribed(subscribed);
+    readGroups([300, 301], 0);
+    expect(frames).toHaveLength(4);
+    reader.onSubscribed({ ...subscribed, trackAlias: 2 });
+    readGroups([140, 141, 142], 600_000_000);
+    expect(sequencer.stats.behind).toBe(0);
+    expect(ids(frames.slice(4))).toEqual([
+      [140, 0, 'restart'],
+      [140, 1],
+      [141, 0],
+      [141, 1],
+      [142, 0],
+      [142, 1],
+    ]);
+  });
+
+  it('does not start over at the first subscription, or at one right after a Restart', () => {
+    const { sequencer, reader } = setup();
+    const restart = vi.spyOn(sequencer, 'restart');
+    const subscribed = { trackAlias: 1, parameters: {} as never, trackProperties: [] };
+    reader.onSubscribed(subscribed);
+    expect(restart).not.toHaveBeenCalled();
+    reader.onObject(object(0, 0, 0));
+    reader.onRestarted();
+    reader.onSubscribed(subscribed);
+    expect(restart).toHaveBeenCalledOnce();
+    reader.onObject(object(5, 0, 0));
+    reader.onSubscribed(subscribed);
+    expect(restart).toHaveBeenCalledTimes(2);
   });
 
   it('ends the batch in hand when onFrame restarts the reader, and never interleaves batches', () => {
