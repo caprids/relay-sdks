@@ -85,6 +85,12 @@ export interface RelaySubscriptionHandlers {
   onError?(error: RequestError): void;
   /** One object arrived. Payloads are uninterpreted bytes. Objects can arrive after onPublisherDone. */
   onObject?(object: MoqtObject): void;
+  /**
+   * One object a `fill()` of this subscription delivered, never also reported as `onObject`. It can repeat an object
+   * `onObject` delivered. Each group's objects arrive in order, but groups fetched at the same time can interleave.
+   * Fetched objects carry no timestamp on moq-relay 0.17.x, so place them by group ID.
+   */
+  onFillObject?(object: MoqtObject): void;
   /** A subgroup stream finished cleanly (FIN). */
   onSubgroupEnd?(info: { groupId: number; subgroupId: number; endOfGroup: boolean }): void;
   /**
@@ -281,7 +287,18 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
   /** One product subscription per public call; both entry points bind the core the same way. */
   const subscription = (admitted: MoqtSubscribeOptions, consumers: SubscriptionConsumer[]) =>
     createSubscription(
-      { subscribe: (handlers) => connected.subscribe(admitted, handlers), protocol, observeClosed },
+      {
+        subscribe: (handlers) => connected.subscribe(admitted, handlers),
+        fetch: (parameters, handlers) => {
+          assertOpen();
+          return connected.fetch(
+            { trackNamespace: admitted.trackNamespace, trackName: admitted.trackName, parameters },
+            handlers,
+          );
+        },
+        protocol,
+        observeClosed,
+      },
       consumers,
     );
 
@@ -350,6 +367,7 @@ const EVENT_HANDLERS = {
   stateNotify: 'onStateNotify',
   goaway: 'onGoaway',
   updateOk: 'onUpdateOk',
+  fillObject: 'onFillObject',
 } as const satisfies Record<SubscriptionEvent['type'], keyof RelaySubscriptionHandlers>;
 
 /**
