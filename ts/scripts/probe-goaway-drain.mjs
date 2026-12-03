@@ -291,7 +291,8 @@ const summary = {
   dials,
   events,
 };
-const pass = longestGap < maxGapMs && lost.length <= maxLost && publisher.status === 'live' && subscriber.status === 'live';
+const pass =
+  longestGap < maxGapMs && lost.length <= maxLost && publisher.status === 'live' && subscriber.status === 'live';
 console.log(JSON.stringify({ result: pass ? 'PASS' : 'FAIL', ...summary }, null, 2));
 subscriber.close();
 await publisher.close().catch(() => {});

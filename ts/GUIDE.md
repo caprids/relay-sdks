@@ -662,8 +662,8 @@ Namespaces already announced arrive first, about one round trip after the call. 
 The relays deployed today do not mark the end of what was already announced, so `loaded` is an
 estimate there: it comes once no namespace has arrived for 50 ms (`SNAPSHOT_QUIET_MS`), and at most
 1 s (`SNAPSHOT_LIMIT_MS`) after the relay accepts the request. A publisher's clean `close()` shows
-up as `unannounced` within a few hundred milliseconds. A crashed publisher shows up only at the relay's QUIC idle timeout, about 12 s
-later. An announce on another relay of the cluster looks the same as a local one.
+up as `unannounced` within a few hundred milliseconds. A crashed publisher shows up only at the relay's QUIC idle timeout: about 12 s
+later for a publisher in a browser, about 3 s for one in Node or Python, whose transports offer a 3 s idle timeout. An announce on another relay of the cluster looks the same as a local one.
 
 A prefix matches whole fields. A prefix the token does not cover stays silent rather than being
 rejected. One connection discovers each prefix tree once. A prefix that equals, contains, or falls
@@ -927,7 +927,7 @@ What the view reports, and when:
   ms later from another relay of the cluster. The view waits 100 ms after the relay withdraws a
   root's last namespace before it removes the root.
 - A crashed or frozen publisher stays announced until the relay's idle timeout. The view removes its
-  root 10 to 13 s after the crash.
+  root 10 to 13 s after the crash for a publisher in a browser, about 3 s after it for one in Node or Python.
 - A publisher's token rotation reports nothing. Neither does the subscriber's own rotation.
 - While the subscriber reconnects, the view keeps its last state. Once the new connection has
   loaded, one `onChanged` reports what changed meanwhile, with additions and removals together. A
@@ -1020,7 +1020,7 @@ How fast a view learns that a member has gone:
 | --- | --- | --- |
 | The member closed its publisher | `left` | About 105 ms later on the same relay |
 | The member crashed or froze | `stale` | 6 s after its last heartbeat, with the default 2 s heartbeat |
-| The member crashed or froze | `left` | 10 to 13 s later, at the relay's idle timeout |
+| The member crashed or froze | `left` | At the relay's idle timeout: 10 to 13 s later in a browser; about 3 s after a crash in Node, before `stale` |
 
 To change the track name or the heartbeat, pass the same `track` and `heartbeatMs` to both
 `publishPresence` and `createPresenceView`. The track format is plain JSON with no added fields, so

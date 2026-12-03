@@ -10,7 +10,8 @@ export const PRESENCE_TRACK = 'presence';
 
 /**
  * How often a presence publisher resends an unchanged document by default. A view calls a member stale after three
- * heartbeats with nothing new (6 s), before the relay withdraws a crashed publisher at its idle timeout (about 10 s).
+ * heartbeats with nothing new (6 s), before the relay withdraws a crashed publisher in a browser at its idle timeout
+ * (about 10 s). One on a native QUIC transport, which offers a 3 s idle timeout, is withdrawn after about 3 s.
  */
 export const PRESENCE_HEARTBEAT_MS = 2000;
 

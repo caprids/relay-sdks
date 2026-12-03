@@ -7,8 +7,8 @@ connection with ALPN carrying the protocol. A launcher runs it with ``tests`` on
     python -m relay_helpers.conformance_peer [--framing native-quic]
 
 and it prints one JSON line, ``{"event": "listening", "port": <udp port>, "certificateHash": "<sha-256 hex>",
-"pid": <process id>}``: the pid is this process's own, for a test that kills it, since ``uv run`` starts it as a child. It
-then answers one JSON request per stdin line, ``{"id": n, "method": "...", "params": {...}}``, with
+"pid": <process id>}``: the pid is this process's own, for a test that kills it, since ``uv run`` starts it as a
+child. It then answers one JSON request per stdin line, ``{"id": n, "method": "...", "params": {...}}``, with
 ``{"id": n, "result": ...}`` or ``{"id": n, "error": "..."}`` on stdout, and exits when stdin closes. Requests may
 overlap: each runs as its own task.
 

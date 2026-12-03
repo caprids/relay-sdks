@@ -12,12 +12,19 @@ publisher writes one object every FRAME_MS (a group every GROUP_MS) on one track
 same process wants it, following generations. After WARMUP_MS the name is pointed at relay-2, and STEER_LEAD_MS later
 relay-1 gets SIGTERM with ``--drain-timeout DRAIN_TIMEOUT``: it sends GOAWAY and serves on until the timeout. The
 probe prints, as JSON, the longest gap between objects received around the drain, the objects lost, every status
-change and generation, and exits 1 if the gap reaches MAX_GAP_MS or anything is lost.
+change and generation, and exits 1 if the gap reaches MAX_GAP_MS or more than MAX_LOST objects are lost.
+
+SIGNAL=SIGKILL makes it a crash instead: relay-1 dies without a GOAWAY or a CONNECTION_CLOSE, and the clients on it
+notice only when their QUIC idle timeout passes; ``detectionMs`` is the time from the kill to the subscriber's
+``reconnecting``. PUBLISHER_RELAY=2 puts the publisher on relay-2 from the start, so the crash takes only the
+subscriber's connection, as when a publisher and its subscriber sit on different relays of a region. For a crash run,
+set MAX_GAP_MS and MAX_LOST to what it may lose, or read the numbers and ignore the exit code.
 
 Environment: MOQ_RELAY (path to the moq-relay binary, required; measured with 0.17.18), RELAY_PORT (default 15443),
-WARMUP_MS (3000), STEER_LEAD_MS (500), DRAIN_TIMEOUT (10s), AFTER_MS (time to run after the SIGTERM, default 13000),
+WARMUP_MS (3000), STEER_LEAD_MS (500), DRAIN_TIMEOUT (10s), AFTER_MS (time to run after the signal, default 13000),
 FRAME_MS (20), GROUP_MS (1000), MAX_GAP_MS (100), MESH (1; 0 runs the relays unmeshed), RELAY_LOG (a directory for
-the relays' logs; default the temporary directory, which is removed unless the run fails).
+the relays' logs; default the temporary directory, which is removed unless the run fails), SIGNAL (SIGTERM),
+PUBLISHER_RELAY (1), MAX_LOST (0).
 
     MOQ_RELAY=~/.cargo/bin/moq-relay uv run python scripts/probe_goaway_drain.py
 """
@@ -67,6 +74,11 @@ FRAME_MS = float(env.get("FRAME_MS", "20"))
 GROUP_MS = float(env.get("GROUP_MS", "1000"))
 MAX_GAP_MS = float(env.get("MAX_GAP_MS", "100"))
 MESH = env.get("MESH") != "0"
+SIGNAL = signal.Signals[env.get("SIGNAL", "SIGTERM")]
+PUBLISHER_RELAY = int(env.get("PUBLISHER_RELAY", "1"))
+if PUBLISHER_RELAY not in (1, 2):
+    raise SystemExit("PUBLISHER_RELAY must be 1 or 2")
+MAX_LOST = int(env.get("MAX_LOST", "0"))
 RELAY_VERSION = subprocess.run([RELAY_BINARY, "--version"], capture_output=True, check=True).stdout.decode().strip()
 
 DIR = Path(tempfile.mkdtemp(prefix="goaway-drain-"))
@@ -158,11 +170,11 @@ async def main() -> int:
     dials: list[list[Any]] = []
     configuration_ca = str(CA)
 
-    def create_transport(url: str, protocols: Sequence[str]) -> Any:
+    def create_transport(url: str, protocols: Sequence[str], *, pinned: int | None = None) -> Any:
         target = urlsplit(url)
         host, port = target.hostname, target.port
         if host == "relay.test":
-            host, port = "127.0.0.1", routed
+            host, port = "127.0.0.1", routed if pinned is None else pinned
         dials.append([round(now_ms()), str(port)])
         # Only the authority is rewritten: the query string carries the jwt the relay needs.
         netloc = host if port is None else f"{host}:{port}"
@@ -185,14 +197,24 @@ async def main() -> int:
     def publisher_status(status: str, error: BaseException | None) -> None:
         note(f"publisher {status}", None if error is None else str(error))
 
+    reconnecting_at: float | None = None  # When the subscriber first went ``reconnecting`` after the signal.
+    drain_at: float | None = None
+
     def subscriber_status(status: str, error: BaseException | None) -> None:
+        nonlocal reconnecting_at
         note(f"subscriber {status}", None if error is None else str(error))
+        if status == "reconnecting" and drain_at is not None and reconnecting_at is None:
+            reconnecting_at = now_ms()
+
+    def publisher_transport(url: str, protocols: Sequence[str]) -> Any:
+        # On relay-2 throughout with PUBLISHER_RELAY=2, else wherever the name points.
+        return create_transport(url, protocols, pinned=ports[1] if PUBLISHER_RELAY == 2 else None)
 
     publisher = await connect_supervised_publisher(
         url,
         namespace=root,
         get_token=get_token,
-        create_transport=create_transport,
+        create_transport=publisher_transport,
         on_status=publisher_status,
         on_generation=on_generation,
     )
@@ -269,8 +291,8 @@ async def main() -> int:
     note("steered to relay-2")
     await asyncio.sleep(STEER_LEAD_MS / 1000)
     drain_at = now_ms()
-    processes[0].send_signal(signal.SIGTERM)
-    note("relay-1 SIGTERM")
+    processes[0].send_signal(SIGNAL)
+    note(f"relay-1 {SIGNAL.name}")
     await asyncio.sleep(AFTER_MS / 1000)
     timer.cancel()
     await sending
@@ -300,6 +322,8 @@ async def main() -> int:
     summary = {
         "relay": RELAY_VERSION,
         "mesh": MESH,
+        "signal": SIGNAL.name,
+        "publisherRelay": PUBLISHER_RELAY,
         "drainTimeout": DRAIN_TIMEOUT,
         "steerLeadMs": STEER_LEAD_MS,
         "frameMs": FRAME_MS,
@@ -307,7 +331,8 @@ async def main() -> int:
         "received": len(received),
         "duplicates": duplicates,
         "longestGapMs": round(longest_gap),
-        "longestGapStartsMsAfterSigterm": gap_at,
+        "longestGapStartsMsAfterSignal": gap_at,
+        "detectionMs": None if reconnecting_at is None else round(reconnecting_at - drain_at),
         "lost": len(lost),
         "lostSequences": lost[:50],
         "lastReceived": last_received,
@@ -317,7 +342,12 @@ async def main() -> int:
         "dials": dials,
         "events": EVENTS,
     }
-    passed = longest_gap < MAX_GAP_MS and not lost and publisher.status == "live" and subscriber.status == "live"
+    passed = (
+        longest_gap < MAX_GAP_MS
+        and len(lost) <= MAX_LOST
+        and publisher.status == "live"
+        and subscriber.status == "live"
+    )
     print(json.dumps({"result": "PASS" if passed else "FAIL", **summary}, indent=2))
     subscriber.close()
     try:
