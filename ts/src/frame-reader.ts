@@ -68,7 +68,10 @@ export interface FrameReader {
   /**
    * Takes the track properties, which may declare the Timescale, and from a want where the subscription was made, for
    * diagnostics. A later subscription accepted after the reader read objects (a new want handed the same reader) starts
-   * the sequencer over and marks the next frame, as a Restart does: its group IDs are its own track's.
+   * the sequencer over and marks the next frame, as a Restart does: its group IDs are its own track's. That relies on a
+   * subscription's objects following its `onSubscribed`, as a subscription and a want deliver them: the session holds
+   * a data stream that outraces SUBSCRIBE_OK until the subscription is accepted, and a want delivers only its current
+   * subscription's objects, after its acceptance.
    */
   onSubscribed(info: SubscribeOk, context?: WantTarget): void;
   /** Feeds the object to the sequencer and delivers what is ready. */

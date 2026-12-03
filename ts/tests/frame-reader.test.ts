@@ -442,6 +442,54 @@ describe('createFrameReader through the relay hub', () => {
     expect(reading.ends).toEqual([]);
   });
 
+  // A reader kept across subscriptions (a want for one simulcast layer, then another) relies on each subscription's
+  // objects following its onSubscribed: the session holds a data stream that outraces SUBSCRIBE_OK until it is
+  // accepted. Here the second subscription's group arrives replayed from the relay's cache, at its acceptance.
+  it('reads a later subscription of another track, numbered below the first, on the same reader', async () => {
+    const hub = createRelayHub();
+    hubCleanup.push(() => hub.destroy());
+    const publisher = await connectRelayPublisher({ url, namespace, createTransport: hub.connectPublisher });
+    hubCleanup.push(() => publisher.close());
+    const subscriber = await connectRelaySubscriber({ url, createTransport: hub.connectSubscriber });
+    hubCleanup.push(() => subscriber.close());
+    const mid = publisher.registerTrack({ track: 'video-mid' });
+    const hi = publisher.registerTrack({ track: 'video-hi' });
+    const sequencer = createFrameSequencer({ clock: createPlayoutClock() });
+    const frames: SequencedFrame[] = [];
+    const order: string[] = [];
+    const reader = createFrameReader(sequencer, { onFrame: (frame) => frames.push(frame) });
+    const handlers = (track: string): RelaySubscriptionHandlers => ({
+      ...reader,
+      onSubscribed(info) {
+        order.push(`${track} subscribed`);
+        reader.onSubscribed(info);
+      },
+      onObject(object) {
+        order.push(`${track} object`);
+        reader.onObject(object);
+      },
+    });
+
+    const first = subscriber.subscribe({ namespace, track: 'video-mid' }, handlers('mid'));
+    await first.subscribed;
+    for (let index = 0; index < 3; index++) await (await writeGroup(mid, 2)).close();
+    await vi.waitFor(() => expect(frames).toHaveLength(6));
+    expect(frames.map((frame) => frame.groupId)).toEqual([0, 0, 1, 1, 2, 2]);
+    first.cancel();
+
+    hub.subscribeUpstream('video-hi');
+    await (await writeGroup(hi, 2)).close();
+    await vi.waitFor(() => expect(hub.objectCount('video-hi')).toBe(2));
+    subscriber.subscribe({ namespace, track: 'video-hi' }, handlers('hi'));
+    await vi.waitFor(() => expect(frames).toHaveLength(8));
+    expect(order.filter((event) => event.startsWith('hi'))).toEqual(['hi subscribed', 'hi object', 'hi object']);
+    expect(sequencer.stats.behind).toBe(0);
+    expect(ids(frames.slice(6))).toEqual([
+      [0, 0, 'restart'],
+      [0, 1],
+    ]);
+  });
+
   it('replays an ended group, and its end, to a later subscriber', async () => {
     const { hub, track, subscriber } = await connect();
     hub.subscribeUpstream('video');

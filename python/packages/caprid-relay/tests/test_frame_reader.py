@@ -12,6 +12,7 @@ from relay_helpers.relay_hub import RelayHub, create_relay_hub
 from caprid_relay import (
     RelayGroupWriter,
     RelaySubscriber,
+    RelaySubscriptionHandlers,
     RelayTrackWriter,
     connect_relay_publisher,
     connect_relay_subscriber,
@@ -376,3 +377,52 @@ async def test_replays_an_ended_group_and_its_end_to_a_later_subscriber(
     frames = await asyncio.wait_for(take(reading.reader, 10), 5)
     await wait_for(lambda: reading.ends == [0])
     assert [frame.object_id for frame in frames] == list(range(10))
+
+
+async def test_reads_a_later_subscription_of_another_track_numbered_below_the_first_on_the_same_reader() -> None:
+    # A reader kept across subscriptions (a want for one simulcast layer, then another) relies on each subscription's
+    # objects following its on_subscribed: the session holds a data stream that outraces SUBSCRIBE_OK until it is
+    # accepted. Here the second subscription's group arrives replayed from the relay's cache, at its acceptance.
+    hub = create_relay_hub()
+    publisher = await connect_relay_publisher(HUB_URL, namespace=HUB_NAMESPACE, create_transport=hub.connect_publisher)
+    subscriber = await connect_relay_subscriber(HUB_URL, create_transport=hub.connect_subscriber)
+    try:
+        mid, hi = publisher.register_track("video-mid"), publisher.register_track("video-hi")
+        sequencer = FrameSequencer(PlayoutClock())
+        reader: FrameReader[SequencedFrame] = FrameReader(sequencer)
+        order: list[str] = []
+        base = reader.subscription_handlers()
+        assert base.on_subscribed is not None and base.on_object is not None
+        on_subscribed, on_object = base.on_subscribed, base.on_object
+
+        def handlers(track: str) -> RelaySubscriptionHandlers:
+            def subscribed(info: SubscribeOk) -> None:
+                order.append(f"{track} subscribed")
+                on_subscribed(info)
+
+            def arrived(obj: MoqtObject) -> None:
+                order.append(f"{track} object")
+                on_object(obj)
+
+            return replace(base, on_subscribed=subscribed, on_object=arrived)
+
+        first = subscriber.subscribe(HUB_NAMESPACE, "video-mid", handlers("mid"))
+        await first.subscribed
+        for _ in range(3):
+            await (await write_group(mid, 2)).close()
+        frames = await asyncio.wait_for(take(reader, 6), 5)
+        assert [frame.group_id for frame in frames] == [0, 0, 1, 1, 2, 2]
+        first.cancel()
+
+        hub.subscribe_upstream("video-hi")
+        await (await write_group(hi, 2)).close()
+        await wait_for(lambda: hub.object_count("video-hi") == 2)
+        subscriber.subscribe(HUB_NAMESPACE, "video-hi", handlers("hi"))
+        frames = await asyncio.wait_for(take(reader, 2), 5)
+        assert [event for event in order if event.startswith("hi")] == ["hi subscribed", "hi object", "hi object"]
+        assert sequencer.stats.behind == 0
+        assert ids(frames) == [(0, 0, "restart"), (0, 1, None)]
+    finally:
+        subscriber.close()
+        await publisher.close()
+        hub.destroy()
