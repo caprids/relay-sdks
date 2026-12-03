@@ -34,6 +34,9 @@ function fakeSubscription() {
       requestId: 0,
       cancel,
       update() {},
+      fill: () => {
+        throw new Error('not used');
+      },
       attach: () => () => {},
       accepted: false,
       end: undefined,
