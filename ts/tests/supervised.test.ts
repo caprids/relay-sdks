@@ -1160,6 +1160,44 @@ describe('waking on the namespace announced again', () => {
     await until(() => fake().subscriptions.length === 2, 'resubscribed after the backoff');
   });
 
+  it('a catch-up never passes through the retry loop: it opens at once, and a later TRACK_ENDED still waits for the return', async () => {
+    const { subscriber, connections } = await start();
+    const restarted: string[] = [];
+    subscriber.want(
+      'v',
+      { namespace: ['room'], track: 'v', retry: slow },
+      {
+        onRestarted: ({ reason }) => restarted.push(reason),
+      },
+    );
+    const fake = () => connections[0]!;
+    await until(() => fake().subscriptions.length === 1, 'subscribed');
+    const late = fake().subscriptions[0]!;
+    late.accept();
+    late.object(1);
+    late.object(2);
+    // The late subscription progressed, so the replacement opens now, not after the 10 s backoff.
+    subscriber.catchUp('v');
+    await until(() => fake().subscriptions.length === 2, 'replacement at once');
+    const replacement = fake().subscriptions[1]!;
+    // Made before the break: the late subscription stays until the replacement delivers.
+    expect(late.cancelled).toBe(false);
+    replacement.accept();
+    replacement.object(9);
+    expect(late.cancelled).toBe(true);
+    expect(restarted).toEqual(['catch-up']);
+    replacement.done(); // TRACK_ENDED
+    await until(() => fake().discoveries.length === 1, 'watching the namespace');
+    const discovery = fake().discoveries[0]!;
+    discovery.push({ type: 'announced', namespace: ['room'] });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fake().subscriptions).toHaveLength(2);
+    discovery.push({ type: 'unannounced', namespace: ['room'] });
+    discovery.push({ type: 'announced', namespace: ['room'] });
+    await until(() => fake().subscriptions.length === 3, 'resubscribed on the return');
+    expect(restarted).toEqual(['catch-up', 'publisher-done']);
+  });
+
   it('holds one watch across refused attempts and wakes only on an announcement after the latest attempt', async () => {
     const { subscriber, connections } = await start();
     subscriber.want('v', { namespace: ['room'], track: 'v', retry: slow });
@@ -2905,6 +2943,39 @@ describe('rotation before the credential expires (#261)', () => {
       return { subscriber, connections, seen };
     }
 
+    it('keeps a catch-up whose backoff ends while the rotation waits for the new connection to find the generation', async () => {
+      const { subscriber, connections } = await subscribers();
+      const seen: string[] = [];
+      subscriber.want(
+        'v',
+        { namespace: ['room'], track: 'v', generations: true, retry: { initialDelayMs: 100, maxDelayMs: 100 } },
+        {
+          onObject: (object) => seen.push(`object ${object.groupId}`),
+          onRestarted: ({ reason }) => seen.push(`restarted ${reason}`),
+        },
+      );
+      await until(() => connections[0]!.discoveries.length === 1, 'discovery');
+      const generation = newGeneration(1_000);
+      connections[0]!.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+      const first = connections[0]!.subscriptions[0]!;
+      first.accept();
+      first.object(3);
+      // Still in its first group: the catch-up waits out the backoff (50-100 ms).
+      subscriber.catchUp('v');
+      subscriber.rotate();
+      await until(() => connections[1]?.discoveries.length === 1, 'discovery on the new connection');
+      // The backoff ends while the new connection has found no generation yet.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(connections[0]!.subscriptions).toHaveLength(1);
+      connections[1]!.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => connections[1]!.subscriptions.length === 1, 'replacement');
+      const replacement = connections[1]!.subscriptions[0]!;
+      replacement.accept();
+      replacement.object(9);
+      expect(seen).toEqual(['object 3', 'restarted catch-up', 'object 9']);
+    });
+
     it('moves a followed generation to the new connection silently', async () => {
       const { subscriber, connections, seen } = await following();
       const generation = newGeneration(1_000);
@@ -3268,6 +3339,7 @@ describe('SupervisedSubscriber.catchUp', () => {
       onSubscribed: () => seen.push('subscribed'),
       onObject: (object) => seen.push(`object ${object.groupId}`),
       onRestarted: ({ reason }) => seen.push(`restarted ${reason}`),
+      onSwitched: () => seen.push('switched'),
       onError: (error) => seen.push(`error ${(error as RelayError).code}`),
     };
     return { subscriber, connections, seen, handlers };
@@ -3276,7 +3348,7 @@ describe('SupervisedSubscriber.catchUp', () => {
   const slow = { initialDelayMs: 60_000, maxDelayMs: 60_000 };
   const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  it('replaces a subscription that moved past its first group at once, ignoring the retry backoff', async () => {
+  it('opens the replacement while the late subscription keeps delivering, and cancels it at the cutover', async () => {
     const { subscriber, connections, seen, handlers } = await start();
     subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
     await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
@@ -3286,18 +3358,24 @@ describe('SupervisedSubscriber.catchUp', () => {
     first.object(4);
     first.object(5);
     subscriber.catchUp('video');
-    await until(() => connections[0]!.subscriptions.length === 2, 'resubscribe without delay');
-    expect(first.cancelled).toBe(true);
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement without delay');
+    // Make before break: the relay still has a subscriber, so it keeps its own subscription upstream.
+    expect(first.cancelled).toBe(false);
     const second = connections[0]!.subscriptions[1]!;
     expect(second.options).toMatchObject({ namespace: ['room'], track: 'video' });
+    first.object(6);
     second.accept();
+    expect(first.cancelled).toBe(false);
     second.object(9);
+    expect(first.cancelled).toBe(true);
+    first.object(7); // the late one's backlog, after the cutover
     second.object(10);
     expect(seen).toEqual([
       'subscribed',
       'object 3',
       'object 4',
       'object 5',
+      'object 6',
       'restarted catch-up',
       'subscribed',
       'object 9',
@@ -3305,22 +3383,229 @@ describe('SupervisedSubscriber.catchUp', () => {
     ]);
   });
 
-  it('keeps replacing at once while each subscription progresses, so the backoff never builds', async () => {
+  it("cuts over at the replacement's first object, even a repeat, once the late subscription has ended", async () => {
     const { subscriber, connections, seen, handlers } = await start();
     subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
-    for (let round = 0; round < 3; round++) {
-      await until(() => connections[0]!.subscriptions.length === round + 1, `subscribe ${round}`);
-      const current = connections[0]!.subscriptions[round]!;
-      current.accept();
-      current.object(round * 10);
-      current.object(round * 10 + 1);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    first.object(4);
+    first.object(5);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    // The late subscription ends before the replacement delivers anything new.
+    first.terminate({ errorCode: 0x0, retryInterval: 0, reason: 'internal' });
+    await pause(10);
+    second.accept();
+    // A repeat of what the late one delivered: nothing else delivers now, so the replacement takes over here.
+    second.object(5);
+    // Cut over already, without waiting for an object the late one had not delivered.
+    expect(seen.slice(-2)).toEqual(['restarted terminated', 'subscribed']);
+    second.object(6);
+    expect(seen).toEqual([
+      'subscribed',
+      'object 3',
+      'object 4',
+      'object 5',
+      'restarted terminated',
+      'subscribed',
+      'object 6',
+    ]);
+    // Still the same attempt: no restart through the retry loop.
+    expect(connections[0]!.subscriptions).toHaveLength(2);
+  });
+
+  it('still reports the replacement acceptance at a catch-up cutover when onRestarted throws', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    const logged: unknown[] = [];
+    const original = console.error;
+    console.error = (error: unknown) => logged.push(error);
+    try {
+      subscriber.want(
+        'video',
+        { namespace: ['room'], track: 'video', retry: slow },
+        {
+          ...handlers,
+          onRestarted: (info) => {
+            handlers.onRestarted?.(info);
+            throw new Error('the application failed');
+          },
+        },
+      );
+      await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+      const first = connections[0]!.subscriptions[0]!;
+      first.accept();
+      first.object(3);
+      first.object(4);
       subscriber.catchUp('video');
+      await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+      const second = connections[0]!.subscriptions[1]!;
+      second.accept();
+      second.object(9);
+      expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'restarted catch-up', 'subscribed', 'object 9']);
+      expect(logged).toHaveLength(1);
+    } finally {
+      console.error = original;
     }
-    await until(() => connections[0]!.subscriptions.length === 4, 'fourth subscription');
+  });
+
+  it('skips an object the late subscription delivered when it arrives late after the cutover (§3.1)', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(4);
+    first.object(5);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    second.accept();
+    second.object(6);
+    expect(first.cancelled).toBe(true);
+    second.object(5, 0); // late on another stream
+    expect(seen).toEqual(['subscribed', 'object 4', 'object 5', 'restarted catch-up', 'subscribed', 'object 6']);
+  });
+
+  it("cuts over past the newest group's repeated prefix, at the first object the late subscription had not delivered", async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(5);
+    first.object(6, 0);
+    first.object(6, 1);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    second.accept();
+    // The newest group from its start: the first two the late one delivered already.
+    second.object(6, 0);
+    second.object(6, 1);
+    expect(second.cancelled).toBe(false);
+    expect(first.cancelled).toBe(false);
+    second.object(6, 2);
+    expect(first.cancelled).toBe(true);
+    expect(seen).toEqual([
+      'subscribed',
+      'object 5',
+      'object 6',
+      'object 6',
+      'restarted catch-up',
+      'subscribed',
+      'object 6',
+    ]);
+  });
+
+  it('cancels the replacement at once when its first repeat is from a group the late subscription already left', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    first.object(4);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    first.object(5);
+    first.object(6);
+    second.accept();
+    second.object(5);
+    expect(second.cancelled).toBe(true);
+    expect(first.cancelled).toBe(false);
+    expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'object 5', 'object 6']);
+  });
+
+  it('cancels a replacement no longer needed even when onObject throws at the object that shows it', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want(
+      'video',
+      { namespace: ['room'], track: 'video', retry: slow },
+      {
+        ...handlers,
+        onObject: (object) => {
+          handlers.onObject?.(object);
+          if (object.groupId === 7) throw new Error('the application failed');
+        },
+      },
+    );
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    first.object(4);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    first.object(5);
+    first.object(6);
+    second.accept();
+    second.object(6);
+    expect(() => first.object(7)).toThrow('the application failed');
+    expect(second.cancelled).toBe(true);
+    expect(first.cancelled).toBe(false);
+    expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'object 5', 'object 6', 'object 7']);
+  });
+
+  it('cancels the replacement, with no restart, when the late subscription has caught up by itself', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want(
+      'video',
+      { namespace: ['room'], track: 'video', retry: { initialDelayMs: 300, maxDelayMs: 300 } },
+      handlers,
+    );
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    first.object(4);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    // The late subscription reaches the live edge before the replacement delivers.
+    first.object(5);
+    first.object(6);
+    second.accept();
+    // The replacement starts with an object the late one delivered: a repeat, dropped while it may still catch up.
+    second.object(6);
+    expect(second.cancelled).toBe(false);
+    // The late one moves past the group the replacement started in: no backlog is left to drop.
+    first.object(7);
+    expect(second.cancelled).toBe(true);
+    expect(first.cancelled).toBe(false);
+    expect(seen).toEqual(['subscribed', 'object 3', 'object 4', 'object 5', 'object 6', 'object 7']);
+    // What made it late is downstream of the relay, where a replacement cannot skip it: the next catch-up waits out
+    // the backoff rather than doubling the traffic on that link again at once.
+    subscriber.catchUp('video');
+    await pause(100);
+    expect(connections[0]!.subscriptions).toHaveLength(2);
+    await until(() => connections[0]!.subscriptions.length === 3, 'another replacement after the backoff', 2_000);
+  });
+
+  it('keeps catching up at once while each subscription progresses, so the backoff never builds', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    connections[0]!.subscriptions[0]!.accept();
+    for (let round = 0; round < 3; round++) {
+      const current = connections[0]!.subscriptions[round]!;
+      current.object(round * 10 + 1);
+      current.object(round * 10 + 2);
+      subscriber.catchUp('video');
+      await until(() => connections[0]!.subscriptions.length === round + 2, `replacement ${round}`);
+      const next = connections[0]!.subscriptions[round + 1]!;
+      next.accept();
+      next.object(round * 10 + 10);
+      expect(current.cancelled).toBe(true);
+    }
     expect(seen.filter((entry) => entry === 'restarted catch-up')).toHaveLength(3);
   });
 
-  it('waits out the retry backoff when the subscription never left its first group', async () => {
+  it('waits out the retry backoff when the subscription never left its first group, still delivering it', async () => {
     const { subscriber, connections, seen, handlers } = await start();
     subscriber.want(
       'video',
@@ -3335,12 +3620,120 @@ describe('SupervisedSubscriber.catchUp', () => {
     subscriber.catchUp('video');
     // The backoff draws from its upper half: at least 150 ms.
     await pause(100);
-    expect(first.cancelled).toBe(true);
+    expect(first.cancelled).toBe(false);
     expect(connections[0]!.subscriptions).toHaveLength(1);
-    await until(() => connections[0]!.subscriptions.length === 2, 'resubscribe after the backoff', 2_000);
+    first.object(3, 2);
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement after the backoff', 2_000);
     connections[0]!.subscriptions[1]!.accept();
     connections[0]!.subscriptions[1]!.object(8);
-    expect(seen).toEqual(['subscribed', 'object 3', 'object 3', 'restarted catch-up', 'subscribed', 'object 8']);
+    expect(first.cancelled).toBe(true);
+    expect(seen).toEqual([
+      'subscribed',
+      'object 3',
+      'object 3',
+      'object 3',
+      'restarted catch-up',
+      'subscribed',
+      'object 8',
+    ]);
+  });
+
+  it('drops a replacement the relay refuses, and the late subscription carries on', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(1);
+    first.object(2);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    connections[0]!.subscriptions[1]!.reject(UNROUTABLE);
+    await pause(10);
+    first.object(3);
+    expect(first.cancelled).toBe(false);
+    // The late subscription moved on, so the next catch-up opens at once.
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 3, 'second replacement');
+    connections[0]!.subscriptions[2]!.accept();
+    connections[0]!.subscriptions[2]!.object(9);
+    expect(seen).toEqual([
+      'subscribed',
+      'object 1',
+      'object 2',
+      'object 3',
+      'restarted catch-up',
+      'subscribed',
+      'object 9',
+    ]);
+  });
+
+  it('hands a pending replacement to a rotation, which retries it as any rotation when the relay refuses it', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: fast }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(1);
+    first.object(2);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'catch-up replacement');
+    subscriber.rotate();
+    await until(() => connections[1]?.subscriptions.length === 1, 'the rotation takes the catch-up over');
+    expect(connections[0]!.subscriptions[1]!.cancelled).toBe(true);
+    connections[1]!.subscriptions[0]!.reject(UNROUTABLE);
+    // Not stranded: the rotation's replacement is tried again on the new connection.
+    await until(() => connections[1]!.subscriptions.length === 2, 'the rotation retried');
+    expect(first.cancelled).toBe(false);
+    const retried = connections[1]!.subscriptions[1]!;
+    retried.accept();
+    retried.object(5);
+    expect(first.cancelled).toBe(true);
+    // The retry still owes the catch-up: the skipped backlog is reported.
+    expect(seen).toEqual(['subscribed', 'object 1', 'object 2', 'restarted catch-up', 'subscribed', 'object 5']);
+  });
+
+  it('hands a catch-up still waiting out its backoff to a rotation, whose cutover reports it', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('video', { namespace: ['room'], track: 'video', retry: slow }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(3);
+    // Still in its first group: the catch-up waits out the 60 s backoff.
+    subscriber.catchUp('video');
+    await pause(20);
+    expect(connections[0]!.subscriptions).toHaveLength(1);
+    subscriber.rotate();
+    await until(() => connections[1]?.subscriptions.length === 1, 'the rotation takes the waiting catch-up over');
+    const rotated = connections[1]!.subscriptions[0]!;
+    rotated.accept();
+    rotated.object(9);
+    expect(first.cancelled).toBe(true);
+    expect(seen).toEqual(['subscribed', 'object 3', 'restarted catch-up', 'subscribed', 'object 9']);
+    // The waiting catch-up was taken over, not left to open a second replacement later.
+    expect(connections[0]!.subscriptions).toHaveLength(1);
+    expect(connections[1]!.subscriptions).toHaveLength(1);
+  });
+
+  it('keeps a pending replacement when the key is wanted again with the same options', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    const options = { namespace: ['room'], track: 'video', retry: slow };
+    subscriber.want('video', options, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(1);
+    first.object(2);
+    subscriber.catchUp('video');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    subscriber.want('video', options, handlers);
+    await pause(10);
+    const second = connections[0]!.subscriptions[1]!;
+    expect(second.cancelled).toBe(false);
+    second.accept();
+    second.object(7);
+    expect(seen).toEqual(['subscribed', 'object 1', 'object 2', 'restarted catch-up', 'subscribed', 'object 7']);
   });
 
   it('is ignored for a key that is not wanted, or was forgotten', async () => {
@@ -3383,7 +3776,7 @@ describe('SupervisedSubscriber.catchUp', () => {
     expect(seen).toEqual(['subscribed', 'object 1']);
   });
 
-  it('ignores a second call while the want waits to resubscribe after the first', async () => {
+  it('ignores further calls while a catch-up is under way, waiting or pending', async () => {
     const { subscriber, connections, seen, handlers } = await start();
     subscriber.want(
       'video',
@@ -3396,15 +3789,15 @@ describe('SupervisedSubscriber.catchUp', () => {
     first.object(1);
     subscriber.catchUp('video');
     subscriber.catchUp('video');
-    await until(() => connections[0]!.subscriptions.length === 2, 'resubscribe after the backoff', 2_000);
-    await pause(30);
-    expect(connections[0]!.subscriptions).toHaveLength(2);
-    expect(seen.filter((entry) => entry === 'restarted catch-up')).toHaveLength(1);
-    // The replacement is not accepted yet: a call now does nothing to it.
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement after the backoff', 2_000);
+    // The replacement is not accepted yet: a call now opens nothing more.
     subscriber.catchUp('video');
     await pause(30);
-    expect(connections[0]!.subscriptions[1]!.cancelled).toBe(false);
     expect(connections[0]!.subscriptions).toHaveLength(2);
+    expect(connections[0]!.subscriptions[1]!.cancelled).toBe(false);
+    connections[0]!.subscriptions[1]!.accept();
+    connections[0]!.subscriptions[1]!.object(4);
+    expect(seen.filter((entry) => entry === 'restarted catch-up')).toHaveLength(1);
   });
 
   it('leaves the other wants alone', async () => {
@@ -3426,9 +3819,92 @@ describe('SupervisedSubscriber.catchUp', () => {
     video.object(1);
     video.object(2);
     subscriber.catchUp('video');
-    await until(() => connections[0]!.subscriptions.length === 3, 'video resubscribes');
+    await until(() => connections[0]!.subscriptions.length === 3, 'video replacement');
+    connections[0]!.subscriptions[2]!.accept();
+    connections[0]!.subscriptions[2]!.object(5);
     expect(video.cancelled).toBe(true);
     expect(audio.cancelled).toBe(false);
     expect(audioSeen).toEqual([]);
+  });
+});
+
+describe('SupervisedSubscriber.fill', () => {
+  async function start() {
+    const connections: FakeSubscriber[] = [];
+    const subscriber = await superviseRelaySubscriber(
+      async () => {
+        const fake = fakeSubscriber();
+        connections.push(fake);
+        return fake;
+      },
+      { url: 'https://relay.example.com/moq', reconnect: fast },
+    );
+    cleanup.push(() => subscriber.close());
+    const seen: string[] = [];
+    const handlers: WantHandlers = {
+      onObject: (object) => seen.push(`object ${object.groupId}`),
+      onFillObject: (object) => seen.push(`filled ${object.groupId}`),
+      onRestarted: ({ reason }) => seen.push(`restarted ${reason}`),
+    };
+    return { subscriber, connections, seen, handlers };
+  }
+
+  it('fills on the current subscription, and its objects reach onFillObject, not onObject', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('audio', { namespace: ['room'], track: 'audio', retry: fast }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const live = connections[0]!.subscriptions[0]!;
+    live.accept();
+    live.object(9);
+    const fill = subscriber.fill('audio', { startGroup: 4, endGroup: 5 }, { priority: 0, maxInFlight: 2 });
+    expect(fill).toBeDefined();
+    expect(live.fills).toHaveLength(1);
+    expect(live.fills[0]).toMatchObject({
+      range: { startGroup: 4, endGroup: 5 },
+      options: { priority: 0, maxInFlight: 2 },
+    });
+    live.fills[0]!.object(4);
+    live.object(10);
+    live.fills[0]!.object(5);
+    live.fills[0]!.end({ kind: 'complete', objects: 2, failedGroups: [] });
+    await expect(fill!.ended).resolves.toEqual({ kind: 'complete', objects: 2, failedGroups: [] });
+    expect(seen).toEqual(['object 9', 'filled 4', 'object 10', 'filled 5']);
+  });
+
+  it('returns undefined for an unknown key and before acceptance, and checks its arguments regardless', async () => {
+    const { subscriber, connections, handlers } = await start();
+    expect(subscriber.fill('audio', { startGroup: 1, endGroup: 2 })).toBeUndefined();
+    subscriber.want('audio', { namespace: ['room'], track: 'audio', retry: fast }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    expect(subscriber.fill('audio', { startGroup: 1, endGroup: 2 })).toBeUndefined();
+    expect(connections[0]!.subscriptions[0]!.fills).toHaveLength(0);
+    expect(() => subscriber.fill(7 as unknown as string, { startGroup: 1, endGroup: 2 })).toThrow(TypeError);
+    expect(() => subscriber.fill('video', { startGroup: 3, endGroup: 2 })).toThrow(RangeError);
+    expect(() => subscriber.fill('video', { startGroup: 1, endGroup: 2 }, { via: 'subscription' as never })).toThrow(
+      TypeError,
+    );
+  });
+
+  it('ends with the subscription it was made on: a catch-up cutover stops its objects', async () => {
+    const { subscriber, connections, seen, handlers } = await start();
+    subscriber.want('audio', { namespace: ['room'], track: 'audio', retry: fast }, handlers);
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const first = connections[0]!.subscriptions[0]!;
+    first.accept();
+    first.object(1);
+    first.object(2);
+    const fill = subscriber.fill('audio', { startGroup: 0, endGroup: 0 });
+    subscriber.catchUp('audio');
+    await until(() => connections[0]!.subscriptions.length === 2, 'replacement');
+    const second = connections[0]!.subscriptions[1]!;
+    second.accept();
+    second.object(8);
+    first.fills[0]!.object(0); // after the cutover: not delivered
+    await expect(fill!.ended).resolves.toMatchObject({ kind: 'failed', cause: 'subscription-ended' });
+    // The gap the catch-up skipped can be filled on the new subscription.
+    subscriber.fill('audio', { startGroup: 3, endGroup: 7 });
+    expect(second.fills).toHaveLength(1);
+    second.fills[0]!.object(3);
+    expect(seen).toEqual(['object 1', 'object 2', 'restarted catch-up', 'object 8', 'filled 3']);
   });
 });
