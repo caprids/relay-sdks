@@ -115,6 +115,14 @@ there too.
 _Avoid_: restart (nothing was lost in between), switch (the switchable's verb, for the primitive),
 migration
 
+**Fill**:
+Groups a subscription missed, asked for again while it keeps delivering: standalone FETCHes, one per
+group. It is for completeness (a transcriber, a recording, an agent), never for live playout, since
+fetched frames arrive seconds late. Its objects arrive apart from the live ones and it ends with its
+subscription. The usual one fills the gap a catch-up skipped.
+_Avoid_: backfill (the benchmark agent's policy as a whole), refetch, joining FETCH (gone from the
+draft since -20)
+
 ### Media publishing internals
 
 **Frame writer**:
@@ -278,7 +286,10 @@ _Avoid_: re-anchor (the clock's own act), seek, catch-up
 **Catch-up**:
 Replacing a subscription that keeps delivering too late to use with a new one at the live edge,
 which makes the relay drop the backlog it holds for it. The sequencer asks for it once frames have
-kept arriving late for its `catchUpAfterUs`, and a want does it as a restart. Unlike a resync, the delay
+kept arriving late for its `catchUpAfterUs`, and a want does it as a restart. In TypeScript it is
+made before the break: the late subscription is cancelled only at the replacement's first new
+object, so the relay never loses its last subscriber and keeps its own subscription upstream;
+Python's still cancels first. Unlike a resync, the delay
 goes away instead of being accepted. It exists because moq-relay 0.17.5 (measured) and 0.17.7 (read
 in source) drop nothing for a late subscriber. With a relay that honours the subscriber's delivery
 timeout it still clears what that relay sends late.

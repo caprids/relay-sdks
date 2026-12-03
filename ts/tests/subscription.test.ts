@@ -5,12 +5,15 @@
  */
 import {
   encodeRequestUpdate,
+  type FetchHandlers,
   type MessageParameters,
   MOQT_PROTOCOL_ID,
+  REQUEST_ERROR_CODE,
   type RequestError,
   type SubscriptionHandlers,
 } from '@caprid/moq-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RelayError } from '../src/errors.js';
 import {
   CLOSURE_GRACE_MS,
   createSubscription,
@@ -52,7 +55,9 @@ function recorder() {
   return { consumer, events, endings };
 }
 
-function harness(options: { closedAlready?: unknown; subscribeThrows?: unknown; requestId?: number } = {}) {
+function harness(
+  options: { closedAlready?: unknown; subscribeThrows?: unknown; requestId?: number; fetchThrows?: unknown } = {},
+) {
   let handlers: SubscriptionHandlers | undefined;
   let observer: ((error?: unknown) => void) | undefined;
   const cancel = vi.fn();
@@ -63,13 +68,21 @@ function harness(options: { closedAlready?: unknown; subscribeThrows?: unknown; 
     handlers = value;
     return { requestId: options.requestId ?? 7, cancel, update };
   });
+  const fetches: { parameters: MessageParameters; handlers: FetchHandlers; cancel: ReturnType<typeof vi.fn> }[] = [];
+  const fetch = vi.fn((parameters: MessageParameters, fetchHandlers: FetchHandlers) => {
+    if (options.fetchThrows !== undefined) throw options.fetchThrows;
+    const fetchCancel = vi.fn();
+    fetches.push({ parameters, handlers: fetchHandlers, cancel: fetchCancel });
+    return { requestId: 200 + fetches.length, cancel: fetchCancel };
+  });
   const observeClosed = vi.fn((value: (error?: unknown) => void) => {
     if ('closedAlready' in options) value(options.closedAlready);
     else observer = value;
     return remove;
   });
   return {
-    deps: { subscribe, protocol: MOQT_PROTOCOL_ID, observeClosed },
+    deps: { subscribe, fetch, protocol: MOQT_PROTOCOL_ID, observeClosed },
+    fetches,
     /** The transport's closed settles; the session reacts and reports the connection ended. */
     endTransport: (error: unknown) => {
       void Promise.reject(error).catch((reason: unknown) => observer?.(reason));
@@ -520,6 +533,7 @@ describe('subscription: endings', () => {
         handlers.onError?.(requestError);
         return { requestId: 1, cancel, update() {} };
       },
+      fetch: vi.fn(),
       protocol: MOQT_PROTOCOL_ID,
       observeClosed: () => () => {},
     };
@@ -768,5 +782,286 @@ describe('synchronous callbacks', () => {
     expect(receiver.calls).toBe(2);
     expect(diagnostic).toHaveBeenCalledOnce();
     expect(diagnostic.mock.calls[0]?.[0]).toBeInstanceOf(TypeError);
+  });
+});
+
+describe('subscription: fills', () => {
+  const RANGE = { startGroup: 10, endGroup: 12 };
+  const groupFilter = (group: number) => ({ type: 'absolute', start: { group, object: 0 }, endGroupDelta: 0 });
+  const entry = (groupId: number, objectId = 0) => ({
+    kind: 'object' as const,
+    groupId,
+    objectId,
+    priority: 128,
+    properties: [],
+    payload: new Uint8Array([groupId]),
+  });
+  const fillObjects = (events: SubscriptionEvent[]) =>
+    events.filter((event) => event.type === 'fillObject').map((event) => (event.value as { groupId: number }).groupId);
+  const fetchedGroups = (h: ReturnType<typeof harness>) =>
+    h.fetches.map((fetch) => (fetch.parameters.locationFilter as { start: { group: number } }).start.group);
+  const refused: RequestError = {
+    errorCode: REQUEST_ERROR_CODE.NOT_SUPPORTED,
+    retryInterval: 0,
+    reason: 'unsupported',
+  };
+
+  it('asks with one standalone FETCH per group and delivers the objects as fillObject events, never as objects', async () => {
+    const h = harness();
+    const r = recorder();
+    const subscription = createSubscription(h.deps, [r.consumer]);
+    h.core().onOk?.(ok);
+    const fill = subscription.fill(RANGE);
+
+    expect(fill.via).toBe('fetch');
+    expect(fill.range).toEqual(RANGE);
+    expect(h.fetches.map((fetch) => fetch.parameters)).toEqual(
+      [10, 11, 12].map((group) => ({
+        locationFilter: groupFilter(group),
+        groupOrder: 'ascending',
+        subscriberPriority: 255,
+      })),
+    );
+    h.fetches[0]?.handlers.onEntry?.(entry(10));
+    h.fetches[0]?.handlers.onEnd?.();
+    h.fetches[1]?.handlers.onEntry?.({
+      kind: 'end-of-range',
+      status: 'non-existent',
+      groupId: 11,
+      objectId: 0,
+    } as never);
+    h.fetches[1]?.handlers.onEnd?.();
+    h.fetches[2]?.handlers.onEntry?.(entry(12));
+    h.fetches[2]?.handlers.onEntry?.(entry(12, 1));
+    h.fetches[2]?.handlers.onEnd?.();
+    await expect(fill.ended).resolves.toEqual({ kind: 'complete', objects: 3, failedGroups: [] });
+    expect(fillObjects(r.events)).toEqual([10, 12, 12]);
+    expect(r.events.filter((event) => event.type === 'object')).toEqual([]);
+    expect(r.events.find((event) => event.type === 'fillObject')?.value).toEqual({
+      groupId: 10,
+      objectId: 0,
+      subgroupId: 0,
+      priority: 128,
+      status: 'normal',
+      properties: [],
+      payload: new Uint8Array([10]),
+    });
+    expect(subscription.end).toBeUndefined();
+  });
+
+  it('keeps at most maxInFlight FETCHes open, 8 by default, starting the next group as each one finishes', async () => {
+    const h = harness();
+    const subscription = createSubscription(h.deps);
+    h.core().onOk?.(ok);
+    subscription.fill({ startGroup: 0, endGroup: 19 });
+    expect(fetchedGroups(h)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+
+    const narrow = harness();
+    const two = createSubscription(narrow.deps);
+    narrow.core().onOk?.(ok);
+    const fill = two.fill({ startGroup: 5, endGroup: 9 }, { maxInFlight: 2 });
+    expect(fetchedGroups(narrow)).toEqual([5, 6]);
+    narrow.fetches[1]?.handlers.onEnd?.();
+    expect(fetchedGroups(narrow)).toEqual([5, 6, 7]);
+    narrow.fetches[0]?.handlers.onError?.(refused);
+    expect(fetchedGroups(narrow)).toEqual([5, 6, 7, 8]);
+    narrow.fetches[2]?.handlers.onReset?.({ error: 'reset' });
+    narrow.fetches[3]?.handlers.onEnd?.();
+    expect(fetchedGroups(narrow)).toEqual([5, 6, 7, 8, 9]);
+    narrow.fetches[4]?.handlers.onEnd?.();
+    await expect(fill.ended).resolves.toMatchObject({ kind: 'failed', cause: 'groups' });
+  });
+
+  it('passes priority and fill timeout on every FETCH, and works before acceptance', () => {
+    const h = harness();
+    const subscription = createSubscription(h.deps);
+    subscription.fill({ startGroup: 3, endGroup: 4 }, { priority: 0, fillTimeoutMs: 250 });
+    expect(h.fetches.map((fetch) => fetch.parameters)).toEqual(
+      [3, 4].map((group) => ({
+        locationFilter: groupFilter(group),
+        groupOrder: 'ascending',
+        subscriberPriority: 0,
+        fillTimeout: 250,
+      })),
+    );
+  });
+
+  it('keeps fetching past failed groups and lists every one with its reason, leaving the subscription alone', async () => {
+    const h = harness();
+    const r = recorder();
+    const subscription = createSubscription(h.deps, [r.consumer]);
+    h.core().onOk?.(ok);
+    const fill = subscription.fill({ startGroup: 1, endGroup: 4 }, { maxInFlight: 1 });
+    h.fetches[0]?.handlers.onError?.(refused);
+    h.fetches[1]?.handlers.onEntry?.(entry(2));
+    h.fetches[1]?.handlers.onEnd?.();
+    h.fetches[2]?.handlers.onEntry?.(entry(3));
+    h.fetches[2]?.handlers.onReset?.({ error: 'stream reset' });
+    h.fetches[3]?.handlers.onEntry?.(entry(4));
+    h.fetches[3]?.handlers.onEnd?.();
+    expect(fetchedGroups(h)).toEqual([1, 2, 3, 4]);
+    await expect(fill.ended).resolves.toEqual({
+      kind: 'failed',
+      cause: 'groups',
+      objects: 3,
+      failedGroups: [
+        { group: 1, cause: 'request-error', error: refused },
+        { group: 3, cause: 'reset', error: 'stream reset' },
+      ],
+    });
+    expect(fillObjects(r.events)).toEqual([2, 3, 4]);
+    expect(subscription.end).toBeUndefined();
+  });
+
+  it('ends every open fill when the subscription ends, stopping its FETCHes and sending no more', async () => {
+    const h = harness();
+    const r = recorder();
+    const subscription = createSubscription(h.deps, [r.consumer]);
+    h.core().onOk?.(ok);
+    const fill = subscription.fill({ startGroup: 1, endGroup: 5 }, { maxInFlight: 2 });
+    h.fetches[0]?.handlers.onEntry?.(entry(1));
+    h.fetches[0]?.handlers.onError?.(refused);
+    subscription.cancel('done');
+    const ended = await fill.ended;
+    expect(ended).toMatchObject({
+      kind: 'failed',
+      cause: 'subscription-ended',
+      objects: 1,
+      failedGroups: [{ group: 1, cause: 'request-error', error: refused }],
+    });
+    expect(ended.kind === 'failed' && ended.cause === 'subscription-ended' && ended.end.kind).toBe('cancelled');
+    expect(h.fetches[1]?.cancel).toHaveBeenCalledExactlyOnceWith('done');
+    expect(h.fetches[2]?.cancel).toHaveBeenCalledExactlyOnceWith('done');
+    h.fetches[1]?.handlers.onEntry?.(entry(2));
+    h.fetches[1]?.handlers.onEnd?.();
+    expect(fetchedGroups(h)).toEqual([1, 2, 3]);
+    expect(fillObjects(r.events)).toEqual([1]);
+  });
+
+  it('cancel() stops the open FETCHes, resolves cancelled, and delivers nothing more', async () => {
+    const h = harness();
+    const r = recorder();
+    const subscription = createSubscription(h.deps, [r.consumer]);
+    h.core().onOk?.(ok);
+    const fill = subscription.fill({ startGroup: 10, endGroup: 13 }, { maxInFlight: 2 });
+    h.fetches[0]?.handlers.onEntry?.(entry(10));
+    fill.cancel('enough');
+    fill.cancel('again');
+    await expect(fill.ended).resolves.toEqual({ kind: 'cancelled', error: 'enough', objects: 1, failedGroups: [] });
+    expect(h.fetches[0]?.cancel).toHaveBeenCalledExactlyOnceWith('enough');
+    expect(h.fetches[1]?.cancel).toHaveBeenCalledExactlyOnceWith('enough');
+    h.fetches[0]?.handlers.onEntry?.(entry(10, 1));
+    h.fetches[1]?.handlers.onEnd?.();
+    expect(fetchedGroups(h)).toEqual([10, 11]);
+    expect(fillObjects(r.events)).toEqual([10]);
+    expect(subscription.end).toBeUndefined();
+  });
+
+  it('ends a fill whose FETCHes settle while they are sent, and records a later FETCH that cannot be sent', async () => {
+    let calls = 0;
+    const closed = new RelayError('CLOSED', 'Relay connection is closed', 'connection');
+    const deps = {
+      subscribe: () => ({ requestId: 1, cancel() {}, update() {} }),
+      fetch: (parameters: MessageParameters, handlers: FetchHandlers) => {
+        calls += 1;
+        if (calls === 3) throw closed;
+        const group = (parameters.locationFilter as { start: { group: number } }).start.group;
+        handlers.onEntry?.(entry(group));
+        handlers.onEnd?.();
+        return { requestId: calls, cancel() {} };
+      },
+      protocol: MOQT_PROTOCOL_ID,
+      observeClosed: () => () => {},
+    };
+    const r = recorder();
+    const subscription = createSubscription(deps, [r.consumer]);
+    const fill = subscription.fill({ startGroup: 0, endGroup: 3 }, { maxInFlight: 1 });
+    await expect(fill.ended).resolves.toEqual({
+      kind: 'failed',
+      cause: 'groups',
+      objects: 3,
+      failedGroups: [{ group: 2, cause: 'not-sent', error: closed }],
+    });
+    expect(fillObjects(r.events)).toEqual([0, 1, 3]);
+  });
+
+  it('ends the fill, and sends no more, when a callback inside a FETCH send ends the subscription', async () => {
+    const cancels: unknown[] = [];
+    let sent = 0;
+    const deps = {
+      subscribe: () => ({ requestId: 1, cancel() {}, update() {} }),
+      fetch: (parameters: MessageParameters, handlers: FetchHandlers) => {
+        sent += 1;
+        const group = (parameters.locationFilter as { start: { group: number } }).start.group;
+        handlers.onEntry?.(entry(group));
+        return { requestId: sent, cancel: (reason?: unknown) => cancels.push(reason) };
+      },
+      protocol: MOQT_PROTOCOL_ID,
+      observeClosed: () => () => {},
+    };
+    let subscription: ReturnType<typeof createSubscription> | undefined;
+    const consumer = {
+      event: (event: SubscriptionEvent) => {
+        if (event.type === 'fillObject') subscription?.cancel('enough');
+      },
+      ended: () => {},
+    };
+    subscription = createSubscription(deps, [consumer]);
+    const fill = subscription.fill({ startGroup: 0, endGroup: 5 });
+    await expect(fill.ended).resolves.toMatchObject({ kind: 'failed', cause: 'subscription-ended', objects: 1 });
+    expect(sent).toBe(1);
+    // The FETCH whose object ended the subscription was cancelled as soon as its send returned.
+    expect(cancels).toEqual(['enough']);
+  });
+
+  it('cancels a FETCH sent while the window advances when the fill is cancelled before the send returns', async () => {
+    const h = harness();
+    const subscription = createSubscription(h.deps);
+    h.core().onOk?.(ok);
+    let fill: ReturnType<typeof subscription.fill> | undefined;
+    const fetch = h.deps.fetch.getMockImplementation()!;
+    h.deps.fetch.mockImplementation((parameters, handlers) => {
+      const group = (parameters.locationFilter as { start: { group: number } }).start.group;
+      if (group === 1) handlers.onEntry?.(entry(group));
+      return fetch(parameters, handlers);
+    });
+    const r = recorder();
+    subscription.attach({
+      event: (event) => {
+        r.consumer.event(event);
+        if (event.type === 'fillObject') fill?.cancel('stop');
+      },
+      ended: r.consumer.ended,
+    });
+    fill = subscription.fill({ startGroup: 0, endGroup: 3 }, { maxInFlight: 1 });
+    h.fetches[0]?.handlers.onEnd?.();
+    await expect(fill.ended).resolves.toEqual({ kind: 'cancelled', error: 'stop', objects: 1, failedGroups: [] });
+    expect(h.fetches).toHaveLength(2);
+    expect(h.fetches[1]?.cancel).toHaveBeenCalledExactlyOnceWith('stop');
+  });
+
+  it('checks its arguments before anything is sent, and refuses an ended subscription or a closed connection', () => {
+    const h = harness();
+    const subscription = createSubscription(h.deps);
+    expect(() => subscription.fill(undefined as never)).toThrow(TypeError);
+    expect(() => subscription.fill({ startGroup: '1', endGroup: 2 } as never)).toThrow(TypeError);
+    expect(() => subscription.fill({ startGroup: -1, endGroup: 2 })).toThrow(RangeError);
+    expect(() => subscription.fill({ startGroup: 1.5, endGroup: 2 })).toThrow(RangeError);
+    expect(() => subscription.fill({ startGroup: 3, endGroup: 2 })).toThrow(RangeError);
+    expect(() => subscription.fill(RANGE, { via: 'subscription' as never })).toThrow(TypeError);
+    expect(() => subscription.fill(RANGE, { priority: 256 })).toThrow(RangeError);
+    expect(() => subscription.fill(RANGE, { priority: '1' as never })).toThrow(TypeError);
+    expect(() => subscription.fill(RANGE, { fillTimeoutMs: -1 })).toThrow(RangeError);
+    expect(() => subscription.fill(RANGE, { maxInFlight: 0 })).toThrow(RangeError);
+    expect(() => subscription.fill(RANGE, { maxInFlight: 1.5 })).toThrow(RangeError);
+    expect(() => subscription.fill(RANGE, { maxInFlight: '2' as never })).toThrow(TypeError);
+    expect(h.fetches).toHaveLength(0);
+
+    subscription.cancel();
+    expect(() => subscription.fill(RANGE)).toThrow(expect.objectContaining({ code: 'CLOSED' }));
+
+    const closed = harness({ fetchThrows: new RelayError('CLOSED', 'Relay connection is closed', 'connection') });
+    const onClosed = createSubscription(closed.deps);
+    expect(() => onClosed.fill(RANGE)).toThrow(expect.objectContaining({ code: 'CLOSED' }));
   });
 });

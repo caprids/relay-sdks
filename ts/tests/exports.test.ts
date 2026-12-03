@@ -43,6 +43,7 @@ describe('public vocabulary', () => {
       onSubscribed: true,
       onError: true,
       onObject: true,
+      onFillObject: true,
       onSubgroupEnd: true,
       onSubgroupReset: true,
       onPublisherDone: true,

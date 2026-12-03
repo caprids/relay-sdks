@@ -1705,8 +1705,9 @@ and the subscriber's options handle whatever still arrives late or out of order.
 **To a listener** (an agent's or a caller's voice to a person), the goal is low, steady latency,
 where a gap beats a stall. Drop audio that is late against the playout target, and catch up when it
 keeps arriving late. `catchUpAfterUs` makes the sequencer ask for a catch-up. A supervised
-subscriber's `catchUp(key)` then replaces the subscription at the live edge, which drops the relay's
-backlog. The want's `onRestarted` (reason `'catch-up'`) restarts the reader. Keep `catchUpAfterUs`
+subscriber's `catchUp(key)` then replaces the subscription at the live edge, opening the new one
+before it cancels the late one, which drops the relay's backlog without leaving the relay without a
+subscriber. The want's `onRestarted` (reason `'catch-up'`) restarts the reader. Keep `catchUpAfterUs`
 below the clock's target latency, or a resync re-anchors on the late audio first. The subscriber's
 own delivery timeout goes on the SUBSCRIBE as well, for a relay that honours it. moq-relay 0.17.5 and
 0.17.7 ignore it, and so does moq-dev main, which honours `maxAge` instead (the MoQ Timestamp
@@ -1793,6 +1794,46 @@ const reply = createFrameReader(
 
 A live talker's frames are never early, so they play as without it. Delay that underruns add while a
 queue builds is given back once frames come early again, as without it.
+
+**Filling a gap** an agent cares about, such as the audio a catch-up skipped or groups that missed its
+own deadline: ask for the groups again with `fill`, on the want (`subscriber.fill(key, range)`) or on a
+plain subscription (`subscription.fill(range)`). A fill is for completeness, in a transcriber, a recording
+or an agent, and never for live playout: fetched audio arrives seconds after capture, and the live
+player drops audio more than 40 ms late, so the player never uses fills. The live subscription keeps
+delivering; the filled objects arrive on `onFillObject`, late and possibly repeating ones `onObject`
+had, so route them to the transcriber, not the live player. A fill belongs to the subscription it was
+made on: after `onRestarted` or `onSwitched`, fill again.
+
+```ts
+let lastLive: number | undefined;
+let fillFrom: number | undefined;
+subscriber.want('words', { namespace, track: 'audio' }, {
+  onObject(object) {
+    // The replacement's first object after a catch-up shows where the skipped groups end.
+    if (fillFrom !== undefined && object.groupId > fillFrom) {
+      const range = { startGroup: fillFrom, endGroup: object.groupId - 1 };
+      const fill = subscriber.fill('words', range);
+      void fill?.ended.then((end) => {
+        // A failed group does not stop the others: each one is listed. A fill cut short asked for only some.
+        if (end.kind === 'failed' && end.cause === 'groups') for (const { group } of end.failedGroups) noteGap(group, group);
+        else if (end.kind !== 'complete') noteGap(range.startGroup, range.endGroup);
+      });
+    }
+    fillFrom = undefined;
+    lastLive = object.groupId;
+    transcriber.pushLive(object);
+  },
+  onFillObject: (object) => transcriber.pushLate(object),
+  onRestarted({ reason }) {
+    if (reason === 'catch-up' && lastLive !== undefined) fillFrom = lastLive + 1;
+  },
+});
+```
+
+A fill sends one standalone FETCH per group, with at most `maxInFlight` open at once (default 8; a
+finished group starts the next), at priority 255, the lowest, by default. moq-relay 0.17.18 serves one
+group per FETCH and refuses a wider range, so the SDK never asks for one. See spec/relay-interop.md,
+"Fills: FETCH".
 
 ## Control and telemetry
 
