@@ -9,12 +9,19 @@
 // process wants it, following generations. After WARMUP_MS the name is pointed at relay-2, and STEER_LEAD_MS later
 // relay-1 gets SIGTERM with `--drain-timeout DRAIN_TIMEOUT`: it sends GOAWAY and serves on until the timeout. The
 // probe prints, as JSON, the longest gap between objects received around the drain, the objects lost, every status
-// change and generation, and exits 1 if the gap reaches MAX_GAP_MS or anything is lost.
+// change and generation, and exits 1 if the gap reaches MAX_GAP_MS or more than MAX_LOST objects are lost.
+//
+// SIGNAL=SIGKILL makes it a crash instead: relay-1 dies without a GOAWAY or a CONNECTION_CLOSE, and the clients on it
+// notice only when their QUIC idle timeout passes; `detectionMs` is the time from the kill to the subscriber's
+// `reconnecting`. PUBLISHER_RELAY=2 puts the publisher on relay-2 from the start, so the crash takes only the
+// subscriber's connection, as when a publisher and its subscriber sit on different relays of a region. For a crash
+// run, set MAX_GAP_MS and MAX_LOST to what it may lose, or read the numbers and ignore the exit code.
 //
 // Environment: MOQ_RELAY (path to the moq-relay binary, required; measured with 0.17.18), RELAY_PORT (default 14443),
-// WARMUP_MS (3000), STEER_LEAD_MS (500), DRAIN_TIMEOUT (10s), AFTER_MS (time to run after the SIGTERM, default 13000),
+// WARMUP_MS (3000), STEER_LEAD_MS (500), DRAIN_TIMEOUT (10s), AFTER_MS (time to run after the signal, default 13000),
 // FRAME_MS (20), GROUP_MS (1000), MAX_GAP_MS (100), MESH (1; 0 runs the relays unmeshed), RELAY_LOG (a directory for
-// the relays' logs; default the temporary directory, which is removed unless the run fails).
+// the relays' logs; default the temporary directory, which is removed unless the run fails), SIGNAL (SIGTERM),
+// PUBLISHER_RELAY (1), MAX_LOST (0).
 //
 //   MOQ_RELAY=~/.cargo/bin/moq-relay node scripts/probe-goaway-drain.mjs
 import { execFileSync, spawn } from 'node:child_process';
@@ -37,6 +44,10 @@ const frameMs = Number(env.FRAME_MS ?? 20);
 const groupMs = Number(env.GROUP_MS ?? 1000);
 const maxGapMs = Number(env.MAX_GAP_MS ?? 100);
 const mesh = env.MESH !== '0';
+const signal = env.SIGNAL ?? 'SIGTERM';
+const publisherRelay = Number(env.PUBLISHER_RELAY ?? 1);
+if (publisherRelay !== 1 && publisherRelay !== 2) throw new Error('PUBLISHER_RELAY must be 1 or 2');
+const maxLost = Number(env.MAX_LOST ?? 0);
 
 const dir = mkdtempSync(join(tmpdir(), 'goaway-drain-'));
 const logDir = env.RELAY_LOG ?? dir;
@@ -112,8 +123,8 @@ const stopRelays = () => {
   for (const { child } of relays) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
 };
 process.on('exit', stopRelays);
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, () => {
+for (const name of ['SIGINT', 'SIGTERM']) {
+  process.on(name, () => {
     stopRelays();
     process.exit(1);
   });
@@ -131,15 +142,17 @@ setTimeout(
 let routed = relays[0].port;
 const dials = [];
 const quic = nativeQuicTransport({ ca: readFileSync(ca) });
-const createTransport = (url, protocols) => {
+/** A transport factory that dials `relay.test` at the relay `route()` names. */
+const dialing = (route) => (url, protocols) => {
   const target = new URL(url);
   if (target.hostname === 'relay.test') {
     target.hostname = '127.0.0.1';
-    target.port = String(routed);
+    target.port = String(route());
   }
   dials.push([at(), target.port]);
   return quic(target.href, protocols);
 };
+const createTransport = dialing(() => routed);
 
 await new Promise((resolve) => setTimeout(resolve, 500));
 const url = `https://relay.test:${port}/`;
@@ -150,18 +163,27 @@ const publisher = await connectSupervisedPublisher({
   url,
   namespace: root,
   getToken,
-  createTransport,
+  // On relay-2 throughout with PUBLISHER_RELAY=2, else wherever the name points.
+  createTransport: publisherRelay === 2 ? dialing(() => relays[1].port) : createTransport,
   onStatus: (status, error) => note(`publisher ${status}`, error && String(error)),
   onGeneration: ({ generation }) => note('publisher generation', generation),
 });
 const track = publisher.registerTrack({ track: 'frames' });
 
 const arrivals = [];
+/** When the subscriber first went `reconnecting` after the signal. */
+let reconnectingAt;
+let drainAt;
 const subscriber = await connectSupervisedSubscriber({
   url,
   getToken,
   createTransport,
-  onStatus: (status, error) => note(`subscriber ${status}`, error && String(error)),
+  onStatus: (status, error) => {
+    note(`subscriber ${status}`, error && String(error));
+    if (status === 'reconnecting' && drainAt !== undefined && reconnectingAt === undefined) {
+      reconnectingAt = performance.now();
+    }
+  },
 });
 subscriber.want(
   'frames',
@@ -213,9 +235,9 @@ const steeredAt = performance.now();
 routed = relays[1].port;
 note('steered to relay-2');
 await new Promise((resolve) => setTimeout(resolve, steerLeadMs));
-const drainAt = performance.now();
-relays[0].child.kill('SIGTERM');
-note('relay-1 SIGTERM');
+drainAt = performance.now();
+relays[0].child.kill(signal);
+note(`relay-1 ${signal}`);
 await new Promise((resolve) => setTimeout(resolve, afterMs));
 clearInterval(timer);
 await sending;
@@ -249,6 +271,8 @@ const duplicates = arrivals.length - received.size;
 const summary = {
   relay: execFileSync(relayBinary, ['--version']).toString().trim(),
   mesh,
+  signal,
+  publisherRelay,
   drainTimeout,
   steerLeadMs,
   frameMs,
@@ -256,7 +280,8 @@ const summary = {
   received: received.size,
   duplicates,
   longestGapMs: Math.round(longestGap),
-  longestGapStartsMsAfterSigterm: gapAt,
+  longestGapStartsMsAfterSignal: gapAt,
+  detectionMs: reconnectingAt === undefined ? null : Math.round(reconnectingAt - drainAt),
   lost: lost.length,
   lostSequences: lost.slice(0, 50),
   lastReceived,
@@ -266,7 +291,7 @@ const summary = {
   dials,
   events,
 };
-const pass = longestGap < maxGapMs && lost.length === 0 && publisher.status === 'live' && subscriber.status === 'live';
+const pass = longestGap < maxGapMs && lost.length <= maxLost && publisher.status === 'live' && subscriber.status === 'live';
 console.log(JSON.stringify({ result: pass ? 'PASS' : 'FAIL', ...summary }, null, 2));
 subscriber.close();
 await publisher.close().catch(() => {});

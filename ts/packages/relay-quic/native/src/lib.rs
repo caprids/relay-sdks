@@ -28,10 +28,15 @@ use tokio_util::sync::CancellationToken;
 use failure::Failure;
 use stream::{BiStream, RecvStream, SendStream};
 
-/// How often an idle connection sends a PING, well inside the idle timeout on both ends.
-const KEEP_ALIVE: Duration = Duration::from_secs(4);
-/// How long the connection may hear nothing before it is lost (TA-9).
-const IDLE_TIMEOUT_MS: u32 = 30_000;
+/// How often a connection that has sent nothing the peer must acknowledge sends a PING: under a third of
+/// [`IDLE_TIMEOUT_MS`], so a live peer's acknowledgements keep arriving even when one PING is lost.
+const KEEP_ALIVE: Duration = Duration::from_secs(1);
+/// How long the connection may hear nothing before it is lost (TA-9). Both ends use the lower of their two values
+/// (RFC 9000 §10.1), and moq-relay offers 10 s, so this is what decides how soon a relay that died without a
+/// CONNECTION_CLOSE or a GOAWAY is noticed: at 30 s here every such death took the relay's 10 s, plus up to one
+/// keep-alive interval, since a PING sent after the last packet heard restarts the timer. At 3 s it takes 3 to 4 s.
+/// The relay notices our own death as soon, and a path that drops everything for longer ends the connection.
+const IDLE_TIMEOUT_MS: u32 = 3_000;
 /// How long a dial waits on one address before it also tries the next (RFC 8305 §5).
 const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
 /// How long `closed()` waits for the endpoint to put the CONNECTION_CLOSE on the wire.
