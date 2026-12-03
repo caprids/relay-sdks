@@ -320,8 +320,10 @@ Messages are not a compatibility contract. The class and the point of rejection 
   it. Both native transports offer a 3-second QUIC idle timeout (Python's only when the caller's
   `QuicConfiguration` left aioquic's 60-second default). Both ends use the lower of the two offers
   (RFC 9000 §10.1) and moq-relay offers 10 seconds, so the 3 seconds decide how soon a relay that
-  dies without a CONNECTION_CLOSE or a GOAWAY is noticed: 3 to 4 seconds after the last packet heard,
-  since a PING sent after it restarts the timer. With 30 seconds (TypeScript) and 60 (Python) it was
+  dies without a CONNECTION_CLOSE or a GOAWAY is noticed: 3 to 4 seconds after the last packet heard
+  on a low-latency path, since a PING sent after it restarts the timer. The timer is never shorter
+  than three probe timeouts (RFC 9000 §10.1), so on a path with a long or variable round trip it
+  runs longer, and a stalled Python event loop reports it late. With 30 seconds (TypeScript) and 60 (Python) it was
   the relay's 10 seconds plus up to one keep-alive interval: a subscriber on a local moq-relay 0.17.18
   killed with SIGKILL went `reconnecting` 14.0 s (TypeScript) and 15.0 s (Python) after the kill, and
   3.99-4.02 s with 3 seconds. The relay notices the SDK's own death as soon. A browser cannot set its

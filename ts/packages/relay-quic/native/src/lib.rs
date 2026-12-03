@@ -34,8 +34,9 @@ const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// How long the connection may hear nothing before it is lost (TA-9). Both ends use the lower of their two values
 /// (RFC 9000 §10.1), and moq-relay offers 10 s, so this is what decides how soon a relay that died without a
 /// CONNECTION_CLOSE or a GOAWAY is noticed: at 30 s here every such death took the relay's 10 s, plus up to one
-/// keep-alive interval, since a PING sent after the last packet heard restarts the timer. At 3 s it takes 3 to 4 s.
-/// The relay notices our own death as soon, and a path that drops everything for longer ends the connection.
+/// keep-alive interval, since a PING sent after the last packet heard restarts the timer. At 3 s it takes 3 to 4 s
+/// on a low-latency path; quinn never lets the timer run under three probe timeouts (RFC 9000 §10.1). The relay
+/// notices our own death as soon, and a path that drops everything for longer ends the connection.
 const IDLE_TIMEOUT_MS: u32 = 3_000;
 /// How long a dial waits on one address before it also tries the next (RFC 8305 §5).
 const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);

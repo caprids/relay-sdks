@@ -296,20 +296,23 @@ async def main() -> int:
     await asyncio.sleep(AFTER_MS / 1000)
     timer.cancel()
     await sending
+    stopped_at = now_ms()
     sent = sequence
     await asyncio.sleep(0.5)
 
-    # Around the drain: from a second before steering to the end. The longest gap between arrivals, and every sequence
-    # number sent in that window that never arrived.
+    # Around the drain: from a second before steering to the end. The longest gap between arrivals, the silence from
+    # the last arrival to when the writer stopped included (delivery that never resumed is a gap too), and every
+    # sequence number sent in that window that never arrived.
     window_start = steered_at - 1000
     in_window = [arrival for arrival in arrivals if arrival[0] >= window_start]
+    marks = [window_start, *(time for time, _ in in_window), stopped_at]
     longest_gap = 0.0
     gap_at: int | None = None
-    for previous, current in pairwise(in_window):
-        gap = current[0] - previous[0]
+    for previous, current in pairwise(marks):
+        gap = current - previous
         if gap > longest_gap:
             longest_gap = gap
-            gap_at = round(previous[0] - drain_at)
+            gap_at = round(previous - drain_at)
     received = {seq for _, seq in arrivals}
     # The first object sent in the window, not the first received: one lost at the window's start counts too.
     first_in_window = next((seq for seq, time_sent in enumerate(sent_at) if time_sent >= window_start), sent)

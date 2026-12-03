@@ -40,8 +40,9 @@ _IDLE_TIMEOUT = 3.0
 Both ends use the lower of their two values (RFC 9000 §10.1), and moq-relay offers 10 s, so this decides how soon a
 relay that died without a CONNECTION_CLOSE or a GOAWAY is noticed: with aioquic's 60 s every such death took the
 relay's 10 s, plus up to one keepalive interval, since a PING sent after the last packet heard restarts the timer.
-At 3 s it takes 3 to 4 s. The relay notices this end's death as soon, and a path that drops everything for longer
-ends the connection. ``@caprid/relay-quic`` offers the same 3 s.
+At 3 s it takes 3 to 4 s on a low-latency path: aioquic never lets the timer run under three probe timeouts. The
+relay notices this end's death as soon, and a path that drops everything for longer ends the connection.
+``@caprid/relay-quic`` offers the same 3 s.
 """
 
 _AIOQUIC_IDLE_TIMEOUT = QuicConfiguration().idle_timeout

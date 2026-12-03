@@ -304,7 +304,8 @@ an idle connection open and lets a receive-only subscriber survive a NAT rebindi
 sending to the old address until a packet arrives from the new one. The Python transport offers a
 3-second QUIC idle timeout, unless the `QuicConfiguration` you pass sets an `idle_timeout` other than
 aioquic's 60-second default. Both ends use the lower offer, so a relay that dies without closing the
-connection is noticed 3 to 4 seconds later, instead of after the relay's own 10 seconds. Each subscription
+connection is noticed 3 to 4 seconds later on a low-latency path, instead of after the relay's own 10
+seconds. Each subscription
 cancels independently. Your application owns connection shutdown.
 
 A subscription without a location filter (no `parameters`, or `NoLocationFilter()`) starts at the

@@ -241,20 +241,23 @@ note(`relay-1 ${signal}`);
 await new Promise((resolve) => setTimeout(resolve, afterMs));
 clearInterval(timer);
 await sending;
+const stoppedAt = performance.now();
 const sent = sequence;
 await new Promise((resolve) => setTimeout(resolve, 500));
 
-// Around the drain: from a second before steering to the end. The longest gap between arrivals, and every sequence
+// Around the drain: from a second before steering to the end. The longest gap between arrivals, the silence from the
+// last arrival to when the writer stopped included (delivery that never resumed is a gap too), and every sequence
 // number sent in that window that never arrived.
 const windowStart = steeredAt - 1000;
 const inWindow = arrivals.filter(([time]) => time >= windowStart);
+const marks = [windowStart, ...inWindow.map(([time]) => time), stoppedAt];
 let longestGap = 0;
 let gapAt;
-for (let i = 1; i < inWindow.length; i++) {
-  const gap = inWindow[i][0] - inWindow[i - 1][0];
+for (let i = 1; i < marks.length; i++) {
+  const gap = marks[i] - marks[i - 1];
   if (gap > longestGap) {
     longestGap = gap;
-    gapAt = Math.round(inWindow[i - 1][0] - drainAt);
+    gapAt = Math.round(marks[i - 1] - drainAt);
   }
 }
 const received = new Set(arrivals.map(([, seq]) => seq));
