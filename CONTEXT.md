@@ -78,6 +78,30 @@ the namespace announced avoids it (measured on moq-relay 0.17.0).
 _Avoid_: startup race, propagation delay, transient 404 (the same rejection after a retract is
 publisher recovery, a different case)
 
+### Serving on demand
+
+**Served namespace**:
+A namespace prefix a publisher answers on demand (`serveNamespace`): a request beneath it that no
+registered track answers is resolved to a stored track, or refused. The connection's one announce
+covers it, and the relay routes requests beneath an announced namespace to its announcer.
+_Avoid_: dynamic namespace, wildcard track, catch-all
+
+**Found track**:
+A stored track a served namespace's resolve answered, kept for later requests until it is idle or the
+size bound evicts it. It is served exactly as a registered stored track.
+_Avoid_: cached track (the relay caches groups, a different thing), dynamic track, resolved entry
+
+**Mapper**:
+A publisher that serves a store of recordings it never lists: it announces one namespace, serves it,
+and opens a recording only when a request names it by its address. The `vod-folder` example is one.
+_Avoid_: gateway, proxy, indexer, origin
+
+**Address** (mapper):
+The namespace fields beneath the served prefix that name one recording and its version, in the
+`vod-folder` example `<relative path>@m=<mtimeMs>-<size>`. A request for an address whose file moved or
+changed fails rather than serving other bytes.
+_Avoid_: URL, key, file id
+
 ### Supervising
 
 **Supervisor**:

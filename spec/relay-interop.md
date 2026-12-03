@@ -794,6 +794,36 @@ record any LOC/MSF broadcast and serve it, as [examples/vod](../ts/examples/vod/
 with `--log` on the serving side; `vod.mjs fetch --rounds 2 --http 3` FETCHes every group twice and
 GETs three per track, and exits nonzero on any difference.
 
+## Served namespaces on 0.17.9
+
+Whether moq-relay routes a request for a namespace nobody announced to the publisher that announced a
+namespace covering it, which is what a [served namespace](behavior.md#served-namespaces) relies on.
+Measured on relay.mux.global on 2026-10-30 (UTC) with Switchboard tokens (account `moq-tools`, token
+root `moq-tools/moq-ws-relay-sdks`). From the measuring host relay.mux.global resolved to
+`oci1.phx.relay.mux.global` (144.24.8.249); the cross-region runs used `oci1.fra.relay.mux.global`
+(141.147.3.24). Both are the OCI fleet's moq-relay 0.17.9.
+
+**Prefix routing.** The publisher (the core's publish session) announced `<run>/pfx` and held a stored
+track at `<run>/pfx/f1` only; the relay never heard `<run>/pfx/f1` announced.
+
+| request from the subscriber | same region (phx, phx) | publisher phx, subscriber fra | publisher fra, subscriber phx |
+| --- | --- | --- | --- |
+| SUBSCRIBE `<run>/pfx/f1` `video` | reaches the publisher; SUBSCRIBE_OK, the fill (newest group), End of Track, PUBLISH_DONE 2 | the same (616 ms to done) | the same (442-471 ms) |
+| FETCH group 0 of it, afterwards | served (41-45 ms) | request error 0 `dropped`; no FETCH reached the publisher | the same |
+| SUBSCRIBE `<run>/pfx/f2` (nothing there) | reaches the publisher, which refuses `DOES_NOT_EXIST`; the subscriber gets 16 `not found` | the same | the same |
+| FETCH `<run>/pfx/f3` as the first request | the relay SUBSCRIBEs upstream first; 16 `not found` | the same | the same |
+| SUBSCRIBE `<run>/other` (outside the prefix) | the relay refuses at once: 16 `unroutable` | the same | the same |
+| TRACK_STATUS `<run>/pfx/f1` | the relay answers itself: 3 `TRACK_STATUS is not supported` | the same | the same |
+
+The same cross-region FETCH failed for a track at exactly the announced namespace (`<run>/pfx`):
+request error 0 `dropped` or `remote error: code=0`, while its newest group crossed on the
+subscription's fill. So across regions 0.17.9 forwards subscriptions to an announcer but not FETCHes
+of older groups, for registered and found tracks alike; that is a relay limit, not one of prefix
+routing. Within one region every FETCH was served.
+
+Namespace fields carrying `@`, `=`, `-` and `.` (the mapper's `name.mp4@m=<mtimeMs>-<size>`) were
+routed unchanged.
+
 ## Fills: FETCH
 
 How the relays answer the ways to ask for missed groups, and why a `fill()` ([behavior.md](behavior.md#subscribing))

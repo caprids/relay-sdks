@@ -143,6 +143,34 @@ describe('connectRelay', () => {
     expect(stored.closed).toBe(true);
   });
 
+  it('lets a publication serve a namespace on demand, which alone lets its announce out', async () => {
+    const { session, server } = await connect();
+    const publication = session.publish(OWN);
+    const served = publication.serveNamespace({
+      prefix: ['files'],
+      resolve: ({ path, track }) =>
+        path.join('/') === 'a.mp4' && track === 'video'
+          ? {
+              largestObject: { group: 0, object: 0 },
+              readObjects: async () => [{ objectId: 0, payload: new Uint8Array([9]) }],
+            }
+          : null,
+    });
+    // No track is registered: the served namespace beneath OWN is what makes it worth announcing.
+    await solicitNamespace(server, ['room'], 1);
+    await publication.announced;
+
+    const fetch = await openRawRequest(
+      server,
+      encodeFetch({ requestId: 3, trackNamespace: [...OWN, 'files', 'a.mp4'], trackName: 'video', parameters: {} }),
+    );
+    await vi.waitFor(() => expect(fetch.ended()).toBe(true));
+    expect(fetch.received.map((message) => message.kind)).toEqual(['fetch-ok']);
+
+    await publication.close();
+    expect(served.closed).toBe(true);
+  });
+
   it('announces several namespaces and closes one publication without the other', async () => {
     const { session, server } = await connect();
     const own = session.publish(OWN);

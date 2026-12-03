@@ -34,6 +34,15 @@ each section says what changed and what to do about it. How to cut a release is 
   takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
   nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
   (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
+- `@caprid/relay`, `@caprid/moq-core`: served namespaces (#406). `publisher.serveNamespace({ prefix, resolve,
+  maxTracks, idleTimeoutMs })` answers requests beneath a namespace on demand: a SUBSCRIBE, FETCH or TRACK_STATUS that
+  no registered track answers is passed to `resolve({ path, track, kind, signal })`, and the stored-track definition it
+  answers (`registerStoredTrack`'s options less `track`) is served as a registered stored track would be; `null` is
+  refused with `DOES_NOT_EXIST`, and a throw with `INTERNAL_ERROR` without ending the connection. Requests for one
+  track that arrive together share one call, and found tracks are kept within a size bound and an idle timeout. In
+  core, `MoqtPublishSession.serveNamespace` does the same one level down. Registered tracks answer exactly as before.
+  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder without registering anything per file.
+  Python follows.
 
 ## 0.7.0
 

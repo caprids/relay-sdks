@@ -76,6 +76,9 @@ export function fakePublisher(
     registerStoredTrack() {
       throw new Error('the supervision fakes serve no stored tracks');
     },
+    serveNamespace() {
+      throw new Error('the supervision fakes serve no namespaces');
+    },
     announced: Promise.resolve(),
     closed: ended.promise,
     end(error) {
@@ -446,6 +449,7 @@ export function fakeSession(expiresAt?: Date, framing: TransportFraming = 'webtr
       announced: Promise.resolve(),
       registerTrack: (options) => publisher.registerTrack(options),
       registerStoredTrack: (options) => publisher.registerStoredTrack(options),
+      serveNamespace: (options) => publisher.serveNamespace(options),
       closed: publisher.closed,
       close: () => publisher.close(),
     };

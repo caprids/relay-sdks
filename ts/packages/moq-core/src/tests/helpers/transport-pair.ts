@@ -234,17 +234,23 @@ export function createTransportPair({
   events,
   bufferBytes = DEFAULT_BUFFER_BYTES,
   protocol = MOQT_PROTOCOL_ID,
+  forgetStreams = false,
 }: {
   events?: PipeEvent[];
   bufferBytes?: number;
   /** The protocol both transports report as negotiated. */
   protocol?: MoqtProtocolId;
+  /**
+   * Keep no reference to a stream once it is handed out, so a test can measure what the session itself retains. The
+   * session's end then no longer fails the steps pending on its streams.
+   */
+  forgetStreams?: boolean;
 } = {}): TransportPair {
   const pipes = new Set<Pipe>();
   const newPipe = (): Pipe => {
     const pipe = createPipe(bufferBytes);
 
-    pipes.add(pipe);
+    if (!forgetStreams) pipes.add(pipe);
     return pipe;
   };
   const writable = (pipe: Pipe) => (events ? recordedWritable(pipe.writable, events) : pipe.writable);

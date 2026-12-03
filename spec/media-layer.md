@@ -1711,6 +1711,43 @@ anything else, a §7.4 template array among them, is skipped. Whether the payloa
 incremental is the caller's to know from the object's position in its group. MSF_COMPRESSION
 payloads are not decompressed.
 
+## VOD index track (folder mapper)
+
+The `vod-folder` example's mapper serves
+each recording with a track named `index`, listed in its MSF catalog with role `metadata`. It exists
+because a fetched recording has no timestamps of its own: FETCH answers from moq-relay 0.17.9 carry no
+object properties, so the LOC Timestamp a frame was stored with does not reach the viewer
+([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)). It also lets a player find the groups
+for a time range without reading every frame's timing. Layout `caprid-vod-index/1`; every object is
+UTF-8 JSON, and times are integer microseconds on the file's presentation timeline.
+
+- **Group 0, object 0: the summary.** `{ format: 'caprid-vod-index/1', timescale: 1000000, offsetUs,
+  groups, durationUs, tracks: { video: { starts, durations, frames, bytes }, audio?: {…} } }`. Entry
+  `i` of each array describes media group `i` of that track: its earliest presentation time, its
+  presentation span, its object count and its payload bytes. Video group `i` runs from the `i`th
+  keyframe to the next, in decode order; audio group `i` holds the audio frames presented from video
+  group `i`'s start to group `i + 1`'s, so the two tracks share group numbers. An audio group with no
+  frames has its video group's start and a duration of 0, so every `starts` array is sorted.
+  `offsetUs` is what was added to every file timestamp so none is negative (an Opus track's pre-skip
+  starts before zero), the same in the LOC Timestamps of the media objects.
+- **Group 1 + i: the frames of media group i.** Object 0 is `{ track: 'video', group: i, pts: […] }`,
+  the presentation timestamp of each object of video group `i` in Object ID (decode) order, so B-frame
+  reordering shows; object 1, when the catalog lists audio, is the same for audio group `i`.
+- **Largest Object** is `{groups, 1}` with audio and `{groups, 0}` without; the track ends with End of
+  Track like every stored track.
+- **Reading it.** Fetch group 0 once, find the media groups for `[from, to)` by binary search on
+  `starts` (from the last group starting at or before `from` through the last starting before `to`;
+  `groupsForRange` in the example), fetch those media groups, and fetch index group `1 + i` for the
+  timestamps of each. One FETCH covers one group on 0.17.9, so this is one request per group either way.
+- **Size.** The summary costs about 57 bytes per group: 104 kB for an hour at a 2 s GOP with audio.
+  The per-frame timestamps, about 2.3 MB for that hour, are split by group and fetched only for the
+  groups played.
+
+Considered: the msf-01 Media Timeline track (§7), which maps media time to a group's first object but
+carries no frame counts or per-frame times and costs a whole array of records per object; a binary
+layout, smaller but opaque to a reader without a parser; one index object per frame, which would make
+the index as many objects as the media.
+
 ## Spec gaps
 
 Questions the drafts leave open, found while moving the broadcast timeline onto the Unix epoch. Each
