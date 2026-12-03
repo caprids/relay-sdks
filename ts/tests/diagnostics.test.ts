@@ -504,10 +504,18 @@ describe('publishDiagnostics', () => {
     );
     const standIn = { kind: 'app.bad', source: undefined, error: 'not encodable as JSON' };
     expect(sent).toEqual([
-      [{ seq: 0, kind: 'start' }, { seq: 1, ...standIn }],
+      [
+        { seq: 0, kind: 'start' },
+        { seq: 1, ...standIn },
+      ],
       [{ seq: 2, ...standIn }],
       [{ seq: 3, kind: 'app.good' }],
-      [{ seq: 0, kind: 'start' }, { seq: 1, ...standIn }, { seq: 2, ...standIn }, { seq: 3, kind: 'app.good' }],
+      [
+        { seq: 0, kind: 'start' },
+        { seq: 1, ...standIn },
+        { seq: 2, ...standIn },
+        { seq: 3, kind: 'app.good' },
+      ],
     ]);
     await publication.close();
   });

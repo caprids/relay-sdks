@@ -729,7 +729,13 @@ function encodeBody(body: DiagnosticsEventsObject | DiagnosticsStatsObject): Uin
         // Only a `source` that encodes: an application can give the root recorder one of any type.
         return encodes(event)
           ? event
-          : { t, seq, kind, ...(source === undefined || !encodes(source) ? {} : { source }), error: 'not encodable as JSON' };
+          : {
+              t,
+              seq,
+              kind,
+              ...(source === undefined || !encodes(source) ? {} : { source }),
+              error: 'not encodable as JSON',
+            };
       });
       return encodeJSON({ ...body, events });
     }
