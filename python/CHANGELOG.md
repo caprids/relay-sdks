@@ -6,6 +6,11 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: a frame reader's diagnostics count an arrival gap only within one subscription's delivery, as in the
+  TypeScript SDK. Each accepted subscription (`on_subscribed`) measures from its own first object, so a reader the
+  application keeps across wants no longer reports the time between one want ending and a later want's first object
+  as an `arrival-gap`. A stall within a want is still a gap. Nothing to change in an application.
+
 ## 0.7.0
 
 - `caprid-relay`: supervised connections (`connect_supervised_publisher`, `connect_supervised_subscriber`,

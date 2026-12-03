@@ -484,6 +484,33 @@ describe('publishDiagnostics', () => {
     expect(snapshot?.stats).toEqual({ good: { n: 1 }, bad: { error: 'not encodable as JSON' } });
     await publication.close();
   });
+
+  it('drops a source JSON cannot encode from the stand-in, and keeps replaying', async () => {
+    const publisher = fakePublisher();
+    const diagnostics = createDiagnostics();
+    // The root recorder keeps a `source` the application gives, whatever its type.
+    diagnostics.event('app.bad', { source: 1n });
+    const publication = publishDiagnostics(diagnostics, publisher);
+    const events = publisher.tracks.get(DIAGNOSTICS_TRACKS.events);
+    await settle();
+    diagnostics.event('app.bad', { source: 2n, n: 1 });
+    diagnostics.event('app.good');
+    await settle();
+    // A replacement relay subscription: the replay carries all four.
+    events?.demand(true);
+    await settle();
+    const sent = (bodies(events?.groups ?? []) as DiagnosticsEventsObject[]).map((body) =>
+      body.events.map(({ seq, kind, source, error }) => ({ seq, kind, source, error })),
+    );
+    const standIn = { kind: 'app.bad', source: undefined, error: 'not encodable as JSON' };
+    expect(sent).toEqual([
+      [{ seq: 0, kind: 'start' }, { seq: 1, ...standIn }],
+      [{ seq: 2, ...standIn }],
+      [{ seq: 3, kind: 'app.good' }],
+      [{ seq: 0, kind: 'start' }, { seq: 1, ...standIn }, { seq: 2, ...standIn }, { seq: 3, kind: 'app.good' }],
+    ]);
+    await publication.close();
+  });
 });
 
 describe('followDiagnostics', () => {
@@ -751,11 +778,16 @@ describe('spec/vectors/diagnostics.json', async () => {
     await settle();
     const { scope, kind, fields } = vectors.unencodable.event;
     diagnostics.scope(scope).event(kind, native(fields) as Record<string, unknown>);
+    const root = vectors.unencodable.rootEvent;
+    diagnostics.event(root.kind, native(root.fields) as Record<string, unknown>);
     await settle();
     const sent = (bodies(publisher.tracks.get(DIAGNOSTICS_TRACKS.events)?.groups ?? []) as DiagnosticsEventsObject[])
       .flatMap((body) => body.events)
-      .find((event) => event.kind === kind);
-    expect(sent).toEqual({ t: expect.any(Number), seq: 1, ...vectors.unencodable.sent });
+      .filter((event) => event.seq > 0);
+    expect(sent).toEqual([
+      { t: expect.any(Number), seq: 1, ...vectors.unencodable.sent },
+      { t: expect.any(Number), seq: 2, ...vectors.unencodable.rootSent },
+    ]);
     await until(() => (publisher.tracks.get(DIAGNOSTICS_TRACKS.stats)?.groups.length ?? 0) > 0);
     const [snapshot] = bodies(publisher.tracks.get(DIAGNOSTICS_TRACKS.stats)?.groups ?? []) as DiagnosticsStatsObject[];
     expect(snapshot?.stats).toEqual(vectors.unencodable.stats);
@@ -819,6 +851,8 @@ interface DiagnosticsVectors {
   unencodable: {
     event: { scope: string; kind: string; fields: Record<string, unknown> };
     sent: Record<string, unknown>;
+    rootEvent: { kind: string; fields: Record<string, unknown> };
+    rootSent: Record<string, unknown>;
     sections: Record<string, unknown>;
     stats: Record<string, unknown>;
   };

@@ -743,9 +743,14 @@ async def test_vector_stands_an_error_in_for_an_event_or_a_section_json_cannot_e
     fields = native(vector["event"]["fields"])
     assert isinstance(fields, dict)
     diagnostics.scope(vector["event"]["scope"]).event(vector["event"]["kind"], fields)
-    await wait_for(lambda: len(events.groups) == 2)
+    root_fields = native(vector["rootEvent"]["fields"])
+    assert isinstance(root_fields, dict)
+    diagnostics.event(vector["rootEvent"]["kind"], root_fields)
+    await wait_for(lambda: len(events.groups) == 3)
     [sent] = publisher.sent(DIAGNOSTICS_TRACKS.events)[1]["events"]
     assert sent == {"t": sent["t"], "seq": 1, **vector["sent"]}
+    [sent] = publisher.sent(DIAGNOSTICS_TRACKS.events)[2]["events"]
+    assert sent == {"t": sent["t"], "seq": 2, **vector["rootSent"]}
     await wait_for(lambda: len(publisher.sent(DIAGNOSTICS_TRACKS.stats)) > 0)
     assert publisher.sent(DIAGNOSTICS_TRACKS.stats)[0]["stats"] == vector["stats"]
     await publication.close()

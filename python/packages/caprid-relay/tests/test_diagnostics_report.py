@@ -537,6 +537,41 @@ async def test_says_how_far_behind_a_want_was_at_a_catch_up_and_counts_its_reset
     assert (state["groupResets"], state["deliveryTimeouts"], state["lastRestart"]) == (2, 1, "catch-up")
 
 
+async def test_a_frame_reader_counts_no_arrival_gap_between_one_want_and_a_later_one_and_still_one_within_a_want(
+    cleanup: list[Callable[[], object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = Clock(monkeypatch)
+    subscriber, connections, diagnostics = await subscriber_with_diagnostics(cleanup)
+    # One reader per media kind, handed to each want in turn, as Huddle keeps it.
+    reader = FrameReader(Sequencer(), diagnostics=diagnostics.scope("p2/video"))
+    subscriber.want("p2/video", ["room", "p2"], "video", reader.want_handlers(), retry=FAST)
+    await until(lambda: len(connections[0].subscriptions) == 1, "subscribe")
+    first = connections[0].subscriptions[0]
+    first.accept()
+    for group in range(10):
+        first.send_object(group)
+        clock.advance(33)
+    # The viewer's layer goes to none, and comes back four minutes later: that time no want held the track.
+    subscriber.unwant("p2/video")
+    clock.advance(240_000)
+    subscriber.want("p2/video", ["room", "p2"], "video", reader.want_handlers(), retry=FAST)
+    await until(lambda: len(connections[0].subscriptions) == 2, "subscribe again")
+    second = connections[0].subscriptions[1]
+    clock.advance(130)
+    second.accept()
+    for group in range(10):
+        second.send_object(group)
+        clock.advance(33)
+    assert recorded(diagnostics, "arrival-gap") == []
+    # A stall within the want is still a gap.
+    clock.advance(1_000)
+    second.send_object(10)
+    assert brief(recorded(diagnostics, "arrival-gap"), "ms") == [("p2/video", "arrival-gap", 1_033)]
+    receive = diagnostics.snapshot()["p2/video.receive"]
+    assert (receive["objects"], receive["arrivalGaps"], receive["longestGapMs"]) == (21, 1, 1_033)
+    reader.close()
+
+
 # ---------------------------------------------------------------------------------------------- a real connection
 
 
