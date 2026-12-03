@@ -6,6 +6,14 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: the native QUIC transport notices a relay that dies without closing the connection (a crash, a
+  killed process, a host that vanishes) in 3 to 4 s on a low-latency path instead of 10 to 15 s. It offers a 3 s QUIC idle timeout instead of
+  aioquic's 60 s, and sends its keepalive PING after 1 s of silence instead of 5 s. QUIC uses the lower of the two
+  ends' offers and moq-relay offers 10 s, so every such death used to take the relay's 10 s plus up to one keepalive
+  interval: a supervised subscriber on a local moq-relay 0.17.18 killed with SIGKILL went `reconnecting` 15.0 s after
+  the kill and lost 483 of 50 objects a second, and now 4.0 s after it, losing 206. The relay uses the 3 s for
+  the connection too, so it notices a crashed Python publisher sooner (about 3 s for a Node one, measured). A `QuicConfiguration` passed to `connect_quic` keeps any `idle_timeout` other
+  than aioquic's 60 s default; set one to keep a connection open across a longer silence.
 - `caprid-relay`: a frame reader's diagnostics count an arrival gap only within one subscription's delivery, as in the
   TypeScript SDK. Each accepted subscription (`on_subscribed`) measures from its own first object, so a reader the
   application keeps across wants no longer reports the time between one want ending and a later want's first object

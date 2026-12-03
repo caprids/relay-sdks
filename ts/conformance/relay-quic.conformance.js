@@ -40,6 +40,32 @@ it('tries the next address when the first one the host resolves to does not answ
   }
 }, 15_000);
 
+it('TA-9 notices a peer killed without a CONNECTION_CLOSE in 3 to 4 s, though the peer offers 10 s', async () => {
+  // The peer offers a 10 s idle timeout, as moq-relay does; both ends use the lower of the two, so the 3 s this end
+  // offers decides. A PING sent after the last packet heard restarts the timer, so it fires 3 to 4 s after the kill.
+  const dying = await startConformancePeer({ framing: 'native-quic' });
+  try {
+    await dying.call('prepare');
+    const value = Uint8Array.from(dying.certificateHash.match(/../g), (byte) => Number.parseInt(byte, 16));
+    const factory = nativeQuicTransport({ serverCertificateHashes: [{ algorithm: 'sha-256', value }] });
+    const { transport, ready } = factory(`https://localhost:${dying.port}/`, ['moqt-22']);
+    transport.closed.catch(() => {});
+    await ready;
+    const killedAt = performance.now();
+    await dying.kill();
+    const error = await transport.closed.then(
+      () => new Error('closed resolved'),
+      (reason) => reason,
+    );
+    const noticedMs = performance.now() - killedAt;
+    expect(error).toMatchObject({ source: 'session' });
+    expect(noticedMs).toBeGreaterThan(2_500);
+    expect(noticedMs).toBeLessThan(5_500);
+  } finally {
+    await dying.stop();
+  }
+}, 30_000);
+
 it('TA-7 ready rejects when the offer is empty and the peer selects no protocol', async () => {
   // With nothing offered, TLS itself does not require a selection; the adapter does.
   await peer.call('prepare', { select: 'none' });

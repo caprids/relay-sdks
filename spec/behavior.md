@@ -141,10 +141,22 @@ against that file.
   the transport's own keep-alive, the first of the options
   [draft-22 Section 15.6.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-15.6.1)
   lists for keeping an idle session open.
-- Native QUIC uses the QUIC stack's keep-alive. `@caprid/relay-quic` has quinn send one every 4
-  seconds. Python's native QUIC transport sends a QUIC PING once it has sent nothing for 5 seconds,
-  and uses aioquic's default 60-second local idle timeout, subject to peer negotiation. A
-  WebSocket runs over TCP, and sends no keep-alive of the SDK's.
+- Native QUIC uses the QUIC stack's keep-alive. `@caprid/relay-quic` has quinn send one once it
+  has sent nothing for 1 second, and Python's native QUIC transport sends a QUIC PING once it has
+  sent nothing for 1 second. A WebSocket runs over TCP, and sends no keep-alive of the SDK's.
+- Both native transports offer a 3-second QUIC idle timeout (Python's only when the caller's
+  `QuicConfiguration` left aioquic's 60-second default). Both ends use the lower of the two offers
+  (RFC 9000 §10.1) and moq-relay offers 10 seconds, so the 3 seconds decide how soon a relay that
+  dies without a CONNECTION_CLOSE or a GOAWAY is noticed: 3 to 4 seconds after the last packet heard
+  on a low-latency path, since a PING sent after it restarts the timer. The timer is never shorter
+  than three probe timeouts (RFC 9000 §10.1), so on a path with a long or variable round trip it
+  runs longer, and a stalled Python event loop reports it late. With 30 seconds (TypeScript) and 60
+  (Python) it was the relay's 10 seconds plus up to one keep-alive interval: a subscriber on a local
+  moq-relay 0.17.18 killed with SIGKILL went `reconnecting` 14.0 s (TypeScript) and 15.0 s (Python)
+  after the kill, and 3.99-4.02 s with 3 seconds. The relay notices the SDK's own death as soon. A
+  browser cannot set its WebTransport idle timeout (Chromium's is 9 seconds against moq-relay
+  0.17.x, below). The replacement subscription starts live, as after any restart; `fill()` asks for
+  the gap.
 - A browser's WebTransport gives the page no QUIC PING. Against moq-relay 0.17.x, Chromium's own
   keep-alive does not fire before its 9-second idle timeout. So a page that only listens sends
   nothing. After an address change its session ended at that timeout and a supervised subscriber
@@ -442,7 +454,10 @@ Messages are not a compatibility contract. The class and the point of rejection 
   moq-relay 0.17.0 a publisher's clean close, or its connection closing, reaches existing
   subscriptions within 0.1 s, as status 2 after `close()` and as 0 when the connection drops without
   MoQ cleanup. A crashed publisher's arrives as status 0 only after the relay's QUIC idle timeout,
-  about 11 s (it was about 30-35 s on 0.15.8, whose idle timeout was 30 s). Through relay.mux.global
+  about 11 s (it was about 30-35 s on 0.15.8, whose idle timeout was 30 s). A publisher on either
+  SDK's native QUIC transport offers 3 s, which the relay then uses too: killed with SIGKILL, a Node
+  publisher's done reached its subscriber on a local 0.17.18 after 3.0 s, against 13.0 s with the
+  30 s it offered before. Through relay.mux.global
   (0.17.9) only those two codes were seen: 2 within about 0.1 s of a clean close, and 0 for a lost
   publisher connection, 10.8-13.1 s after a crash
   ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)). To follow a publisher that
@@ -825,7 +840,7 @@ The iterator owns the request, never the connection.
   | Already-announced namespaces arrive after the request | ~50 ms | ~110 ms |
   | A new announce arrives after the publisher's `announced` settles | ~50 ms | ~140 ms |
   | `unannounced` after the publisher's clean `close()` | ~50 to 300 ms | ~150 to 400 ms |
-  | `unannounced` after the publisher process is killed | ~12 s (QUIC idle timeout) | ~12 s |
+  | `unannounced` after the publisher process is killed | ~12 s (QUIC idle timeout; about 3 s since the native QUIC transports offer 3 s) | ~12 s |
 
   An announce learned from a cluster peer looks the same as a local one. Nothing in the event says
   which relay holds the publisher.
@@ -1263,7 +1278,8 @@ Python as a tuple of `PublishingRoot` in the same order.
   fra
   ([issue #424](https://github.com/muxinc/relay-sdks/issues/424)). A root is removed about 100 ms
   after its publisher's clean `close()` reaches the relay (about 105 ms on the same relay, 210 ms
-  from another), and at the relay's idle timeout, about 10 to 12 s, after a crash. The 100 ms counts
+  from another), and at the relay's idle timeout after a crash: about 10 to 12 s for a publisher in a browser, about
+  3 s for one on a native QUIC transport, which offers a 3 s idle timeout. The 100 ms counts
   only while the view's discovery is delivering. While its request is replaced by a covering one
   ([shared discovery](#shared-discovery)), or after its stream has failed, a pending removal waits
   for the next load, which settles it or starts the 100 ms again.

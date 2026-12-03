@@ -7,6 +7,15 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay-quic`: a relay that dies without closing the connection (a crash, a killed process, a host that
+  vanishes) is noticed in 3 to 4 s on a low-latency path instead of 10 to 14 s. The transport offers a 3 s QUIC idle timeout instead of 30 s,
+  and sends its keep-alive PING after 1 s of silence instead of 4 s. QUIC uses the lower of the two ends' offers and
+  moq-relay offers 10 s, so every such death used to take the relay's 10 s plus up to one keep-alive interval: a
+  supervised subscriber on a local moq-relay 0.17.18 killed with SIGKILL went `reconnecting` 14.0 s after the kill and
+  lost 500 of 50 objects a second, and now 4.0 s after it, losing about 220. The relay uses the 3 s too: a killed Node
+  publisher's PUBLISH_DONE reached its subscriber 3.0 s after the kill, against 13.0 s before. A path that drops every packet for more than 3 s now ends the connection, where the relay's
+  10 s used to; a supervised connection redials. Browsers cannot set the WebTransport idle timeout (Chromium's is 9 s against moq-relay 0.17.x).
+  Nothing to change in an application.
 - `@caprid/relay`: a WebTransport session now keeps its path alive while it carries nothing, through the new `keepAlive`
   connection option, on by default every 1000 ms. Once a session has neither sent nor received any MoQT data for the
   interval, the SDK opens one MoQT PADDING unidirectional stream (type 0x132B3E28, draft-22 Section 11.5.1: the

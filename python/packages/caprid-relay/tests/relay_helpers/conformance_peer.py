@@ -6,8 +6,9 @@ connection with ALPN carrying the protocol. A launcher runs it with ``tests`` on
 
     python -m relay_helpers.conformance_peer [--framing native-quic]
 
-and it prints one JSON line, ``{"event": "listening", "port": <udp port>, "certificateHash": "<sha-256 hex>"}``. It
-then answers one JSON request per stdin line, ``{"id": n, "method": "...", "params": {...}}``, with
+and it prints one JSON line, ``{"event": "listening", "port": <udp port>, "certificateHash": "<sha-256 hex>",
+"pid": <process id>}``: the pid is this process's own, for a test that kills it, since ``uv run`` starts it as a
+child. It then answers one JSON request per stdin line, ``{"id": n, "method": "...", "params": {...}}``, with
 ``{"id": n, "result": ...}`` or ``{"id": n, "error": "..."}`` on stdout, and exits when stdin closes. Requests may
 overlap: each runs as its own task.
 
@@ -23,6 +24,7 @@ import datetime
 import hashlib
 import ipaddress
 import json
+import os
 import sys
 from dataclasses import dataclass
 from functools import partial
@@ -599,6 +601,7 @@ async def main(framing: str, listen: str | None = None) -> None:
             "port": transport.get_extra_info("sockname")[1],
             "certificateHash": digest,
             "certificatePem": certificate.public_bytes(serialization.Encoding.PEM).decode(),
+            "pid": os.getpid(),
         }
     )
 

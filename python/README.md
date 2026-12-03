@@ -299,10 +299,13 @@ The SDK sends namespace fields verbatim. You can subscribe to a known track dire
 not interpret the payload or assume that a track holds audio, video, or timestamps. An accepted data
 subscription has no inactivity deadline. The request timeout bounds only the relay's first answer.
 The SDK schedules no application-level keepalive, but the aioquic transport sends a QUIC PING after
-5 seconds in which it has sent nothing, on publisher and subscriber connections alike. The PING keeps
+1 second in which it has sent nothing, on publisher and subscriber connections alike. The PING keeps
 an idle connection open and lets a receive-only subscriber survive a NAT rebinding: the relay keeps
-sending to the old address until a packet arrives from the new one. The Python transport uses
-aioquic's default local idle timeout of 60 seconds, subject to peer negotiation. Each subscription
+sending to the old address until a packet arrives from the new one. The Python transport offers a
+3-second QUIC idle timeout, unless the `QuicConfiguration` you pass sets an `idle_timeout` other than
+aioquic's 60-second default. Both ends use the lower offer, so a relay that dies without closing the
+connection is noticed 3 to 4 seconds later on a low-latency path, instead of after the relay's own 10
+seconds. Each subscription
 cancels independently. Your application owns connection shutdown.
 
 A subscription without a location filter (no `parameters`, or `NoLocationFilter()`) starts at the
@@ -795,7 +798,8 @@ What the view reports, and when:
   ms later from another relay of the cluster. The view waits 0.1 s after the relay withdraws a
   root's last namespace before it removes the root.
 - A crashed or frozen publisher stays announced until the relay's idle timeout. The view removes its
-  root 10 to 13 s after the crash.
+  root about 3 s after the crash for a publisher on the native QUIC transport, which offers a 3 s idle
+  timeout, and 10 to 13 s after it for one in a browser.
 - A publisher's token rotation reports nothing. Neither does the subscriber's own rotation.
 - While the subscriber reconnects, the view keeps its last state. Once the new connection has
   loaded, one `on_changed` reports what changed meanwhile, with additions and removals together. A
@@ -932,7 +936,7 @@ How fast this learns that a party has gone:
 | --- | --- | --- |
 | The party closed its publisher | Its root in `removed` | About 105 ms later on the same relay |
 | The party crashed or froze | `live()` drops it | 6 s after its last heartbeat, with the default 2 s heartbeat |
-| The party crashed or froze | Its root in `removed` | 10 to 13 s later, at the relay's idle timeout |
+| The party crashed or froze | Its root in `removed` | At the relay's idle timeout: about 3 s later for a native QUIC party, 10 to 13 s for a browser |
 
 A Python party that publishes no `presence` track is still a root, so `publishing_roots()` lists it.
 A TypeScript presence view does not, because it reports a party only once it has read a document

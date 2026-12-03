@@ -542,7 +542,7 @@ class TestKeepalive:
     def _short_interval(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from caprid_relay.quic import _protocol
 
-        assert _protocol._KEEPALIVE_INTERVAL == 5.0
+        assert _protocol._KEEPALIVE_INTERVAL == 1.0
         monkeypatch.setattr(_protocol, "_KEEPALIVE_INTERVAL", self.INTERVAL)
 
     async def _connect(self, server: LoopbackQuicServer) -> tuple[Any, list[float]]:

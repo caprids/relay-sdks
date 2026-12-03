@@ -34,6 +34,20 @@ streams a second, and the credit for each closed stream returns over this end's 
 that uplink on one such track. aioquic's own 128 is under 3 s. ``@caprid/relay-quic`` grants the same 1000.
 """
 
+_IDLE_TIMEOUT = 3.0
+"""Seconds the connection may hear nothing before it is lost (TA-9), unless the configuration set its own.
+
+Both ends use the lower of their two values (RFC 9000 §10.1), and moq-relay offers 10 s, so this decides how soon a
+relay that died without a CONNECTION_CLOSE or a GOAWAY is noticed: with aioquic's 60 s every such death took the
+relay's 10 s, plus up to one keepalive interval, since a PING sent after the last packet heard restarts the timer.
+At 3 s it takes 3 to 4 s on a low-latency path: aioquic never lets the timer run under three probe timeouts. The
+relay notices this end's death as soon, and a path that drops everything for longer ends the connection.
+``@caprid/relay-quic`` offers the same 3 s.
+"""
+
+_AIOQUIC_IDLE_TIMEOUT = QuicConfiguration().idle_timeout
+"""aioquic's own default (60 s): a configuration that still has it never chose one, and gets ``_IDLE_TIMEOUT``."""
+
 
 def _dial_target(url: str) -> tuple[str, int]:
     """The host and port to dial, 443 by default (TA-3, TA-4). The path and the query are never read."""
@@ -177,6 +191,9 @@ class QuicSession(QuicStreamSession[NativeQuicProtocol]):
         if configuration.max_datagram_frame_size is None:
             configuration.max_datagram_frame_size = _MAX_DATAGRAM_FRAME_SIZE
 
+        if configuration.idle_timeout == _AIOQUIC_IDLE_TIMEOUT:
+            configuration.idle_timeout = _IDLE_TIMEOUT
+
         return configuration
 
     def _select_protocol(self, protocol: NativeQuicProtocol) -> None:
@@ -318,7 +335,9 @@ def connect_quic(
     Returns immediately; ``ready`` completes once the handshake negotiated one of ``protocols``.
     Only the host and port are read from ``url``: the connection sends the path and the token in
     SETUP. Pass a ``QuicConfiguration`` to control TLS verification (``cafile``/``cadata``/
-    ``verify_mode``) or QUIC parameters; ALPN and the client role are set regardless.
+    ``verify_mode``) or QUIC parameters; ALPN and the client role are set regardless. A configuration
+    that leaves ``idle_timeout`` at aioquic's 60 s default gets 3 s instead, so a relay that dies without
+    closing the connection is noticed in 3 to 4 s; set any other value to keep it.
     """
     session = QuicSession(url, protocols, configuration)
     return ConnectingTransport(transport=session, ready=session.ready, framing="native-quic")

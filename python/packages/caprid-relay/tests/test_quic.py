@@ -257,6 +257,29 @@ class TestLifetime:
         with pytest.raises(QuicTransportError, match="Idle timeout"):
             await asyncio.wait_for(session.wait_closed(), 5)
 
+    async def test_ta9_a_peer_that_vanishes_is_noticed_in_3_to_4_s_though_it_offers_10(self, peer: Peer) -> None:
+        # The peer offers IDLE_TIMEOUT (10 s), as moq-relay does, and the configuration leaves aioquic's 60 s: both ends
+        # use the lower value, so the 3 s the adapter offers instead decides. A PING sent after the last packet heard
+        # restarts the timer, so it fires 3 to 4 s after the peer went silent.
+        assert IDLE_TIMEOUT == 10.0
+        session = await ready(*peer.dial())
+        loop = asyncio.get_running_loop()
+
+        await peer.peer.loseConnection()
+        lost_at = loop.time()
+
+        with pytest.raises(QuicTransportError, match="Idle timeout"):
+            await asyncio.wait_for(session.wait_closed(), 12)
+        assert 2.5 < loop.time() - lost_at < 5.5
+
+    async def test_ta9_offers_a_3_s_idle_timeout_unless_the_configuration_chose_one(self, peer: Peer) -> None:
+        for options, offered in ((peer.configuration(), 3.0), (peer.configuration(idle_timeout=20.0), 20.0)):
+            created = connect_quic(peer.url(), [MOQT], configuration=options)
+            session = await ready(cast(QuicSession, created.transport), created)
+            assert peer.peer._require_protocol()._quic._remote_max_idle_timeout == offered
+            session.close()
+            await asyncio.wait_for(session.wait_closed(), 5)
+
     async def test_ta10_close_ends_the_connection_with_an_application_close_carrying_code_and_reason(
         self, peer: Peer
     ) -> None:

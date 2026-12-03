@@ -82,7 +82,8 @@ function spawnPeer(framing, host) {
 
 /**
  * Start the accepting end for `framing` (`'webtransport'`, `'native-quic'` or `'websocket'`), on `host` when given
- * instead of the framing's default. Resolves `{ port, certificateHash, certificatePem, call, stop }` once it listens.
+ * instead of the framing's default. Resolves `{ port, certificateHash, certificatePem, call, kill, stop }` once it
+ * listens.
  */
 export async function startConformancePeer({ framing = 'webtransport', host } = {}) {
   const child = spawnPeer(framing, host);
@@ -109,7 +110,8 @@ export async function startConformancePeer({ framing = 'webtransport', host } = 
     if ('error' in message) waiter?.reject(new Error(`peer: ${message.error}`));
     else waiter?.resolve(message.result);
   });
-  const { port, certificateHash, certificatePem } = await started;
+  const { port, certificateHash, certificatePem, pid } = await started;
+  const exited = new Promise((resolve) => (child.exitCode === null ? child.once('exit', resolve) : resolve()));
   return {
     port,
     certificateHash,
@@ -121,9 +123,17 @@ export async function startConformancePeer({ framing = 'webtransport', host } = 
         child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
       });
     },
+    /**
+     * SIGKILL the peer: it dies without a CONNECTION_CLOSE, as a crashed relay does, and the dialer hears only
+     * silence. The Python peer runs under `uv run`, so the signal goes to the pid it reported, not to `uv`.
+     */
+    async kill() {
+      process.kill(pid ?? child.pid, 'SIGKILL');
+      await exited;
+    },
     async stop() {
       child.stdin.end();
-      await new Promise((resolve) => (child.exitCode === null ? child.once('exit', resolve) : resolve()));
+      await exited;
     },
   };
 }
