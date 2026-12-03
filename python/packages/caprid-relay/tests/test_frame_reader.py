@@ -144,10 +144,10 @@ async def test_a_later_subscription_after_reading_one_starts_over_so_the_new_tra
             handlers.on_object(obj(group, 1, start_us + index * 1_000_000 + 33_333))
             handlers.on_subgroup_end(SubgroupEnd(group_id=group, subgroup_id=0, end_of_group=True))
 
-    handlers.on_subscribed(ok([]), ("a",), "video-mid")
+    handlers.on_subscribed(ok([]), ("a",), "video-mid")  # ty: ignore[too-many-positional-arguments]
     read_groups([300, 301], 0)
     assert len(await asyncio.wait_for(take(reader, 4), 1)) == 4
-    handlers.on_subscribed(ok([]), ("a",), "video-hi")
+    handlers.on_subscribed(ok([]), ("a",), "video-hi")  # ty: ignore[too-many-positional-arguments]
     read_groups([140, 141, 142], 600_000_000)
     assert sequencer.stats.behind == 0
     assert ids(await asyncio.wait_for(take(reader, 6), 1)) == [
@@ -167,11 +167,11 @@ def test_does_not_start_over_at_the_first_subscription_or_at_one_right_after_a_r
     assert handlers.on_subscribed is not None and handlers.on_object is not None
     assert handlers.on_restarted is not None
     with patch.object(sequencer, "restart", wraps=sequencer.restart) as restart:
-        handlers.on_subscribed(ok([]), ("a",), "video")
+        handlers.on_subscribed(ok([]), ("a",), "video")  # ty: ignore[too-many-positional-arguments]
         assert restart.call_count == 0
         handlers.on_object(obj(0, 0, 0))
         handlers.on_restarted("stale", ("a",))
-        handlers.on_subscribed(ok([]), ("a",), "video")
+        handlers.on_subscribed(ok([]), ("a",), "video")  # ty: ignore[too-many-positional-arguments]
         assert restart.call_count == 1
         handlers.on_object(obj(5, 0, 0))
         handlers.on_subscribed(ok([]), ("a",), "video")
