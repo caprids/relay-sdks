@@ -73,6 +73,9 @@ export function fakePublisher(
     framing,
     tracks,
     closeCalls: 0,
+    registerStoredTrack() {
+      throw new Error('the supervision fakes serve no stored tracks');
+    },
     announced: Promise.resolve(),
     closed: ended.promise,
     end(error) {
@@ -442,6 +445,7 @@ export function fakeSession(expiresAt?: Date, framing: TransportFraming = 'webtr
       namespace: [...namespace],
       announced: Promise.resolve(),
       registerTrack: (options) => publisher.registerTrack(options),
+      registerStoredTrack: (options) => publisher.registerStoredTrack(options),
       closed: publisher.closed,
       close: () => publisher.close(),
     };

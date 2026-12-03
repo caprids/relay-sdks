@@ -163,6 +163,9 @@ function recordingPublisher(
     framing: 'webtransport',
     closed,
     close: vi.fn(async () => {}),
+    registerStoredTrack() {
+      throw new Error('the example fakes serve no stored tracks');
+    },
     registerTrack({ track }) {
       const objects: RecordedObject[][] = [];
       let alias = 1;

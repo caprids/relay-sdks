@@ -26,6 +26,14 @@ each section says what changed and what to do about it. How to cut a release is 
   relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
   carries on, as it does when it moves past the group the replacement started in, having caught up by itself. Nothing
   to change in an application.
+- `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
+  largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
+  draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
+  with `endOfTrack` (the default) sends one End of Track object after the last object. In core,
+  `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
+  takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
+  nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
+  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
 
 ## 0.7.0
 

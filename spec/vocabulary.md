@@ -38,6 +38,8 @@ without a row here is a bug.
 | A namespace was announced, or its announce withdrawn | `{ type: 'announced' \| 'unannounced', namespace }` | `NamespaceEvent(type='announced' \| 'unannounced', namespace=...)` |
 | The relay's initial snapshot of a namespace request is complete | `{ type: 'loaded' }`; `SNAPSHOT_QUIET_MS`, `SNAPSHOT_LIMIT_MS` | `NamespaceEvent(type='loaded')` (`namespace=None`); `SNAPSHOT_QUIET`, `SNAPSHOT_LIMIT` (seconds) |
 | Register a track this publisher will serve | `publisher.registerTrack(options)` (`RegisterTrackOptions`, each track property a `PublishProperty`) returns `RelayTrackWriter` | `publisher.register_track(track, ...)` returns `RelayTrackWriter` |
+| Register a track whose objects the application holds and reads back on request (video on demand) | `publisher.registerStoredTrack(options)` (`RegisterStoredTrackOptions`: `track`, `trackProperties`, `largestObject`, `endOfTrack`, `readObjects`) returns `RelayStoredTrack` (`track`, `closed`, `close()`) | not yet (TypeScript only, #395) |
+| Read one group's stored objects for a request | `readObjects(StoredObjectRequest)` (`group`, `startObject`, `endObject`, `signal`) resolves `StoredObject[]` (`objectId`, `payload`, `properties`), or `undefined` for a group of unknown status | not yet (TypeScript only, #395) |
 | Await the namespace announce reaching the wire | `publisher.announced` resolves `void` | `await publisher.announced` returns `None` |
 | Send one object as its own group | `writer.write(bytes, options)` | `await writer.write(payload, properties=...)` |
 | Send one UTF-8 text object | `writer.writeText(text, options)` | `await writer.write_text(text, properties=...)` |
@@ -167,6 +169,30 @@ The TypeScript options type follows the method: `RegisterTrackOptions` (track na
 properties, write deadline). The generic core has a type of the same name for the same step one
 level down, where the namespace is an explicit field; the product type omits it because the
 publisher connection already fixes the namespace.
+
+## Stored tracks: `registerStoredTrack`, `readObjects`, `largestObject`, `endOfTrack`
+
+A stored track is one whose objects the application already holds, such as a recording on disk; the
+publisher reads them back when the relay FETCHes a range or asks for a fill
+([behavior.md](behavior.md#stored-tracks), [ADR 0008](../docs/adr/0008-stored-tracks-serve-fetch-from-an-application-reader.md)).
+"Stored" says where the objects are, and is the opposite of the live track a writer produces as it
+goes. `registerStoredTrack` keeps the registration verb, since registering still sends nothing, and
+its result is a `RelayStoredTrack`, not a writer, because nothing is written to it.
+
+`readObjects` is a verb for what the callback does: read a group's objects from wherever they are
+kept. Its argument is a `StoredObjectRequest` and its answer `StoredObject`s, the stored counterpart
+of a written object. `largestObject` and `endOfTrack` are the draft's own terms (Largest Object,
+Section 3.1.4; End Of Track in FETCH_OK and the End of Track object status), so a reader of the draft
+finds them under the same names. The generic core has the same concept one level down:
+`RegisterTrackOptions.storedObjects`, a `StoredObjectSource` with `endOfTrack` and `readObjects`,
+and its own `StoredObject` and `StoredObjectRequest` types with wire-level payloads and properties,
+following the precedent of `RegisterTrackOptions`.
+
+Not adopted: an option on `registerTrack` (a stored track has no write slot, demand or writer, so the
+two would share a name and little else); `serveTrack` or `publishRecording` (the first reads as
+sending, the second names one use); `getGroup` or `fetchObjects` for the reader (`fetch` is the
+subscriber's verb, and the reader is asked for part of a group, not always all of it); `VodTrack`
+(names an application, not what the SDK does).
 
 ## Relay demand: `hasDemand`, `demandChanges`
 

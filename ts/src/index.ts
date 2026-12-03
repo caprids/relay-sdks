@@ -37,11 +37,15 @@ export { readJSON, readText } from './payload.js';
 export type {
   ConnectRelayPublisherOptions,
   PublishProperty,
+  RegisterStoredTrackOptions,
   RegisterTrackOptions,
   RelayGroupWriter,
   RelayPublication,
   RelayPublisher,
+  RelayStoredTrack,
   RelayTrackWriter,
+  StoredObject,
+  StoredObjectRequest,
 } from './publish.js';
 export { connectRelayPublisher } from './publish.js';
 export type {

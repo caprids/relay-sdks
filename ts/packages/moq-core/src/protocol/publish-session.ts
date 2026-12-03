@@ -15,10 +15,12 @@
  * NAMESPACE entries (suffix-relative, parameterless — the relay treats even an empty parameter count as malformed);
  * data flows only on aliases bound by our own SUBSCRIBE_OKs, per subscription.
  *
- * The session retains no objects, so it serves no fills (§3.4): a nonempty fill range gets a fill fetch stream that is
- * reset right after its FETCH_HEADER, the failure signal §3.4.1 requires. The range is nonempty only for a track whose
- * owner reports a Largest Object (`RegisterTrackOptions.getLargestObject`); without one every fill range is empty and
- * no stream opens.
+ * The session retains no objects. A live track serves no fills (§3.4): a nonempty fill range gets a fill fetch stream
+ * that is reset right after its FETCH_HEADER, the failure signal §3.4.1 requires, and a FETCH gets REQUEST_ERROR
+ * NOT_SUPPORTED. The range is nonempty only for a track whose owner reports a Largest Object
+ * (`RegisterTrackOptions.getLargestObject`); without one every fill range is empty and no stream opens. A stored track
+ * (`RegisterTrackOptions.storedObjects`) is the exception: its owner reads its objects back on request, so the session
+ * answers its FETCHes (FETCH_OK and a fetch stream, §3.2) and serves its fills from that reader (`stored-objects.ts`).
  *
  * Teardown follows draft-22: every end of an Established subscription the publisher chooses resets the subscription's
  * still-open data streams, then writes PUBLISH_DONE (status, the number of data streams opened for it, reason) and FINs
@@ -41,6 +43,7 @@ import {
   type ControlMessage,
   compareLocations,
   decodeControlMessage,
+  encodeFetchOk,
   encodeNamespace,
   encodeNamespaceDone,
   encodePublishDone,
@@ -48,10 +51,13 @@ import {
   encodeRequestOk,
   encodeSetup,
   encodeSubscribeOk,
+  type FetchRequest,
   type FillParameters,
+  type GroupOrder,
   isEmptyFetchRange,
   type KeyValuePair,
   type Location,
+  type LocationFilter,
   MAX_CONTROL_MESSAGE_LENGTH,
   MESSAGE_TYPE,
   type MessageParameters,
@@ -68,7 +74,17 @@ import { callHandler } from './handlers.js';
 import { encodeFetchHeader, isSubgroupHeaderType, STREAM_TYPE } from './object-stream.js';
 import { type BidirectionalStreamLike, readRequest } from './request-stream.js';
 import type { Goaway, MoqtSendStreamOptions, MoqtTransport } from './session.js';
+import {
+  type PlannedRange,
+  planStoredRange,
+  resolveStoredRange,
+  StoredObjectReadError,
+  type StoredObjectSource,
+  StoredObjectsUnknownError,
+  writeStoredRange,
+} from './stored-objects.js';
 import { streamResetReason } from './stream-reset.js';
+import { createSubgroupWriter } from './subgroup-writer.js';
 import { isSessionError } from './transport-error.js';
 
 // =============================================================================
@@ -197,6 +213,15 @@ export interface RegisterTrackOptions {
    * properties; a SUBSCRIBE_OK that no longer fits is refused like any other (`onSubscribeFailed`).
    */
   getLargestObject?: () => Location | undefined;
+  /**
+   * Make this a stored track: one whose objects the owner holds and reads back on request. The session then answers a
+   * FETCH for it (FETCH_OK, then a fetch stream read from `storedObjects`, §3.2) and serves a fill from the same reader
+   * (§3.4) instead of failing it. Ranges are bounded by `getLargestObject`, which a stored track needs: without it
+   * nothing has been published, and every FETCH gets INVALID_RANGE. With `storedObjects.endOfTrack`, each forwarding
+   * subscription also gets one End of Track object right after Largest Object. Without `storedObjects`, a FETCH gets
+   * REQUEST_ERROR NOT_SUPPORTED and a nonempty fill is failed, as for any live track.
+   */
+  storedObjects?: StoredObjectSource;
 }
 
 /** A track registered with {@link MoqtPublishSession.registerTrack}. */
@@ -315,6 +340,10 @@ interface SubscriberStream {
   opening: Set<Promise<void>>;
   /** The SUBSCRIBE's Location filter: the fill range of a FILL_PARAMETERS that carries none (§3.4). */
   locationFilter: MessageParameters['locationFilter'];
+  /** The SUBSCRIBE's GROUP_ORDER: the order of a fill whose FILL_PARAMETERS carries none (§9.20.8). */
+  groupOrder: GroupOrder | undefined;
+  /** A stored track's End of Track object has gone out on this subscription (or is on its way). */
+  endOfTrackSent: boolean;
   /**
    * Settles once the peer's direction of the request stream ends (FIN or reset) or the session tears it down.
    * `close()` waits on it, bounded, before closing the transport: the peer ends its side only after it has consumed our
@@ -331,9 +360,71 @@ function dataStreamReset(): unknown {
   return streamResetReason(STREAM_RESET_CODE.CANCELLED, 'the subscription ended');
 }
 
-/** The reason a fill fetch stream is reset with right after its FETCH_HEADER: the session serves no fills (§3.4.1). */
+/** The reason a fill fetch stream is reset with right after its FETCH_HEADER: a live track serves no fills (§3.4.1). */
 function fillReset(): unknown {
   return streamResetReason(STREAM_RESET_CODE.INTERNAL_ERROR, 'fill fetch streams are not served');
+}
+
+/**
+ * The reason a stored track's fetch stream is reset with when the publisher cannot determine the next Object (§12.5
+ * UNKNOWN_OBJECT_STATUS): its reader failed, or a group of unknown status is followed by more objects.
+ */
+function unknownObjectReset(error: unknown): unknown {
+  return streamResetReason(
+    STREAM_RESET_CODE.UNKNOWN_OBJECT_STATUS,
+    error instanceof Error ? error.message : 'stored objects could not be read',
+    { cause: error }
+  );
+}
+
+/** The reason a fetch's streams are reset with when the fetch is cancelled, by either side (§12.5 CANCELLED). */
+function fetchCancelled(message: string): unknown {
+  return streamResetReason(STREAM_RESET_CODE.CANCELLED, message);
+}
+
+/** Whether a stored range failed for a reason UNKNOWN_OBJECT_STATUS reports. */
+function isStoredObjectFailure(error: unknown): boolean {
+  return error instanceof StoredObjectReadError || error instanceof StoredObjectsUnknownError;
+}
+
+/** DEFAULT_PUBLISHER_PRIORITY (§10.4), the Publisher Priority every fetched object of a stored track carries. */
+const DEFAULT_PUBLISHER_PRIORITY_PROPERTY = 0x0e;
+
+/** How many times a stored track's End of Track object is tried on a subscription, and the backoff step between. */
+const END_OF_TRACK_ATTEMPTS = 3;
+const END_OF_TRACK_RETRY_MS = 100;
+
+function publisherPriority(trackProperties: readonly KeyValuePair[]): number {
+  const value = trackProperties.find((property) => property.type === DEFAULT_PUBLISHER_PRIORITY_PROPERTY)?.value;
+
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xff ? value : 128;
+}
+
+/**
+ * Whether a subscription's Location filter, evaluated against the Largest Object its SUBSCRIBE_OK reported, passes
+ * `location` (§3.3.1). A stored track's End of Track object goes out only where it does.
+ */
+function filterPasses(filter: LocationFilter | undefined, largest: Location, location: Location): boolean {
+  if (filter === undefined) return true;
+
+  switch (filter.type) {
+    case 'none':
+      return true;
+    case 'next-object':
+      return compareLocations(location, { group: largest.group, object: largest.object + 1 }) >= 0;
+    case 'relative-group':
+      return location.group >= largest.group + 1 - filter.groupsBeforeNext;
+    case 'absolute': {
+      if (compareLocations(location, filter.start) < 0) return false;
+      if (filter.endGroupDelta === undefined) return true;
+
+      const endGroup = filter.start.group + filter.endGroupDelta;
+
+      if (location.group !== endGroup) return location.group < endGroup;
+
+      return filter.endObject === undefined || location.object <= filter.endObject;
+    }
+  }
 }
 
 /**
@@ -384,6 +475,10 @@ function trackDataStream(stream: WritableStream<Uint8Array>, subscriber: Subscri
 interface TrackRecord {
   trackProperties: KeyValuePair[];
   getLargestObject: (() => Location | undefined) | undefined;
+  /** The stored track's reader; `undefined` for a live track. */
+  storedObjects: StoredObjectSource | undefined;
+  /** Cancels each FETCH being served for this stored track; the track's end runs them. */
+  fetches: Set<() => void>;
   /** The largest object location `objectPublished` recorded: TRACK_STATUS_OK's LARGEST_OBJECT without `getLargestObject`. */
   largestObject: Location | undefined;
   key: string;
@@ -633,6 +728,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     for (const track of this.#tracks.values()) {
       for (const subscriber of track.subscribers) void subscriber.cancel();
+      for (const cancel of [...track.fetches]) cancel();
     }
 
     for (const reader of this.#requestReaders) void reader.cancel().catch(() => {});
@@ -931,6 +1027,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     const track: TrackRecord = {
       trackProperties: options.trackProperties ?? [],
       getLargestObject: options.getLargestObject,
+      storedObjects: options.storedObjects,
+      fetches: new Set(),
       largestObject: undefined,
       key: trackKey(options.trackNamespace, options.trackName),
       namespace: [...options.trackNamespace],
@@ -975,6 +1073,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     if (track.done) return;
 
     track.done = true;
+
+    // A stored track's FETCHes in flight end with it: its owner stops reading.
+    for (const cancel of [...track.fetches]) cancel();
 
     if (after === undefined) {
       track.doneFlushed = this.#endSubscriptions(track);
@@ -1189,6 +1290,363 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     })();
   }
 
+  /** Answer a requested fill: from the reader for a stored track, otherwise by failing it (§3.4.1). */
+  #fill(
+    track: TrackRecord,
+    subscriber: SubscriberStream,
+    requestId: number,
+    fill: FillParameters,
+    largestObject: Location
+  ): void {
+    if (track.storedObjects) this.#serveFill(track, track.storedObjects, subscriber, requestId, fill, largestObject);
+    else this.#failFill(subscriber, requestId);
+  }
+
+  /**
+   * Serve a stored track's fill (§3.4): a fill fetch stream with the FETCH_HEADER naming `requestId`, then every object
+   * of the fill range, read from the track's reader, and a FIN. The fill range is the filter inside FILL_PARAMETERS,
+   * else the subscription's, evaluated with the fetch rules against the Largest Object the response carried; its group
+   * order is the one inside FILL_PARAMETERS, else the subscription's, else Ascending.
+   *
+   * The stream is one of the subscription's data streams, accounted as {@link #failFill} accounts its own: PUBLISH_DONE
+   * waits for its open, it counts toward the Stream Count, and the subscription's end resets it (CANCELLED) and stops
+   * the reads. A reader failure, or a group of unknown status that cannot be marked exactly (`stored-objects.ts`),
+   * resets it with UNKNOWN_OBJECT_STATUS, which is the fill's failure signal (§3.4.1); the subscription carries on
+   * either way.
+   */
+  #serveFill(
+    track: TrackRecord,
+    source: StoredObjectSource,
+    subscriber: SubscriberStream,
+    requestId: number,
+    fill: FillParameters,
+    largestObject: Location
+  ): void {
+    let settle!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+
+    subscriber.opening.add(opening);
+
+    void (async () => {
+      let writer: WritableStreamDefaultWriter<Uint8Array>;
+
+      try {
+        writer = (await this.#transport.createUnidirectionalStream()).getWriter();
+      } catch {
+        return;
+      } finally {
+        subscriber.opening.delete(opening);
+        settle();
+      }
+
+      if (subscriber.finished) {
+        writer.abort(dataStreamReset()).catch(() => {});
+        return;
+      }
+
+      const controller = new AbortController();
+      const reset = (reason: unknown): void => {
+        subscriber.dataStreams.delete(sessionReset);
+        controller.abort(reason);
+        writer.abort(reason).catch(() => {});
+      };
+      const sessionReset = (): void => reset(dataStreamReset());
+
+      subscriber.dataStreams.add(sessionReset);
+      subscriber.streamCount += 1;
+      // The subscriber may stop the fill alone (STOP_SENDING), which leaves the subscription as it is (§3.4.1).
+      writer.closed.catch(() => controller.abort());
+
+      const range = resolveStoredRange(
+        fill.locationFilter ?? subscriber.locationFilter ?? { type: 'none' },
+        largestObject
+      );
+
+      try {
+        await writer.write(encodeFetchHeader(requestId));
+
+        if (range === undefined) throw new StoredObjectReadError('the fill range is empty');
+
+        const planned = await planStoredRange(source, range, controller.signal);
+
+        await writeStoredRange(source, planned, {
+          groupOrder: fill.groupOrder ?? subscriber.groupOrder ?? 'ascending',
+          priority: publisherPriority(track.trackProperties),
+          signal: controller.signal,
+          write: (bytes) => writer.write(bytes),
+        });
+
+        if (controller.signal.aborted) return;
+
+        subscriber.dataStreams.delete(sessionReset);
+        await writer.close();
+      } catch (error) {
+        if (controller.signal.aborted) return;
+
+        // Keep what was written ahead of the reset where the transport can: those objects were delivered.
+        commitWritten(writer);
+        reset(isStoredObjectFailure(error) ? unknownObjectReset(error) : dataStreamReset());
+      }
+    })();
+  }
+
+  /**
+   * Send a stored track's End of Track object on a forwarding subscription, once: one subgroup stream for the Largest
+   * Object's group, holding a single object right after Largest Object with status End of Track (§11.1.1), then a FIN.
+   * It tells the subscriber that nothing will follow, which is how moq-relay finishes the group a fill delivered (its
+   * head otherwise waits for a live tail until the subscription ends) and learns where the track ends. Sent only for a
+   * track whose reader says `endOfTrack`, and only where the subscription's Location filter passes that Location.
+   */
+  #sendEndOfTrack(track: TrackRecord, subscriber: SubscriberStream, largestObject: Location | undefined): void {
+    if (!track.storedObjects?.endOfTrack || largestObject === undefined) return;
+    if (subscriber.endOfTrackSent || subscriber.finished || !subscriber.accepted || !subscriber.forwarding) return;
+
+    const location = { group: largestObject.group, object: largestObject.object + 1 };
+
+    if (!filterPasses(subscriber.locationFilter, largestObject, location)) return;
+
+    subscriber.endOfTrackSent = true;
+
+    // Without the object, moq-relay never finishes the group its fill delivered, so a failed send is tried again a few
+    // times while the subscription still forwards. After the last attempt the flag clears, and a later REQUEST_UPDATE
+    // tries once more.
+    void (async () => {
+      for (let attempt = 1; ; attempt += 1) {
+        if (await this.#writeEndOfTrack(subscriber, location)) return;
+        if (attempt >= END_OF_TRACK_ATTEMPTS || !this.#endOfTrackWanted(subscriber)) break;
+
+        await new Promise((resolve) => setTimeout(resolve, END_OF_TRACK_RETRY_MS * attempt));
+        if (!this.#endOfTrackWanted(subscriber)) break;
+      }
+
+      subscriber.endOfTrackSent = false;
+    })();
+  }
+
+  /** Whether a subscription still wants its End of Track object: it forwards, and the session is not going away. */
+  #endOfTrackWanted(subscriber: SubscriberStream): boolean {
+    return !subscriber.finished && subscriber.accepted && subscriber.forwarding && !this.#closing && !this.#destroyed;
+  }
+
+  /** One attempt at the End of Track subgroup stream: true once its object and FIN are written. */
+  async #writeEndOfTrack(subscriber: SubscriberStream, location: Location): Promise<boolean> {
+    let stream: WritableStream<Uint8Array>;
+
+    try {
+      stream = await this.openUniStream(subscriber.trackAlias);
+    } catch {
+      // The subscription ended, the session is going away, or the transport refused the stream for now.
+      return false;
+    }
+
+    const subgroup = createSubgroupWriter(stream, {
+      trackAlias: subscriber.trackAlias,
+      groupId: location.group,
+      hasProperties: false,
+      firstObject: false,
+    });
+
+    try {
+      await subgroup.writeObject({ objectId: location.object, payload: new Uint8Array(0), status: 'end-of-track' });
+      await subgroup.fin();
+      return true;
+    } catch {
+      subgroup.abort(dataStreamReset());
+      return false;
+    }
+  }
+
+  /**
+   * Serve a FETCH for a stored track (§3.2, §9.11, §9.12). The range is the FETCH's Location filter resolved with the
+   * fetch rules against the track's Largest Object; a range that starts past it, or a track with nothing published, gets
+   * REQUEST_ERROR INVALID_RANGE, and Range Filters (which this session does not apply) INVALID_FILTER. FETCH_OK goes out
+   * once the End Location is known, which for a range ending with a whole group means reading that group first; a
+   * reader failure then, or an end group of unknown status, gets REQUEST_ERROR INTERNAL_ERROR. End Of Track is set
+   * where the source says Largest Object is the track's last object and the End Location is that object.
+   *
+   * Then one fetch stream: the FETCH_HEADER and every object of the range in the requested group order (Ascending by
+   * default), then a FIN, and a FIN on the request stream. A reader failure or an unknown group that cannot be marked
+   * exactly resets the fetch stream with UNKNOWN_OBJECT_STATUS and FINs the request stream (FETCH_OK has gone out).
+   * Cancellation follows §3.2.4: the peer resetting the request stream, or stopping either stream, resets both with
+   * CANCELLED at once and aborts the reads, and so does the track's end or the session's.
+   */
+  async #handleFetch(
+    stream: BidirectionalStreamLike,
+    reader: StreamReader,
+    request: FetchRequest & { parameters: MessageParameters },
+    track: TrackRecord,
+    source: StoredObjectSource
+  ): Promise<void> {
+    const writer = stream.writable.getWriter();
+    const { parameters } = request;
+
+    if (track.done) {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.DOES_NOT_EXIST, 'unknown track');
+      return;
+    }
+
+    if (parameters.rangeFilters !== undefined && parameters.rangeFilters.length > 0) {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.INVALID_FILTER, 'range filters are not supported');
+      return;
+    }
+
+    let largestObject: Location | undefined;
+
+    try {
+      largestObject = readLargestObject(track);
+    } catch {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, 'could not read the Largest Object');
+      return;
+    }
+
+    const range = resolveStoredRange(parameters.locationFilter ?? { type: 'none' }, largestObject);
+
+    if (range === undefined) {
+      const reason =
+        largestObject === undefined ? 'nothing has been published' : 'the range starts past Largest Object';
+
+      await refuse(writer, reader, REQUEST_ERROR_CODE.INVALID_RANGE, reason);
+      return;
+    }
+
+    const controller = new AbortController();
+    let dataWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+    // Cancelling resets both streams at once (§3.2.4), whatever the serving below is waiting on: a backpressured write,
+    // a stream being opened, or a reader that does not settle on its signal.
+    const cancel = (): void => {
+      if (controller.signal.aborted) return;
+
+      const reason = fetchCancelled('the fetch was cancelled');
+
+      controller.abort(reason);
+      dataWriter?.abort(reason).catch(() => {});
+      writer.abort(reason).catch(() => {});
+      reader.cancel().catch(() => {});
+    };
+
+    track.fetches.add(cancel);
+
+    // The peer's side carries nothing after FETCH but a GOAWAY. Its FIN is ordinary; a reset is a cancellation, and so
+    // is STOP_SENDING on our side (§3.2.4).
+    void (async () => {
+      try {
+        while (!(await reader.atEnd())) {
+          const type = await reader.readVarint();
+          const message = await this.#readControlFrame(reader, type);
+
+          if (message.kind !== 'goaway') {
+            throw new MoqtProtocolError(`unexpected ${message.kind} on an incoming fetch stream`);
+          }
+
+          this.#receivedGoaway = true;
+          this.#callbacks.onGoaway?.(message);
+        }
+      } catch (error) {
+        cancel();
+        if (isMoqtProtocolError(error)) this.#fatal(error);
+      }
+    })();
+
+    writer.closed.catch(() => cancel());
+
+    try {
+      let planned: PlannedRange;
+
+      try {
+        planned = await planStoredRange(source, range, controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+
+        // The End Location cannot be determined: the end group could not be read, or its status is unknown.
+        const reason =
+          error instanceof StoredObjectsUnknownError
+            ? 'the end group has unknown status'
+            : 'stored objects could not be read';
+
+        await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, reason);
+        return;
+      }
+
+      if (controller.signal.aborted) throw controller.signal.reason;
+
+      let fetchOk: Uint8Array;
+
+      try {
+        const endOfTrack =
+          source.endOfTrack &&
+          largestObject !== undefined &&
+          compareLocations(planned.endLocation, largestObject) === 0;
+
+        fetchOk = encodeFetchOk(
+          endOfTrack,
+          planned.endLocation,
+          {},
+          parameters.includeProperties === 0 ? [] : track.trackProperties,
+          this.#protocol
+        );
+      } catch {
+        await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, 'could not encode FETCH_OK');
+        return;
+      }
+
+      await writer.write(fetchOk);
+
+      const opened = await this.#transport.createUnidirectionalStream();
+
+      dataWriter = opened.getWriter();
+      // Cancelled while the stream was opening: the cancellation could not reach it.
+      if (controller.signal.aborted) throw controller.signal.reason;
+
+      const data = dataWriter;
+      // Set once this end resets the fetch stream itself (a read failed): that reset is the failure signal, not a
+      // cancellation, so the request stream still ends with a FIN.
+      let failing = false;
+
+      data.closed.catch(() => {
+        if (!failing) cancel();
+      });
+      await data.write(encodeFetchHeader(request.requestId));
+
+      try {
+        await writeStoredRange(source, planned, {
+          groupOrder: parameters.groupOrder ?? 'ascending',
+          priority: publisherPriority(track.trackProperties),
+          signal: controller.signal,
+          write: (bytes) => data.write(bytes),
+        });
+      } catch (error) {
+        if (controller.signal.aborted || !isStoredObjectFailure(error)) throw error;
+
+        // Keep the objects written ahead of the reset where the transport can, then end the request: FETCH_OK has
+        // gone out, so the stream reset is the whole failure signal (§3.2.2).
+        commitWritten(data);
+        failing = true;
+        data.abort(unknownObjectReset(error)).catch(() => {});
+        await writer.close().catch(() => {});
+        return;
+      }
+
+      if (controller.signal.aborted) throw controller.signal.reason;
+
+      await data.close();
+      await writer.close();
+    } catch {
+      // Cancelled by the peer, the track's end or the session's, or a stream failed: reset both (§3.2.4). A
+      // cancellation has done so already; this covers a stream that failed on its own, and a stream opened after.
+      controller.abort();
+      const reason = fetchCancelled('the fetch was cancelled');
+
+      dataWriter?.abort(reason).catch(() => {});
+      writer.abort(reason).catch(() => {});
+      await reader.cancel().catch(() => {});
+    } finally {
+      track.fetches.delete(cancel);
+      controller.abort();
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Incoming unidirectional streams (control, padding)
   // ---------------------------------------------------------------------------
@@ -1354,6 +1812,16 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     if (message.kind === 'track-status') {
       await this.#handleTrackStatus(stream, reader, message);
       return;
+    }
+
+    if (message.kind === 'fetch') {
+      const track = this.#tracks.get(trackKey(message.request.trackNamespace, message.request.trackName));
+
+      // Only a stored track is served; any other FETCH is refused below, as before stored tracks existed.
+      if (track?.storedObjects) {
+        await this.#handleFetch(stream, reader, message.request, track, track.storedObjects);
+        return;
+      }
     }
 
     // Everything else: this endpoint only serves its own published tracks.
@@ -1680,6 +2148,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       dataStreams: new Set(),
       opening: new Set(),
       locationFilter: subscribe.parameters.locationFilter,
+      groupOrder: subscribe.parameters.groupOrder,
+      endOfTrackSent: false,
       requestEnded,
     };
 
@@ -1729,8 +2199,10 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     }
 
     if (this.#serving(track) && this.#fillRequested(subscriber, subscribe.parameters.fillParameters, largestObject)) {
-      this.#failFill(subscriber, subscribe.requestId);
+      this.#fill(track, subscriber, subscribe.requestId, subscribe.parameters.fillParameters!, largestObject!);
     }
+
+    this.#sendEndOfTrack(track, subscriber, largestObject);
 
     // Keep serving the request stream: REQUEST_UPDATEs arrive here.
     try {
@@ -1811,8 +2283,10 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
                 .catch(() => {});
 
               if (this.#serving(track) && this.#fillRequested(subscriber, fillParameters, largestObject)) {
-                this.#failFill(subscriber, message.requestId);
+                this.#fill(track, subscriber, message.requestId, fillParameters!, largestObject!);
               }
+
+              this.#sendEndOfTrack(track, subscriber, largestObject);
             }
           }
         } else if (message.kind === 'goaway') {

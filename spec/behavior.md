@@ -1387,8 +1387,9 @@ and every publishing-roots view.
   settling groups sooner and leave this bound unchanged. Groups still unacknowledged
   by then may be lost, and the close still succeeds. A write that
   completed just before the relay ended its subscription may reach no viewer, and no error follows.
-- There is no publisher-side retention or replay. Late-subscriber behavior depends on relay caching
-  and subscription filters.
+- There is no publisher-side retention or replay of written tracks. Late-subscriber behavior depends
+  on relay caching and subscription filters. A [stored track](#stored-tracks) is the exception: the
+  application holds its objects and the publisher reads them back on request.
 - A publisher connection answers TRACK_STATUS
   ([draft-22 Section 9.13](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.13))
   for its tracks, on `moqt-22` and `moqt-20` alike, as the SUBSCRIBE for the same track would be
@@ -1500,6 +1501,86 @@ The Python SDK passed the same check on 2026-11-19 against ord.relay.mux.global 
 of the four cross subscriptions received all 30 objects written, then the track's end-of-track
 status object. Each peer's discovery reported only the other's two namespaces, and the relay refused
 the loopback subscribe with request error 16.
+
+### Stored tracks
+
+A stored track is a track whose objects the application already holds, such as a recording on disk,
+and reads back on request: video on demand over MoQ FETCH. It is registered with
+`publisher.registerStoredTrack(options)` (`RegisterStoredTrackOptions`), which takes the track name
+and properties as `registerTrack` does, the track's Largest Object, whether that is the track's last
+object (`endOfTrack`, default true), and `readObjects`, the reader. It returns a `RelayStoredTrack`,
+which has no writer: nothing is written to a stored track. TypeScript only; Python follows once the
+design settles. The decision is
+[ADR 0008](../docs/adr/0008-stored-tracks-serve-fetch-from-an-application-reader.md).
+
+- A publication of a connection that also subscribes (`connectRelay`'s `publish()`) registers stored
+  tracks the same way, in its namespace (`publication.registerStoredTrack`), and closing the publication
+  closes them.
+- Registration sends nothing, and the name is unique on the connection across stored and written
+  tracks. Arguments are checked first, as for `registerTrack`: the track properties by the same rules,
+  `largestObject` as non-negative safe integers, `endOfTrack` as a boolean and `readObjects` as a
+  function.
+- `readObjects({ group, startObject, endObject, signal })` returns the objects of one group from
+  `startObject` through `endObject` (inclusive; absent means through the end of the group), in
+  increasing Object ID order, each with its `objectId`, `payload` and optional `properties`, which are
+  checked and copied as a written object's are and sent as they are. An Object ID left out is an object
+  that does not exist; an empty array means none in the range exists. `undefined` means the group's
+  status is unknown, such as a group a recording missed. `signal` aborts when the answer is no longer
+  wanted: the requester cancelled, the track was closed, or the connection ended. The publisher reads
+  one group at a time, in the order it sends them, and never twice for one request.
+- The relay's SUBSCRIBE is answered with SUBSCRIBE_OK carrying the track properties and
+  LARGEST_OBJECT. A fill it asks for
+  ([draft-22 Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4))
+  is served on a fill fetch stream read from `readObjects`. The subscription delivers no other stored
+  object. With `endOfTrack`, each forwarding subscription whose Location filter passes it gets one
+  object at the Location right after Largest Object with status End of Track
+  ([Section 11.1.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.1)),
+  on a subgroup stream of Largest Object's group that is then FINed. moq-relay finishes the group
+  its fill delivered only when such a stream arrives; without it the relay never finishes the
+  track's last group ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)). A stream that
+  fails to open or to write is tried again, up to three times in all with 100 ms and 200 ms waits
+  between, while the subscription still forwards; after that a later REQUEST_UPDATE tries again. The
+  subscription stays open until the relay ends it or the track is closed.
+- A FETCH ([Section 3.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2),
+  [Section 9.11](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.11)) is
+  answered from `readObjects`, on `moqt-22` and `moqt-20` alike. Its range is the Location filter with
+  the fetch rules: no filter is `{0, 0}` through Largest Object, an open or later end stops at Largest
+  Object, and a relative start counts back from the next group. A range that starts past Largest Object
+  gets REQUEST_ERROR `INVALID_RANGE`, Range Filters get `INVALID_FILTER`, and a closed stored track gets
+  `DOES_NOT_EXIST`. FETCH_OK carries End Location (the range's end, and for a range that ends with a
+  whole group, that group's last object, which is read first; a group with no objects ends at its first
+  Location, and one of unknown status fails the FETCH, below), End Of Track when `endOfTrack` is set and End Location is Largest Object, and the track
+  properties unless the FETCH set `INCLUDE_PROPERTIES` to 0. A reader failure before FETCH_OK gets
+  REQUEST_ERROR `INTERNAL_ERROR`. Then one fetch stream: FETCH_HEADER, every object of the range in the
+  FETCH's group order (Ascending by default) and Object ID order, each at the track's Default Publisher
+  Priority (`0x0E`, else 128) and in subgroup 0, then a FIN, and a FIN on the request stream.
+- Gaps follow [Section 3.2.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2.2).
+  Objects that do not exist are left out unmarked. An End of Range indicator
+  ([Section 11.4.1.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.4.1.2))
+  covers every Location after the last entry written, so unknown status is marked only where nothing
+  known comes before it: a range whose every group is unknown is one End of Unknown Range at End
+  Location. Anywhere else an unknown group cannot be marked exactly (its last Object ID is unknown, and
+  a known group's tail of objects that do not exist has no Location to end a marker at), so the stream
+  is reset with `UNKNOWN_OBJECT_STATUS` (0x6) once the objects before it are written, the draft's other
+  choice; in Descending order every unknown group is handled that way. A whole end group of unknown
+  status leaves End Location unknown, so the FETCH gets REQUEST_ERROR `INTERNAL_ERROR`. A reader that
+  rejects, or answers an object outside its request or out of order, or an object the stream cannot
+  carry (a payload over 16 MiB), resets the stream with
+  `UNKNOWN_OBJECT_STATUS` too: the publisher cannot determine the next object
+  ([Section 12.5](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-12.5)).
+  For a fill, either reset is the fill's failure signal and the subscription carries on.
+- Cancellation follows [Section 3.2.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2.4):
+  the relay resetting the FETCH's request stream, or stopping either of its streams, resets both with
+  `CANCELLED` at once, even while a read is pending, and aborts the read. A subscription's end resets its fill fetch stream with `CANCELLED`.
+- `RelayStoredTrack.close()` refuses later requests for the track, ends the relay's subscriptions with
+  PUBLISH_DONE `TRACK_ENDED`, and cancels the FETCHes and fills being served. The connection's end,
+  and `publisher.close()` (or the publication's `close()`), close every stored track.
+- The relay holds what it fetched only while its upstream subscription lives, and gives no access to it
+  once the publisher has gone, so a stored track is on offer for as long as its publisher stays
+  connected ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)).
+- The generic core does the same one level down: `RegisterTrackOptions.storedObjects`
+  (`StoredObjectSource`: `endOfTrack` and `readObjects`, whose objects carry `Uint8Array` payloads and
+  key-value properties), with the Largest Object from `getLargestObject`.
 
 ### Delivery timeouts
 
@@ -2812,8 +2893,10 @@ and player adapters (such as a Video.js playback adapter over the headless playe
     object, and the media frame writer send only Normal objects. An object in a FETCH response has
     no status field, and its end-of-range markers have no Properties block. Datagrams are not
     read ([Not yet specified](#not-yet-specified)).
-- A publisher retains no objects, so it serves no fills
+- A publisher retains no objects of a written track, so it serves no fills for one
   ([Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4)).
+  A [stored track](#stored-tracks) serves its fills and FETCHes from the application's reader; the
+  rest of this bullet and the next are about written tracks.
   A SUBSCRIBE or REQUEST_UPDATE with `FILL_PARAMETERS` is answered as if the parameter were absent
   (SUBSCRIBE_OK, or REQUEST_OK for an update), and nothing about the subscription changes. Neither
   SDK publisher reports a Largest Object there (only in TRACK_STATUS_OK, below), so every fill range is empty and no fill fetch stream
@@ -2824,8 +2907,9 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   requires: it opens a fill fetch stream, writes the FETCH_HEADER (committed where the transport has
   `commit()`), resets it, and counts it in PUBLISH_DONE's Stream Count.
 - A publisher connection serves SUBSCRIBE, SUBSCRIBE_NAMESPACE (the announce carrier) and
-  TRACK_STATUS. It answers PUBLISH with REQUEST_ERROR `UNINTERESTED` and every other request
-  (FETCH, PUBLISH_NAMESPACE, SUBSCRIBE_TRACKS) with `NOT_SUPPORTED`: a non-relay endpoint may
+  TRACK_STATUS, and FETCH for a [stored track](#stored-tracks) (TypeScript). It answers PUBLISH with
+  REQUEST_ERROR `UNINTERESTED` and every other request (FETCH for any other track, written or
+  unknown, PUBLISH_NAMESPACE, SUBSCRIBE_TRACKS) with `NOT_SUPPORTED`: a non-relay endpoint may
   implement a subset and should answer the rest that way
   ([Section 1.6](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-1.6)).
   A subscriber connection answers SUBSCRIBE_TRACKS with `NOT_SUPPORTED` too.
@@ -2838,7 +2922,9 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   upstream subscription sees and turns a fill request into a failed fill (below), and has not been
   tested against moq-relay ([publisher history](relay-interop.md#draft-22-location_filter-framing)).
   A TypeScript core track with `getLargestObject` answers TRACK_STATUS with that Largest Object, the
-  same one its SUBSCRIBE_OK carries.
+  same one its SUBSCRIBE_OK carries, and so does a [stored track](#stored-tracks), whose
+  SUBSCRIBE_OK carries its Largest Object; moq-relay 0.17.9 accepts it and serves the fill
+  ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)).
 
 ### Relay interop deviations
 

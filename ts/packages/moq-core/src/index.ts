@@ -74,6 +74,7 @@ export type {
   TrackStatusHandlers,
 } from './protocol/session.js';
 export { createMoqtSession, isStreamFailure } from './protocol/session.js';
+export type { StoredObject, StoredObjectRequest, StoredObjectSource } from './protocol/stored-objects.js';
 export { streamResetReason } from './protocol/stream-reset.js';
 export type {
   SubgroupObjectInput,
