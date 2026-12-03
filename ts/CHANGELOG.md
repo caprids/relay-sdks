@@ -7,6 +7,18 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: a WebTransport session now keeps its path alive while it carries nothing, through the new `keepAlive`
+  connection option, on by default every 1000 ms. Once a session has neither sent nor received any MoQT data for the
+  interval, the SDK opens one MoQT PADDING unidirectional stream (type 0x132B3E28, draft-22 Section 11.5.1: the
+  receiver discards it; it holds only its type and FIN), and another every interval while the session stays silent
+  ([Keep-alive](../spec/behavior.md#keep-alive)). A browser page that only listens sends nothing, and Chrome's own
+  keep-alive does not fire before its 9 s idle timeout, so after a network change moq-relay 0.17.x never learned the new
+  address: the session died at 9 s and the supervised subscriber reconnected 0.4 s later, gaps of 9.4-9.6 s (R-45-01).
+  A client with something to send migrated in about 48 ms. moq-relay 0.17.9 and 0.17.10 read the padding stream and
+  drop it. Native QUIC (`@caprid/relay-quic`) and WebSocket are unchanged. Most apps need to do nothing: it adds one tiny
+  unidirectional stream a second on an idle session and none on one that carries media. Pass
+  `keepAlive: { intervalMs }` to change the interval, or `keepAlive: false` for the old behavior, for example in a test
+  that counts the streams a connection opens.
 - `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
   `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
   opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives

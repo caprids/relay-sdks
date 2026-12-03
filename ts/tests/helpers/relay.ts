@@ -54,6 +54,8 @@ export interface FakeTransport {
   clientControlStream(): Promise<StreamReader>;
   /** The setup options of the client's SETUP, the first message on its control stream. */
   clientSetupOptions(): Promise<KeyValuePair[]>;
+  /** Every unidirectional stream the client opened so far, in order: its control stream first. */
+  clientUniStreams(): readonly ReadableStream<Uint8Array>[];
   /** Wait for the next client-initiated request stream. */
   nextRequestStream(): Promise<ServerRequestStream>;
   /** Open the server's control stream and send its SETUP. */
@@ -171,6 +173,7 @@ export function createFakeTransport({ protocol = 'moqt-22' }: FakeTransportOptio
       if (setup.kind !== 'setup') throw new Error(`client control stream opened with ${setup.kind}, not SETUP`);
       return setup.options;
     },
+    clientUniStreams: () => [...clientUniStreams],
     /** Wait for the next client-initiated request stream. */
     nextRequestStream(): Promise<ServerRequestStream> {
       const existing = requestStreams.shift();
