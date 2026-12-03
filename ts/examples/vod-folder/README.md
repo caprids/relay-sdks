@@ -26,8 +26,9 @@ node examples/vod-folder/serve-dir.mjs /srv/videos --prefix vod/library --print-
 
 Options: `--prefix` (required, relative to the endpoint's path), `--url`, `--room` (as in the
 [vod example](../vod/README.md)), `--duration <s>`, `--log <file>` (every event as JSON lines), `--max-files <n>` (opened
-files kept, default 256), `--print-addresses`. It runs until Ctrl-C and exits if the connection ends; it does not
-reconnect.
+files kept, default 256), `--print-addresses`. The relay keeps one request stream open per track it holds, for 30 s
+on moq-relay 0.17.9, more than QUIC's usual limit of 100; `serveNamespace` raises the connection's limit itself, so the
+example sets no option. It runs until Ctrl-C and exits if the connection ends; it does not reconnect.
 
 ## Addresses
 
@@ -97,3 +98,8 @@ On relay.mux.global (moq-relay 0.17.9), measured on 2026-10-30; the details are 
   publisher's region only.
 - The relay's first request for each track SUBSCRIBEs with a fill of the newest group, which the mapper reads whole,
   then FETCHes the group asked for.
+- The relay keeps each subscription it makes to a track open for 30 s, on a request stream of its own, so the mapper
+  holds one stream per track asked for in the last 30 s. At QUIC's usual credit of 100 it stalled once about 100 were
+  held; `serveNamespace` now raises the connection's credit as they add up, over native QUIC. Over WebSocket the
+  credit stays 100 and the stall remains. See
+  [the folder mapper at scale](../../../spec/relay-interop.md#the-folder-mapper-at-scale-on-0179).

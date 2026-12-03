@@ -1630,6 +1630,21 @@ only, like stored tracks. The decision is
   used one nobody is served from is evicted at once. A track in use is never evicted, so the bound can
   be exceeded while requests last. An evicted track is resolved again on its next request. Eviction
   sends nothing: it only happens to a track with no subscription.
+- moq-relay 0.17.9 keeps each subscription it makes to a stored track open for 30 s, on its own request
+  stream, so a served namespace holds every track the relay asked for in the last 30 s whatever
+  `maxTracks` says, and the publisher needs that many bidirectional streams of credit: at QUIC's usual
+  100, requests stall once about 100 tracks are held, with no error until the subscriber's request
+  timeout ([measured](relay-interop.md#the-folder-mapper-at-scale-on-0179)).
+  So `serveNamespace` raises the connection's credit itself, with no option: at the call, to at least
+  `maxTracks` plus 256, and from then on it doubles the credit whenever the relay has more than half of
+  it open, up to 65535. It never lowers a credit the transport already grants. The credit stays QUIC's
+  100 on a connection that serves no namespace. A connection that also subscribes (`connectRelay`)
+  raises it the same way, on its one transport. This needs a transport that can raise the credit during
+  the session (`raiseIncomingBidirectionalStreamLimit`, [TA-29](transport-adapter.md#streams)):
+  `@caprid/relay-quic` can. QMux over WebSocket (`@caprid/relay-websocket`) cannot: `@moq/qmux` 0.3.3
+  grants 100, fixed when the session is created, so a publisher serving a namespace over WebSocket still
+  stalls once the relay holds about 100 of its tracks. A browser's WebTransport cannot raise it either,
+  so a browser publisher keeps the browser's own limit.
 - The relay's bindings of a served track are not reported to registered tracks' writers, and its name
   may repeat a registered track's name at another namespace.
 - `RelayServedNamespace.close()` stops serving: later requests beneath the prefix are refused as for a

@@ -102,6 +102,12 @@ export declare class Session {
   acceptUni(): Promise<RecvStream | null>
   /** The next bidirectional stream the peer opens, or nothing once the session is over (TA-12). */
   acceptBi(): Promise<BiStream | null>
+  /**
+   * Let the peer have at least `count` bidirectional streams open at once from now on: quinn raises
+   * the MAX_STREAMS credit it grants (RFC 9000 §4.6) when `count` is above the current limit, and
+   * nothing changes otherwise, so the limit never goes down (TA-29). Throws when `count` is 0.
+   */
+  raiseMaxConcurrentBiStreams(count: number): void
   /** Close the connection with an application CONNECTION_CLOSE carrying `code` and `reason` (TA-10). */
   close(code: number, reason: string): void
   /**

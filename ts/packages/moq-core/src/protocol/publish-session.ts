@@ -317,6 +317,15 @@ export const DEFAULT_SERVED_MAX_TRACKS = 1024;
 /** Default {@link ServeNamespaceOptions.idleTimeoutMs}. */
 export const DEFAULT_SERVED_IDLE_TIMEOUT_MS = 60_000;
 
+/**
+ * What a served namespace adds to its `maxTracks` for the incoming bidirectional stream credit it asks of the transport
+ * at once: room for the FETCHes and resolves in flight beside the subscriptions the relay holds.
+ */
+export const SERVED_REQUEST_STREAM_MARGIN = 256;
+
+/** The most incoming bidirectional stream credit the publish session asks of a transport (TA-29's upper bound). */
+export const MAX_REQUEST_STREAM_CREDIT = 65_535;
+
 /** A publish-capable MOQT session over an established transport. Created by {@link createMoqtPublishSession}. */
 export interface MoqtPublishSession {
   /** Resolves when the server's SETUP has been received. */
@@ -599,6 +608,108 @@ interface ServedTrack {
   record: TrackRecord | undefined;
   /** Evicts the track once it has been idle for the served namespace's `idleTimeoutMs`. */
   idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** When a request last looked the track up, in the session's lookup order: its place in `tracks`. */
+  used: number;
+  /** Its place in the served namespace's eviction heap while nobody holds it; -1 otherwise. */
+  heapIndex: number;
+}
+
+/** A found track nobody holds, waiting in its served namespace's eviction heap. */
+interface EvictableTrack {
+  key: string;
+  entry: ServedTrack;
+}
+
+/**
+ * The found tracks of a served namespace that nobody holds, as a binary min-heap by `used`: the least recently looked-up
+ * first, which is their order in the namespace's `tracks`. Each track is in it at most once, at `entry.heapIndex`, and
+ * leaves it as soon as a request holds it again or it leaves `tracks`, so the heap keeps nothing alive.
+ */
+class EvictionHeap {
+  #items: EvictableTrack[] = [];
+
+  /** The least recently looked-up track nobody holds. */
+  peek(): EvictableTrack | undefined {
+    return this.#items[0];
+  }
+
+  add(key: string, entry: ServedTrack): void {
+    if (entry.heapIndex >= 0) return;
+
+    entry.heapIndex = this.#items.length;
+    this.#items.push({ key, entry });
+    this.#up(entry.heapIndex);
+  }
+
+  remove(entry: ServedTrack): void {
+    const index = entry.heapIndex;
+
+    if (index < 0) return;
+
+    entry.heapIndex = -1;
+
+    const last = this.#items.pop()!;
+
+    if (index === this.#items.length) return;
+
+    this.#items[index] = last;
+    last.entry.heapIndex = index;
+    this.#down(index);
+    this.#up(last.entry.heapIndex);
+  }
+
+  clear(): void {
+    for (const item of this.#items) item.entry.heapIndex = -1;
+
+    this.#items = [];
+  }
+
+  #up(from: number): void {
+    const items = this.#items;
+    const item = items[from]!;
+    let index = from;
+
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+
+      if (items[parent]!.entry.used <= item.entry.used) break;
+
+      const moved = items[parent]!;
+
+      items[index] = moved;
+      moved.entry.heapIndex = index;
+      index = parent;
+    }
+
+    items[index] = item;
+    item.entry.heapIndex = index;
+  }
+
+  #down(from: number): void {
+    const items = this.#items;
+    const item = items[from]!;
+    let index = from;
+
+    while (true) {
+      const left = index * 2 + 1;
+
+      if (left >= items.length) break;
+
+      const right = left + 1;
+      const child = right < items.length && items[right]!.entry.used < items[left]!.entry.used ? right : left;
+
+      if (items[child]!.entry.used >= item.entry.used) break;
+
+      const moved = items[child]!;
+
+      items[index] = moved;
+      moved.entry.heapIndex = index;
+      index = child;
+    }
+
+    items[index] = item;
+    item.entry.heapIndex = index;
+  }
 }
 
 /** One `serveNamespace()` call. */
@@ -609,6 +720,13 @@ interface ServedNamespaceRecord {
   idleTimeoutMs: number;
   /** Found and pending tracks by track key, least recently used first. A track that was not found leaves at once. */
   tracks: Map<string, ServedTrack>;
+  /** How many of `tracks` were found (have a record): what the size bound counts. */
+  found: number;
+  /**
+   * The found tracks nobody holds, least recently looked up first: the size bound evicts from here, which is their order
+   * in `tracks`, without passing over the tracks in use.
+   */
+  evictable: EvictionHeap;
   /**
    * Aborts every pending resolve's signal when the served namespace closes or the session ends; requests waiting on a
    * resolve that ignores its signal end at the same moment.
@@ -745,6 +863,17 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   #tracks = new Map<string, TrackRecord>();
   /** Served namespaces, each with the tracks it found; see {@link MoqtPublishSession.serveNamespace}. */
   #served = new Set<ServedNamespaceRecord>();
+  /**
+   * Every subscription in a track's `subscribers`, by its alias, which is unique in the session (it is the peer's
+   * request ID): `openUniStream` finds the subscription without a pass over every track.
+   */
+  #subscriptionsByAlias = new Map<number, { track: TrackRecord; subscriber: SubscriberStream }>();
+  /** The incoming bidirectional stream credit asked of the transport for served namespaces; 0 until the first. */
+  #requestStreamCredit = 0;
+  /** Incoming bidirectional streams (the peer's requests) being handled now. */
+  #openRequests = 0;
+  /** Served-track lookups so far: each one's number is that track's `used`. */
+  #lookups = 0;
   #namespaceStreams = new Set<NamespaceStream>();
   /**
    * Prefixes whose solicitation is mid-acceptance. Request handlers run concurrently and registration happens only
@@ -885,6 +1014,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       served.controller.abort(new MoqtProtocolError('the session closed'));
       for (const entry of served.tracks.values()) if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
       served.tracks.clear();
+      served.found = 0;
+      served.evictable.clear();
     }
 
     this.#served.clear();
@@ -1232,16 +1363,40 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       maxTracks,
       idleTimeoutMs,
       tracks: new Map(),
+      found: 0,
+      evictable: new EvictionHeap(),
       controller: new AbortController(),
       closed: false,
     };
 
     this.#served.add(served);
+    this.#raiseRequestStreamCredit(maxTracks + SERVED_REQUEST_STREAM_MARGIN);
 
     // Like the first registration, this may be what the deferred announce was waiting for.
     for (const stream of this.#namespaceStreams) this.#reconcileAnnounce(stream);
 
     return { trackNamespacePrefix: [...prefix], close: () => this.#closeServed(served) };
+  }
+
+  /**
+   * Ask the transport to let the peer have at least `count` requests open at once (capped at
+   * {@link MAX_REQUEST_STREAM_CREDIT}), where it can: moq-relay keeps a request stream open for every stored track it
+   * caches, so a served namespace needs one per track the relay asked for lately, whatever `maxTracks` says.
+   */
+  #raiseRequestStreamCredit(count: number): void {
+    const credit = Math.min(count, MAX_REQUEST_STREAM_CREDIT);
+
+    if (credit <= this.#requestStreamCredit || this.#transport.raiseIncomingBidirectionalStreamLimit === undefined) {
+      return;
+    }
+
+    this.#requestStreamCredit = credit;
+
+    try {
+      this.#transport.raiseIncomingBidirectionalStreamLimit(credit);
+    } catch {
+      // The transport is going away.
+    }
   }
 
   /** Every track the session serves: the registered ones, then those its served namespaces found. */
@@ -1283,7 +1438,14 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     let entry = served.tracks.get(key);
 
     if (entry === undefined) {
-      const created: ServedTrack = { pins: 0, pending: undefined, record: undefined, idleTimer: undefined };
+      const created: ServedTrack = {
+        pins: 0,
+        pending: undefined,
+        record: undefined,
+        idleTimer: undefined,
+        used: 0,
+        heapIndex: -1,
+      };
 
       entry = created;
       served.tracks.set(key, created);
@@ -1296,6 +1458,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     const held = entry;
 
+    served.evictable.remove(held);
+    held.used = ++this.#lookups;
     held.pins += 1;
 
     if (held.idleTimer !== undefined) {
@@ -1381,6 +1545,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       );
 
       entry.record = record;
+      if (served.tracks.get(key) === entry) served.found += 1;
       this.#trimServed(served);
       return record;
     } finally {
@@ -1397,13 +1562,16 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
   /** Evict the least recently used found tracks nobody holds until the namespace is within its size bound. */
   #trimServed(served: ServedNamespaceRecord): void {
-    let excess = [...served.tracks.values()].filter((entry) => entry.record !== undefined).length - served.maxTracks;
+    let excess = served.found - served.maxTracks;
 
-    for (const [key, entry] of served.tracks) {
-      if (excess <= 0) return;
-      if (entry.record === undefined || entry.pins > 0) continue;
+    while (excess > 0) {
+      const next = served.evictable.peek();
 
-      this.#evictServed(served, key, entry);
+      if (next === undefined) return;
+
+      this.#evictServed(served, next.key, next.entry);
+      // Eviction takes it out of the heap; this only guards the loop.
+      served.evictable.remove(next.entry);
       excess -= 1;
     }
   }
@@ -1412,9 +1580,18 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
 
     entry.idleTimer = undefined;
-    served.tracks.delete(key);
+    this.#forgetServed(served, key, entry);
 
     if (entry.record) this.#endTrack(entry.record);
+  }
+
+  /** Drop `entry` from `served`'s tracks, keeping the count of found tracks in step. */
+  #forgetServed(served: ServedNamespaceRecord, key: string, entry: ServedTrack): void {
+    if (served.tracks.get(key) !== entry) return;
+
+    served.tracks.delete(key);
+    served.evictable.remove(entry);
+    if (entry.record !== undefined) served.found -= 1;
   }
 
   /** A request served from `entry` is over: once nobody holds it, it is kept for `idleTimeoutMs`, within the bound. */
@@ -1424,11 +1601,12 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     if (entry.pins > 0 || served.tracks.get(key) !== entry) return;
 
     if (served.closed || this.#destroyed || entry.record === undefined || entry.record.done) {
-      served.tracks.delete(key);
+      this.#forgetServed(served, key, entry);
       if (served.closed && served.tracks.size === 0) this.#served.delete(served);
       return;
     }
 
+    served.evictable.add(key, entry);
     this.#trimServed(served);
 
     if (served.tracks.get(key) !== entry) return;
@@ -1448,13 +1626,14 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     served.closed = true;
     served.controller.abort(new MoqtProtocolError('the served namespace was closed'));
+    served.evictable.clear();
 
     for (const [key, entry] of served.tracks) {
       if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
 
       entry.idleTimer = undefined;
       if (entry.record) this.#endTrack(entry.record);
-      if (entry.pins === 0) served.tracks.delete(key);
+      if (entry.pins === 0) this.#forgetServed(served, key, entry);
     }
 
     if (served.tracks.size === 0) this.#served.delete(served);
@@ -1553,15 +1732,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   }
 
   #liveSubscription(trackAlias: number): { track: TrackRecord; subscriber: SubscriberStream } | undefined {
-    for (const track of this.#allTracks()) {
-      for (const subscriber of track.subscribers) {
-        if (subscriber.trackAlias === trackAlias && subscriber.accepted && !subscriber.finished) {
-          return { track, subscriber };
-        }
-      }
-    }
+    const live = this.#subscriptionsByAlias.get(trackAlias);
 
-    return undefined;
+    return live?.subscriber.accepted && !live.subscriber.finished ? live : undefined;
   }
 
   async openUniStream(trackAlias: number, options?: MoqtSendStreamOptions): Promise<WritableStream<Uint8Array>> {
@@ -2144,9 +2317,19 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
         const { done, value } = await reader.read();
         if (done) break;
 
-        void this.#handleIncomingRequest(value).catch((error) => {
-          if (isMoqtProtocolError(error)) this.#fatal(error);
-        });
+        this.#openRequests += 1;
+        // A served namespace's credit follows use: it doubles whenever more than half of it is in use.
+        if (this.#requestStreamCredit > 0 && this.#openRequests * 2 > this.#requestStreamCredit) {
+          this.#raiseRequestStreamCredit(this.#requestStreamCredit * 2);
+        }
+
+        void this.#handleIncomingRequest(value)
+          .catch((error) => {
+            if (isMoqtProtocolError(error)) this.#fatal(error);
+          })
+          .finally(() => {
+            this.#openRequests -= 1;
+          });
       }
     } catch {
       // Transport went away.
@@ -2575,6 +2758,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     };
 
     track.subscribers.push(subscriber);
+    this.#subscriptionsByAlias.set(trackAlias, { track, subscriber });
 
     try {
       await writer.write(subscribeOk);
@@ -2582,6 +2766,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     } catch {
       // Peer cancelled before the response landed.
       track.subscribers = track.subscribers.filter((s) => s !== subscriber);
+      this.#subscriptionsByAlias.delete(trackAlias);
       settleRequest();
       await reader.cancel();
       return;
@@ -2742,6 +2927,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
       subscriber.finished = true;
       track.subscribers = track.subscribers.filter((s) => s !== subscriber);
+      this.#subscriptionsByAlias.delete(trackAlias);
       settleRequest();
 
       // The subscription is over both ways — mirror of the namespace
