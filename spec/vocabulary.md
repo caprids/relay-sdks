@@ -38,6 +38,10 @@ without a row here is a bug.
 | A namespace was announced, or its announce withdrawn | `{ type: 'announced' \| 'unannounced', namespace }` | `NamespaceEvent(type='announced' \| 'unannounced', namespace=...)` |
 | The relay's initial snapshot of a namespace request is complete | `{ type: 'loaded' }`; `SNAPSHOT_QUIET_MS`, `SNAPSHOT_LIMIT_MS` | `NamespaceEvent(type='loaded')` (`namespace=None`); `SNAPSHOT_QUIET`, `SNAPSHOT_LIMIT` (seconds) |
 | Register a track this publisher will serve | `publisher.registerTrack(options)` (`RegisterTrackOptions`, each track property a `PublishProperty`) returns `RelayTrackWriter` | `publisher.register_track(track, ...)` returns `RelayTrackWriter` |
+| Register a track whose objects the application holds and reads back on request (video on demand) | `publisher.registerStoredTrack(options)` (`RegisterStoredTrackOptions`: `track`, `trackProperties`, `largestObject`, `endOfTrack`, `readObjects`) returns `RelayStoredTrack` (`track`, `closed`, `close()`) | not yet (TypeScript only, #395) |
+| Read one group's stored objects for a request | `readObjects(StoredObjectRequest)` (`group`, `startObject`, `endObject`, `signal`) resolves `StoredObject[]` (`objectId`, `payload`, `properties`), or `undefined` for a group of unknown status | not yet (TypeScript only, #395) |
+| Answer requests beneath a namespace on demand, without registering each track (a mapper over a store of recordings) | `publisher.serveNamespace(options)` (`ServeNamespaceOptions`: `prefix`, `resolve`, `maxTracks`, `idleTimeoutMs`) returns `RelayServedNamespace` (`prefix`, `closed`, `close()`) | not yet (TypeScript only, #406) |
+| Find the stored track a request names | `resolve(StoredTrackRequest)` (`path`, `track`, `kind`, `signal`) answers a `StoredTrackDefinition` (`registerStoredTrack`'s options less `track`), or `null` for none | not yet (TypeScript only, #406) |
 | Await the namespace announce reaching the wire | `publisher.announced` resolves `void` | `await publisher.announced` returns `None` |
 | Send one object as its own group | `writer.write(bytes, options)` | `await writer.write(payload, properties=...)` |
 | Send one UTF-8 text object | `writer.writeText(text, options)` | `await writer.write_text(text, properties=...)` |
@@ -65,6 +69,7 @@ without a row here is a bug.
 | A transport factory that speaks native QUIC: MOQT on QUIC, ALPN `moqt-22` then `moqt-20`, PATH and AUTHORITY in SETUP | `nativeQuicTransport(options)` from `@caprid/relay-quic` (`NativeQuicTransportOptions`: `ca`, `serverCertificateHashes`, each hash a `CertificateHash`) returns `NativeQuicTransportFactory`; each call returns `NativeQuicConnection` (`transport`, a `NativeQuicMoqtTransport` with the selected `protocol`; `ready`; `framing: 'native-quic'`) | `caprid_relay.quic.connect_quic(url, protocols, configuration=...)`, the default `create_transport` |
 | How many unidirectional streams the relay may keep open to a native QUIC connection at once (the MAX_STREAMS credit granted) | `nativeQuicTransport({ anticipatedConcurrentIncomingUnidirectionalStreams })` from `@caprid/relay-quic`: 1000 by default, an integer from 1 to 65535 | no option: `caprid_relay.quic` grants 1000, in place of aioquic's 128 |
 | Write a qlog trace per native QUIC connection | `nativeQuicTransport({ qlogDir })` from `@caprid/relay-quic`, or `RELAY_QUIC_QLOG_DIR` | not yet (TypeScript only) |
+| Raise the bidirectional stream credit during a session (transport seam, TA-29) | optional `MoqtTransport.raiseIncomingBidirectionalStreamLimit(count)`, which `@caprid/relay-quic` has | not applicable |
 | A transport factory that speaks QMux over WebSocket: subprotocols `qmux-01.moqt-22` then `qmux-01.moqt-20`, path and token in the upgrade URL, `framing: 'websocket'` | `createWebSocketTransport()` from `@caprid/relay-websocket` returns `WebSocketTransportFactory`; each call returns `WebSocketConnection` (`transport`, a `WebSocketMoqtTransport` with the selected `protocol`; `ready`; `framing: 'websocket'`) | not applicable: the Python SDK ships no WebSocket adapter (#321) |
 | WebTransport first, racing WebSocket after a head start, and its options | `withWebSocketFallback(options)` from `@caprid/relay-websocket`: `WebSocketFallbackOptions` (`webSocketDelayMs`, default 250; `onFallback`, called with the `WebSocketFallbackReport`); returns `FallbackTransportFactory`, each call returning `FallbackConnection` (`transport`, a `FallbackTransport`; `ready`; `framing`, `'webtransport' \| 'websocket'`, `TransportFraming` narrowed to the two it dials: the winner's once `ready` resolves, `'webtransport'` before then; the transport's own `framing` is `undefined` until `ready`; `fallback`, a `WebSocketFallbackReport` once the WebSocket dial started) | not applicable |
 | Consume one subscription as an async iterator | `subscriber.subscribeEvents(options, buffer?)` (`buffer`: `SubscriptionEventOptions`) returns `SubscriptionEvents` | `subscriber.subscribe_events(namespace, track, ...)` returns `SubscriptionEvents` |
@@ -168,6 +173,55 @@ The TypeScript options type follows the method: `RegisterTrackOptions` (track na
 properties, write deadline). The generic core has a type of the same name for the same step one
 level down, where the namespace is an explicit field; the product type omits it because the
 publisher connection already fixes the namespace.
+
+## Stored tracks: `registerStoredTrack`, `readObjects`, `largestObject`, `endOfTrack`
+
+A stored track is one whose objects the application already holds, such as a recording on disk; the
+publisher reads them back when the relay FETCHes a range or asks for a fill
+([behavior.md](behavior.md#stored-tracks), [ADR 0008](../docs/adr/0008-stored-tracks-serve-fetch-from-an-application-reader.md)).
+"Stored" says where the objects are, and is the opposite of the live track a writer produces as it
+goes. `registerStoredTrack` keeps the registration verb, since registering still sends nothing, and
+its result is a `RelayStoredTrack`, not a writer, because nothing is written to it.
+
+`readObjects` is a verb for what the callback does: read a group's objects from wherever they are
+kept. Its argument is a `StoredObjectRequest` and its answer `StoredObject`s, the stored counterpart
+of a written object. `largestObject` and `endOfTrack` are the draft's own terms (Largest Object,
+Section 3.1.4; End Of Track in FETCH_OK and the End of Track object status), so a reader of the draft
+finds them under the same names. The generic core has the same concept one level down:
+`RegisterTrackOptions.storedObjects`, a `StoredObjectSource` with `endOfTrack` and `readObjects`,
+and its own `StoredObject` and `StoredObjectRequest` types with wire-level payloads and properties,
+following the precedent of `RegisterTrackOptions`.
+
+Not adopted: an option on `registerTrack` (a stored track has no write slot, demand or writer, so the
+two would share a name and little else); `serveTrack` or `publishRecording` (the first reads as
+sending, the second names one use); `getGroup` or `fetchObjects` for the reader (`fetch` is the
+subscriber's verb, and the reader is asked for part of a group, not always all of it); `VodTrack`
+(names an application, not what the SDK does).
+
+## Served namespaces: `serveNamespace`, `resolve`, `StoredTrackDefinition`
+
+A served namespace is one the publisher answers on demand: a request beneath it that no registered
+track answers is passed to `resolve`, and the stored track it finds is served as a registered one
+would be ([behavior.md](behavior.md#served-namespaces), [ADR 0009](../docs/adr/0009-served-namespaces-resolve-stored-tracks-on-demand.md)).
+`serveNamespace` says what the publisher does with the namespace, the same verb a server uses for a
+directory, and leaves `register` to calls that name each track. Its result is a
+`RelayServedNamespace`, which can be closed like a `RelayStoredTrack`.
+
+`prefix` is the namespace fields beneath the publisher's namespace, the same word and the same
+field-by-field match as `namespaceEvents({ prefix })`. `resolve` is the callback's verb: turn a name
+into a track, or into nothing. Its argument is a `StoredTrackRequest`, whose `path` is the request's
+namespace fields after the prefix (a path, because a mapper reads them as one) and whose `kind` is the
+request (`subscribe`, `fetch`, `track-status`). Its answer is a `StoredTrackDefinition`, which is
+`RegisterStoredTrackOptions` less `track`, since the request named the track. `maxTracks` and
+`idleTimeoutMs` bound what is kept of the tracks it found. The generic core has the same concept as
+`MoqtPublishSession.serveNamespace` with `trackNamespacePrefix`, the full prefix, following
+`RegisterTrackOptions.trackNamespace`.
+
+Not adopted: `registerNamespace` or `registerResolver` (nothing per track is registered, and
+registering sends nothing while this changes what requests get); `onRequest` or `handleRequest` for
+`resolve` (the application does not answer the request, it names the track the SDK answers from);
+`announce` in the name (the connection announces once, whatever it serves); `lookup` (says nothing about
+a miss being answered); `mount` (names a file system, not a relay namespace).
 
 ## Relay demand: `hasDemand`, `demandChanges`
 
@@ -628,6 +682,7 @@ language-specific names of the original examples, and the table maps them.
 | Data description | `DataTrackInfo` | `DataTrackInfo` |
 | Video or audio entry of the catalog's media list | `MediaTrackInfo` (`{ role: 'video' \| 'audio', ... }`), `MsfCatalogInput.media` | `VideoTrackInfo \| AudioTrackInfo`, `build_msf_catalog(media=...)` |
 | Render group / alternate group of a media track (msf-01 §5.2.11, §5.2.12) | `renderGroup`, `altGroup` | `render_group`, `alt_group` |
+| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfCatalogTrack.rotation`, `.flip` | — (not yet) |
 | Catalog input | `MsfCatalogInput` | `build_msf_catalog` keyword arguments |
 | Build independent catalog bytes | `buildMsfCatalog` | `build_msf_catalog` |
 | Build the end-of-broadcast catalog (msf-01 §11.3) | `buildMsfEndCatalog` / `MsfEndCatalogInput` | `build_msf_end_catalog` keyword arguments |
@@ -652,6 +707,8 @@ language-specific names of the original examples, and the table maps them.
 | Extract SPS/PPS | — (Python only) | `extract_parameter_sets` |
 | Build avcC | — (Python only) | `build_avcc` |
 | Codec string from avcC header | `avcCodecString` | `avc_codec_string` |
+| Codec string from hvcC header | `hevcCodecString(hvcc, sampleEntry?)` | — (TypeScript only) |
+| Codec string from AudioSpecificConfig | `aacCodecString` | — (TypeScript only) |
 | Convert Annex B access unit | — (Python only) | `annexb_to_avcc` |
 
 Constants use the same spelling in both languages: `LOC_DOCUMENT`, `MSF_DOCUMENT`,
@@ -672,11 +729,19 @@ packaging, and live status the builder fixes. The TypeScript parser was internal
 `parseIndependentCatalog` (with `MoqCatalog` / `MoqCatalogTrack` from Video.js); those names are gone,
 with no alias. The one-call media publishing handle was never built, so it has no name.
 
-The TypeScript-only WebCodecs helpers in `@caprid/moq-media` are `videoTrackFromDecoderConfig`,
+A video track's `rotation` and `flip` keep WebCodecs' names (`VideoDecoderConfig.rotation`, `.flip`)
+and meaning, so a player copies them into its decoder config unchanged. This `rotation` is how a
+frame is turned for display; it has nothing to do with the glossary's **Rotation**, which replaces a
+supervisor's connection. Not adopted: `orientation` (EXIF's 1-8 codes, which nobody decodes into a
+config), `displayMatrix` (the container's 3×3 matrix, which can say things a player cannot show),
+and `mirror` (WebCodecs says `flip`).
+
+The TypeScript-only WebCodecs helpers in `@caprid/moq-media` are `videoTrackFromDecoderConfig`
+(with `VideoTrackFromDecoderConfigOptions`: `sampleEntry`),
 `audioTrackFromDecoderConfig`, `chunkToLocFrame`, `LocFrame`, and `ChunkToLocFrameOptions`.
-They consume standard decoder configs and native encoded video/audio chunks. The optional
-`@caprid/moq-mediabunny` file-input integration exports `packetToLocFrame` and
-`PacketToLocFrameOptions`; it retains compatibility re-exports of the config mappers and `LocFrame`.
+They consume standard decoder configs and native encoded video/audio chunks. The optional `@caprid/moq-mediabunny` file-input integration exports
+`packetToLocFrame`, `PacketToLocFrameOptions`, `videoTrackFromInputTrack` and `audioTrackFromInputTrack`; it retains compatibility
+re-exports of the config mappers and `LocFrame`.
 Python keeps its PyAV Annex B conversion helpers.
 
 ## Shared timeline and playout clock

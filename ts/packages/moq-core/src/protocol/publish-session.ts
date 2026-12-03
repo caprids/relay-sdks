@@ -15,10 +15,12 @@
  * NAMESPACE entries (suffix-relative, parameterless — the relay treats even an empty parameter count as malformed);
  * data flows only on aliases bound by our own SUBSCRIBE_OKs, per subscription.
  *
- * The session retains no objects, so it serves no fills (§3.4): a nonempty fill range gets a fill fetch stream that is
- * reset right after its FETCH_HEADER, the failure signal §3.4.1 requires. The range is nonempty only for a track whose
- * owner reports a Largest Object (`RegisterTrackOptions.getLargestObject`); without one every fill range is empty and
- * no stream opens.
+ * The session retains no objects. A live track serves no fills (§3.4): a nonempty fill range gets a fill fetch stream
+ * that is reset right after its FETCH_HEADER, the failure signal §3.4.1 requires, and a FETCH gets REQUEST_ERROR
+ * NOT_SUPPORTED. The range is nonempty only for a track whose owner reports a Largest Object
+ * (`RegisterTrackOptions.getLargestObject`); without one every fill range is empty and no stream opens. A stored track
+ * (`RegisterTrackOptions.storedObjects`) is the exception: its owner reads its objects back on request, so the session
+ * answers its FETCHes (FETCH_OK and a fetch stream, §3.2) and serves its fills from that reader (`stored-objects.ts`).
  *
  * Teardown follows draft-22: every end of an Established subscription the publisher chooses resets the subscription's
  * still-open data streams, then writes PUBLISH_DONE (status, the number of data streams opened for it, reason) and FINs
@@ -41,6 +43,7 @@ import {
   type ControlMessage,
   compareLocations,
   decodeControlMessage,
+  encodeFetchOk,
   encodeNamespace,
   encodeNamespaceDone,
   encodePublishDone,
@@ -48,10 +51,13 @@ import {
   encodeRequestOk,
   encodeSetup,
   encodeSubscribeOk,
+  type FetchRequest,
   type FillParameters,
+  type GroupOrder,
   isEmptyFetchRange,
   type KeyValuePair,
   type Location,
+  type LocationFilter,
   MAX_CONTROL_MESSAGE_LENGTH,
   MESSAGE_TYPE,
   type MessageParameters,
@@ -68,7 +74,17 @@ import { callHandler } from './handlers.js';
 import { encodeFetchHeader, isSubgroupHeaderType, STREAM_TYPE } from './object-stream.js';
 import { type BidirectionalStreamLike, readRequest } from './request-stream.js';
 import type { Goaway, MoqtSendStreamOptions, MoqtTransport } from './session.js';
+import {
+  type PlannedRange,
+  planStoredRange,
+  resolveStoredRange,
+  StoredObjectReadError,
+  type StoredObjectSource,
+  StoredObjectsUnknownError,
+  writeStoredRange,
+} from './stored-objects.js';
 import { streamResetReason } from './stream-reset.js';
+import { createSubgroupWriter } from './subgroup-writer.js';
 import { isSessionError } from './transport-error.js';
 
 // =============================================================================
@@ -128,7 +144,8 @@ export interface MoqtPublishSessionCallbacks {
    * with PUBLISH_DONE `TRACK_ENDED` — a clean end for that request, covering the peer's resubscribe races), and only
    * while its Forward State
    * permits data (`forward: 0` subscribes without authorizing it; REQUEST_UPDATE toggles it). `undefined` means no live
-   * forwarding subscription, so no data streams may be opened for the track.
+   * forwarding subscription, so no data streams may be opened for the track. Not reported for a track a served
+   * namespace found (`serveNamespace`): it is stored, nothing writes to it, and its name may repeat a registered one's.
    */
   onTrackBinding?(info: { trackNamespace: TrackNamespace; trackName: string; trackAlias: number | undefined }): void;
   /**
@@ -197,6 +214,15 @@ export interface RegisterTrackOptions {
    * properties; a SUBSCRIBE_OK that no longer fits is refused like any other (`onSubscribeFailed`).
    */
   getLargestObject?: () => Location | undefined;
+  /**
+   * Make this a stored track: one whose objects the owner holds and reads back on request. The session then answers a
+   * FETCH for it (FETCH_OK, then a fetch stream read from `storedObjects`, §3.2) and serves a fill from the same reader
+   * (§3.4) instead of failing it. Ranges are bounded by `getLargestObject`, which a stored track needs: without it
+   * nothing has been published, and every FETCH gets INVALID_RANGE. With `storedObjects.endOfTrack`, each forwarding
+   * subscription also gets one End of Track object right after Largest Object. Without `storedObjects`, a FETCH gets
+   * REQUEST_ERROR NOT_SUPPORTED and a nonempty fill is failed, as for any live track.
+   */
+  storedObjects?: StoredObjectSource;
 }
 
 /** A track registered with {@link MoqtPublishSession.registerTrack}. */
@@ -225,6 +251,81 @@ export interface RegisteredTrack {
   objectPublished(location: Location): void;
 }
 
+/** The kind of request a served namespace resolves a track for. */
+export type StoredTrackRequestKind = 'subscribe' | 'fetch' | 'track-status';
+
+/** What {@link ServeNamespaceOptions.resolve} is asked: one track, named by a request under the served prefix. */
+export interface StoredTrackRequest {
+  /** The request's namespace fields after the served prefix, in order; empty for the prefix itself. */
+  path: readonly string[];
+  /** The requested track name. */
+  trackName: string;
+  /** The request that asked first: SUBSCRIBE, FETCH or TRACK_STATUS. Requests that join a pending resolve share it. */
+  kind: StoredTrackRequestKind;
+  /** Aborted once nobody can use the answer: the served namespace was closed, or the session ended. */
+  signal: AbortSignal;
+}
+
+/** A stored track a resolver found: what {@link RegisterTrackOptions} gives a stored track, less its name. */
+export interface StoredTrackDefinition {
+  /** Track Properties, as {@link RegisterTrackOptions.trackProperties}. */
+  trackProperties?: KeyValuePair[];
+  /** The track's Largest Object; `undefined` means nothing has been published (every FETCH gets INVALID_RANGE). */
+  largestObject: Location | undefined;
+  /** The reader, as {@link RegisterTrackOptions.storedObjects}. */
+  storedObjects: StoredObjectSource;
+}
+
+/** Options for {@link MoqtPublishSession.serveNamespace}. */
+export interface ServeNamespaceOptions {
+  /**
+   * The namespace prefix to serve, matched field by field. The relay routes requests beneath a namespace only to a
+   * publisher that announced it, so this is the announced namespace or a namespace beneath it.
+   */
+  trackNamespacePrefix: TrackNamespace;
+  /**
+   * Find the stored track a request names, or answer `null` (or `undefined`) for none, which refuses the request with
+   * DOES_NOT_EXIST. Called only for a track no registered track answers. Requests for the same track that arrive while
+   * a resolve is pending share it; a found track is kept for the requests after (see `maxTracks`, `idleTimeoutMs`),
+   * and nothing else is. A rejection, or a throw, refuses the requests waiting on it with INTERNAL_ERROR, and the
+   * session carries on.
+   */
+  resolve(
+    request: StoredTrackRequest
+  ): Promise<StoredTrackDefinition | null | undefined> | StoredTrackDefinition | null | undefined;
+  /** How many found tracks to keep at most. Tracks in use stay over the bound and leave once idle. Default 1024. */
+  maxTracks?: number;
+  /** How long a found track nobody uses is kept, in milliseconds. Default 60000. */
+  idleTimeoutMs?: number;
+}
+
+/** A served namespace, from {@link MoqtPublishSession.serveNamespace}. */
+export interface ServedNamespace {
+  /** The served prefix. */
+  readonly trackNamespacePrefix: TrackNamespace;
+  /**
+   * Stop serving: refuse future requests beneath the prefix as for a namespace the session does not serve (unless a
+   * registered track answers them), abort pending resolves (their requests get DOES_NOT_EXIST), and end every found
+   * track as {@link RegisteredTrack.end} does. Idempotent.
+   */
+  close(): void;
+}
+
+/** Default {@link ServeNamespaceOptions.maxTracks}. */
+export const DEFAULT_SERVED_MAX_TRACKS = 1024;
+
+/** Default {@link ServeNamespaceOptions.idleTimeoutMs}. */
+export const DEFAULT_SERVED_IDLE_TIMEOUT_MS = 60_000;
+
+/**
+ * What a served namespace adds to its `maxTracks` for the incoming bidirectional stream credit it asks of the transport
+ * at once: room for the FETCHes and resolves in flight beside the subscriptions the relay holds.
+ */
+export const SERVED_REQUEST_STREAM_MARGIN = 256;
+
+/** The most incoming bidirectional stream credit the publish session asks of a transport (TA-29's upper bound). */
+export const MAX_REQUEST_STREAM_CREDIT = 65_535;
+
 /** A publish-capable MOQT session over an established transport. Created by {@link createMoqtPublishSession}. */
 export interface MoqtPublishSession {
   /** Resolves when the server's SETUP has been received. */
@@ -250,6 +351,13 @@ export interface MoqtPublishSession {
   withdraw(trackNamespace: TrackNamespace): void;
   /** Register one servable track; the peer's SUBSCRIBEs are answered from this registry. */
   registerTrack(options: RegisterTrackOptions): RegisteredTrack;
+  /**
+   * Answer requests beneath a namespace prefix on demand: a SUBSCRIBE, FETCH or TRACK_STATUS for a track no registered
+   * track answers, whose namespace starts with the prefix, is answered from the stored track `resolve` finds, exactly
+   * as a stored track registered with that definition would be. Like the first `registerTrack()`, it lets a deferred
+   * announce go out. Throws a RangeError for a prefix that overlaps a served one (either contains the other).
+   */
+  serveNamespace(options: ServeNamespaceOptions): ServedNamespace;
   /**
    * Open a unidirectional data stream for the live subscription bound to `trackAlias`. The stream counts toward that
    * subscription's PUBLISH_DONE Stream Count, and a stream still open when the subscription ends is reset before
@@ -315,6 +423,10 @@ interface SubscriberStream {
   opening: Set<Promise<void>>;
   /** The SUBSCRIBE's Location filter: the fill range of a FILL_PARAMETERS that carries none (§3.4). */
   locationFilter: MessageParameters['locationFilter'];
+  /** The SUBSCRIBE's GROUP_ORDER: the order of a fill whose FILL_PARAMETERS carries none (§9.20.8). */
+  groupOrder: GroupOrder | undefined;
+  /** A stored track's End of Track object has gone out on this subscription (or is on its way). */
+  endOfTrackSent: boolean;
   /**
    * Settles once the peer's direction of the request stream ends (FIN or reset) or the session tears it down.
    * `close()` waits on it, bounded, before closing the transport: the peer ends its side only after it has consumed our
@@ -331,9 +443,71 @@ function dataStreamReset(): unknown {
   return streamResetReason(STREAM_RESET_CODE.CANCELLED, 'the subscription ended');
 }
 
-/** The reason a fill fetch stream is reset with right after its FETCH_HEADER: the session serves no fills (§3.4.1). */
+/** The reason a fill fetch stream is reset with right after its FETCH_HEADER: a live track serves no fills (§3.4.1). */
 function fillReset(): unknown {
   return streamResetReason(STREAM_RESET_CODE.INTERNAL_ERROR, 'fill fetch streams are not served');
+}
+
+/**
+ * The reason a stored track's fetch stream is reset with when the publisher cannot determine the next Object (§12.5
+ * UNKNOWN_OBJECT_STATUS): its reader failed, or a group of unknown status is followed by more objects.
+ */
+function unknownObjectReset(error: unknown): unknown {
+  return streamResetReason(
+    STREAM_RESET_CODE.UNKNOWN_OBJECT_STATUS,
+    error instanceof Error ? error.message : 'stored objects could not be read',
+    { cause: error }
+  );
+}
+
+/** The reason a fetch's streams are reset with when the fetch is cancelled, by either side (§12.5 CANCELLED). */
+function fetchCancelled(message: string): unknown {
+  return streamResetReason(STREAM_RESET_CODE.CANCELLED, message);
+}
+
+/** Whether a stored range failed for a reason UNKNOWN_OBJECT_STATUS reports. */
+function isStoredObjectFailure(error: unknown): boolean {
+  return error instanceof StoredObjectReadError || error instanceof StoredObjectsUnknownError;
+}
+
+/** DEFAULT_PUBLISHER_PRIORITY (§10.4), the Publisher Priority every fetched object of a stored track carries. */
+const DEFAULT_PUBLISHER_PRIORITY_PROPERTY = 0x0e;
+
+/** How many times a stored track's End of Track object is tried on a subscription, and the backoff step between. */
+const END_OF_TRACK_ATTEMPTS = 3;
+const END_OF_TRACK_RETRY_MS = 100;
+
+function publisherPriority(trackProperties: readonly KeyValuePair[]): number {
+  const value = trackProperties.find((property) => property.type === DEFAULT_PUBLISHER_PRIORITY_PROPERTY)?.value;
+
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xff ? value : 128;
+}
+
+/**
+ * Whether a subscription's Location filter, evaluated against the Largest Object its SUBSCRIBE_OK reported, passes
+ * `location` (§3.3.1). A stored track's End of Track object goes out only where it does.
+ */
+function filterPasses(filter: LocationFilter | undefined, largest: Location, location: Location): boolean {
+  if (filter === undefined) return true;
+
+  switch (filter.type) {
+    case 'none':
+      return true;
+    case 'next-object':
+      return compareLocations(location, { group: largest.group, object: largest.object + 1 }) >= 0;
+    case 'relative-group':
+      return location.group >= largest.group + 1 - filter.groupsBeforeNext;
+    case 'absolute': {
+      if (compareLocations(location, filter.start) < 0) return false;
+      if (filter.endGroupDelta === undefined) return true;
+
+      const endGroup = filter.start.group + filter.endGroupDelta;
+
+      if (location.group !== endGroup) return location.group < endGroup;
+
+      return filter.endObject === undefined || location.object <= filter.endObject;
+    }
+  }
 }
 
 /**
@@ -382,8 +556,14 @@ function trackDataStream(stream: WritableStream<Uint8Array>, subscriber: Subscri
 }
 
 interface TrackRecord {
+  /** Found by a served namespace rather than registered: its bindings are not reported. */
+  served: boolean;
   trackProperties: KeyValuePair[];
   getLargestObject: (() => Location | undefined) | undefined;
+  /** The stored track's reader; `undefined` for a live track. */
+  storedObjects: StoredObjectSource | undefined;
+  /** Cancels each FETCH being served for this stored track; the track's end runs them. */
+  fetches: Set<() => void>;
   /** The largest object location `objectPublished` recorded: TRACK_STATUS_OK's LARGEST_OBJECT without `getLargestObject`. */
   largestObject: Location | undefined;
   key: string;
@@ -417,6 +597,154 @@ interface NamespaceStream {
   /** Suffixes announced on this stream (for NAMESPACE_DONE at close). */
   announced: TrackNamespace[];
 }
+
+/** One track a served namespace found, or is resolving. */
+interface ServedTrack {
+  /** Requests holding the track: those waiting on its resolve and those being served from it. */
+  pins: number;
+  /** The resolve in flight; `undefined` once it settles. Resolves `undefined` when it found no track. */
+  pending: Promise<TrackRecord | undefined> | undefined;
+  /** The track, once found. */
+  record: TrackRecord | undefined;
+  /** Evicts the track once it has been idle for the served namespace's `idleTimeoutMs`. */
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
+  /** When a request last looked the track up, in the session's lookup order: its place in `tracks`. */
+  used: number;
+  /** Its place in the served namespace's eviction heap while nobody holds it; -1 otherwise. */
+  heapIndex: number;
+}
+
+/** A found track nobody holds, waiting in its served namespace's eviction heap. */
+interface EvictableTrack {
+  key: string;
+  entry: ServedTrack;
+}
+
+/**
+ * The found tracks of a served namespace that nobody holds, as a binary min-heap by `used`: the least recently looked-up
+ * first, which is their order in the namespace's `tracks`. Each track is in it at most once, at `entry.heapIndex`, and
+ * leaves it as soon as a request holds it again or it leaves `tracks`, so the heap keeps nothing alive.
+ */
+class EvictionHeap {
+  #items: EvictableTrack[] = [];
+
+  /** The least recently looked-up track nobody holds. */
+  peek(): EvictableTrack | undefined {
+    return this.#items[0];
+  }
+
+  add(key: string, entry: ServedTrack): void {
+    if (entry.heapIndex >= 0) return;
+
+    entry.heapIndex = this.#items.length;
+    this.#items.push({ key, entry });
+    this.#up(entry.heapIndex);
+  }
+
+  remove(entry: ServedTrack): void {
+    const index = entry.heapIndex;
+
+    if (index < 0) return;
+
+    entry.heapIndex = -1;
+
+    const last = this.#items.pop()!;
+
+    if (index === this.#items.length) return;
+
+    this.#items[index] = last;
+    last.entry.heapIndex = index;
+    this.#down(index);
+    this.#up(last.entry.heapIndex);
+  }
+
+  clear(): void {
+    for (const item of this.#items) item.entry.heapIndex = -1;
+
+    this.#items = [];
+  }
+
+  #up(from: number): void {
+    const items = this.#items;
+    const item = items[from]!;
+    let index = from;
+
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+
+      if (items[parent]!.entry.used <= item.entry.used) break;
+
+      const moved = items[parent]!;
+
+      items[index] = moved;
+      moved.entry.heapIndex = index;
+      index = parent;
+    }
+
+    items[index] = item;
+    item.entry.heapIndex = index;
+  }
+
+  #down(from: number): void {
+    const items = this.#items;
+    const item = items[from]!;
+    let index = from;
+
+    while (true) {
+      const left = index * 2 + 1;
+
+      if (left >= items.length) break;
+
+      const right = left + 1;
+      const child = right < items.length && items[right]!.entry.used < items[left]!.entry.used ? right : left;
+
+      if (items[child]!.entry.used >= item.entry.used) break;
+
+      const moved = items[child]!;
+
+      items[index] = moved;
+      moved.entry.heapIndex = index;
+      index = child;
+    }
+
+    items[index] = item;
+    item.entry.heapIndex = index;
+  }
+}
+
+/** One `serveNamespace()` call. */
+interface ServedNamespaceRecord {
+  prefix: TrackNamespace;
+  resolve: ServeNamespaceOptions['resolve'];
+  maxTracks: number;
+  idleTimeoutMs: number;
+  /** Found and pending tracks by track key, least recently used first. A track that was not found leaves at once. */
+  tracks: Map<string, ServedTrack>;
+  /** How many of `tracks` were found (have a record): what the size bound counts. */
+  found: number;
+  /**
+   * The found tracks nobody holds, least recently looked up first: the size bound evicts from here, which is their order
+   * in `tracks`, without passing over the tracks in use.
+   */
+  evictable: EvictionHeap;
+  /**
+   * Aborts every pending resolve's signal when the served namespace closes or the session ends; requests waiting on a
+   * resolve that ignores its signal end at the same moment.
+   */
+  controller: AbortController;
+  /** `close()` ran: no new request is resolved here; the record leaves once its last held track is released. */
+  closed: boolean;
+}
+
+/**
+ * A request's track: the registered or found one (`undefined` for none), whether a served namespace was asked, and the
+ * hold to release once the request is served.
+ */
+type TrackLookup = { track: TrackRecord | undefined; served: boolean; release: () => void } | { failed: true };
+
+const NO_RELEASE = (): void => {};
+
+const MAX_TIMER_MS = 2_147_483_647;
 
 const PENDING = Symbol('pending');
 
@@ -466,6 +794,33 @@ interface AnnounceRecord {
   fired: boolean;
 }
 
+function createTrackRecord(options: RegisterTrackOptions, served: boolean): TrackRecord {
+  return {
+    served,
+    trackProperties: options.trackProperties ?? [],
+    getLargestObject: options.getLargestObject,
+    storedObjects: options.storedObjects,
+    fetches: new Set(),
+    largestObject: undefined,
+    key: trackKey(options.trackNamespace, options.trackName),
+    namespace: [...options.trackNamespace],
+    namespaceKey: namespaceKey(options.trackNamespace),
+    trackName: options.trackName,
+    subscribers: [],
+    done: false,
+    pendingEnds: [],
+  };
+}
+
+function servedLimit(name: string, value: number | undefined, fallback: number, min: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < min || value > MAX_TIMER_MS) {
+    throw new RangeError(`${name} must be an integer from ${min} to ${MAX_TIMER_MS}`);
+  }
+
+  return value;
+}
+
 /** A track as a map key: namespace fields and the name may contain any character, so nothing is joined. */
 function trackKey(namespace: TrackNamespace, name: string): string {
   return JSON.stringify([namespace, name]);
@@ -506,6 +861,19 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   #callbacks: MoqtPublishSessionCallbacks;
 
   #tracks = new Map<string, TrackRecord>();
+  /** Served namespaces, each with the tracks it found; see {@link MoqtPublishSession.serveNamespace}. */
+  #served = new Set<ServedNamespaceRecord>();
+  /**
+   * Every subscription in a track's `subscribers`, by its alias, which is unique in the session (it is the peer's
+   * request ID): `openUniStream` finds the subscription without a pass over every track.
+   */
+  #subscriptionsByAlias = new Map<number, { track: TrackRecord; subscriber: SubscriberStream }>();
+  /** The incoming bidirectional stream credit asked of the transport for served namespaces; 0 until the first. */
+  #requestStreamCredit = 0;
+  /** Incoming bidirectional streams (the peer's requests) being handled now. */
+  #openRequests = 0;
+  /** Served-track lookups so far: each one's number is that track's `used`. */
+  #lookups = 0;
   #namespaceStreams = new Set<NamespaceStream>();
   /**
    * Prefixes whose solicitation is mid-acceptance. Request handlers run concurrently and registration happens only
@@ -631,14 +999,26 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       this.#rejectReady(error ?? new MoqtProtocolError('session closed before server SETUP'));
     }
 
-    for (const track of this.#tracks.values()) {
+    for (const track of this.#allTracks()) {
       for (const subscriber of track.subscribers) void subscriber.cancel();
+      for (const cancel of [...track.fetches]) cancel();
     }
 
     for (const reader of this.#requestReaders) void reader.cancel().catch(() => {});
 
     this.#requestReaders.clear();
     this.#tracks.clear();
+
+    for (const served of this.#served) {
+      served.closed = true;
+      served.controller.abort(new MoqtProtocolError('the session closed'));
+      for (const entry of served.tracks.values()) if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
+      served.tracks.clear();
+      served.found = 0;
+      served.evictable.clear();
+    }
+
+    this.#served.clear();
     this.#namespaceStreams.clear();
     this.#controlWriter = undefined;
 
@@ -660,6 +1040,10 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     this.#closing = true;
     this.#closeError = error;
+
+    // Nothing resolved from now on is served: release the requests waiting on a resolve at once.
+    for (const served of this.#served) served.controller.abort(new MoqtProtocolError('the session is closing'));
+
     void this.#drainAndClose(closeCode, reason, error);
   }
 
@@ -677,13 +1061,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     if (this.#destroyed) return;
 
-    for (const track of this.#tracks.values()) {
+    for (const track of this.#allTracks()) {
       this.#endTrack(track);
     }
 
     const writes: Promise<unknown>[] = [...this.#pendingWithdrawals];
 
-    for (const track of this.#tracks.values()) {
+    for (const track of this.#allTracks()) {
       if (track.doneFlushed) writes.push(track.doneFlushed);
       // An end started after the track's own end (none should, but a stray one must not be cut off).
       writes.push(...track.pendingEnds);
@@ -712,13 +1096,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     // A track end still waiting on its `after` has had the flush window: end its subscriptions now, so their
     // PUBLISH_DONEs go out ahead of the transport close and the wait below covers them.
-    for (const track of this.#tracks.values()) track.endNow?.();
+    for (const track of this.#allTracks()) track.endNow?.();
 
     // The writes are on the wire, not yet read: a peer that has not consumed a PUBLISH_DONE when the transport closes
     // aborts the track instead of finishing it (moq-relay 0.15.4 and later report that downstream as status 0). The
     // peer closes its side of the request stream once it has, so wait for that on every subscription still being
     // served, bounded for a peer that never does.
-    const requestEnds = [...this.#tracks.values()].flatMap((track) => track.subscribers.map((s) => s.requestEnded));
+    const requestEnds = [...this.#allTracks()].flatMap((track) => track.subscribers.map((s) => s.requestEnded));
 
     if (requestEnds.length > 0) {
       let endTimer: ReturnType<typeof setTimeout> | undefined;
@@ -766,6 +1150,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
   /** Report `track`'s binding. An unbinding is an end, reported until `onClosed`; a binding is new work. */
   #reportBinding(track: TrackRecord, trackAlias: number | undefined): void {
+    // A served track's bindings are the session's own business: no registered track's writer follows them.
+    if (track.served) return;
     if (this.#destroyed || (trackAlias !== undefined && !this.#serving(track))) return;
 
     callHandler(this.#callbacks, 'onTrackBinding', {
@@ -835,7 +1221,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
   #announceOn(stream: NamespaceStream, record: AnnounceRecord): void {
     const { namespace } = record;
-    if (!this.#trackNamespaces.has(namespaceKey(namespace))) return;
+    if (!this.#servesBeneath(namespace)) return;
     if (!isNamespacePrefix(stream.prefix, namespace)) return;
 
     const suffix = namespace.slice(stream.prefix.length);
@@ -928,18 +1314,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       return { trackName: options.trackName, end: () => {}, objectPublished: () => {} };
     }
 
-    const track: TrackRecord = {
-      trackProperties: options.trackProperties ?? [],
-      getLargestObject: options.getLargestObject,
-      largestObject: undefined,
-      key: trackKey(options.trackNamespace, options.trackName),
-      namespace: [...options.trackNamespace],
-      namespaceKey: namespaceKey(options.trackNamespace),
-      trackName: options.trackName,
-      subscribers: [],
-      done: false,
-      pendingEnds: [],
-    };
+    const track = createTrackRecord(options, false);
 
     this.#tracks.set(track.key, track);
 
@@ -966,6 +1341,304 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     };
   }
 
+  serveNamespace(options: ServeNamespaceOptions): ServedNamespace {
+    const prefix = [...options.trackNamespacePrefix];
+
+    if (typeof options.resolve !== 'function') throw new TypeError('resolve must be a function');
+
+    const maxTracks = servedLimit('maxTracks', options.maxTracks, DEFAULT_SERVED_MAX_TRACKS, 1);
+    const idleTimeoutMs = servedLimit('idleTimeoutMs', options.idleTimeoutMs, DEFAULT_SERVED_IDLE_TIMEOUT_MS, 0);
+
+    if (this.#destroyed || this.#closing) return { trackNamespacePrefix: prefix, close: () => {} };
+
+    for (const other of this.#served) {
+      if (!other.closed && (isNamespacePrefix(other.prefix, prefix) || isNamespacePrefix(prefix, other.prefix))) {
+        throw new RangeError('The namespace prefix overlaps a namespace this session already serves');
+      }
+    }
+
+    const served: ServedNamespaceRecord = {
+      prefix,
+      resolve: options.resolve,
+      maxTracks,
+      idleTimeoutMs,
+      tracks: new Map(),
+      found: 0,
+      evictable: new EvictionHeap(),
+      controller: new AbortController(),
+      closed: false,
+    };
+
+    this.#served.add(served);
+    this.#raiseRequestStreamCredit(maxTracks + SERVED_REQUEST_STREAM_MARGIN);
+
+    // Like the first registration, this may be what the deferred announce was waiting for.
+    for (const stream of this.#namespaceStreams) this.#reconcileAnnounce(stream);
+
+    return { trackNamespacePrefix: [...prefix], close: () => this.#closeServed(served) };
+  }
+
+  /**
+   * Ask the transport to let the peer have at least `count` requests open at once (capped at
+   * {@link MAX_REQUEST_STREAM_CREDIT}), where it can: moq-relay keeps a request stream open for every stored track it
+   * caches, so a served namespace needs one per track the relay asked for lately, whatever `maxTracks` says.
+   */
+  #raiseRequestStreamCredit(count: number): void {
+    const credit = Math.min(count, MAX_REQUEST_STREAM_CREDIT);
+
+    if (credit <= this.#requestStreamCredit || this.#transport.raiseIncomingBidirectionalStreamLimit === undefined) {
+      return;
+    }
+
+    this.#requestStreamCredit = credit;
+
+    try {
+      this.#transport.raiseIncomingBidirectionalStreamLimit(credit);
+    } catch {
+      // The transport is going away.
+    }
+  }
+
+  /** Every track the session serves: the registered ones, then those its served namespaces found. */
+  *#allTracks(): Generator<TrackRecord> {
+    yield* this.#tracks.values();
+
+    for (const served of this.#served) {
+      for (const entry of served.tracks.values()) if (entry.record) yield entry.record;
+    }
+  }
+
+  /**
+   * Whether anything can answer a request in `namespace` yet, which is what its announce waits for: a track registered
+   * in it, or an open served namespace at or beneath it.
+   */
+  #servesBeneath(namespace: TrackNamespace): boolean {
+    return (
+      this.#trackNamespaces.has(namespaceKey(namespace)) ||
+      [...this.#served].some((served) => !served.closed && isNamespacePrefix(namespace, served.prefix))
+    );
+  }
+
+  /**
+   * The track a SUBSCRIBE, FETCH or TRACK_STATUS names: the registered one, else the one the served namespace beneath
+   * which it falls resolves. A registered track answers even once ended (it refuses), so it always takes precedence.
+   * The caller releases the hold once it has served the request; `failed` means the resolve threw.
+   */
+  async #lookupTrack(namespace: TrackNamespace, trackName: string, kind: StoredTrackRequestKind): Promise<TrackLookup> {
+    const registered = this.#tracks.get(trackKey(namespace, trackName));
+
+    if (registered) return { track: registered, served: false, release: NO_RELEASE };
+    if (this.#destroyed || this.#closing) return { track: undefined, served: false, release: NO_RELEASE };
+
+    const served = [...this.#served].find((each) => !each.closed && isNamespacePrefix(each.prefix, namespace));
+
+    if (!served) return { track: undefined, served: false, release: NO_RELEASE };
+
+    const key = trackKey(namespace, trackName);
+    let entry = served.tracks.get(key);
+
+    if (entry === undefined) {
+      const created: ServedTrack = {
+        pins: 0,
+        pending: undefined,
+        record: undefined,
+        idleTimer: undefined,
+        used: 0,
+        heapIndex: -1,
+      };
+
+      entry = created;
+      served.tracks.set(key, created);
+      created.pending = this.#resolveServed(served, created, key, namespace, trackName, kind);
+    } else {
+      // Most recently used last, which is what the size bound evicts by.
+      served.tracks.delete(key);
+      served.tracks.set(key, entry);
+    }
+
+    const held = entry;
+
+    served.evictable.remove(held);
+    held.used = ++this.#lookups;
+    held.pins += 1;
+
+    if (held.idleTimer !== undefined) {
+      clearTimeout(held.idleTimer);
+      held.idleTimer = undefined;
+    }
+
+    const release = (): void => this.#releaseServed(served, key, held);
+
+    try {
+      return { track: held.record ?? (await held.pending), served: true, release };
+    } catch {
+      release();
+      return { failed: true };
+    }
+  }
+
+  /**
+   * Run a served namespace's `resolve` once for a track, on behalf of every request that holds `entry` meanwhile.
+   * A track found is kept in the namespace, and the size bound applied; no track, or a failure, leaves no trace.
+   */
+  async #resolveServed(
+    served: ServedNamespaceRecord,
+    entry: ServedTrack,
+    key: string,
+    namespace: TrackNamespace,
+    trackName: string,
+    kind: StoredTrackRequestKind
+  ): Promise<TrackRecord | undefined> {
+    try {
+      // A turn first, so a resolver that throws synchronously fails this promise rather than the caller.
+      await Promise.resolve();
+
+      const resolving = Promise.resolve(
+        served.resolve({
+          path: namespace.slice(served.prefix.length),
+          trackName,
+          kind,
+          signal: served.controller.signal,
+        })
+      );
+
+      // A resolve still running when the served namespace closes or the session ends no longer matters: its requests
+      // are answered as not found now, and its result, or its failure, is dropped whenever it comes.
+      resolving.catch(() => {});
+
+      let definition: StoredTrackDefinition | null | undefined;
+      // The race's own abort listener, removed once it settles: racing a promise that lives as long as the served
+      // namespace would leave a reaction on it for every resolve until the namespace closed.
+      const { signal } = served.controller;
+      let onAbort: (() => void) | undefined;
+      const aborted = new Promise<undefined>((resolve) => {
+        onAbort = () => resolve(undefined);
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+      try {
+        definition = await Promise.race([resolving, aborted]);
+      } catch (error) {
+        if (this.#servedGone(served)) return undefined;
+        throw error;
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      }
+
+      if (definition === null || definition === undefined || this.#servedGone(served)) return undefined;
+      if (typeof definition.storedObjects?.readObjects !== 'function') {
+        throw new TypeError('resolve must answer a definition with storedObjects.readObjects');
+      }
+
+      const largest = definition.largestObject;
+      const largestObject = largest === undefined ? undefined : { group: largest.group, object: largest.object };
+      const record = createTrackRecord(
+        {
+          trackNamespace: namespace,
+          trackName,
+          ...(definition.trackProperties ? { trackProperties: definition.trackProperties } : {}),
+          getLargestObject: () => largestObject,
+          storedObjects: definition.storedObjects,
+        },
+        true
+      );
+
+      entry.record = record;
+      if (served.tracks.get(key) === entry) served.found += 1;
+      this.#trimServed(served);
+      return record;
+    } finally {
+      entry.pending = undefined;
+      if (entry.record === undefined && served.tracks.get(key) === entry) served.tracks.delete(key);
+      if (served.closed && served.tracks.size === 0) this.#served.delete(served);
+    }
+  }
+
+  /** Whether nothing more may be served from `served`: it closed, or the session is closing or gone. */
+  #servedGone(served: ServedNamespaceRecord): boolean {
+    return served.closed || this.#closing || this.#destroyed;
+  }
+
+  /** Evict the least recently used found tracks nobody holds until the namespace is within its size bound. */
+  #trimServed(served: ServedNamespaceRecord): void {
+    let excess = served.found - served.maxTracks;
+
+    while (excess > 0) {
+      const next = served.evictable.peek();
+
+      if (next === undefined) return;
+
+      this.#evictServed(served, next.key, next.entry);
+      // Eviction takes it out of the heap; this only guards the loop.
+      served.evictable.remove(next.entry);
+      excess -= 1;
+    }
+  }
+
+  #evictServed(served: ServedNamespaceRecord, key: string, entry: ServedTrack): void {
+    if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
+
+    entry.idleTimer = undefined;
+    this.#forgetServed(served, key, entry);
+
+    if (entry.record) this.#endTrack(entry.record);
+  }
+
+  /** Drop `entry` from `served`'s tracks, keeping the count of found tracks in step. */
+  #forgetServed(served: ServedNamespaceRecord, key: string, entry: ServedTrack): void {
+    if (served.tracks.get(key) !== entry) return;
+
+    served.tracks.delete(key);
+    served.evictable.remove(entry);
+    if (entry.record !== undefined) served.found -= 1;
+  }
+
+  /** A request served from `entry` is over: once nobody holds it, it is kept for `idleTimeoutMs`, within the bound. */
+  #releaseServed(served: ServedNamespaceRecord, key: string, entry: ServedTrack): void {
+    entry.pins -= 1;
+
+    if (entry.pins > 0 || served.tracks.get(key) !== entry) return;
+
+    if (served.closed || this.#destroyed || entry.record === undefined || entry.record.done) {
+      this.#forgetServed(served, key, entry);
+      if (served.closed && served.tracks.size === 0) this.#served.delete(served);
+      return;
+    }
+
+    served.evictable.add(key, entry);
+    this.#trimServed(served);
+
+    if (served.tracks.get(key) !== entry) return;
+
+    const timer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (entry.pins === 0 && served.tracks.get(key) === entry) this.#evictServed(served, key, entry);
+    }, served.idleTimeoutMs);
+
+    (timer as { unref?: () => void }).unref?.();
+    entry.idleTimer = timer;
+  }
+
+  /** `ServedNamespace.close()`: refuse what comes next, abort what is resolving, end what was found. */
+  #closeServed(served: ServedNamespaceRecord): void {
+    if (served.closed) return;
+
+    served.closed = true;
+    served.controller.abort(new MoqtProtocolError('the served namespace was closed'));
+    served.evictable.clear();
+
+    for (const [key, entry] of served.tracks) {
+      if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
+
+      entry.idleTimer = undefined;
+      if (entry.record) this.#endTrack(entry.record);
+      if (entry.pins === 0) this.#forgetServed(served, key, entry);
+    }
+
+    if (served.tracks.size === 0) this.#served.delete(served);
+  }
+
   /**
    * Refuse future SUBSCRIBEs, and end every live subscription with PUBLISH_DONE `TRACK_ENDED`, now or once `after`
    * settles. The aggregated write completion lands on `track.doneFlushed` so `close()` can hold the transport open
@@ -975,6 +1648,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     if (track.done) return;
 
     track.done = true;
+
+    // A stored track's FETCHes in flight end with it: its owner stops reading.
+    for (const cancel of [...track.fetches]) cancel();
 
     if (after === undefined) {
       track.doneFlushed = this.#endSubscriptions(track);
@@ -1056,15 +1732,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   }
 
   #liveSubscription(trackAlias: number): { track: TrackRecord; subscriber: SubscriberStream } | undefined {
-    for (const track of this.#tracks.values()) {
-      for (const subscriber of track.subscribers) {
-        if (subscriber.trackAlias === trackAlias && subscriber.accepted && !subscriber.finished) {
-          return { track, subscriber };
-        }
-      }
-    }
+    const live = this.#subscriptionsByAlias.get(trackAlias);
 
-    return undefined;
+    return live?.subscriber.accepted && !live.subscriber.finished ? live : undefined;
   }
 
   async openUniStream(trackAlias: number, options?: MoqtSendStreamOptions): Promise<WritableStream<Uint8Array>> {
@@ -1189,6 +1859,363 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     })();
   }
 
+  /** Answer a requested fill: from the reader for a stored track, otherwise by failing it (§3.4.1). */
+  #fill(
+    track: TrackRecord,
+    subscriber: SubscriberStream,
+    requestId: number,
+    fill: FillParameters,
+    largestObject: Location
+  ): void {
+    if (track.storedObjects) this.#serveFill(track, track.storedObjects, subscriber, requestId, fill, largestObject);
+    else this.#failFill(subscriber, requestId);
+  }
+
+  /**
+   * Serve a stored track's fill (§3.4): a fill fetch stream with the FETCH_HEADER naming `requestId`, then every object
+   * of the fill range, read from the track's reader, and a FIN. The fill range is the filter inside FILL_PARAMETERS,
+   * else the subscription's, evaluated with the fetch rules against the Largest Object the response carried; its group
+   * order is the one inside FILL_PARAMETERS, else the subscription's, else Ascending.
+   *
+   * The stream is one of the subscription's data streams, accounted as {@link #failFill} accounts its own: PUBLISH_DONE
+   * waits for its open, it counts toward the Stream Count, and the subscription's end resets it (CANCELLED) and stops
+   * the reads. A reader failure, or a group of unknown status that cannot be marked exactly (`stored-objects.ts`),
+   * resets it with UNKNOWN_OBJECT_STATUS, which is the fill's failure signal (§3.4.1); the subscription carries on
+   * either way.
+   */
+  #serveFill(
+    track: TrackRecord,
+    source: StoredObjectSource,
+    subscriber: SubscriberStream,
+    requestId: number,
+    fill: FillParameters,
+    largestObject: Location
+  ): void {
+    let settle!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+
+    subscriber.opening.add(opening);
+
+    void (async () => {
+      let writer: WritableStreamDefaultWriter<Uint8Array>;
+
+      try {
+        writer = (await this.#transport.createUnidirectionalStream()).getWriter();
+      } catch {
+        return;
+      } finally {
+        subscriber.opening.delete(opening);
+        settle();
+      }
+
+      if (subscriber.finished) {
+        writer.abort(dataStreamReset()).catch(() => {});
+        return;
+      }
+
+      const controller = new AbortController();
+      const reset = (reason: unknown): void => {
+        subscriber.dataStreams.delete(sessionReset);
+        controller.abort(reason);
+        writer.abort(reason).catch(() => {});
+      };
+      const sessionReset = (): void => reset(dataStreamReset());
+
+      subscriber.dataStreams.add(sessionReset);
+      subscriber.streamCount += 1;
+      // The subscriber may stop the fill alone (STOP_SENDING), which leaves the subscription as it is (§3.4.1).
+      writer.closed.catch(() => controller.abort());
+
+      const range = resolveStoredRange(
+        fill.locationFilter ?? subscriber.locationFilter ?? { type: 'none' },
+        largestObject
+      );
+
+      try {
+        await writer.write(encodeFetchHeader(requestId));
+
+        if (range === undefined) throw new StoredObjectReadError('the fill range is empty');
+
+        const planned = await planStoredRange(source, range, controller.signal);
+
+        await writeStoredRange(source, planned, {
+          groupOrder: fill.groupOrder ?? subscriber.groupOrder ?? 'ascending',
+          priority: publisherPriority(track.trackProperties),
+          signal: controller.signal,
+          write: (bytes) => writer.write(bytes),
+        });
+
+        if (controller.signal.aborted) return;
+
+        subscriber.dataStreams.delete(sessionReset);
+        await writer.close();
+      } catch (error) {
+        if (controller.signal.aborted) return;
+
+        // Keep what was written ahead of the reset where the transport can: those objects were delivered.
+        commitWritten(writer);
+        reset(isStoredObjectFailure(error) ? unknownObjectReset(error) : dataStreamReset());
+      }
+    })();
+  }
+
+  /**
+   * Send a stored track's End of Track object on a forwarding subscription, once: one subgroup stream for the Largest
+   * Object's group, holding a single object right after Largest Object with status End of Track (§11.1.1), then a FIN.
+   * It tells the subscriber that nothing will follow, which is how moq-relay finishes the group a fill delivered (its
+   * head otherwise waits for a live tail until the subscription ends) and learns where the track ends. Sent only for a
+   * track whose reader says `endOfTrack`, and only where the subscription's Location filter passes that Location.
+   */
+  #sendEndOfTrack(track: TrackRecord, subscriber: SubscriberStream, largestObject: Location | undefined): void {
+    if (!track.storedObjects?.endOfTrack || largestObject === undefined) return;
+    if (subscriber.endOfTrackSent || subscriber.finished || !subscriber.accepted || !subscriber.forwarding) return;
+
+    const location = { group: largestObject.group, object: largestObject.object + 1 };
+
+    if (!filterPasses(subscriber.locationFilter, largestObject, location)) return;
+
+    subscriber.endOfTrackSent = true;
+
+    // Without the object, moq-relay never finishes the group its fill delivered, so a failed send is tried again a few
+    // times while the subscription still forwards. After the last attempt the flag clears, and a later REQUEST_UPDATE
+    // tries once more.
+    void (async () => {
+      for (let attempt = 1; ; attempt += 1) {
+        if (await this.#writeEndOfTrack(subscriber, location)) return;
+        if (attempt >= END_OF_TRACK_ATTEMPTS || !this.#endOfTrackWanted(subscriber)) break;
+
+        await new Promise((resolve) => setTimeout(resolve, END_OF_TRACK_RETRY_MS * attempt));
+        if (!this.#endOfTrackWanted(subscriber)) break;
+      }
+
+      subscriber.endOfTrackSent = false;
+    })();
+  }
+
+  /** Whether a subscription still wants its End of Track object: it forwards, and the session is not going away. */
+  #endOfTrackWanted(subscriber: SubscriberStream): boolean {
+    return !subscriber.finished && subscriber.accepted && subscriber.forwarding && !this.#closing && !this.#destroyed;
+  }
+
+  /** One attempt at the End of Track subgroup stream: true once its object and FIN are written. */
+  async #writeEndOfTrack(subscriber: SubscriberStream, location: Location): Promise<boolean> {
+    let stream: WritableStream<Uint8Array>;
+
+    try {
+      stream = await this.openUniStream(subscriber.trackAlias);
+    } catch {
+      // The subscription ended, the session is going away, or the transport refused the stream for now.
+      return false;
+    }
+
+    const subgroup = createSubgroupWriter(stream, {
+      trackAlias: subscriber.trackAlias,
+      groupId: location.group,
+      hasProperties: false,
+      firstObject: false,
+    });
+
+    try {
+      await subgroup.writeObject({ objectId: location.object, payload: new Uint8Array(0), status: 'end-of-track' });
+      await subgroup.fin();
+      return true;
+    } catch {
+      subgroup.abort(dataStreamReset());
+      return false;
+    }
+  }
+
+  /**
+   * Serve a FETCH for a stored track (§3.2, §9.11, §9.12). The range is the FETCH's Location filter resolved with the
+   * fetch rules against the track's Largest Object; a range that starts past it, or a track with nothing published, gets
+   * REQUEST_ERROR INVALID_RANGE, and Range Filters (which this session does not apply) INVALID_FILTER. FETCH_OK goes out
+   * once the End Location is known, which for a range ending with a whole group means reading that group first; a
+   * reader failure then, or an end group of unknown status, gets REQUEST_ERROR INTERNAL_ERROR. End Of Track is set
+   * where the source says Largest Object is the track's last object and the End Location is that object.
+   *
+   * Then one fetch stream: the FETCH_HEADER and every object of the range in the requested group order (Ascending by
+   * default), then a FIN, and a FIN on the request stream. A reader failure or an unknown group that cannot be marked
+   * exactly resets the fetch stream with UNKNOWN_OBJECT_STATUS and FINs the request stream (FETCH_OK has gone out).
+   * Cancellation follows §3.2.4: the peer resetting the request stream, or stopping either stream, resets both with
+   * CANCELLED at once and aborts the reads, and so does the track's end or the session's.
+   */
+  async #handleFetch(
+    stream: BidirectionalStreamLike,
+    reader: StreamReader,
+    request: FetchRequest & { parameters: MessageParameters },
+    track: TrackRecord,
+    source: StoredObjectSource
+  ): Promise<void> {
+    const writer = stream.writable.getWriter();
+    const { parameters } = request;
+
+    if (track.done) {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.DOES_NOT_EXIST, 'unknown track');
+      return;
+    }
+
+    if (parameters.rangeFilters !== undefined && parameters.rangeFilters.length > 0) {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.INVALID_FILTER, 'range filters are not supported');
+      return;
+    }
+
+    let largestObject: Location | undefined;
+
+    try {
+      largestObject = readLargestObject(track);
+    } catch {
+      await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, 'could not read the Largest Object');
+      return;
+    }
+
+    const range = resolveStoredRange(parameters.locationFilter ?? { type: 'none' }, largestObject);
+
+    if (range === undefined) {
+      const reason =
+        largestObject === undefined ? 'nothing has been published' : 'the range starts past Largest Object';
+
+      await refuse(writer, reader, REQUEST_ERROR_CODE.INVALID_RANGE, reason);
+      return;
+    }
+
+    const controller = new AbortController();
+    let dataWriter: WritableStreamDefaultWriter<Uint8Array> | undefined;
+    // Cancelling resets both streams at once (§3.2.4), whatever the serving below is waiting on: a backpressured write,
+    // a stream being opened, or a reader that does not settle on its signal.
+    const cancel = (): void => {
+      if (controller.signal.aborted) return;
+
+      const reason = fetchCancelled('the fetch was cancelled');
+
+      controller.abort(reason);
+      dataWriter?.abort(reason).catch(() => {});
+      writer.abort(reason).catch(() => {});
+      reader.cancel().catch(() => {});
+    };
+
+    track.fetches.add(cancel);
+
+    // The peer's side carries nothing after FETCH but a GOAWAY. Its FIN is ordinary; a reset is a cancellation, and so
+    // is STOP_SENDING on our side (§3.2.4).
+    void (async () => {
+      try {
+        while (!(await reader.atEnd())) {
+          const type = await reader.readVarint();
+          const message = await this.#readControlFrame(reader, type);
+
+          if (message.kind !== 'goaway') {
+            throw new MoqtProtocolError(`unexpected ${message.kind} on an incoming fetch stream`);
+          }
+
+          this.#receivedGoaway = true;
+          this.#callbacks.onGoaway?.(message);
+        }
+      } catch (error) {
+        cancel();
+        if (isMoqtProtocolError(error)) this.#fatal(error);
+      }
+    })();
+
+    writer.closed.catch(() => cancel());
+
+    try {
+      let planned: PlannedRange;
+
+      try {
+        planned = await planStoredRange(source, range, controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted) throw error;
+
+        // The End Location cannot be determined: the end group could not be read, or its status is unknown.
+        const reason =
+          error instanceof StoredObjectsUnknownError
+            ? 'the end group has unknown status'
+            : 'stored objects could not be read';
+
+        await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, reason);
+        return;
+      }
+
+      if (controller.signal.aborted) throw controller.signal.reason;
+
+      let fetchOk: Uint8Array;
+
+      try {
+        const endOfTrack =
+          source.endOfTrack &&
+          largestObject !== undefined &&
+          compareLocations(planned.endLocation, largestObject) === 0;
+
+        fetchOk = encodeFetchOk(
+          endOfTrack,
+          planned.endLocation,
+          {},
+          parameters.includeProperties === 0 ? [] : track.trackProperties,
+          this.#protocol
+        );
+      } catch {
+        await refuse(writer, reader, REQUEST_ERROR_CODE.INTERNAL_ERROR, 'could not encode FETCH_OK');
+        return;
+      }
+
+      await writer.write(fetchOk);
+
+      const opened = await this.#transport.createUnidirectionalStream();
+
+      dataWriter = opened.getWriter();
+      // Cancelled while the stream was opening: the cancellation could not reach it.
+      if (controller.signal.aborted) throw controller.signal.reason;
+
+      const data = dataWriter;
+      // Set once this end resets the fetch stream itself (a read failed): that reset is the failure signal, not a
+      // cancellation, so the request stream still ends with a FIN.
+      let failing = false;
+
+      data.closed.catch(() => {
+        if (!failing) cancel();
+      });
+      await data.write(encodeFetchHeader(request.requestId));
+
+      try {
+        await writeStoredRange(source, planned, {
+          groupOrder: parameters.groupOrder ?? 'ascending',
+          priority: publisherPriority(track.trackProperties),
+          signal: controller.signal,
+          write: (bytes) => data.write(bytes),
+        });
+      } catch (error) {
+        if (controller.signal.aborted || !isStoredObjectFailure(error)) throw error;
+
+        // Keep the objects written ahead of the reset where the transport can, then end the request: FETCH_OK has
+        // gone out, so the stream reset is the whole failure signal (§3.2.2).
+        commitWritten(data);
+        failing = true;
+        data.abort(unknownObjectReset(error)).catch(() => {});
+        await writer.close().catch(() => {});
+        return;
+      }
+
+      if (controller.signal.aborted) throw controller.signal.reason;
+
+      await data.close();
+      await writer.close();
+    } catch {
+      // Cancelled by the peer, the track's end or the session's, or a stream failed: reset both (§3.2.4). A
+      // cancellation has done so already; this covers a stream that failed on its own, and a stream opened after.
+      controller.abort();
+      const reason = fetchCancelled('the fetch was cancelled');
+
+      dataWriter?.abort(reason).catch(() => {});
+      writer.abort(reason).catch(() => {});
+      await reader.cancel().catch(() => {});
+    } finally {
+      track.fetches.delete(cancel);
+      controller.abort();
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Incoming unidirectional streams (control, padding)
   // ---------------------------------------------------------------------------
@@ -1290,9 +2317,19 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
         const { done, value } = await reader.read();
         if (done) break;
 
-        void this.#handleIncomingRequest(value).catch((error) => {
-          if (isMoqtProtocolError(error)) this.#fatal(error);
-        });
+        this.#openRequests += 1;
+        // A served namespace's credit follows use: it doubles whenever more than half of it is in use.
+        if (this.#requestStreamCredit > 0 && this.#openRequests * 2 > this.#requestStreamCredit) {
+          this.#raiseRequestStreamCredit(this.#requestStreamCredit * 2);
+        }
+
+        void this.#handleIncomingRequest(value)
+          .catch((error) => {
+            if (isMoqtProtocolError(error)) this.#fatal(error);
+          })
+          .finally(() => {
+            this.#openRequests -= 1;
+          });
       }
     } catch {
       // Transport went away.
@@ -1341,19 +2378,54 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
     if (initiatingRequestId !== undefined) this.#claimPeerRequestId(initiatingRequestId);
 
-    if (message.kind === 'subscribe') {
-      await this.#handleIncomingSubscribe(stream, reader, message);
-      return;
-    }
-
     if (message.kind === 'subscribe-namespace') {
       await this.#handleSubscribeNamespace(stream, reader, message);
       return;
     }
 
-    if (message.kind === 'track-status') {
-      await this.#handleTrackStatus(stream, reader, message);
-      return;
+    if (message.kind === 'subscribe' || message.kind === 'track-status' || message.kind === 'fetch') {
+      const { trackNamespace, trackName } = message.kind === 'fetch' ? message.request : message;
+      const lookup = await this.#lookupTrack(trackNamespace, trackName, message.kind);
+
+      if ('failed' in lookup) {
+        // The served namespace's resolve threw: this request fails, the session does not.
+        await refuse(
+          stream.writable.getWriter(),
+          reader,
+          REQUEST_ERROR_CODE.INTERNAL_ERROR,
+          'could not resolve the track'
+        );
+        return;
+      }
+
+      try {
+        const { track } = lookup;
+
+        if (message.kind === 'subscribe') {
+          await this.#handleIncomingSubscribe(stream, reader, message, track);
+          return;
+        }
+
+        if (message.kind === 'track-status') {
+          await this.#handleTrackStatus(stream, reader, track);
+          return;
+        }
+
+        // Only a stored track is served; any other FETCH is refused below, as before stored tracks existed. Beneath a
+        // served namespace, a track it did not find is refused as a SUBSCRIBE for it would be, and so would be one it
+        // found without a reader (it cannot: a definition without one fails the resolve).
+        if (track?.storedObjects) {
+          await this.#handleFetch(stream, reader, message.request, track, track.storedObjects);
+          return;
+        }
+
+        if (lookup.served) {
+          await refuse(stream.writable.getWriter(), reader, REQUEST_ERROR_CODE.DOES_NOT_EXIST, 'unknown track');
+          return;
+        }
+      } finally {
+        lookup.release();
+      }
     }
 
     // Everything else: this endpoint only serves its own published tracks.
@@ -1540,7 +2612,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   }
 
   /**
-   * TRACK_STATUS (draft-22 §9.13, the same on draft-20): answered as the SUBSCRIBE for the same track would be, without
+   * TRACK_STATUS (draft-22 §9.13, the same on draft-20) for `track`, the registered or found track it names (see
+   * `#lookupTrack`): answered as the SUBSCRIBE for the same track would be, without
    * creating subscription state or sending objects. A registered, live track gets TRACK_STATUS_OK (a REQUEST_OK) with
    * the track properties SUBSCRIBE_OK carries and LARGEST_OBJECT: the one SUBSCRIBE_OK carries when the track has a
    * `getLargestObject`, otherwise the largest `objectPublished` recorded, once there is one; any other track
@@ -1554,9 +2627,8 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   async #handleTrackStatus(
     stream: BidirectionalStreamLike,
     reader: StreamReader,
-    request: Extract<ControlMessage, { kind: 'track-status' }>
+    track: TrackRecord | undefined
   ): Promise<void> {
-    const track = this.#tracks.get(trackKey(request.trackNamespace, request.trackName));
     const writer = stream.writable.getWriter();
 
     if (this.#closing) {
@@ -1602,9 +2674,9 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   async #handleIncomingSubscribe(
     stream: BidirectionalStreamLike,
     reader: StreamReader,
-    subscribe: Extract<ControlMessage, { kind: 'subscribe' }>
+    subscribe: Extract<ControlMessage, { kind: 'subscribe' }>,
+    track: TrackRecord | undefined
   ): Promise<void> {
-    const track = this.#tracks.get(trackKey(subscribe.trackNamespace, subscribe.trackName));
     const writer = stream.writable.getWriter();
 
     if (this.#closing) {
@@ -1680,10 +2752,13 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
       dataStreams: new Set(),
       opening: new Set(),
       locationFilter: subscribe.parameters.locationFilter,
+      groupOrder: subscribe.parameters.groupOrder,
+      endOfTrackSent: false,
       requestEnded,
     };
 
     track.subscribers.push(subscriber);
+    this.#subscriptionsByAlias.set(trackAlias, { track, subscriber });
 
     try {
       await writer.write(subscribeOk);
@@ -1691,6 +2766,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     } catch {
       // Peer cancelled before the response landed.
       track.subscribers = track.subscribers.filter((s) => s !== subscriber);
+      this.#subscriptionsByAlias.delete(trackAlias);
       settleRequest();
       await reader.cancel();
       return;
@@ -1729,8 +2805,10 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     }
 
     if (this.#serving(track) && this.#fillRequested(subscriber, subscribe.parameters.fillParameters, largestObject)) {
-      this.#failFill(subscriber, subscribe.requestId);
+      this.#fill(track, subscriber, subscribe.requestId, subscribe.parameters.fillParameters!, largestObject!);
     }
+
+    this.#sendEndOfTrack(track, subscriber, largestObject);
 
     // Keep serving the request stream: REQUEST_UPDATEs arrive here.
     try {
@@ -1811,8 +2889,10 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
                 .catch(() => {});
 
               if (this.#serving(track) && this.#fillRequested(subscriber, fillParameters, largestObject)) {
-                this.#failFill(subscriber, message.requestId);
+                this.#fill(track, subscriber, message.requestId, fillParameters!, largestObject!);
               }
+
+              this.#sendEndOfTrack(track, subscriber, largestObject);
             }
           }
         } else if (message.kind === 'goaway') {
@@ -1847,6 +2927,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
 
       subscriber.finished = true;
       track.subscribers = track.subscribers.filter((s) => s !== subscriber);
+      this.#subscriptionsByAlias.delete(trackAlias);
       settleRequest();
 
       // The subscription is over both ways — mirror of the namespace

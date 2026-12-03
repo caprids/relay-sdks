@@ -81,6 +81,17 @@ const catalog = buildMsfCatalog({
 });
 ```
 
+A video track displayed turned or mirrored, such as a portrait clip from a phone, keeps its coded `width` and `height`
+and says how to show it: `rotation` (clockwise degrees, 90, 180 or 270) and `flip` (mirror horizontally after the
+turn), WebCodecs' `VideoDecoderConfig` fields. msf-01 has no field for this, so these are custom catalog fields, left out
+when they are 0 and `false`. `parseMsfCatalog` returns them; a WebCodecs player passes them to its decoder config, or
+turns each frame itself. See
+[video orientation](https://github.com/caprids/relay-sdks/blob/main/spec/media-layer.md#video-orientation).
+
+```ts
+buildMsfCatalog({ namespace, video: { codec, width: 1920, height: 1080, initData, rotation: 90 } });
+```
+
 ## LOC frames from WebCodecs
 
 LOC helpers take nonnegative microsecond timestamps and a positive timescale, both safe integers (up to 2^53−1). A custom
@@ -90,9 +101,20 @@ timescale on the track, and keep the init data in the catalog too.
 The primary browser input is native WebCodecs. The helpers use WebCodecs types but need no browser globals at import
 time.
 
-- `videoTrackFromDecoderConfig` maps an AVC decoder config with four-byte NAL lengths. A decoder config carries no
-  bitrate or framerate, so a caller that knows them spreads them into the returned `VideoTrackInfo`.
-- `audioTrackFromDecoderConfig` maps an Opus decoder config.
+- `videoTrackFromDecoderConfig(config, { sampleEntry? })` maps an AVC (`avc1`, `avc3`) or HEVC (`hvc1`,
+  `hev1`) decoder config whose description, the avcC or hvcC, declares four-byte NAL lengths. It derives the codec
+  string from that record (`hvc1.2.4.L153.B0` for HEVC Main 10, level 5.1), keeping the config's sample entry unless
+  `sampleEntry` names the file's own. An `hvc1` record must hold a VPS, an SPS and a PPS, because `hvc1` promises them
+  out of band; an `hev1` stream may carry them in its keyframes, and its record, copied as it is, may hold none.
+  msf-01 has no catalog field for bit depth or colour; a decoder reads both from the SPS in the init data. A Dolby
+  Vision file whose base layer is HEVC (profile 8.4, as an iPhone writes) maps as plain HEVC: the Dolby Vision box is
+  not read, and its metadata NAL units stay in the payloads for the decoder to skip. A decoder config carries no
+  bitrate, and HEVC's framerate only when the hvcC's `avgFrameRate` is set, so a caller that knows them spreads them
+  into the returned `VideoTrackInfo`. It keeps the config's `rotation` and `flip`.
+- `audioTrackFromDecoderConfig` maps an Opus or AAC (`mp4a.40.*`) decoder config. For AAC the description is the
+  AudioSpecificConfig, from an MP4's `esds`; it becomes the init data, the codec string is `mp4a.40.<object type>` from
+  it (`mp4a.40.2` for AAC-LC), and the sample rate and channel count come from the config, else from the
+  AudioSpecificConfig. ADTS, with no description, is refused.
 - Both copy the description buffer, including the exact range of a view.
 - `chunkToLocFrame` takes an `EncodedVideoChunk` or `EncodedAudioChunk` and returns
   `{ payload, timestampUs, key, properties }`. It copies the encoded bytes unchanged and attaches supplied configs only
@@ -100,8 +122,9 @@ time.
   `timestampOffsetUs` for a shared track timeline. The final timestamp must be a nonnegative safe integer. Keep chunks
   in encoder output order, even when presentation timestamps are reordered.
 
-TypeScript takes the decoder config and length-prefixed H.264 packets that an encoder or demuxer provides.
-`avcCodecString` inspects the avcC header. It does not parse the SPS or validate a bitstream. TypeScript has no Annex B
+TypeScript takes the decoder config and length-prefixed H.264 or HEVC packets that an encoder or demuxer provides.
+`avcCodecString`, `hevcCodecString` and `aacCodecString` inspect the avcC, hvcC and AudioSpecificConfig headers. They do
+not parse the SPS or validate a bitstream. TypeScript has no Annex B
 parsing, SPS or PPS reconstruction, or access-unit conversion. Python keeps its Annex B helpers for the PyAV publisher.
 
 See the [direct WebCodecs publishing example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md) for live browser video, catalog
@@ -245,7 +268,8 @@ subscriber.subscribe({ namespace, track: 'video', parameters: mediaSubscribePara
 - `render` borrows the frame. The player closes it when `render` returns, so a hardware decoder never runs out of
   frames. Keep `frame.clone()` to hold one longer.
 - `canvasRenderer(canvas)` draws onto an `HTMLCanvasElement` or an `OffscreenCanvas`, sized to the frame.
-- `videoDecoderConfigFromTrack(track)` reads the decoder config from a catalog track.
+- `videoDecoderConfigFromTrack(track)` reads the decoder config from a catalog track, with its `rotation` and `flip`
+  when the catalog has them, so a browser that supports them draws a portrait clip upright.
 - The player waits for a keyframe at the start, after a decoder error, and after a `resync` or `restart`, which also
   reset the decoder and close the frames waiting. `player.reset()` does the same at once, for a restart the app hears
   of before the next frame, such as a supervised want's `onRestarted`. `player.configure(decoderConfig)` switches the

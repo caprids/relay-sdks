@@ -110,6 +110,20 @@ describe('createMoqtDuplexSession', () => {
     session.subscriber.destroy();
   });
 
+  it("raises the shared transport's bidirectional stream credit for a served namespace (TA-29)", async () => {
+    const pair = createTransportPair();
+    const raised: number[] = [];
+    pair.client.raiseIncomingBidirectionalStreamLimit = (count) => raised.push(count);
+    const session = createMoqtDuplexSession(pair.client);
+    const control = (await pair.server.createUnidirectionalStream()).getWriter();
+    await control.write(encodeSetup([{ type: SETUP_OPTION.SOLICIT, value: 1 }]));
+    await Promise.all([session.subscriber.ready, session.publisher.ready]);
+
+    session.publisher.serveNamespace({ trackNamespacePrefix: ['live', 'files'], resolve: () => null, maxTracks: 10 });
+    expect(raised).toEqual([10 + 256]);
+    session.subscriber.destroy();
+  });
+
   it('reports announces through the publisher config', async () => {
     const announced: string[][] = [];
     const { pair, session } = await harness({

@@ -86,9 +86,9 @@ The optional `@caprid/moq-mediabunny` adapter handles file-input packets, demons
 mapping, LOC properties, MSF catalogs and source URLs belong to `@caprid/moq-media`, with no
 Mediabunny dependency. The adapter keeps compatibility re-exports of the config mappers.
 
-TypeScript consumes supplied AVC configuration and four-byte-length packets. Annex B splitting,
+TypeScript consumes supplied AVC or HEVC configuration and four-byte-length packets. Annex B splitting,
 SPS/PPS reconstruction and conversion are Python-only, for the PyAV example. The config mappers
-support AVC and Opus only. Grouping, demand, backlog bounding and catalog serving are SDK code in
+support AVC, HEVC, Opus and AAC ([HEVC and AAC](#hevc-and-aac)). Grouping, demand, backlog bounding and catalog serving are SDK code in
 `@caprid/relay/media` (`createFrameWriter`, `createCatalogService`, `createDocumentService`), which
 both TypeScript examples call. Pacing remains example code: the WebCodecs example skips capture
 while the encoder is busy, the frame writer has a backlog, or video has no demand, and the
@@ -1711,6 +1711,161 @@ anything else, a §7.4 template array among them, is skipped. Whether the payloa
 incremental is the caller's to know from the object's position in its group. MSF_COMPRESSION
 payloads are not decompressed.
 
+## Video orientation
+
+A phone records portrait video as landscape
+frames plus a display matrix in the MP4 track header (`tkhd`) that says to turn them. A catalog without it
+makes every consumer show or process the clip sideways, as the operator's renditions did. The
+catalog carries it instead.
+
+msf-01 has no field for it. Its `displayWidth` and `displayHeight` (§5.2.30, §5.2.31) give a display
+size, not a turn, and a player that stretched a 1920×1080 frame into a 1080×1920 box would squash it.
+msf-01 §5 lets a producer add fields whose names do not collide with the draft's, and a parser
+ignores fields it does not understand. So a video entry carries two custom fields, named and defined
+as WebCodecs' `VideoDecoderConfig.rotation` and `.flip`:
+
+- **`rotation`**: clockwise degrees to turn the decoded frame by for display, 0, 90, 180 or 270.
+- **`flip`**: `true` to mirror the frame horizontally (about its vertical axis) after the turn.
+  WebCodecs: "Rotation applies before flip."
+
+Both are left out when they say nothing (0, `false`), so an upright track's entry is byte for byte
+what it was. `width` and `height` stay the coded size: a portrait clip from a phone is
+`width: 1920, height: 1080, rotation: 90`, displayed 1080 wide and 1920 tall. These eight combinations
+are every way to show a frame turned by quarter turns, mirrored or not: a vertical mirror is
+`rotation: 180, flip: true`.
+
+**What a consumer does.** A WebCodecs player passes both fields to `VideoDecoderConfig`, where the
+browser supports them, and the decoded `VideoFrame`s carry them for drawing. Otherwise it draws each
+frame turned clockwise by `rotation` about its centre, then mirrored if `flip`, in a box of
+`height` × `width` at 90 and 270. An operator that makes renditions turns the pixels the same way (in
+FFmpeg, `transpose=clock` for 90, `hflip,vflip` for 180, `transpose=cclock` for 270, then `hflip` if
+`flip`) and lists its output upright, or keeps the frames as they are and copies both fields to its
+own catalog. A consumer that ignores the fields shows the coded frame, which is what every consumer
+did before.
+
+**Rules.** `buildMsfCatalog` takes `rotation` and `flip` on `VideoTrackInfo` and refuses any other
+rotation and a non-boolean flip. `parseMsfCatalog` returns them on `MsfCatalogTrack`, reading
+`rotation` only when it is one of the four values and `flip` only when it is a boolean, and ignoring
+them otherwise as it ignores any field of the wrong type. `videoTrackFromDecoderConfig` keeps a
+WebCodecs decoder config's `rotation` and `flip`, and `videoDecoderConfigFromTrack` puts a catalog
+track's back on the decoder config it builds, so `createVideoPlayer` and `canvasRenderer` show the
+clip upright where the browser supports the fields. A track's orientation does not change: msf-01 §5.3
+fixes a track's attributes to its name, so a publisher whose source turns starts a new track.
+
+The names are WebCodecs' own, not a reverse-domain name such as `com.example-billing-code` in msf-01's
+example §5.6.6, because a WebCodecs player can then copy them into its decoder config unchanged. The
+risk is a later MSF draft defining `rotation` or `flip` with another meaning. The catalog's `version`
+(`draft-01`) pins the meaning used here, and moving to a newer draft means checking these two names.
+
+**The folder mapper** reads the display matrix through Mediabunny's
+`InputVideoTrack.getTransformationMatrix()`, the track header's matrix times the movie header's
+(`mvhd`). It ignores the translation, which only places the frame. It accepts the eight quarter-turn
+matrices, mirrored or not, and refuses any other matrix (a 45° turn, a scale, a shear, a perspective
+term). A refused file fails to open, so its requests fail rather than being served in the wrong
+orientation, and the mapper's `file evicted` event carries the reason. Through moq-relay 0.17.9 a
+subscriber sees request error 0 without it. It does not use Mediabunny's `getRotation()`, which rounds any angle to the
+nearest quarter turn and would serve a 45° file turned by 90°. `irot` and `imir` (HEIF, ISO/IEC
+23008-12) are properties of image items, not of tracks. A file whose pictures are items has no video
+track, and the mapper refuses it already. Mediabunny does not read them, and FFmpeg cannot write them
+into an MP4 video track, so no test file has them. FFmpeg's own "rotation" (`ffprobe`'s side data,
+`-display_rotation`) counts counterclockwise: an iPhone portrait clip that `ffprobe` shows as −90 is
+`rotation: 90` here. The test files were checked pixel for pixel: each catalog's `rotation` and `flip`
+applied to the coded frame give FFmpeg's auto-rotated frame.
+
+**Python** does not have the fields yet. `parse_msf_catalog` ignores them (msf-01 §5), so a Python
+reader sees a turned track's coded frames, and `build_msf_catalog` cannot write them. `vectors/media.json`
+holds no vector with them until it can.
+
+## VOD index track (folder mapper)
+
+The `vod-folder` example's mapper serves
+each recording with a track named `index`, listed in its MSF catalog with role `metadata`. It exists
+because a fetched recording has no timestamps of its own: FETCH answers from moq-relay 0.17.9 carry no
+object properties, so the LOC Timestamp a frame was stored with does not reach the viewer
+([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)). It also lets a player find the groups
+for a time range without reading every frame's timing. Layout `caprid-vod-index/1`; every object is
+UTF-8 JSON, and times are integer microseconds on the file's presentation timeline.
+
+- **Group 0, object 0: the summary.** `{ format: 'caprid-vod-index/1', timescale: 1000000, offsetUs,
+  groups, durationUs, tracks: { video: { starts, durations, frames, bytes }, audio?: {…} } }`. Entry
+  `i` of each array describes media group `i` of that track: its earliest presentation time, its
+  presentation span, its object count and its payload bytes. Video group `i` runs from the `i`th
+  keyframe to the next, in decode order; audio group `i` holds the audio frames presented from video
+  group `i`'s start to group `i + 1`'s, so the two tracks share group numbers. An audio group with no
+  frames has its video group's start and a duration of 0, so every `starts` array is sorted.
+  `offsetUs` is what was added to every file timestamp so none is negative (an Opus track's pre-skip
+  or an AAC track's priming can start before zero; 21333 for the FFmpeg AAC fixtures), the same in
+  the LOC Timestamps of the media objects.
+- **Group 1 + i: the frames of media group i.** Object 0 is `{ track: 'video', group: i, pts: […] }`,
+  the presentation timestamp of each object of video group `i` in Object ID (decode) order, so B-frame
+  reordering shows; object 1, when the catalog lists audio, is the same for audio group `i`.
+- **Largest Object** is `{groups, 1}` with audio and `{groups, 0}` without; the track ends with End of
+  Track like every stored track.
+- **Reading it.** Fetch group 0 once, find the media groups for `[from, to)` by binary search on
+  `starts` (from the last group starting at or before `from` through the last starting before `to`;
+  `groupsForRange` in the example), fetch those media groups, and fetch index group `1 + i` for the
+  timestamps of each. One FETCH covers one group on 0.17.9, so this is one request per group either way.
+- **Size.** The summary costs about 57 bytes per group: 104 kB for an hour at a 2 s GOP with audio.
+  The per-frame timestamps, about 2.3 MB for that hour, are split by group and fetched only for the
+  groups played.
+
+Considered: the msf-01 Media Timeline track (§7), which maps media time to a group's first object but
+carries no frame counts or per-frame times and costs a whole array of records per object; a binary
+layout, smaller but opaque to a reader without a parser; one index object per frame, which would make
+the index as many objects as the media.
+
+## HEVC and AAC
+
+TypeScript only, so far (job relay-zzdb.36). Most of the recordings the folder mapper is meant for
+are phone videos: HEVC Main, or Main 10 with HLG, often with a Dolby Vision box, plus AAC. The
+config mappers take them the way they take AVC and Opus: they copy the decoder configuration record
+and the packets' bytes, transcode nothing, convert no Annex B, and the configuration goes on key
+frames (for audio in the folder mapper, on each group's first frame). The fixtures in
+`ts/tests/fixtures/hevc/` cover each case below, and a live serve through relay.mux.global matched
+every group with the file.
+
+- **Codec string.** Derived from the hvcC header in ISO/IEC 14496-15 Annex E form, the one RFC 6381
+  and the WebCodecs registry use: sample entry, profile space letter and profile, compatibility flags
+  bit-reversed in hex, tier letter and level, then the six constraint bytes in hex without trailing
+  zero bytes. `hvc1.1.6.L93.B0` is Main at level 3.1; `hvc1.2.4.L153.B0` is Main 10 at level 5.1.
+  `hevcCodecString` reads it; nothing parses the SPS.
+- **`hvc1` and `hev1`.** The prefix is the file's sample entry. Mediabunny's decoder config calls
+  every HEVC track `hev1`, so `@caprid/moq-mediabunny`'s `videoTrackFromInputTrack` passes the sample
+  entry from `getInternalCodecId()`. An `hvc1` record must hold a VPS, an SPS and a PPS: `hvc1`
+  promises every parameter set out of band. An `hev1` stream may carry them in band, in its
+  keyframes; its initData is still the hvcC copied from the sample entry as it is, whatever arrays it
+  holds (FFmpeg writes them with `array_completeness` 0). The keyframes keep their in-band parameter
+  sets, since payloads are copied unchanged, and a decoder given the hvcC as its description takes
+  the in-band ones as they come.
+- **NAL length size.** `lengthSizeMinusOne` must be 3, four-byte lengths, as for AVC; 0 and 1 (one-
+  and two-byte lengths) are refused rather than rewritten, and 2 is reserved by the standard.
+- **Frame size, frame rate.** Width and height are the config's coded size. The frame rate is the
+  hvcC's `avgFrameRate` when it is set, which FFmpeg leaves at 0; otherwise a caller that knows it
+  spreads it in (the folder mapper divides the frame count by the presentation span).
+- **Colour and bit depth.** msf-01 has no catalog field for colour, transfer, HDR or bit depth, so
+  the mapper returns none of them and `buildMsfCatalog` emits none. A player learns them from the codec string's profile
+  (`.2.` is Main 10) and from the SPS VUI in the initData, which every HEVC decoder reads. A custom
+  catalog field (msf-01 §5 allows them) would let a player choose before it decodes; none is
+  invented here.
+- **Dolby Vision.** A file with an HEVC base layer and a Dolby Vision box (`dvvC`, profile 8.4 with
+  HLG compatibility, as an iPhone writes) is served as plain HEVC under its `hvc1` codec string. The
+  box is ignored, the Dolby Vision RPU NAL units (type 62) stay in the payloads, and an HEVC decoder
+  skips them. A `dvh1` or `dvhe` sample entry (profile 5, no HLG-compatible base layer) is not HEVC
+  to Mediabunny, so such a file is refused. The fixture has the box and no RPU NAL units, so RPU
+  pass-through is untested beyond byte-identical payloads.
+- **AAC.** The AudioSpecificConfig from the MP4's `esds` is the initData, the codec string is
+  `mp4a.40.<audio object type>` from it (`mp4a.40.2` for AAC-LC, `mp4a.40.5` for HE-AAC signalled
+  explicitly), and the sample rate and channel count come from the decoder config, else from the
+  AudioSpecificConfig (the extension rate for explicit SBR). ADTS, which has no description, is
+  refused. When the demuxer puts an AAC track's priming (encoder delay) before zero, the folder mapper
+  shifts every track by the earliest timestamp it sees, as it does for Opus pre-skip; for the FFmpeg
+  fixtures, 1024 samples at 48 kHz, that is 21333 µs. The delay depends on the encoder and the
+  file's edit list, and a file may have no negative timestamp at all.
+
+The Python format package has none of this yet: no hvcC or AudioSpecificConfig reader, no HEVC or
+AAC codec strings, and no shared vectors for them. Its decoder-config path is `H264Config` from
+Annex B, for the PyAV publisher, and there is no Python folder mapper.
+
 ## Spec gaps
 
 Questions the drafts leave open, found while moving the broadcast timeline onto the Unix epoch. Each
@@ -1805,9 +1960,9 @@ The media layer uses the mechanisms the rest of the repository uses:
   first viewer decodes at once. It would cost one GOP of memory per track. The relay's cache already
   serves later viewers from the group's start, and `onKeyframeNeeded` lets an encoder shorten the
   wait for the first.
-- **Decoder configuration records beyond H.264 and Opus.** HEVC (`hvcC`), AV1 (`av1C`) and AAC
-  (AudioSpecificConfig) are the same shape of helper and can follow demand. The WebCodecs config
-  mappers accept AVC and Opus only.
+- **Decoder configuration records beyond H.264, HEVC, Opus and AAC.** HEVC (`hvcC`) and AAC
+  (AudioSpecificConfig) followed in TypeScript for the folder mapper ([HEVC and AAC](#hevc-and-aac));
+  AV1 (`av1C`) is the same shape of helper and can follow demand.
 - **Delta catalog updates, and `temporalId` / `spatialId`**, on either side (see [several media
   tracks](#several-media-tracks)).
 - **Timestamp playout and the players in Python.** The audio player, the video player and the

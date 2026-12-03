@@ -95,6 +95,12 @@ function recordingPublisher(
     framing: 'webtransport',
     closed: connectionClosed,
     close: async () => {},
+    registerStoredTrack() {
+      throw new Error('the example fakes serve no stored tracks');
+    },
+    serveNamespace() {
+      throw new Error('the example fakes serve no namespaces');
+    },
     registerTrack({ track }) {
       let end = () => {};
       const ended = new Promise<void>((resolve) => {

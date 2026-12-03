@@ -7,7 +7,8 @@ varints (Group, Object), matching draft-22 §9.20 and moq-relay from **0.14.17**
 **0.17.0** (`SubscribeOk` in `rs/moq-net/src/ietf/subscribe.rs` at tag `moq-relay-v0.17.0`).
 Production moved to 0.17.0 on 2026-10-05. As of 2026-10-28, every Caprid relay is in the OCI fleet
 (`phx`, `ord`, `iad`, and `fra`), which runs 0.17.7. The Fly relays, `sjc` among them, retired on
-2026-10-23.
+2026-10-23. By 2026-10-29 the fleet ran 0.17.9 in all four regions
+([stored tracks](#stored-tracks-and-fetch-on-0179) were measured there).
 [Upstream fix](https://github.com/moq-dev/moq/pull/3561).
 
 Older moq-relay releases used a length prefix for this parameter. That encoding cannot
@@ -758,6 +759,93 @@ script's docstring lists them):
 ```sh
 RELAY_URL="$RELAY_URL" mise run python:probe:voice-delivery
 ```
+
+## Stored tracks and FETCH on 0.17.9
+
+What moq-relay asks of a publisher serving a [stored track](behavior.md#stored-tracks), and what it
+serves from its cache, measured on relay.mux.global on 2026-10-30 (UTC) with the TypeScript SDK's
+`examples/vod` and Switchboard tokens (account `moq-tools`). From the measuring host the name
+resolved to `phx.relay.mux.global`, `oci1.phx.relay.mux.global` (144.24.8.249), the OCI fleet's
+moq-relay 0.17.9, which identified itself in SETUP as `moq-lite-rs` and selected `moqt-22`. The
+content was 25 s of the Python Video.js streaming example's test pattern recorded with `vod.mjs
+record` (catalog: 2 groups; video: 24 groups of 30 objects, Largest Object {23, 29}; audio: 1248
+one-object groups; timeline: 25 groups), then served with `vod.mjs serve`, whose `--log` records every
+request the relay sent, in order. The upstream behaviour matches the relay's source
+(`rs/moq-net/src/ietf/subscriber.rs` at tag `moq-relay-v0.17.9`: `subscribe_join`, `run_group_fetch`,
+`recv_fill`).
+
+| question | moq-relay 0.17.9 | effect for a stored track |
+| --- | --- | --- |
+| What does the relay send upstream when a viewer first asks for a track? | One SUBSCRIBE per track, the same as for a live track: Forward 1, subscriber priority 255, Next Object, GROUP_ORDER Descending, and FILL_PARAMETERS with Relative Start 1 (the current group). It came for the first FETCH, the first HTTP GET and the first SUBSCRIBE alike | a viewer's first request costs one SUBSCRIBE and one fill before its own group |
+| Does it accept a SUBSCRIBE_OK whose LARGEST_OBJECT is far in the past, from a publisher that sends no live object? | yes. LARGEST_OBJECT {23, 29} was accepted on every track, recorded minutes before | a recording is served as a track whose live edge never moves |
+| What does it do with the fill when the publisher has history? | it takes it: the publisher served Largest Object's group whole on a fill fetch stream, and the relay did not FETCH that group again for video. For the catalog a downstream FETCH of that group arrived while the fill was in flight, and the relay FETCHed it upstream as well, 20 ms later | each track's last group is read once by the fill, now and then twice |
+| What finishes that group? | the End of Track object the publisher sends after Largest Object on the subscription. A viewer that subscribed with Relative Start 1 got the last group complete, then END_OF_TRACK at {Largest.Group + 1, 0} and PUBLISH_DONE 2 `track ended`. Without it (`endOfTrack: false`) the relay left the group open: a viewer received no complete group in 8 s, and a FETCH of the last group (catalog group 1, video group 23) got no answer within the subscriber's 10 s request timeout, while every other group was served | `endOfTrack` defaults to true; a stored track that cannot say its last object leaves its last group unreadable through this relay |
+| How does it fill a cache miss? | one FETCH per group: Absolute Start {g, 0}, Group End with EndGroupDelta 0, Ascending, subscriber priority 128, several in flight. Each group was asked for once (1296 FETCHes for 1296 distinct groups). The publisher read each group 1-2 ms after the request; the 1248 audio groups came back through the relay in 6.5 s at 8 downstream FETCHes in flight | a FETCH client asks for one group per FETCH, as the relay [serves](#voice-delivery-on-0175-deadlines-fetch-and-group-order) |
+| Is a group the relay already fetched served from its cache? | yes, while its upstream subscription lives: two more rounds over all 1299 groups and 11 HTTP GETs reached the publisher with no request at all | repeat viewers cost the publisher nothing inside that window |
+| How long does the cache hold? | as long as the upstream subscription, which the relay ends about 30 s after its last downstream consumer (FIN on the request stream: catalog subscribed 00:28:30.6, ended 00:29:00.7; audio 00:28:42.2, ended 00:29:12.5). A FETCH 70 s after the last one made the relay SUBSCRIBE again and FETCH every group again | a stored track is re-read after each idle half-minute |
+| What happens after the publisher disconnects? | a clean close retracts the namespace, and at once every downstream FETCH, of cached groups too, got REQUEST_ERROR 16 `unroutable`, and HTTP `/fetch` answered 504 after its 30 s wait for a route. A publisher restarted on the same namespace was asked for every group again | the publisher must stay connected for as long as the recording is on offer |
+| Are the bytes the same? | every payload of all 1299 groups came back byte-identical over FETCH, and 14 groups over HTTP `GET /fetch/<broadcast>/<track>?group=N` (11 cached, 3 cold, the cold ones in 260-520 ms) | |
+| What about object properties? | a downstream FETCH from the relay carries none, as on [0.17.5](#voice-delivery-on-0175-deadlines-fetch-and-group-order): the LOC Timestamp the recording holds is not forwarded. FETCH_OK said End Of Track for each track's last group | a player of a fetched recording cannot time frames from their properties |
+| What does a viewer get for a group the recording lacks? | with video group 10 left out of the recording (`readObjects` answers `undefined`), the relay's FETCH of that one group got REQUEST_ERROR `INTERNAL_ERROR` from the publisher (its End Location is unknown). A downstream FETCH then got REQUEST_ERROR 0, and HTTP `/fetch` a 500. The relay cached no failure: the HTTP GET a second later reached the publisher again | a hole in a recording fails only its own group |
+| Anything else? | right after SETUP the relay sends the publisher a PUBLISH_NAMESPACE as well as its SUBSCRIBE_NAMESPACE; the publisher answers it `NOT_SUPPORTED` as before | none |
+
+These are facts about 0.17.9 and this measurement, not about moq-relay in general. To re-measure,
+record any LOC/MSF broadcast and serve it, as [examples/vod](../ts/examples/vod/README.md) describes,
+with `--log` on the serving side; `vod.mjs fetch --rounds 2 --http 3` FETCHes every group twice and
+GETs three per track, and exits nonzero on any difference.
+
+## Served namespaces on 0.17.9
+
+Whether moq-relay routes a request for a namespace nobody announced to the publisher that announced a
+namespace covering it, which is what a [served namespace](behavior.md#served-namespaces) relies on.
+Measured on relay.mux.global on 2026-10-30 (UTC) with Switchboard tokens (account `moq-tools`, token
+root `moq-tools/moq-ws-relay-sdks`). From the measuring host relay.mux.global resolved to
+`oci1.phx.relay.mux.global` (144.24.8.249); the cross-region runs used `oci1.fra.relay.mux.global`
+(141.147.3.24). Both are the OCI fleet's moq-relay 0.17.9.
+
+**Prefix routing.** The publisher (the core's publish session) announced `<run>/pfx` and held a stored
+track at `<run>/pfx/f1` only; the relay never heard `<run>/pfx/f1` announced.
+
+| request from the subscriber | same region (phx, phx) | publisher phx, subscriber fra | publisher fra, subscriber phx |
+| --- | --- | --- | --- |
+| SUBSCRIBE `<run>/pfx/f1` `video` | reaches the publisher; SUBSCRIBE_OK, the fill (newest group), End of Track, PUBLISH_DONE 2 | the same (616 ms to done) | the same (442-471 ms) |
+| FETCH group 0 of it, afterwards | served (41-45 ms) | request error 0 `dropped`; no FETCH reached the publisher | the same |
+| SUBSCRIBE `<run>/pfx/f2` (nothing there) | reaches the publisher, which refuses `DOES_NOT_EXIST`; the subscriber gets 16 `not found` | the same | the same |
+| FETCH `<run>/pfx/f3` as the first request | the relay SUBSCRIBEs upstream first; 16 `not found` | the same | the same |
+| SUBSCRIBE `<run>/other` (outside the prefix) | the relay refuses at once: 16 `unroutable` | the same | the same |
+| TRACK_STATUS `<run>/pfx/f1` | the relay answers itself: 3 `TRACK_STATUS is not supported` | the same | the same |
+
+The same cross-region FETCH failed for a track at exactly the announced namespace (`<run>/pfx`):
+request error 0 `dropped` or `remote error: code=0`, while its newest group crossed on the
+subscription's fill. So across regions 0.17.9 forwards subscriptions to an announcer but not FETCHes
+of older groups, for registered and found tracks alike; that is a relay limit, not one of prefix
+routing. Within one region every FETCH was served.
+
+Namespace fields carrying `@`, `=`, `-` and `.` (the mapper's `name.mp4@m=<mtimeMs>-<size>`) were
+routed unchanged.
+
+## The folder mapper at scale on 0.17.9
+
+What the relays do with one mapper serving a folder of 100,000 files to 50 subscribers, measured on
+relay.mux.global on 2026-11-02 (UTC): the mapper through relay.mux.global (resolved to oci1.phx), 25
+subscribers through oci1.phx and 25 through oci1.fra, five runs. The load driver and the raw output
+stay on branch `zzdb31-folder-mapper-scale-full` (relay-sdks #411).
+
+- **One route.** HTTP `/announced/<token root>/<run>?jwt=` on relay.mux.global, oci1.phx and oci1.fra
+  listed the served prefix alone before, during and after 2,000 files were served and 10,000 missing
+  names refused; nothing per file was ever announced or listed.
+- **Each stored-track subscription holds a request stream for 30 s.** The relay SUBSCRIBEs to every
+  track it is asked for (with a fill of the newest group) and ends that subscription, FINing its request
+  stream, 30.1 s after opening it (20 of 20 measured, one request each). A publisher therefore holds one
+  bidirectional stream per track asked for in the last 30 s. At QUIC's usual credit of 100 the mapper
+  stalled after about 100 tracks: new requests hung, and a subscriber saw no error until its request
+  timeout. So a served namespace raises the connection's credit as the relay's held requests add up
+  ([behavior](behavior.md#served-namespaces)); with no option set, a mapper first-touching 30 files a
+  second then held up to 3,099 such streams at once (30.5 s each, p50) without a stall.
+- **The cache lives with the subscription.** Asked again after more than 30 s, the relay asked the mapper
+  again, and after a mapper restart it fetched every group from the new mapper.
+- **A restart.** From the publisher's close until its replacement's announce (0.7-1.9 s), and about
+  0.1-0.5 s after, requests got 16 `unroutable`; the relay then routed to the new session.
 
 ## Fills: FETCH
 

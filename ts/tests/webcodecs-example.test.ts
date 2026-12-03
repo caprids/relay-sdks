@@ -163,6 +163,12 @@ function recordingPublisher(
     framing: 'webtransport',
     closed,
     close: vi.fn(async () => {}),
+    registerStoredTrack() {
+      throw new Error('the example fakes serve no stored tracks');
+    },
+    serveNamespace() {
+      throw new Error('the example fakes serve no namespaces');
+    },
     registerTrack({ track }) {
       const objects: RecordedObject[][] = [];
       let alias = 1;

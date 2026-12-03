@@ -71,6 +71,83 @@ token's root, so namespaces are relative to that root. Pass `url` (or build one 
 [Low-level connections](https://www.caprid.com/docs/relay/low-level/) for single-shot
 `connectRelayPublisher` / `connectRelaySubscriber` usage.
 
+### Serve a recording (stored tracks)
+
+A track you write is live: `write()` sends an object to whoever is subscribed. A recording is different, because the
+application already holds its objects. `registerStoredTrack` serves those objects from a reader you provide.
+
+```ts
+import { readFile } from 'node:fs/promises';
+
+const recording = publisher.registerStoredTrack({
+  track: 'video',
+  trackProperties: [{ type: 0x08, value: 1_000_000 }], // Timescale, as for registerTrack
+  largestObject: { group: 119, object: 29 }, // the last stored object
+  endOfTrack: true, // a finished recording; the default
+  async readObjects({ group, startObject, endObject, signal }) {
+    const file = await readFile(`recording/video/${group}.json`, { signal }).catch((error) => {
+      if (error.code === 'ENOENT') return undefined; // not in the recording: its status is unknown
+      throw error; // a read failure fails this request
+    });
+    if (!file) return undefined;
+    const objects: { objectId: number; payload: string }[] = JSON.parse(file.toString());
+    return objects
+      .filter(({ objectId }) => objectId >= startObject && (endObject === undefined || objectId <= endObject))
+      .map(({ objectId, payload }) => ({ objectId, payload: Buffer.from(payload, 'base64') }));
+  },
+});
+// recording.close() stops serving it; publisher.close() does too.
+```
+
+Nothing is sent at registration. When the relay subscribes, the publisher answers with `largestObject`, serves the fill
+the relay asks for from `readObjects`, and sends one End of Track object after the last object. When the relay sends a
+FETCH, which it does for each group a viewer asks for that its cache does not hold, the publisher answers it from
+`readObjects` too. A track registered with `registerTrack` still answers FETCH with `NOT_SUPPORTED`. On a connection
+that also subscribes (`connectRelay`), each publication has the same `registerStoredTrack`, for its own namespace.
+
+`examples/vod` records a live broadcast to disk and serves it this way; its
+[README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod/README.md) has the commands and what the relay
+does with a stored track. The behavior contract is in
+[stored tracks](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#stored-tracks).
+
+### Serve a namespace on demand
+
+`registerStoredTrack` needs every track up front. A store with many recordings, such as a folder or a bucket, can
+instead be served on demand: the publisher announces its namespace once, and the relay routes any request beneath it
+to the publisher, which asks your `resolve` what the name means.
+
+```ts
+const served = publisher.serveNamespace({
+  prefix: ['library'], // beneath the publisher's namespace; default [] (all of it)
+  async resolve({ path, track, kind, signal }) {
+    // path: the request's namespace fields after the prefix; track: its track name.
+    const recording = await openRecording(path, track, signal); // your lookup
+    if (!recording) return null; // refused with DOES_NOT_EXIST
+    return {
+      trackProperties: recording.trackProperties,
+      largestObject: recording.largestObject,
+      readObjects: (request) => recording.readObjects(request),
+    };
+  },
+});
+// served.close() stops serving it; publisher.close() does too.
+```
+
+`resolve` answers what `registerStoredTrack` takes, less the track name, and the track is then served exactly as a
+registered stored track. Requests for one track that arrive together share one `resolve` call, and a track it found is
+kept for later requests (`maxTracks`, default 1024; `idleTimeoutMs`, default 60000). A registered track still answers
+its own name first. On a connection that also subscribes (`connectRelay`), each publication has the same
+`serveNamespace`, beneath its own namespace. `examples/vod-folder` serves every MP4 in a folder this way, with an index track that maps time to
+groups; its [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples/vod-folder/README.md) says what the
+relay does with it. The behavior contract is in
+[served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
+
+The relay keeps a request stream open for each track it holds (30 s on moq-relay 0.17.9), more than QUIC's usual 100
+once a mapper is busy. `serveNamespace` raises the connection's stream credit to match, with no option, on
+`@caprid/relay-quic` (Node's default transport). Over WebSocket the credit stays 100, so serve from Node over native
+QUIC. See
+[served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
+
 ## Keep-alive
 
 A WebTransport session that carries nothing, such as a page that only listens, sends a tiny MoQT PADDING stream

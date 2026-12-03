@@ -96,6 +96,14 @@ export interface MoqtTransport {
   createUnidirectionalStream(options?: MoqtSendStreamOptions): Promise<WritableStream<Uint8Array>>;
   /** Open a bidirectional stream to the peer. */
   createBidirectionalStream(): Promise<BidirectionalStreamLike>;
+  /**
+   * Let the peer have at least `count` bidirectional streams open at once from now on: raise the MAX_STREAMS credit
+   * this end grants (RFC 9000 §4.6) when it is lower, and never lower it (TA-29). `count` is an integer from 1 to 65535.
+   *
+   * Optional: a transport that cannot change the credit during a session lacks it. The publish session calls it while
+   * it serves a namespace, because the relay holds a request stream open for every track it caches.
+   */
+  raiseIncomingBidirectionalStreamLimit?(count: number): void;
   /** Close the transport session with an optional application close code and reason. */
   close(closeInfo?: { closeCode?: number; reason?: string }): void;
   /** Settles when the transport session has closed. */

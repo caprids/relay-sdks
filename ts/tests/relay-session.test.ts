@@ -3,6 +3,7 @@ import { StreamReader } from '../packages/moq-core/src/protocol/bytes.js';
 import {
   ControlMessageDeframer,
   decodeControlMessage,
+  encodeFetch,
   encodeGoaway,
   encodeSetup,
   encodeSubscribeOk,
@@ -10,7 +11,7 @@ import {
 } from '../packages/moq-core/src/protocol/control-messages.js';
 import { STREAM_TYPE } from '../packages/moq-core/src/protocol/object-stream.js';
 import type { MoqtTransport } from '../packages/moq-core/src/protocol/session.js';
-import { rawSubscribe, solicitNamespace } from '../packages/moq-core/src/tests/helpers/raw-peer.js';
+import { openRawRequest, rawSubscribe, solicitNamespace } from '../packages/moq-core/src/tests/helpers/raw-peer.js';
 import { createTransportPair } from '../packages/moq-core/src/tests/helpers/transport-pair.js';
 import { connectRelay, RelayError, type RelaySession } from '../src/index.js';
 import { encodeSubgroup } from './helpers/relay.js';
@@ -117,6 +118,57 @@ describe('connectRelay', () => {
     const declared = seen.setupOptions.map(({ type }) => type);
     expect(declared).toContain(SETUP_OPTION.SOLICIT);
     expect(declared).not.toContain(SETUP_OPTION.ACTIVE_COUNT);
+  });
+
+  it("serves a publication's stored track over FETCH, and closes it with the publication", async () => {
+    const { session, server } = await connect();
+    const publication = session.publish(OWN);
+    const stored = publication.registerStoredTrack({
+      track: 'recording',
+      largestObject: { group: 0, object: 0 },
+      readObjects: async ({ group }) => (group === 0 ? [{ objectId: 0, payload: new Uint8Array([7]) }] : []),
+    });
+    expect(() => publication.registerTrack({ track: 'recording' })).toThrow(RangeError);
+    await solicitNamespace(server, ['room'], 1);
+    await publication.announced;
+
+    const fetch = await openRawRequest(
+      server,
+      encodeFetch({ requestId: 3, trackNamespace: OWN, trackName: 'recording', parameters: {} }),
+    );
+    await vi.waitFor(() => expect(fetch.ended()).toBe(true));
+    expect(fetch.received.map((message) => message.kind)).toEqual(['fetch-ok']);
+
+    await publication.close();
+    expect(stored.closed).toBe(true);
+  });
+
+  it('lets a publication serve a namespace on demand, which alone lets its announce out', async () => {
+    const { session, server } = await connect();
+    const publication = session.publish(OWN);
+    const served = publication.serveNamespace({
+      prefix: ['files'],
+      resolve: ({ path, track }) =>
+        path.join('/') === 'a.mp4' && track === 'video'
+          ? {
+              largestObject: { group: 0, object: 0 },
+              readObjects: async () => [{ objectId: 0, payload: new Uint8Array([9]) }],
+            }
+          : null,
+    });
+    // No track is registered: the served namespace beneath OWN is what makes it worth announcing.
+    await solicitNamespace(server, ['room'], 1);
+    await publication.announced;
+
+    const fetch = await openRawRequest(
+      server,
+      encodeFetch({ requestId: 3, trackNamespace: [...OWN, 'files', 'a.mp4'], trackName: 'video', parameters: {} }),
+    );
+    await vi.waitFor(() => expect(fetch.ended()).toBe(true));
+    expect(fetch.received.map((message) => message.kind)).toEqual(['fetch-ok']);
+
+    await publication.close();
+    expect(served.closed).toBe(true);
   });
 
   it('announces several namespaces and closes one publication without the other', async () => {

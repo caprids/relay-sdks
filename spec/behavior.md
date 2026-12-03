@@ -1438,8 +1438,9 @@ and every publishing-roots view.
   settling groups sooner and leave this bound unchanged. Groups still unacknowledged
   by then may be lost, and the close still succeeds. A write that
   completed just before the relay ended its subscription may reach no viewer, and no error follows.
-- There is no publisher-side retention or replay. Late-subscriber behavior depends on relay caching
-  and subscription filters.
+- There is no publisher-side retention or replay of written tracks. Late-subscriber behavior depends
+  on relay caching and subscription filters. A [stored track](#stored-tracks) is the exception: the
+  application holds its objects and the publisher reads them back on request.
 - A publisher connection answers TRACK_STATUS
   ([draft-22 Section 9.13](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.13))
   for its tracks, on `moqt-22` and `moqt-20` alike, as the SUBSCRIBE for the same track would be
@@ -1551,6 +1552,162 @@ The Python SDK passed the same check on 2026-11-19 against ord.relay.mux.global 
 of the four cross subscriptions received all 30 objects written, then the track's end-of-track
 status object. Each peer's discovery reported only the other's two namespaces, and the relay refused
 the loopback subscribe with request error 16.
+
+### Stored tracks
+
+A stored track is a track whose objects the application already holds, such as a recording on disk,
+and reads back on request: video on demand over MoQ FETCH. It is registered with
+`publisher.registerStoredTrack(options)` (`RegisterStoredTrackOptions`), which takes the track name
+and properties as `registerTrack` does, the track's Largest Object, whether that is the track's last
+object (`endOfTrack`, default true), and `readObjects`, the reader. It returns a `RelayStoredTrack`,
+which has no writer: nothing is written to a stored track. TypeScript only; Python follows once the
+design settles. The decision is
+[ADR 0008](../docs/adr/0008-stored-tracks-serve-fetch-from-an-application-reader.md).
+
+- A publication of a connection that also subscribes (`connectRelay`'s `publish()`) registers stored
+  tracks the same way, in its namespace (`publication.registerStoredTrack`), and closing the publication
+  closes them.
+- Registration sends nothing, and the name is unique on the connection across stored and written
+  tracks. Arguments are checked first, as for `registerTrack`: the track properties by the same rules,
+  `largestObject` as non-negative safe integers, `endOfTrack` as a boolean and `readObjects` as a
+  function.
+- `readObjects({ group, startObject, endObject, signal })` returns the objects of one group from
+  `startObject` through `endObject` (inclusive; absent means through the end of the group), in
+  increasing Object ID order, each with its `objectId`, `payload` and optional `properties`, which are
+  checked and copied as a written object's are and sent as they are. An Object ID left out is an object
+  that does not exist; an empty array means none in the range exists. `undefined` means the group's
+  status is unknown, such as a group a recording missed. `signal` aborts when the answer is no longer
+  wanted: the requester cancelled, the track was closed, or the connection ended. The publisher reads
+  one group at a time, in the order it sends them, and never twice for one request.
+- The relay's SUBSCRIBE is answered with SUBSCRIBE_OK carrying the track properties and
+  LARGEST_OBJECT. A fill it asks for
+  ([draft-22 Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4))
+  is served on a fill fetch stream read from `readObjects`. The subscription delivers no other stored
+  object. With `endOfTrack`, each forwarding subscription whose Location filter passes it gets one
+  object at the Location right after Largest Object with status End of Track
+  ([Section 11.1.1](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.1.1)),
+  on a subgroup stream of Largest Object's group that is then FINed. moq-relay finishes the group
+  its fill delivered only when such a stream arrives; without it the relay never finishes the
+  track's last group ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)). A stream that
+  fails to open or to write is tried again, up to three times in all with 100 ms and 200 ms waits
+  between, while the subscription still forwards; after that a later REQUEST_UPDATE tries again. The
+  subscription stays open until the relay ends it or the track is closed.
+- A FETCH ([Section 3.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2),
+  [Section 9.11](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-9.11)) is
+  answered from `readObjects`, on `moqt-22` and `moqt-20` alike. Its range is the Location filter with
+  the fetch rules: no filter is `{0, 0}` through Largest Object, an open or later end stops at Largest
+  Object, and a relative start counts back from the next group. A range that starts past Largest Object
+  gets REQUEST_ERROR `INVALID_RANGE`, Range Filters get `INVALID_FILTER`, and a closed stored track gets
+  `DOES_NOT_EXIST`. FETCH_OK carries End Location (the range's end, and for a range that ends with a
+  whole group, that group's last object, which is read first; a group with no objects ends at its first
+  Location, and one of unknown status fails the FETCH, below), End Of Track when `endOfTrack` is set and End Location is Largest Object, and the track
+  properties unless the FETCH set `INCLUDE_PROPERTIES` to 0. A reader failure before FETCH_OK gets
+  REQUEST_ERROR `INTERNAL_ERROR`. Then one fetch stream: FETCH_HEADER, every object of the range in the
+  FETCH's group order (Ascending by default) and Object ID order, each at the track's Default Publisher
+  Priority (`0x0E`, else 128) and in subgroup 0, then a FIN, and a FIN on the request stream.
+- Gaps follow [Section 3.2.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2.2).
+  Objects that do not exist are left out unmarked. An End of Range indicator
+  ([Section 11.4.1.2](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-11.4.1.2))
+  covers every Location after the last entry written, so unknown status is marked only where nothing
+  known comes before it: a range whose every group is unknown is one End of Unknown Range at End
+  Location. Anywhere else an unknown group cannot be marked exactly (its last Object ID is unknown, and
+  a known group's tail of objects that do not exist has no Location to end a marker at), so the stream
+  is reset with `UNKNOWN_OBJECT_STATUS` (0x6) once the objects before it are written, the draft's other
+  choice; in Descending order every unknown group is handled that way. A whole end group of unknown
+  status leaves End Location unknown, so the FETCH gets REQUEST_ERROR `INTERNAL_ERROR`. A reader that
+  rejects, or answers an object outside its request or out of order, or an object the stream cannot
+  carry (a payload over 16 MiB), resets the stream with
+  `UNKNOWN_OBJECT_STATUS` too: the publisher cannot determine the next object
+  ([Section 12.5](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-12.5)).
+  For a fill, either reset is the fill's failure signal and the subscription carries on.
+- Cancellation follows [Section 3.2.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.2.4):
+  the relay resetting the FETCH's request stream, or stopping either of its streams, resets both with
+  `CANCELLED` at once, even while a read is pending, and aborts the read. A subscription's end resets its fill fetch stream with `CANCELLED`.
+- `RelayStoredTrack.close()` refuses later requests for the track, ends the relay's subscriptions with
+  PUBLISH_DONE `TRACK_ENDED`, and cancels the FETCHes and fills being served. The connection's end,
+  and `publisher.close()` (or the publication's `close()`), close every stored track.
+- The relay holds what it fetched only while its upstream subscription lives, and gives no access to it
+  once the publisher has gone, so a stored track is on offer for as long as its publisher stays
+  connected ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)).
+- The generic core does the same one level down: `RegisterTrackOptions.storedObjects`
+  (`StoredObjectSource`: `endOfTrack` and `readObjects`, whose objects carry `Uint8Array` payloads and
+  key-value properties), with the Largest Object from `getLargestObject`.
+
+### Served namespaces
+
+A served namespace answers the relay's requests beneath a namespace on demand, without registering
+each track: a mapper next to a store of recordings announces one namespace and serves any recording by
+name, and the relays learn a name only when someone asks for it. It is set up with
+`publisher.serveNamespace(options)` (`ServeNamespaceOptions`: `prefix`, `resolve`, `maxTracks`,
+`idleTimeoutMs`), which returns a `RelayServedNamespace` (`prefix`, `closed`, `close()`). TypeScript
+only, like stored tracks. The decision is
+[ADR 0009](../docs/adr/0009-served-namespaces-resolve-stored-tracks-on-demand.md).
+
+- Nothing is sent at the call, and nothing per track is ever announced. The connection's one announce
+  covers it: moq-relay 0.17.9 routes a SUBSCRIBE for any namespace beneath an announced one to its
+  announcer, in one region and across regions, and refuses one beneath no announced namespace itself
+  (request error 16 `unroutable`) ([measured](relay-interop.md#served-namespaces-on-0179)). Like the
+  first registered track, the call lets the deferred announce go out.
+- A publication of a connection that also subscribes (`connectRelay`'s `publish()`) serves a namespace
+  the same way, beneath its own namespace (`publication.serveNamespace`), and closing the publication
+  closes it. In the core, an announced namespace goes out once a track is registered in it or a served
+  prefix lies at or beneath it.
+- `prefix` is a list of namespace fields beneath the publisher's namespace, default `[]` (everything
+  beneath it). It is checked as a namespace is, and with the publisher's namespace may hold at most 32
+  fields. Two served prefixes on one connection may not overlap, one containing the other: a
+  `RangeError`. `resolve` must be a function; `maxTracks` (default 1024) and `idleTimeoutMs` (default
+  60000) are integers from 1 and from 0.
+- A SUBSCRIBE, FETCH or TRACK_STATUS for a track no registered track answers, whose namespace starts
+  with the publisher's namespace and the prefix, is passed to `resolve({ path, track, kind, signal })`:
+  `path` is the request's namespace fields after the prefix (empty for the prefix itself), `track` the
+  track name, `kind` `subscribe`, `fetch` or `track-status`, and `signal` aborts once nobody can use the
+  answer (the served namespace closed, or the connection ended). A registered track at the same name
+  always answers instead, even once closed, so registered tracks behave exactly as before.
+- `resolve` answers a `StoredTrackDefinition`, what `registerStoredTrack` takes less the track name
+  (`trackProperties`, `largestObject`, `endOfTrack`, `readObjects`), checked by the same rules. The
+  request, and every later one for that track, is then served exactly as a [stored
+  track](#stored-tracks) registered with that definition: SUBSCRIBE_OK, the fill, the End of Track
+  object, FETCH and TRACK_STATUS_OK.
+- `null` or `undefined` refuses the request with REQUEST_ERROR `DOES_NOT_EXIST` (moq-relay 0.17.9 passes
+  it on as request error 16 `not found`), for every kind, FETCH included. A throw, a rejection or a
+  definition that fails its checks refuses it with REQUEST_ERROR `INTERNAL_ERROR`, and the connection
+  carries on.
+- Requests for the same track (namespace and name) that arrive while its `resolve` is pending share
+  that one call, and its answer; `kind` is the first request's. A track found is kept: later requests
+  for it are served without calling `resolve`. Nothing else is kept, so a `null` answer or a failure is
+  asked about again on the next request.
+- A kept track is evicted once no request is being served from it (no relay subscription, no FETCH or
+  TRACK_STATUS in flight) for `idleTimeoutMs`, and, beyond `maxTracks` kept tracks, the least recently
+  used one nobody is served from is evicted at once. A track in use is never evicted, so the bound can
+  be exceeded while requests last. An evicted track is resolved again on its next request. Eviction
+  sends nothing: it only happens to a track with no subscription.
+- moq-relay 0.17.9 keeps each subscription it makes to a stored track open for 30 s, on its own request
+  stream, so a served namespace holds every track the relay asked for in the last 30 s whatever
+  `maxTracks` says, and the publisher needs that many bidirectional streams of credit: at QUIC's usual
+  100, requests stall once about 100 tracks are held, with no error until the subscriber's request
+  timeout ([measured](relay-interop.md#the-folder-mapper-at-scale-on-0179)).
+  So `serveNamespace` raises the connection's credit itself, with no option: at the call, to at least
+  `maxTracks` plus 256, and from then on it doubles the credit whenever the relay has more than half of
+  it open, up to 65535. It never lowers a credit the transport already grants. The credit stays QUIC's
+  100 on a connection that serves no namespace. A connection that also subscribes (`connectRelay`)
+  raises it the same way, on its one transport. This needs a transport that can raise the credit during
+  the session (`raiseIncomingBidirectionalStreamLimit`, [TA-29](transport-adapter.md#streams)):
+  `@caprid/relay-quic` can. QMux over WebSocket (`@caprid/relay-websocket`) cannot: `@moq/qmux` 0.3.3
+  grants 100, fixed when the session is created, so a publisher serving a namespace over WebSocket still
+  stalls once the relay holds about 100 of its tracks. A browser's WebTransport cannot raise it either,
+  so a browser publisher keeps the browser's own limit.
+- The relay's bindings of a served track are not reported to registered tracks' writers, and its name
+  may repeat a registered track's name at another namespace.
+- `RelayServedNamespace.close()` stops serving: later requests beneath the prefix are refused as for a
+  namespace the publisher does not serve (SUBSCRIBE and TRACK_STATUS `DOES_NOT_EXIST`, FETCH
+  `NOT_SUPPORTED`) unless a registered track answers them, pending `resolve` signals abort and their
+  requests get `DOES_NOT_EXIST`, and every kept track is closed as `RelayStoredTrack.close()` closes a
+  stored track. A new prefix may then overlap it. The connection's end, and `publisher.close()`, close
+  every served namespace.
+- The generic core does the same one level down: `MoqtPublishSession.serveNamespace`
+  (`ServeNamespaceOptions`: `trackNamespacePrefix`, the full namespace prefix, and `resolve` answering
+  `StoredTrackDefinition` with `largestObject` (`undefined` for a track with nothing published) and
+  `storedObjects`), which returns `ServedNamespace` (`close()`).
 
 ### Delivery timeouts
 
@@ -1834,6 +1991,11 @@ to both languages.
   common fields, and reject the media roles `video`,
   `signlanguage`, `audio`, `audiodescription`, `caption`, and `subtitle`. Track names must be
   non-empty and unique, including tracks temporarily withheld pending init data.
+- Video entries carry the custom fields `rotation` (clockwise degrees: 90, 180 or 270) and `flip`
+  (`true`: mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, when the
+  caller gives them, and leave them out at 0 and `false` ([media-layer.md](media-layer.md#video-orientation),
+  issue #416). The builder refuses any other rotation and a non-boolean flip. TypeScript only so
+  far: Python's builder cannot write them yet.
 - Namespace inputs are sequences of fields, never bare strings. Catalog namespace fields must be
   non-empty and cannot contain `/`: the supported Video.js
   catalog dialect joins/splits namespace fields using that separator. Source URL components
@@ -1849,15 +2011,21 @@ to both languages.
   rejected until their SPS-derived chroma/bit-depth extension fields are implemented. Encoder-generated
   avcC records of other profiles can still be passed to the catalog builder. The extension requirement
   is reflected in [FFmpeg's avcC writer](https://patches.ffmpeg.org/doxygen/4.4/avc_8c_source.html).
-- TypeScript consumes encoder/demuxer-provided avcC and length-prefixed packets, and exposes only
-  `avcCodecString` for header inspection. It does not expose Annex B parsing or construction APIs.
-  `@caprid/moq-media` maps standard WebCodecs decoder configs for four-byte-length AVC and Opus,
-  copying the exact description buffer/view range. `chunkToLocFrame` accepts native encoded video
+- TypeScript consumes encoder/demuxer-provided avcC or hvcC and length-prefixed packets, and exposes
+  only `avcCodecString`, `hevcCodecString` and `aacCodecString` for header inspection. It does not
+  expose Annex B parsing or construction APIs. `@caprid/moq-media` maps standard WebCodecs decoder
+  configs for four-byte-length AVC and HEVC, Opus, and AAC, copying the exact description buffer/view
+  range. HEVC derives its codec string from the hvcC with the sample entry the caller names (else the
+  config's prefix), refuses `lengthSizeMinusOne` other than 3, and refuses an `hvc1` record without a
+  VPS, SPS and PPS; `hev1` records are copied whatever arrays they hold. It returns the luma bit depth
+  and the config's colour fields, which the catalog builder does not emit. AAC requires the
+  AudioSpecificConfig as the description (ADTS is refused) and derives `mp4a.40.<object type>`. `chunkToLocFrame` accepts native encoded video
   or audio chunks, copies their payload bytes unchanged, preserves microsecond presentation
   timestamps, and attaches supplied configs only to key chunks. Callers preserve encoder output
   order. These helpers require no browser globals at import time.
   The optional `@caprid/moq-mediabunny` file-input adapter borrows public packet payloads and rejects
-  metadata-only packets. Both chunk and packet helpers accept a shared integer timestamp offset
+  metadata-only packets. Its `videoTrackFromInputTrack` passes the file's sample entry to the HEVC
+  mapper, since Mediabunny's decoder config names every HEVC track `hev1`. Both chunk and packet helpers accept a shared integer timestamp offset
   to normalize negative timestamps. Input timestamps must be safe integers and the final timestamp
   follows the LOC nonnegative safe-integer contract. The adapter retains compatibility re-exports
   of the config mappers and `LocFrame` type from the media package.
@@ -1876,7 +2044,9 @@ to both languages.
   A track without one inherits the catalog track's namespace (§5.2.2). Packaging is returned as
   declared, `loc` or otherwise, and payloads are not interpreted. Absent packaging reads as the
   empty string and absent `isLive` as false. `initRef` resolves through `initDataList` to bytes.
-  An unresolved reference leaves the track without init data. Every builder document must read
+  An unresolved reference leaves the track without init data. A video `rotation` is read only when
+  it is 0, 90, 180 or 270, and `flip` only when it is a boolean (TypeScript; Python ignores both for
+  now). Every builder document must read
   back as its vector's `parsed` value. `groupMsfTracks` / `group_msf_tracks` groups parsed tracks
   into the sets a viewer picks one track from: tracks sharing a render group and an alternate group
   form one set, every other track is a set of its own, and sets are ordered by their first track.
@@ -2863,8 +3033,10 @@ and player adapters (such as a Video.js playback adapter over the headless playe
     object, and the media frame writer send only Normal objects. An object in a FETCH response has
     no status field, and its end-of-range markers have no Properties block. Datagrams are not
     read ([Not yet specified](#not-yet-specified)).
-- A publisher retains no objects, so it serves no fills
+- A publisher retains no objects of a written track, so it serves no fills for one
   ([Section 3.4](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-3.4)).
+  A [stored track](#stored-tracks) serves its fills and FETCHes from the application's reader; the
+  rest of this bullet and the next are about written tracks.
   A SUBSCRIBE or REQUEST_UPDATE with `FILL_PARAMETERS` is answered as if the parameter were absent
   (SUBSCRIBE_OK, or REQUEST_OK for an update), and nothing about the subscription changes. Neither
   SDK publisher reports a Largest Object there (only in TRACK_STATUS_OK, below), so every fill range is empty and no fill fetch stream
@@ -2875,8 +3047,9 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   requires: it opens a fill fetch stream, writes the FETCH_HEADER (committed where the transport has
   `commit()`), resets it, and counts it in PUBLISH_DONE's Stream Count.
 - A publisher connection serves SUBSCRIBE, SUBSCRIBE_NAMESPACE (the announce carrier) and
-  TRACK_STATUS. It answers PUBLISH with REQUEST_ERROR `UNINTERESTED` and every other request
-  (FETCH, PUBLISH_NAMESPACE, SUBSCRIBE_TRACKS) with `NOT_SUPPORTED`: a non-relay endpoint may
+  TRACK_STATUS, and FETCH for a [stored track](#stored-tracks) (TypeScript). It answers PUBLISH with
+  REQUEST_ERROR `UNINTERESTED` and every other request (FETCH for any other track, written or
+  unknown, PUBLISH_NAMESPACE, SUBSCRIBE_TRACKS) with `NOT_SUPPORTED`: a non-relay endpoint may
   implement a subset and should answer the rest that way
   ([Section 1.6](https://www.ietf.org/archive/id/draft-ietf-moq-transport-22.html#section-1.6)).
   A subscriber connection answers SUBSCRIBE_TRACKS with `NOT_SUPPORTED` too.
@@ -2889,7 +3062,9 @@ and player adapters (such as a Video.js playback adapter over the headless playe
   upstream subscription sees and turns a fill request into a failed fill (below), and has not been
   tested against moq-relay ([publisher history](relay-interop.md#draft-22-location_filter-framing)).
   A TypeScript core track with `getLargestObject` answers TRACK_STATUS with that Largest Object, the
-  same one its SUBSCRIBE_OK carries.
+  same one its SUBSCRIBE_OK carries, and so does a [stored track](#stored-tracks), whose
+  SUBSCRIBE_OK carries its Largest Object; moq-relay 0.17.9 accepts it and serves the fill
+  ([measured](relay-interop.md#stored-tracks-and-fetch-on-0179)).
 
 ### Relay interop deviations
 

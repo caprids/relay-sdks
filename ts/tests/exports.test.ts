@@ -3,10 +3,17 @@ import type {
   ConnectRelayOptions,
   ConnectRelayPublisherOptions,
   ConnectRelaySubscriberOptions,
+  RegisterStoredTrackOptions,
   RelayPublisher,
+  RelayServedNamespace,
+  RelayStoredTrack,
   RelaySubscriber,
   RelaySubscriptionHandlers,
   RelayTrackWriter,
+  ServeNamespaceOptions,
+  StoredObject,
+  StoredObjectRequest,
+  StoredTrackRequest,
 } from '../src/index.js';
 import * as relay from '../src/index.js';
 import type { DocumentService, FrameOutcomeKind, FrameWriter, FrameWriterOptions } from '../src/media.js';
@@ -70,6 +77,8 @@ describe('public vocabulary', () => {
     } satisfies Record<keyof RelaySubscriber, true>;
     const publisher = {
       registerTrack: true,
+      registerStoredTrack: true,
+      serveNamespace: true,
       announced: true,
       closed: true,
       expiresAt: true,
@@ -90,6 +99,41 @@ describe('public vocabulary', () => {
     expect(publisher).not.toHaveProperty('publish');
     expect(writer).not.toHaveProperty('bound');
     expect(writer).not.toHaveProperty('bindings');
+  });
+
+  it('names the stored track options, the track, and the objects its reader returns and is asked for', () => {
+    const options = {
+      track: true,
+      trackProperties: true,
+      largestObject: true,
+      endOfTrack: true,
+      readObjects: true,
+    } satisfies Record<keyof RegisterStoredTrackOptions, true>;
+    const storedTrack = { track: true, closed: true, close: true } satisfies Record<keyof RelayStoredTrack, true>;
+    const object = { objectId: true, payload: true, properties: true } satisfies Record<keyof StoredObject, true>;
+    const request = { group: true, startObject: true, endObject: true, signal: true } satisfies Record<
+      keyof StoredObjectRequest,
+      true
+    >;
+    expect(options).not.toHaveProperty('writeTimeoutMs');
+    expect(storedTrack).not.toHaveProperty('write');
+    expect(object).not.toHaveProperty('status');
+    expect(request).not.toHaveProperty('trackName');
+  });
+
+  it('names a served namespace by its prefix and its resolver, and the track it is asked for by the request', () => {
+    const options = { prefix: true, resolve: true, maxTracks: true, idleTimeoutMs: true } satisfies Record<
+      keyof ServeNamespaceOptions,
+      true
+    >;
+    const served = { prefix: true, closed: true, close: true } satisfies Record<keyof RelayServedNamespace, true>;
+    const request = { path: true, track: true, kind: true, signal: true } satisfies Record<
+      keyof StoredTrackRequest,
+      true
+    >;
+    expect(options).not.toHaveProperty('namespace');
+    expect(served).not.toHaveProperty('resolve');
+    expect(request).not.toHaveProperty('trackName');
   });
 
   it("shares connection options between roles and adds each role's own on top", () => {

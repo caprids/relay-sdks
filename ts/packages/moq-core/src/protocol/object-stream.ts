@@ -14,7 +14,13 @@
  * elsewhere in `network/`.
  */
 import { ByteReader, ByteWriter, type StreamReader } from './bytes.js';
-import { decodeKeyValuePairs, type KeyValuePair } from './control-messages.js';
+import {
+  decodeKeyValuePairs,
+  encodeKeyValuePairs,
+  type GroupOrder,
+  type KeyValuePair,
+  type Location,
+} from './control-messages.js';
 import { MoqtProtocolError } from './errors.js';
 import { MAX_VARINT_VALUE } from './varint.js';
 
@@ -407,4 +413,174 @@ export async function* readFetchEntries(
     prior = { groupId, objectId, subgroupId: subgroupId ?? prior?.subgroupId, priority };
     yield { kind: 'object', groupId, objectId, subgroupId, priority, properties, payload };
   }
+}
+
+const FETCH_END_OF_RANGE_WIRE: Record<FetchEndOfRangeStatus, number> = {
+  'non-existent': 0x8c,
+  unknown: 0x10c,
+  'timed-out': 0x20c,
+};
+
+/** One object for {@link FetchObjectEncoder.object}. */
+export interface FetchObjectInput {
+  /** Group ID. */
+  groupId: number;
+  /** Object ID within the group. */
+  objectId: number;
+  /** Subgroup ID; default 0. */
+  subgroupId?: number;
+  /** Publisher Priority, a single byte. */
+  priority: number;
+  /** Object Properties; none when omitted or empty. */
+  properties?: readonly KeyValuePair[];
+  /** Object payload, at most `MAX_OBJECT_PAYLOAD_LENGTH` bytes; may be empty. */
+  payload: Uint8Array;
+}
+
+/**
+ * Serializes the entries of one fetch stream after its FETCH_HEADER (§11.4.1), the publish-direction complement to
+ * {@link readFetchEntries}. Created by {@link createFetchObjectEncoder}.
+ */
+export interface FetchObjectEncoder {
+  /**
+   * Encode one object, delta-encoded against the prior entry (§11.4.1.1). Throws `MoqtProtocolError` for an object out
+   * of the stream's order: groups in the stream's group order, Object IDs increasing within a group (§3.2.1).
+   */
+  object(object: FetchObjectInput): Uint8Array;
+  /**
+   * Encode an End of Range indicator (§11.4.1.2): every Location after the last serialized entry, up to and including
+   * `location`, does not exist, has unknown status, or timed out. It becomes the prior Location.
+   */
+  endOfRange(status: FetchEndOfRangeStatus, location: Location): Uint8Array;
+}
+
+/**
+ * Create the encoder for one fetch stream. `groupOrder` is the order the stream delivers groups in (§9.20.8): the
+ * Group ID Delta counts in that direction.
+ *
+ * Every field the flags let an object inherit is inherited where it can be: the Group ID within a group, an Object ID
+ * one past the prior one, the prior Subgroup ID and Priority. The first object carries its Group ID and Object ID in
+ * full (§11.4.1.1), and so does the first object of each new group.
+ */
+export function createFetchObjectEncoder(groupOrder: GroupOrder = 'ascending'): FetchObjectEncoder {
+  let prior: { groupId: number; objectId: number } | undefined;
+  /** The last actual object's Subgroup ID and Priority, which an End of Range does not replace (§11.4.1.2). */
+  let priorObject: { subgroupId: number; priority: number } | undefined;
+
+  return {
+    object(object) {
+      const subgroupId = object.subgroupId ?? 0;
+      const { groupId, objectId, priority, payload } = object;
+
+      if (payload.length > MAX_OBJECT_PAYLOAD_LENGTH) {
+        throw new MoqtProtocolError(
+          `object payload length ${payload.length} exceeds ${MAX_OBJECT_PAYLOAD_LENGTH} bytes`
+        );
+      }
+
+      if (!Number.isInteger(priority) || priority < 0 || priority > 0xff) {
+        throw new MoqtProtocolError(`invalid publisher priority ${priority}`);
+      }
+
+      let groupIdDelta: number | undefined;
+      let objectIdDelta: number | undefined;
+
+      if (prior === undefined) {
+        groupIdDelta = groupId;
+        objectIdDelta = objectId;
+      } else if (groupId !== prior.groupId) {
+        const step = groupOrder === 'ascending' ? groupId - prior.groupId : prior.groupId - groupId;
+
+        if (step <= 0) {
+          throw new MoqtProtocolError(
+            `fetch group ${groupId} is out of ${groupOrder} order after group ${prior.groupId}`
+          );
+        }
+
+        groupIdDelta = step - 1;
+        objectIdDelta = objectId;
+      } else if (objectId <= prior.objectId) {
+        throw new MoqtProtocolError(`fetch object ID ${objectId} does not increase past ${prior.objectId}`);
+      } else if (objectId !== prior.objectId + 1) {
+        // Within a group the delta is added to the prior Object ID as it stands (§11.4.1.1).
+        objectIdDelta = objectId - prior.objectId;
+      }
+
+      let flags = 0;
+      let subgroupField: number | undefined;
+
+      if (subgroupId === 0) {
+        flags |= 0x00;
+      } else if (priorObject !== undefined && subgroupId === priorObject.subgroupId) {
+        flags |= 0x01;
+      } else if (priorObject !== undefined && subgroupId === priorObject.subgroupId + 1) {
+        flags |= 0x02;
+      } else {
+        flags |= 0x03;
+        subgroupField = subgroupId;
+      }
+
+      if (objectIdDelta !== undefined) flags |= FETCH_FLAG.OBJECT_ID_DELTA_PRESENT;
+      if (groupIdDelta !== undefined) flags |= FETCH_FLAG.GROUP_ID_DELTA_PRESENT;
+
+      const priorityPresent = priorObject === undefined || priorObject.priority !== priority;
+      if (priorityPresent) flags |= FETCH_FLAG.PRIORITY_PRESENT;
+
+      let properties: Uint8Array | undefined;
+
+      if (object.properties && object.properties.length > 0) {
+        const block = new ByteWriter(64);
+
+        encodeKeyValuePairs(block, object.properties);
+
+        if (block.length > MAX_OBJECT_PROPERTIES_LENGTH) {
+          throw new MoqtProtocolError(
+            `object properties length ${block.length} exceeds ${MAX_OBJECT_PROPERTIES_LENGTH} bytes`
+          );
+        }
+
+        properties = block.toBytes();
+        flags |= FETCH_FLAG.PROPERTIES_PRESENT;
+      }
+
+      const writer = new ByteWriter(payload.length + 32 + (properties?.length ?? 0));
+
+      writer.writeVarint(flags);
+      if (groupIdDelta !== undefined) writer.writeVarint(groupIdDelta);
+      if (subgroupField !== undefined) writer.writeVarint(subgroupField);
+      if (objectIdDelta !== undefined) writer.writeVarint(objectIdDelta);
+      if (priorityPresent) writer.writeUint8(priority);
+      if (properties !== undefined) writer.writeLengthPrefixed(properties);
+      writer.writeLengthPrefixed(payload);
+
+      prior = { groupId, objectId };
+      priorObject = { subgroupId, priority };
+      return writer.toBytes();
+    },
+
+    endOfRange(status, location) {
+      if (prior !== undefined) {
+        const step =
+          location.group === prior.groupId
+            ? location.object - prior.objectId
+            : groupOrder === 'ascending'
+              ? location.group - prior.groupId
+              : prior.groupId - location.group;
+
+        if (step <= 0) {
+          throw new MoqtProtocolError(
+            `End of Range {${location.group}, ${location.object}} does not follow {${prior.groupId}, ${prior.objectId}}`
+          );
+        }
+      }
+
+      const writer = new ByteWriter(24);
+
+      writer.writeVarint(FETCH_END_OF_RANGE_WIRE[status]);
+      writer.writeVarint(location.group);
+      writer.writeVarint(location.object);
+      prior = { groupId: location.group, objectId: location.object };
+      return writer.toBytes();
+    },
+  };
 }

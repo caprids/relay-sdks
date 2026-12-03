@@ -38,6 +38,50 @@ each section says what changed and what to do about it. How to cut a release is 
   relay-dev's voice benchmark. A replacement the relay refuses no longer restarts the want: the late subscription
   carries on, as it does when it moves past the group the replacement started in, having caught up by itself. Nothing
   to change in an application.
+- `@caprid/relay`, `@caprid/moq-core`: stored tracks (#395). `publisher.registerStoredTrack({ track, trackProperties,
+  largestObject, endOfTrack, readObjects })` serves a track the application holds, such as a recording, over FETCH and
+  draft-22 fills: the publisher answers the relay's FETCH from `readObjects`, puts `largestObject` in SUBSCRIBE_OK, and
+  with `endOfTrack` (the default) sends one End of Track object after the last object. In core,
+  `RegisterTrackOptions.storedObjects` (`StoredObjectSource`) does the same one level down, and the subgroup writer
+  takes `firstObject: false`. A track registered with `registerTrack` still answers FETCH with NOT_SUPPORTED, and
+  nothing changes for existing code. New example `examples/vod`, which records a live broadcast, serves the recording
+  (its catalog rewritten to name the serving namespace) and fetches it back through the relay. Python follows.
+- `@caprid/relay`, `@caprid/moq-core`: served namespaces (#406). `publisher.serveNamespace({ prefix, resolve,
+  maxTracks, idleTimeoutMs })` answers requests beneath a namespace on demand: a SUBSCRIBE, FETCH or TRACK_STATUS that
+  no registered track answers is passed to `resolve({ path, track, kind, signal })`, and the stored-track definition it
+  answers (`registerStoredTrack`'s options less `track`) is served as a registered stored track would be; `null` is
+  refused with `DOES_NOT_EXIST`, and a throw with `INTERNAL_ERROR` without ending the connection. Requests for one
+  track that arrive together share one call, and found tracks are kept within a size bound and an idle timeout. In
+  core, `MoqtPublishSession.serveNamespace` does the same one level down. Registered tracks answer exactly as before.
+  New example `examples/vod-folder`, a mapper that serves every MP4 in a folder without registering anything per file.
+  Python follows.
+- `@caprid/moq-media`, `@caprid/moq-mediabunny`: HEVC and AAC. `videoTrackFromDecoderConfig` maps HEVC (`hvc1`,
+  `hev1`) as it maps AVC: the hvcC, with four-byte NAL lengths, is copied as the init data, and the codec string is
+  derived from it (`hvc1.2.4.L153.B0`). It takes a second argument, `{ sampleEntry? }`, and takes HEVC's frame rate
+  from the hvcC when it states one. A Dolby Vision file with an HEVC base layer maps as plain HEVC. `audioTrackFromDecoderConfig` maps AAC (`mp4a.40.*`)
+  with its AudioSpecificConfig as the init data. New `hevcCodecString` and `aacCodecString`, and in the adapter
+  `videoTrackFromInputTrack` and `audioTrackFromInputTrack`, which name an `hvc1` file's sample entry that
+  Mediabunny's decoder config calls `hev1`. AVC and Opus map as before. The `vod-folder` example now serves HEVC
+  video and AAC audio (it left AAC out), lists the frame rate in its catalog, puts the audio config on each audio
+  group's first object. Python follows.
+- `@caprid/moq-media`: video orientation (#416). `VideoTrackInfo` takes `rotation` (clockwise degrees: 0, 90, 180 or
+  270) and `flip` (mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, and `buildMsfCatalog`
+  writes them on the video entry as custom catalog fields (msf-01 has none), leaving them out at 0 and `false`, so an
+  upright track's catalog is unchanged. `parseMsfCatalog` returns them on `MsfCatalogTrack`,
+  `videoTrackFromDecoderConfig` keeps a decoder config's, and `videoDecoderConfigFromTrack` passes a catalog track's to
+  the decoder, so the video player shows a turned clip upright where the browser supports them. `examples/vod-folder` reads them from each file's display
+  matrix, so a portrait phone clip is no longer listed as landscape, and refuses a file turned by any other angle.
+  Python follows.
+- `@caprid/moq-core`, `@caprid/relay-quic`: a served namespace no longer stalls once the relay holds about 100 of its
+  tracks, with no option. `serveNamespace` raises the connection's bidirectional stream credit to its `maxTracks` plus
+  256 at once, then doubles it whenever the relay has more than half of it open, up to 65535; a connection that serves
+  no namespace keeps 100. The transport seam gains an optional `MoqtTransport.raiseIncomingBidirectionalStreamLimit(count)`
+  (TA-29), which `@caprid/relay-quic` implements with quinn's MAX_STREAMS and which never lowers the limit.
+  `@caprid/relay-websocket` cannot (`@moq/qmux` fixes the limit at 100 when the session is created), so serve over
+  native QUIC. Nothing to change in an application.
+- `@caprid/moq-core`: the publish session finds a subscription by its alias, and counts a served namespace's kept
+  tracks, instead of scanning every track it holds; a busy folder mapper spent about 19% of its main thread on those
+  scans. Behaviour is unchanged.
 
 ## 0.7.0
 
