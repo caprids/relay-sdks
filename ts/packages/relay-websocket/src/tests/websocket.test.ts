@@ -728,7 +728,11 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     const buffer = Uint8Array.of(1, 2, 3);
     await writer.write(buffer);
     buffer.fill(9);
-    await vi.waitFor(() => expect(webTransport.sent).toEqual([[1, 2, 3]]));
+    // A Node Buffer, whose slice() is a view, not a copy.
+    const nodeBuffer = Buffer.from([4, 5]);
+    await writer.write(nodeBuffer);
+    nodeBuffer.fill(9);
+    await vi.waitFor(() => expect(webTransport.sent).toEqual([[1, 2, 3, 4, 5]]));
     transport.close();
   });
 

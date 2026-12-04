@@ -138,8 +138,9 @@ class HeldSendStream {
         );
       },
       write: async (chunk) => {
-        // A copy: the caller may reuse its buffer once the write resolves, which it does at once while held.
-        const bytes = chunk.slice();
+        // A copy (not slice(), which a Node Buffer answers with a view): the caller may reuse its buffer once the write
+        // resolves, which it does at once while held.
+        const bytes = new Uint8Array(chunk);
         if (this.#chunks) {
           this.#chunks.push(bytes);
           this.#target.then((writer) => writer.write(bytes)).catch(() => {});
