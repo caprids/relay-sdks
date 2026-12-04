@@ -1649,8 +1649,9 @@ Python bot through the loopback while it publishes the microphone.
 
 **Cleaning up the microphone.** `createAudioProcessor` from `@caprid/moq-media` runs the microphone
 through a pluggable engine in an `AudioWorklet` before you encode it. That can be neural noise
-suppression (`gtcrnEngine`, on the `@sapphi-red/gtcrn-wasm` WebAssembly you install), or an echo
-canceller that reads `player.output` as its reference, so the Chromium loopback is no longer needed.
+suppression (`gtcrnEngine`, on the `@sapphi-red/gtcrn-wasm` WebAssembly you install), or echo
+cancellation (`sonoraEngine`, WebRTC's AEC3 in WebAssembly) that reads `player.output` as its
+reference, so the Chromium loopback is no longer needed.
 Turn the browser's own processing of the same kind off in `getUserMedia`, and add
 `processor.latencyUs` to the capture latency. See the
 [package README](packages/moq-media/README.md#audio-processing-before-the-encoder).

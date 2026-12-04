@@ -189,7 +189,12 @@ Connect the microphone's source node to `processor.node`, and the node to the ca
   noise such as typing and fans, but not other voices. It is about 2% of an Apple Silicon core, and it adds 31.9 ms at
   48 kHz. Install `@sapphi-red/gtcrn-wasm` at `GTCRN_WASM_VERSION` and pass its `gtcrn.wasm` as bytes or a URL. This
   package carries no WebAssembly for it.
-- Any other engine, such as DeepFilterNet3, a commercial suppressor, or a WebAssembly echo canceller, implements
+- `sonoraEngine()` is echo cancellation: WebRTC's AEC3, ported to Rust by sonora, in WebAssembly embedded in this
+  package (508 KB, 181 KB gzipped). It is imported dynamically, so a bundler puts it in a chunk of its own that loads
+  only when a processor selects the engine. Connect the far-end playback to input `AUDIO_PROCESSOR_REFERENCE_INPUT`.
+  It adds 14.3 ms. `{ noiseSuppression: true }` adds WebRTC's own suppressor; for a neural one, run a second
+  processor with GTCRN after it.
+- Any other engine, such as DeepFilterNet3 or a commercial suppressor, implements
   `AudioProcessingEngine`. That is a kernel factory's source, which runs in the worklet, and a `load()` that fetches
   its WebAssembly. The kernel processes fixed frames and gets the reference too: the far-end audio connected to input
   `AUDIO_PROCESSOR_REFERENCE_INPUT`.

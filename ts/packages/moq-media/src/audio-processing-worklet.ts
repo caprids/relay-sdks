@@ -115,7 +115,8 @@ export interface AudioProcessorReport {
   timing: 'performance' | 'date';
   /**
    * Render quanta in which the kernel took longer than the quantum lasts: the rendering thread missed its deadline, or
-   * came close, and the output may have glitched. A device that keeps adding these is too slow for the engine.
+   * came close, and the output may have glitched. A device that keeps adding these is too slow for the engine. With
+   * `date` timing, only quanta whose whole-millisecond time is more than a millisecond over count, so a few are missed.
    */
   overruns: number;
   /** Why the engine failed, while `state` is `failed`. */
@@ -132,7 +133,10 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
   const registry = (): Map<string, AudioKernelFactory> | undefined =>
     (globalThis as unknown as Record<symbol, Map<string, AudioKernelFactory> | undefined>)[Symbol.for(registryKey)];
   const clock = (globalThis as unknown as { performance?: { now(): number } }).performance;
-  const now = clock && typeof clock.now === 'function' ? () => clock.now() : () => Date.now();
+  const precise = clock !== undefined && typeof clock.now === 'function';
+  const now = precise ? () => (clock as { now(): number }).now() : () => Date.now();
+  /** How far a measured time can exceed the real one, in milliseconds. */
+  const resolution = precise ? 0 : 1;
   const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
 
   /** A kernel with its frame buffering: input and reference fill a frame, output drains a delay line. */
@@ -304,7 +308,8 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
       output.fill(0, available);
       running.head = (running.head + available) % line.length;
       running.held -= available;
-      if ((spent * sampleRate) / 1000 > frames) this.overruns++;
+      // Date.now() reads whole milliseconds: a quantum counts only when it surely took longer than it lasts.
+      if (((spent - resolution) * sampleRate) / 1000 > frames) this.overruns++;
     }
 
     /** Post a report: every `reportFrames`, and at once when the state changes. */
@@ -331,7 +336,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
         processingMsP95: p95,
         processingMsMax: max,
         processingMs: this.processingMs,
-        timing: clock ? 'performance' : 'date',
+        timing: precise ? 'performance' : 'date',
         overruns: this.overruns,
         error: this.error,
       };

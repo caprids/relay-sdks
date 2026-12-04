@@ -14,10 +14,12 @@ each section says what changed and what to do about it. How to cut a release is 
   processing time per frame, the share of a core, overruns, and `latencyUs`, the delay to add to the source timeline's
   `captureLatencyUs`. The first engine is `gtcrnEngine({ wasm })`, GTCRN neural noise suppression on
   `@sapphi-red/gtcrn-wasm` 0.0.3's WebAssembly, which the application installs and serves: 31.9 ms added at 48 kHz,
-  31 dB less noise in the pauses of a test signal in headless Chromium. Other engines, such as DeepFilterNet3 or a
-  WebAssembly AEC3, implement `AudioProcessingEngine`. With a suppression engine, open the microphone with
-  `noiseSuppression: false`. Nothing changes for an application that does not call it, and the package still
-  carries no WebAssembly for it.
+  31 dB less noise in the pauses of a test signal in headless Chromium and Firefox. `sonoraEngine()` is echo
+  cancellation in every browser: WebRTC's AEC3, ported to Rust by sonora, embedded as WebAssembly (181 KB gzipped)
+  that loads in a chunk of its own only when selected. It took an echo of the reference down by 32 to 42 dB in
+  headless Chromium and 34 dB in Firefox, with no WebRTC loopback. Other engines, such as DeepFilterNet3, implement
+  `AudioProcessingEngine`. With a suppression engine, open the microphone with `noiseSuppression: false`, and with an
+  echo canceller `echoCancellation: false`. Nothing changes for an application that does not call it.
 - `@caprid/relay`: a frame reader (`createFrameReader`) starts its sequencer over when a later subscription is accepted
   after it read objects (`onSubscribed` with no Restart or Move since), as it already did at a want's Restart and Move,
   and marks the next frame `restart`. An application that keeps one reader across wants, for example for a video layer

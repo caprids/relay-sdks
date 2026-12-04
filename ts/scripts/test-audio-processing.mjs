@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -6,15 +7,29 @@ import { startModuleServer } from './module-server.js';
 
 // The browser test of the audio processor (relay-5bvsez): scripts/audio-processing/scenario.ts runs real PCM through
 // createAudioProcessor in headless Chromium's own AudioWorklet, with the GTCRN engine on @sapphi-red/gtcrn-wasm's
-// real WebAssembly: offline, sample-exact, and realtime, switching modes. AUDIO_PROCESSING_BROWSERS lists the
+// real WebAssembly and the sonora echo canceller on its embedded one: offline, sample-exact, and realtime, switching
+// modes. AUDIO_PROCESSING_BROWSERS lists the
 // engines, default "chromium" ("firefox" too, once Playwright's Firefox is installed). AUDIO_PROCESSING_SECONDS sets
-// each realtime phase's length.
+// each realtime phase's length. Firefox's AudioContext stays suspended without an audio server: on Linux run
+// PulseAudio (it falls back to a null sink), which this launcher starts when `pulseaudio` is installed.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const seconds = Number(process.env.AUDIO_PROCESSING_SECONDS ?? 3);
 const browsers = (process.env.AUDIO_PROCESSING_BROWSERS ?? 'chromium').split(',');
 const report = (value) => console.log(typeof value === 'string' ? value : JSON.stringify(value));
 const wasm = await readFile(createRequire(import.meta.url).resolve('@sapphi-red/gtcrn-wasm/gtcrn.wasm'));
+
+if (browsers.includes('firefox')) {
+  try {
+    execFileSync('pulseaudio', ['--check']);
+  } catch {
+    try {
+      execFileSync('pulseaudio', ['--start', '--exit-idle-time=-1']);
+    } catch {
+      report('PulseAudio is not available; Firefox will keep its AudioContext suspended');
+    }
+  }
+}
 
 const server = await startModuleServer({
   modules: {
@@ -31,8 +46,10 @@ const playwright = await import('playwright');
 
 // What a pass needs. Offline: finite and not silent, the output late by the delay the processor reports (within a
 // sample or two), the pauses' noise down by over 15 dB, and at least half the voice kept. Realtime, every mode: its
-// state as asked, finite and not silent output, every rendered frame processed by GTCRN, and the echo stand-in
-// given the reference (it cancels its own input to near silence); no more than one overrun per phase.
+// state as asked, finite and not silent output, every rendered frame processed by GTCRN, the echo stand-in given
+// the reference (it cancels its own input to near silence), and sonora taking an echo of the reference down by over
+// 20 dB once converged. Overruns in no more than 5% of the engine's frames (or one): a slow machine misses a deadline
+// now and then (GTCRN takes about 10% of this Sprite's core, in one burst per 16 ms), but not every frame.
 const checks = (result) => {
   const failed = [];
   const check = (ok, name) => ok || failed.push(name);
@@ -51,7 +68,7 @@ const checks = (result) => {
     check(phase.state === expected, `${name}: state ${phase.state}, error ${phase.error}`);
     check(phase.finite, `${name}: output not finite`);
     check(phase.renderedMs >= seconds * 900, `${name}: rendered ${phase.renderedMs} ms`);
-    check(phase.overruns <= 1, `${name}: ${phase.overruns} overruns`);
+    check(phase.overruns <= Math.max(1, phase.blocks * 0.05), `${name}: ${phase.overruns} overruns`);
     if (phase.mode === 'off') {
       check(phase.rms > 0.01 && phase.latencyUs === 0 && phase.blocks === 0, `${name}: ${JSON.stringify(phase)}`);
     } else if (phase.mode === 'gtcrn') {
@@ -59,9 +76,13 @@ const checks = (result) => {
       check(Math.abs(phase.processedMs - phase.renderedMs) <= 40, `${name}: processed ${phase.processedMs} ms`);
       check(phase.latencyUs === 31_875, `${name}: latency ${phase.latencyUs} µs`);
       check(phase.processingMsP95 !== null, `${name}: no processing time`);
-    } else {
+    } else if (phase.mode === 'subtract') {
       check(phase.referenceMs >= seconds * 900, `${name}: reference ${phase.referenceMs} ms`);
       check(phase.peak < 1e-6, `${name}: reference not aligned (peak ${phase.peak})`);
+    } else {
+      check(phase.referenceMs >= seconds * 900, `${name}: reference ${phase.referenceMs} ms`);
+      check(phase.reductionDb > 20, `${name}: echo down only ${phase.reductionDb} dB`);
+      check(phase.latencyUs === 14_292, `${name}: latency ${phase.latencyUs} µs`);
     }
   }
   return failed;
@@ -73,7 +94,9 @@ try {
     const browser = await playwright[name].launch({
       headless: true,
       ...(name === 'chromium' ? { args: ['--autoplay-policy=no-user-gesture-required'] } : {}),
-      ...(name === 'firefox' ? { firefoxUserPrefs: { 'media.autoplay.default': 0 } } : {}),
+      ...(name === 'firefox'
+        ? { firefoxUserPrefs: { 'media.autoplay.default': 0, 'media.autoplay.block-webaudio': false } }
+        : {}),
     });
     try {
       const page = await browser.newPage();

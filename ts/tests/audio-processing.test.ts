@@ -1,4 +1,5 @@
 import { resolveObjectURL } from 'node:buffer';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -12,6 +13,7 @@ import {
   createAudioProcessor,
   GTCRN_WASM_VERSION,
   gtcrnEngine,
+  sonoraEngine,
 } from '@caprid/moq-media';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -415,5 +417,92 @@ describe('gtcrnEngine', () => {
     const wasm = new Uint8Array(await readFile(wasmPath));
     const processor = await create({ engines: [gtcrnEngine({ wasm })] });
     await expect(processor.setMode('gtcrn')).rejects.toThrow('not 44100 Hz');
+  });
+});
+
+describe('sonoraEngine', () => {
+  /** A voice-like far end: a gliding harmonic series with a slow envelope, plus a little noise. */
+  function farEnd(seconds: number) {
+    const samples = new Float32Array(RATE * seconds);
+    let seed = 7;
+    for (let index = 0; index < samples.length; index++) {
+      const t = index / RATE;
+      const pitch = 120 + 40 * Math.sin(t * 2.1);
+      let voice = 0;
+      for (let h = 1; h <= 10; h++) voice += Math.sin(2 * Math.PI * pitch * h * t + h) / h;
+      seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
+      samples[index] = 0.15 * voice * (0.6 + 0.4 * Math.sin(t * 5)) + 0.01 * ((seed / 0x7fffffff) * 2 - 1);
+    }
+    return samples;
+  }
+  const energy = (samples: Float32Array) => samples.reduce((sum, value) => sum + value * value, 0);
+
+  it('embeds the module whose hash it records', async () => {
+    const { SONORA_WASM_BASE64, SONORA_WASM_SHA256 } = await import('../packages/moq-media/src/sonora-wasm.js');
+    const bytes = Buffer.from(SONORA_WASM_BASE64, 'base64');
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(SONORA_WASM_SHA256);
+    const module = await WebAssembly.compile(bytes);
+    expect(WebAssembly.Module.imports(module)).toEqual([]);
+  });
+
+  it('cancels the echo of the reference, by over 25 dB once converged', async () => {
+    const processor = await create({ engines: [sonoraEngine()] });
+    await processor.setMode('sonora');
+    expect(processor.stats).toMatchObject({ state: 'active', latencyUs: Math.round(((448 + 238) * 1e6) / RATE) });
+    const far = farEnd(8);
+    // The room: the far end back through the speakers 50 ms later, with a reflection 5 ms after that.
+    const delay = RATE * 0.05;
+    const microphone = far.map((_, index) => 0.5 * (far[index - delay] ?? 0) + 0.2 * (far[index - delay - 240] ?? 0));
+    const output = node.render(microphone, far);
+    expect(output.every(Number.isFinite)).toBe(true);
+    const erle = 10 * Math.log10(energy(microphone.subarray(RATE * 4)) / energy(output.subarray(RATE * 4)));
+    expect(erle).toBeGreaterThan(25);
+    expect(processor.stats.referenceUs).toBe(8_000_000);
+    processor.close();
+  });
+
+  it('keeps the near end, as late as it reports, with no reference', async () => {
+    const processor = await create({ engines: [sonoraEngine()] });
+    await processor.setMode('sonora');
+    // White-noise bursts: a sharp cross-correlation peak at the delay.
+    let seed = 3;
+    const near = Float32Array.from({ length: RATE * 3 }, (_, index) => {
+      seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
+      return (Math.floor((index / RATE) * 7) % 2 ? 0.2 : 0.02) * ((seed / 0x7fffffff) * 2 - 1);
+    });
+    const output = node.render(near);
+    const latency = 448 + 238;
+    let best = { lag: 0, score: Number.NEGATIVE_INFINITY };
+    for (let lag = 600; lag <= 800; lag++) {
+      let score = 0;
+      for (let index = RATE; index < near.length - 1_000; index++) {
+        score += (near[index] as number) * (output[index + lag] as number);
+      }
+      if (score > best.score) best = { lag, score };
+    }
+    expect(Math.abs(best.lag - latency)).toBeLessThanOrEqual(3);
+    // A voice above the high-pass filter's band comes through at its level. (White noise loses some of its top band:
+    // sonora processes up to 32 kHz.)
+    const voice = Float32Array.from({ length: RATE * 2 }, (_, index) => {
+      let sum = 0;
+      for (let h = 1; h <= 8; h++) sum += Math.sin((2 * Math.PI * 210 * h * index) / RATE) / h;
+      return 0.1 * sum;
+    });
+    const heard = node.render(voice);
+    const kept = energy(heard.subarray(RATE / 2 + latency)) / energy(voice.subarray(RATE / 2, voice.length - latency));
+    expect(kept).toBeGreaterThan(0.8);
+    expect(processor.stats.referenceUs).toBe(0);
+    processor.close();
+  });
+
+  it('adds its noise suppressor on request, and refuses a rate it does not run at', async () => {
+    const engine = sonoraEngine({ id: 'sonora-ns', noiseSuppression: true });
+    expect(engine.kind).toBe('echo-cancellation-and-noise-suppression');
+    const processor = await create({ engines: [engine] });
+    await processor.setMode('sonora-ns');
+    expect(processor.latencyUs).toBe(Math.round(((448 + 526) * 1e6) / RATE));
+    context = new FakeContext(44_100);
+    const other = await create({ engines: [sonoraEngine()] });
+    await expect(other.setMode('sonora')).rejects.toThrow('not 44100 Hz');
   });
 });

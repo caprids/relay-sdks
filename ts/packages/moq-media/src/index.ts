@@ -119,6 +119,7 @@ export {
   type SequencerPoll,
   type TimestampPlayoutOptions,
 } from './sequencer.js';
+export { type SonoraEngineOptions, sonoraEngine } from './sonora.js';
 export { type ComposeMoqSourceOptions, composeMoqSource, encodeNameComponent, encodeNamespaceName } from './source.js';
 export {
   buildMediaTimeline,

@@ -1,0 +1,23 @@
+# The WebAssembly behind @caprid/moq-media's sonora engine: sonora (WebRTC's audio processing module, AEC3 included,
+# ported to Rust) behind a small C ABI. scripts/build-sonora-wasm.sh builds it into src/sonora-wasm.ts; nothing in a
+# TypeScript build or check needs Rust.
+[package]
+name = "caprid-sonora-wasm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "BSD-3-Clause"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+sonora = { version = "=0.3.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

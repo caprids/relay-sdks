@@ -5,9 +5,10 @@
  *
  * - offline: rendered through an `OfflineAudioContext`, so the output can be compared sample by sample with the
  *   input: finite, not silent, the noise in the pauses taken down, and late by exactly the delay the processor reports;
- * - realtime: played through a running `AudioContext` for a few seconds, switching off, to GTCRN and to an echo
- *   canceller that reads the reference input, with the processor's own figures (frames, processing time, overruns)
- *   and an analyser on its output.
+ * - realtime: played through a running `AudioContext` for a few seconds, switching off, to GTCRN, to a stand-in that
+ *   subtracts the reference input, and to sonora's AEC3 cancelling an echo of the reference (the signal delayed 50 ms
+ *   and halved), with the processor's own figures (frames, processing time, overruns) and analysers on its input and
+ *   output.
  */
 import {
   AUDIO_PROCESSOR_REFERENCE_INPUT,
@@ -16,6 +17,7 @@ import {
   type AudioProcessorStats,
   createAudioProcessor,
   gtcrnEngine,
+  sonoraEngine,
 } from '@caprid/moq-media';
 
 const RATE = 48_000;
@@ -120,7 +122,7 @@ export async function runAudioProcessingScenario(options: ScenarioOptions) {
   await context.resume();
   const stats: AudioProcessorStats[] = [];
   const processor = await createAudioProcessor<AudioWorkletNode>(context, {
-    engines: [gtcrn, subtractEngine],
+    engines: [gtcrn, subtractEngine, sonoraEngine()],
     onstats: (value) => stats.push(value),
   });
   const loop = context.createBufferSource();
@@ -137,6 +139,16 @@ export async function runAudioProcessingScenario(options: ScenarioOptions) {
   mute.gain.value = 0;
   analyser.connect(mute).connect(context.destination);
   loop.start();
+  // An audio server can take a moment to start pulling the graph: start once it has rendered half a second.
+  for (let waited = 0; context.currentTime < 0.5 && waited < 100; waited++) await sleep(50);
+
+  const microphone = context.createAnalyser();
+  microphone.fftSize = 2048;
+  loop.connect(microphone);
+  const level = (node: AnalyserNode, samples: Float32Array<ArrayBuffer>) => {
+    node.getFloatTimeDomainData(samples);
+    return samples.reduce((sum, value) => sum + value * value, 0);
+  };
 
   const watch = async (mode: string) => {
     const started = performance.now();
@@ -148,8 +160,15 @@ export async function runAudioProcessingScenario(options: ScenarioOptions) {
     let peak = 0;
     let sumSquares = 0;
     let count = 0;
+    // The microphone's and the output's energy over the phase's second half, once an echo canceller has converged.
+    let inputEnergy = 0;
+    let outputEnergy = 0;
     for (let at = 0; at < seconds * 10; at++) {
       await sleep(100);
+      if (at >= seconds * 5) {
+        inputEnergy += level(microphone, samples);
+        outputEnergy += level(analyser, samples);
+      }
       analyser.getFloatTimeDomainData(samples);
       for (const value of samples) {
         if (!Number.isFinite(value)) finite = false;
@@ -165,6 +184,7 @@ export async function runAudioProcessingScenario(options: ScenarioOptions) {
       finite,
       peak,
       rms: Math.sqrt(sumSquares / count),
+      reductionDb: db(Math.sqrt(inputEnergy / Math.max(outputEnergy, 1e-20))),
       state: after.state,
       latencyUs: after.latencyUs,
       renderedMs: Math.round((after.renderedUs - before.renderedUs) / 1000),
@@ -185,6 +205,17 @@ export async function runAudioProcessingScenario(options: ScenarioOptions) {
   // The echo stand-in: the reference is the microphone itself, so a kernel that gets it aligned outputs silence.
   loop.connect(processor.node, 0, AUDIO_PROCESSOR_REFERENCE_INPUT);
   realtime.push(await watch('subtract'));
+  // An echo: the microphone hears the reference 50 ms later, at half its level.
+  loop.disconnect(processor.node, 0, 0);
+  loop.disconnect(microphone);
+  const room = context.createDelay(1);
+  room.delayTime.value = 0.05;
+  const speaker = context.createGain();
+  speaker.gain.value = 0.5;
+  loop.connect(room).connect(speaker);
+  speaker.connect(processor.node);
+  speaker.connect(microphone);
+  realtime.push(await watch('sonora'));
   loop.stop();
   processor.close();
   await context.close();

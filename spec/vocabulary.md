@@ -925,7 +925,7 @@ Microphone audio run through a pluggable engine (neural noise suppression, echo 
 `AudioWorklet` before it is encoded; its design is in
 [media-layer.md](media-layer.md#audio-processing). TypeScript only, in `@caprid/moq-media`. The
 engines' WebAssembly is the application's to install and serve: the format package depends on the
-core only, and carries none.
+core only. The sonora echo canceller's WebAssembly is embedded, behind a dynamic import.
 
 | Concept | TypeScript | Python |
 | --- | --- | --- |
@@ -935,6 +935,7 @@ core only, and carries none.
 | Where it stands | `processor.stats`: `AudioProcessorStats { mode, state, latencyUs, renderedUs, processedUs, blocks, referenceUs, processingMsP95, processingMsMax, load, timing, overruns, error, reports }`; `AudioProcessorState` (`off`, `loading`, `active`, `failed`) | — |
 | An algorithm it can run | `AudioProcessingEngine { id, kind, usesReference, kernelSource, load() }` → `AudioEngineAssets { wasm?, options? }` | — |
 | What runs in the worklet | `AudioKernelFactory(init: AudioKernelInit { sampleRate, module, options })` → `AudioKernel { frameSize, latencyFrames, process(input, reference, output), destroy?() }` | — |
+| AEC3 echo cancellation (sonora) | `sonoraEngine({ id?, noiseSuppression?, gainControl? })` (`SonoraEngineOptions`) | — |
 | GTCRN noise suppression | `gtcrnEngine({ wasm, id? })` (`GtcrnEngineOptions`, `GtcrnWasmSource`); `GTCRN_WASM_VERSION` (`'0.0.3'`, the `@sapphi-red/gtcrn-wasm` release it adapts) | — |
 
 "Processor", not "filter" or "effect": it is the `AudioWorkletProcessor` that runs the engine, and it

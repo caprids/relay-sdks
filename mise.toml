@@ -73,7 +73,7 @@ dir = "ts"
 run = "pnpm test:av-sync"
 
 [tasks."ts:test:audio-processing"]
-description = "Opt-in browser test of the audio processor: Chromium runs real PCM through its AudioWorklet with the GTCRN engine, offline and realtime (AUDIO_PROCESSING_BROWSERS=chromium,firefox)"
+description = "Opt-in browser test of the audio processor: Chromium runs real PCM through its AudioWorklet with the GTCRN and sonora engines, offline and realtime (AUDIO_PROCESSING_BROWSERS=chromium,firefox)"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:audio-processing"
