@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import math
+import sys
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -77,6 +77,9 @@ class Frame(Protocol):
 
 # A write that takes longer than this, in milliseconds from the call to its outcome, counts as slow in `send`.
 _SLOW_WRITE_MS = 100
+
+# The largest float: a media timestamp above it is not one the input gaps can measure.
+_FLOAT_MAX = sys.float_info.max
 
 
 class _GroupWriter(Protocol):
@@ -414,7 +417,13 @@ class FrameWriter(Generic[F]):
 
         timestamp_us = getattr(frame, "timestamp_us", None)
 
-        if isinstance(timestamp_us, int | float) and not isinstance(timestamp_us, bool) and math.isfinite(timestamp_us):
+        # Gap counting must never stop a frame. The comparison refuses NaN and infinity, and unlike math.isfinite it
+        # cannot overflow on an int too large for a float; any value it lets through divides safely.
+        if (
+            isinstance(timestamp_us, int | float)
+            and not isinstance(timestamp_us, bool)
+            and abs(timestamp_us) <= _FLOAT_MAX
+        ):
             media_ms: float | None = timestamp_us / 1000
         else:
             media_ms = media_time_ms(getattr(frame, "properties", None))
