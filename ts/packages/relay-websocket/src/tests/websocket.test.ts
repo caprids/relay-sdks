@@ -8,7 +8,7 @@ import Session, { StreamError } from '@moq/qmux';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { resetCode, resetReason, WebSocketSessionError } from '../errors.js';
-import { assertFallbackOptions, toWebSocketUrl } from '../fallback.js';
+import { assertFallbackOptions, FallbackTransport, toWebSocketUrl } from '../fallback.js';
 import { createWebSocketTransport, type WebSocketFallbackOptions, withWebSocketFallback } from '../index.js';
 
 interface Accepted {
@@ -165,11 +165,25 @@ describe('createWebSocketTransport', () => {
   });
 });
 
-/** A stand-in for the runtime's WebTransport whose handshake does what `handshake` says. */
-/** A runtime WebTransport whose handshake fails, hangs, succeeds, or completes when the test calls `complete`. */
+/**
+ * A runtime WebTransport whose handshake fails, hangs, succeeds, or completes when the test calls `complete`. Once ready
+ * it takes send streams, keeping what is written to them in `sent`, and the test plays the relay with `setup()` (its
+ * first stream, the relay's SETUP) and `peerClose()`.
+ */
 function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
   const dialled: string[] = [];
-  const control = { dialled, closed: 0, complete: () => {}, fail: () => {} };
+  const control = {
+    dialled,
+    closed: 0,
+    /** What the session wrote on each send stream it opened, in order. */
+    sent: [] as number[][],
+    complete: () => {},
+    fail: () => {},
+    /** The relay opens its first stream, as its SETUP does. */
+    setup: () => {},
+    /** The relay closes the session. */
+    peerClose: (_info: { closeCode: number; reason: string }) => {},
+  };
   class FakeWebTransport {
     // On the prototype, as in a runtime whose WebTransport negotiates protocols.
     get protocol() {
@@ -177,13 +191,20 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
     }
     readonly ready: Promise<void>;
     readonly closed: Promise<{ closeCode: number; reason: string }>;
-    readonly incomingUnidirectionalStreams = new ReadableStream();
+    readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
     readonly incomingBidirectionalStreams = new ReadableStream();
     #ready = false;
+    #ended = false;
     #reject!: (error: unknown) => void;
     #resolveClosed!: (info: { closeCode: number; reason: string }) => void;
+    #incoming!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>;
     constructor(url: string) {
       dialled.push(url);
+      this.incomingUnidirectionalStreams = new ReadableStream({
+        start: (controller) => {
+          this.#incoming = controller;
+        },
+      });
       this.ready = new Promise<void>((resolve, reject) => {
         this.#reject = reject;
         const succeed = () => {
@@ -199,14 +220,38 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
       this.closed = new Promise((resolve) => {
         this.#resolveClosed = resolve;
       });
+      control.setup = () =>
+        this.#incoming.enqueue(
+          new ReadableStream({
+            start: (controller) => controller.enqueue(Uint8Array.of(0x2f, 0)),
+          }),
+        );
+      control.peerClose = (info) => this.#end(info);
+    }
+    #end(info: { closeCode: number; reason: string }) {
+      if (this.#ended) return;
+      this.#ended = true;
+      this.#reject(new Error('closed'));
+      this.#resolveClosed(info);
+      try {
+        this.#incoming.close();
+      } catch {}
     }
     close(info: { closeCode?: number; reason?: string } = {}) {
       control.closed += 1;
-      this.#reject(new Error('closed'));
-      this.#resolveClosed({ closeCode: info.closeCode ?? 0, reason: info.reason ?? '' });
+      this.#end({ closeCode: info.closeCode ?? 0, reason: info.reason ?? '' });
     }
     createUnidirectionalStream() {
-      return Promise.reject(new Error('not used'));
+      if (!this.#ready || this.#ended) return Promise.reject(new Error('not ready'));
+      const chunks: number[] = [];
+      control.sent.push(chunks);
+      return Promise.resolve(
+        new WritableStream<Uint8Array>({
+          write: (chunk) => {
+            chunks.push(...chunk);
+          },
+        }),
+      );
     }
     createBidirectionalStream() {
       return Promise.reject(new Error('not used'));
@@ -217,6 +262,20 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
   }
   vi.stubGlobal('WebTransport', FakeWebTransport);
   return control;
+}
+
+/** Read everything a peer's next incoming send stream carries until it has `length` bytes. */
+async function readBytes(session: Session, length: number): Promise<number[]> {
+  const stream = (await session.incomingUnidirectionalStreams.getReader().read()).value;
+  const reader = (stream as ReadableStream<Uint8Array>).getReader();
+  const bytes: number[] = [];
+  while (bytes.length < length) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes.push(...value);
+  }
+  reader.releaseLock();
+  return bytes;
 }
 
 /** A TCP server that accepts and never answers, so a WebSocket dial to it stays in progress until closed. */
@@ -292,11 +351,16 @@ describe('withWebSocketFallback', () => {
   });
 
   it('keeps a WebTransport session that comes up, and never dials WebSocket', async () => {
-    const { dialled } = fakeWebTransport('succeed');
+    const webTransport = fakeWebTransport('succeed');
+    const { dialled } = webTransport;
     const onFallback = vi.fn();
     const connection = withWebSocketFallback({ onFallback })(`${origin}/moq`, ['moqt-22']);
     expect(connection.transport.framing).toBeUndefined();
     await connection.ready;
+    webTransport.setup();
+    // The relay's SETUP stream is the first the session reads.
+    const first = (await connection.transport.incomingUnidirectionalStreams.getReader().read()).value;
+    expect([...((await first?.getReader().read())?.value ?? [])]).toEqual([0x2f, 0]);
     expect(connection.framing).toBe('webtransport');
     expect(connection.transport.framing).toBe('webtransport');
     expect(connection.transport.protocol).toBe('moqt-22');
@@ -425,6 +489,9 @@ describe('withWebSocketFallback', () => {
       await connection.ready;
       expect(connection.framing).toBe('webtransport');
       expect(connection.transport.protocol).toBe('moqt-22');
+      // The WebSocket dial is kept until the relay's SETUP arrives over WebTransport.
+      expect(silent.ended).toBe(0);
+      webTransport.setup();
       expect(onFallback).not.toHaveBeenCalled();
       await vi.waitFor(() => expect(silent.ended).toBe(silent.sockets.length));
       connection.transport.close();
@@ -500,5 +567,127 @@ describe('withWebSocketFallback', () => {
     expect(() => withWebSocketFallback({ handshakeTimeoutMs: 4000 } as WebSocketFallbackOptions)).toThrow(
       /replaced by webSocketDelayMs/,
     );
+  });
+});
+
+describe('withWebSocketFallback when the relay sends no SETUP over WebTransport (#544)', () => {
+  it('moves the session to WebSocket, replaying what it wrote, once the SETUP deadline passes', async () => {
+    const webTransport = fakeWebTransport('succeed');
+    const onFallback = vi.fn();
+    const transport = new FallbackTransport(`${origin}/moq`, ['moqt-22'], { onFallback }, 100);
+    await transport.ready;
+    expect(transport.framing).toBe('webtransport');
+    // The session's CLIENT_SETUP goes out on WebTransport, which never answers.
+    const writer = (await transport.createUnidirectionalStream()).getWriter();
+    await writer.write(Uint8Array.of(0x2f, 1, 2));
+    expect(webTransport.sent).toEqual([[0x2f, 1, 2]]);
+    // No WebSocket until the deadline: a WebTransport ready this fast does not need one.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(accepted).toEqual([]);
+
+    const peer = await nextAccepted();
+    expect(peer.path).toBe('/moq');
+    // The relay on WebSocket reads the CLIENT_SETUP, and what the session writes next follows it on the same stream.
+    const read = readBytes(peer.session, 4);
+    await writer.write(Uint8Array.of(3));
+    expect(await read).toEqual([0x2f, 1, 2, 3]);
+    await vi.waitFor(() => expect(transport.framing).toBe('websocket'));
+    expect(webTransport.closed).toBe(1);
+    expect(transport.getStats).toBeUndefined();
+    expect(onFallback).toHaveBeenCalledOnce();
+    expect(onFallback.mock.calls[0]?.[0]).toBe(transport.fallback);
+    expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+    expect(String(transport.fallback?.error)).toMatch(/no SETUP .* within 100 ms/);
+
+    // The relay's streams reach the session from WebSocket.
+    const sent = (await peer.session.createUnidirectionalStream()).getWriter();
+    await sent.write(Uint8Array.of(9));
+    const incoming = (await transport.incomingUnidirectionalStreams.getReader().read()).value?.getReader();
+    expect([...((await incoming?.read())?.value ?? [])]).toEqual([9]);
+    transport.close({ closeCode: 2, reason: 'done' });
+    await expect(transport.closed).resolves.toEqual({ closeCode: 2, reason: 'done' });
+  });
+
+  it('keeps a WebTransport session whose SETUP arrives in time, without dialing WebSocket', async () => {
+    const webTransport = fakeWebTransport('succeed');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 100);
+    await transport.ready;
+    const writer = (await transport.createUnidirectionalStream()).getWriter();
+    await writer.write(Uint8Array.of(0x2f));
+    webTransport.setup();
+    const first = (await transport.incomingUnidirectionalStreams.getReader().read()).value;
+    expect([...((await first?.getReader().read())?.value ?? [])]).toEqual([0x2f, 0]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(accepted).toEqual([]);
+    expect(transport.framing).toBe('webtransport');
+    expect(transport.fallback).toBeUndefined();
+    await writer.write(Uint8Array.of(4));
+    expect(webTransport.sent).toEqual([[0x2f, 4]]);
+    transport.close();
+  });
+
+  it('keeps a WebSocket dial already under way until WebTransport has its SETUP, then moves to it', async () => {
+    const webTransport = fakeWebTransport('manual');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 150);
+    // The WebSocket dial starts as `slow`, and WebTransport is ready before it.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(transport.fallback).toEqual({ from: 'webtransport', to: 'websocket', reason: 'slow' });
+    webTransport.complete();
+    await transport.ready;
+    expect(transport.framing).toBe('webtransport');
+    const writer = (await transport.createUnidirectionalStream()).getWriter();
+    await writer.write(Uint8Array.of(0x2f, 7));
+    // Ready while WebTransport waits for its SETUP, the WebSocket is held, not closed.
+    const peer = await nextAccepted();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(transport.framing).toBe('webtransport');
+    expect(await readBytes(peer.session, 2)).toEqual([0x2f, 7]);
+    expect(accepted).toHaveLength(1);
+    expect(transport.framing).toBe('websocket');
+    expect(transport.fallback).toMatchObject({ reason: 'failed' });
+    transport.close();
+  });
+
+  it('closes the held WebSocket once the WebTransport SETUP arrives', async () => {
+    const webTransport = fakeWebTransport('manual');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 1_000);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    webTransport.complete();
+    await transport.ready;
+    const peer = await nextAccepted();
+    webTransport.setup();
+    await expect(peer.session.closed).resolves.toBeDefined();
+    expect(transport.framing).toBe('webtransport');
+    transport.close();
+  });
+
+  it('does not retry over WebSocket when the relay closes WebTransport before its SETUP', async () => {
+    const webTransport = fakeWebTransport('succeed');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 100);
+    await transport.ready;
+    webTransport.peerClose({ closeCode: 0x2, reason: 'unauthorized' });
+    await expect(transport.closed).resolves.toEqual({ closeCode: 0x2, reason: 'unauthorized' });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(accepted).toEqual([]);
+    expect(transport.framing).toBe('webtransport');
+  });
+
+  it('stays on WebTransport when the WebSocket dial fails, and reports why', async () => {
+    fakeWebTransport('succeed');
+    const transport = new FallbackTransport('http://127.0.0.1:1/', ['moqt-22'], {}, 50);
+    await transport.ready;
+    await vi.waitFor(() => expect(transport.fallback?.toError).toBeDefined());
+    expect(transport.fallback).toMatchObject({ reason: 'failed' });
+    expect(transport.framing).toBe('webtransport');
+    transport.close();
+  });
+
+  it('reports the WebSocket dial failure while the WebTransport handshake still hangs', async () => {
+    fakeWebTransport('hang');
+    const connection = withWebSocketFallback({ webSocketDelayMs: 0 })('http://127.0.0.1:1/', ['moqt-22']);
+    await vi.waitFor(() => expect(connection.fallback?.toError).toMatchObject({ source: 'session' }));
+    expect(connection.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'slow' });
+    connection.transport.close();
+    await expect(connection.ready).rejects.toBeDefined();
   });
 });

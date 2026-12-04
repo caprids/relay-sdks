@@ -17,15 +17,24 @@ type Dial = MoqtTransport & { readonly protocol: string; readonly ready: Promise
 export interface WebSocketFallbackReport {
   /** The framing it fell back from. */
   readonly from: 'webtransport';
-  /** The framing it dialed instead; whichever is ready first carries the session. */
+  /** The framing it dialed instead; it carries the session unless WebTransport is ready first and brings the relay's SETUP. */
   readonly to: 'websocket';
   /**
    * `unavailable`: the runtime has no usable `WebTransport`, or refused the dial outright (`error`). `slow`: the
-   * WebTransport handshake had not completed within the WebSocket delay. `failed`: it failed, with `error`.
+   * WebTransport handshake had not completed within the WebSocket delay. `failed`: it failed, or the session it set
+   * up did not bring the relay's SETUP within 2 seconds, with `error`.
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
-  /** What the WebTransport dial failed with, or what refused it. */
+  /**
+   * What the WebTransport dial failed with, or what refused it; or, with `failed` once WebTransport was ready, an error
+   * saying the relay's SETUP did not arrive on it in time.
+   */
   readonly error?: unknown;
+  /**
+   * What the WebSocket dial failed with, when it failed while WebTransport was still dialing or waiting for the relay's
+   * SETUP: why the WebSocket did not help a connection that then failed or timed out on WebTransport.
+   */
+  readonly toError?: unknown;
 }
 
 /** Options for {@link withWebSocketFallback}. */
@@ -40,8 +49,9 @@ export interface WebSocketFallbackOptions {
   /**
    * Called once when a connection ends up on WebSocket, with why WebTransport was not used. Branch on `report.reason`:
    * `unavailable` where the runtime has no usable `WebTransport` or refused the dial, `slow` where the WebSocket was
-   * ready before the WebTransport handshake completed, `failed` where that handshake failed. `report.error` holds
-   * what failed or refused it. The report is the one the connection's `fallback` holds. Not called for a connection
+   * ready before the WebTransport handshake completed, `failed` where that handshake failed or the relay's SETUP did not
+   * arrive on it within 2 seconds. `report.error` holds what failed or refused it. The report is the one the
+   * connection's `fallback` holds. Not called for a connection
    * that stays on WebTransport, or one where both dials fail. For logging; it cannot change the outcome.
    */
   onFallback?: (report: WebSocketFallbackReport) => void;
@@ -79,78 +89,206 @@ function closeQuietly(transport: Dial, info?: { closeCode?: number; reason?: str
 }
 
 /**
+ * How long a WebTransport session that is ready has to bring the relay's SETUP before the session moves to the
+ * WebSocket (#544). A relay sends its SETUP within a round trip of the session's own.
+ */
+const SETUP_DEADLINE_MS = 2_000;
+
+/**
+ * A send stream the session opened on a WebTransport whose relay has not sent its SETUP yet. It keeps what is written,
+ * so that it can be written again on the WebSocket if the session moves there, and passes writes on without waiting
+ * for them. Once the dial is settled it is a plain pass-through to the stream that carries it.
+ */
+class HeldSendStream {
+  readonly writable: WritableStream<Uint8Array>;
+  /** What the session opened it with, to open its replacement with. */
+  readonly options: MoqtSendStreamOptions | undefined;
+  /** What was written while held; unset once the dial is settled. */
+  #chunks: Uint8Array[] | undefined = [];
+  #closing = false;
+  #aborted: { reason: unknown } | undefined;
+  #target: Promise<WritableStreamDefaultWriter<Uint8Array>>;
+  #controller!: WritableStreamDefaultController;
+
+  constructor(opened: Promise<WritableStream<Uint8Array>>, options: MoqtSendStreamOptions | undefined) {
+    this.options = options;
+    this.#target = opened.then((stream) => stream.getWriter());
+    this.#target.catch(() => {});
+    this.writable = new WritableStream<Uint8Array>({
+      start: (controller) => {
+        this.#controller = controller;
+      },
+      write: async (chunk) => {
+        if (this.#chunks) {
+          this.#chunks.push(chunk.slice());
+          this.#target.then((writer) => writer.write(chunk)).catch(() => {});
+          return;
+        }
+        await (await this.#target).write(chunk);
+      },
+      close: async () => {
+        if (this.#chunks) {
+          this.#closing = true;
+          this.#target.then((writer) => writer.close()).catch(() => {});
+          return;
+        }
+        await (await this.#target).close();
+      },
+      abort: async (reason) => {
+        this.#aborted = { reason };
+        const writer = await this.#target.catch(() => undefined);
+        await writer?.abort(reason).catch(() => {});
+      },
+    });
+  }
+
+  /** The stream it was opened on carries it: from now on its failures are the session's. */
+  keep(): void {
+    this.#chunks = undefined;
+    this.#follow();
+  }
+
+  /** Carry it on `opened` instead, written again from the start. */
+  moveTo(opened: Promise<WritableStream<Uint8Array>>): void {
+    const chunks = this.#chunks ?? [];
+    this.#chunks = undefined;
+    this.#target = opened.then((stream) => {
+      const writer = stream.getWriter();
+      if (this.#aborted) {
+        writer.abort(this.#aborted.reason).catch(() => {});
+        return writer;
+      }
+      for (const chunk of chunks) writer.write(chunk).catch(() => {});
+      if (this.#closing) writer.close().catch(() => {});
+      return writer;
+    });
+    this.#follow();
+  }
+
+  /** Fail the stream the session holds when the one that carries it fails. */
+  #follow(): void {
+    const fail = (error: unknown) => {
+      try {
+        this.#controller.error(error);
+      } catch {}
+    };
+    this.#target.then((writer) => writer.closed.catch(fail), fail);
+  }
+}
+
+/**
  * A transport that dials WebTransport and, unless that is ready within the WebSocket delay, QMux over WebSocket
- * alongside it: the first ready carries the session and the other is closed. Before `ready` it stands in for the dials
- * in progress; after, it is the winner's.
+ * alongside it. The race is decided on the relay's SETUP, not on the handshake alone (#544): a WebTransport session
+ * that is ready carries the session at once, but until the relay's first stream (its SETUP) arrives on it the
+ * WebSocket dial is kept, and if that SETUP has not arrived within 2 seconds the session moves to the
+ * WebSocket, its first writes written again there. A WebSocket ready before WebTransport carries the session outright.
+ * Before `ready` it stands in for the dials in progress; after, it is the dial's that carries the session.
  */
 export class FallbackTransport implements MoqtTransport {
   /** Resolves once one of the dials is ready; rejects with the WebSocket dial's failure, or when closed first. */
   readonly ready: Promise<void>;
-  /** The winner's `closed`; rejects with the dial's failure when neither dial came up (TA-9). */
+  /** The `closed` of the dial that carries the session; rejects with the dial's failure when neither came up (TA-9). */
   readonly closed: Promise<CloseInfo>;
-  /** The winner's incoming unidirectional streams. */
+  /** The incoming unidirectional streams of the dial that carries the session. */
   readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-  /** The winner's incoming bidirectional streams. */
+  /** The incoming bidirectional streams of the dial that carries the session. */
   readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStreamLike>;
 
-  /** The dials still in progress. */
+  /** The dials not yet settled: in progress, ready and waiting for the relay's SETUP, or held in reserve. */
   readonly #dials = new Set<Dial>();
   /**
-   * The WebTransport winner's `getStats()`, once it won and when it has one (a browser's `WebTransport`). Absent before
-   * `ready` and on WebSocket, which keeps none, so a reader that looks for the method finds no stats to read.
+   * The WebTransport session's `getStats()`, once it carries the session for good and when it has one (a browser's
+   * `WebTransport`). Absent before then and on WebSocket, which keeps none, so a reader that looks for the method finds
+   * no stats to read.
    */
   getStats?: () => Promise<unknown>;
 
+  /** The dial that carries the session for good. */
   #winner: Dial | undefined;
+  /** A WebTransport session that is ready and carries the session while the relay's SETUP has not arrived on it. */
+  #provisional: Dial | undefined;
+  /** The send streams opened on {@link #provisional}. */
+  readonly #held = new Set<HeldSendStream>();
+  /** The provisional WebTransport's incoming unidirectional streams, read for the relay's SETUP, and that read. */
+  #watch:
+    | {
+        dial: Dial;
+        reader: ReadableStreamDefaultReader<ReadableStream<Uint8Array>>;
+        next: Promise<ReadableStreamReadResult<ReadableStream<Uint8Array>>>;
+      }
+    | undefined;
   #framing: 'webtransport' | 'websocket' | undefined;
   #fallback: WebSocketFallbackReport | undefined;
   /** Ends the race without a winner; unset once it has ended. */
   #cancel: ((info?: { closeCode?: number; reason?: string }) => void) | undefined;
-  readonly #won: Promise<Dial>;
+  /** The first dial to be ready. */
+  readonly #ready: Promise<Dial>;
+  /** The dial that carries the session for good. */
+  readonly #settled: Promise<Dial>;
 
-  constructor(url: string, protocols: readonly string[], options: WebSocketFallbackOptions = {}) {
+  /**
+   * @param setupDeadlineMs How long a ready WebTransport session has to bring the relay's SETUP; internal, for tests.
+   */
+  constructor(
+    url: string,
+    protocols: readonly string[],
+    options: WebSocketFallbackOptions = {},
+    setupDeadlineMs = SETUP_DEADLINE_MS,
+  ) {
     const delayMs = assertFallbackOptions(options);
 
-    this.#won = this.#race(url, protocols, delayMs, options.onFallback);
-    this.#won.catch(() => {});
-    this.ready = this.#won.then(() => undefined);
-    this.closed = this.#won.then((winner) => winner.closed as Promise<CloseInfo>);
+    const { ready, settled } = this.#race(url, protocols, delayMs, setupDeadlineMs, options.onFallback);
+    this.#ready = ready;
+    this.#settled = settled;
+    ready.catch(() => {});
+    settled.catch(() => {});
+    this.ready = ready.then(() => undefined);
+    this.closed = settled.then((winner) => winner.closed as Promise<CloseInfo>);
     this.closed.catch(() => {});
-    this.incomingUnidirectionalStreams = this.#incoming((winner) => winner.incomingUnidirectionalStreams);
-    this.incomingBidirectionalStreams = this.#incoming((winner) => winner.incomingBidirectionalStreams);
+    this.incomingUnidirectionalStreams = this.#incoming((winner) => winner.incomingUnidirectionalStreams, true);
+    this.incomingBidirectionalStreams = this.#incoming((winner) => winner.incomingBidirectionalStreams, false);
   }
 
   /**
-   * Which transport the session runs on: the winning dial's framing, `@caprid/relay`'s `TransportFraming` narrowed to
-   * the two this transport dials. `undefined` until `ready` resolves.
+   * Which transport the session runs on, `@caprid/relay`'s `TransportFraming` narrowed to the two this transport
+   * dials. `undefined` until `ready` resolves. It changes once, from `'webtransport'` to `'websocket'`, when the relay
+   * sent no SETUP over WebTransport in time and the session moved.
    */
   get framing(): 'webtransport' | 'websocket' | undefined {
     return this.#framing;
   }
 
   /**
-   * Why the WebSocket dial started, once it has: set whichever dial then wins, and updated to `failed` when a slow
-   * WebTransport handshake fails while the WebSocket dial is still in progress. It does not change once a dial has
-   * won. `undefined` while WebTransport alone is dialing, or once it won alone.
+   * Why the WebSocket dial started, once it has: set whichever dial then carries the session. Updated to `failed` when
+   * a slow WebTransport handshake fails, or when WebTransport is ready but the relay's SETUP does not arrive on it in
+   * time, and given `toError` when the WebSocket dial fails, while the race is undecided. It does not change once one
+   * dial carries the session for good. `undefined` while WebTransport alone is dialing, or once it won alone.
    */
   get fallback(): WebSocketFallbackReport | undefined {
     return this.#fallback;
   }
 
-  /** The protocol the winner's peer selected (TA-8); empty until `ready` resolves. */
+  /** The protocol the peer of the dial carrying the session selected (TA-8); empty until `ready` resolves. */
   get protocol(): string {
-    return this.#winner?.protocol ?? '';
+    return (this.#winner ?? this.#provisional)?.protocol ?? '';
   }
 
   async createUnidirectionalStream(options?: MoqtSendStreamOptions): Promise<WritableStream<Uint8Array>> {
-    return (await this.#won).createUnidirectionalStream(options);
+    const first = await this.#ready;
+    if (this.#provisional === first) {
+      const held = new HeldSendStream(first.createUnidirectionalStream(options), options);
+      this.#held.add(held);
+      return held.writable;
+    }
+    return (await this.#settled).createUnidirectionalStream(options);
   }
 
+  /** Opened once the race is decided: the session opens none before the relay's SETUP. */
   async createBidirectionalStream(): Promise<BidirectionalStreamLike> {
-    return (await this.#won).createBidirectionalStream();
+    return (await this.#settled).createBidirectionalStream();
   }
 
-  /** Close the winner (TA-10); before `ready`, cancel every dial in progress (TA-11). */
+  /** Close the dial that carries the session (TA-10); before `ready`, cancel every dial in progress (TA-11). */
   close(info: { closeCode?: number; reason?: string } = {}): void {
     if (this.#winner) closeQuietly(this.#winner, info);
     else this.#cancel?.(info);
@@ -160,58 +298,145 @@ export class FallbackTransport implements MoqtTransport {
     url: string,
     protocols: readonly string[],
     delayMs: number,
+    setupDeadlineMs: number,
     onFallback: ((report: WebSocketFallbackReport) => void) | undefined,
-  ): Promise<Dial> {
-    return new Promise<Dial>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let webTransportPending = false;
-      let webTransportFailure: unknown;
-      let webTransportFailed = false;
-      /** Set when the runtime refused to construct the dial at all. */
-      let webTransportRefused = false;
-      let webSocketStarted = false;
-      let webSocketFailure: { error: unknown } | undefined;
+  ): { ready: Promise<Dial>; settled: Promise<Dial> } {
+    let resolveReady!: (dial: Dial) => void;
+    let rejectReady!: (error: unknown) => void;
+    let resolveSettled!: (dial: Dial) => void;
+    let rejectSettled!: (error: unknown) => void;
+    const ready = new Promise<Dial>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    const settled = new Promise<Dial>((resolve, reject) => {
+      resolveSettled = resolve;
+      rejectSettled = reject;
+    });
+    const fail = (error: unknown) => {
+      rejectReady(error);
+      rejectSettled(error);
+    };
 
-      const end = (info?: { closeCode?: number; reason?: string }) => {
-        this.#cancel = undefined;
-        clearTimeout(timer);
-        for (const dial of this.#dials) closeQuietly(dial, info);
-        this.#dials.clear();
+    let headStart: ReturnType<typeof setTimeout> | undefined;
+    let setupTimer: ReturnType<typeof setTimeout> | undefined;
+    let webTransportPending = false;
+    let webTransportFailure: unknown;
+    let webTransportFailed = false;
+    /** Set when the runtime refused to construct the dial at all. */
+    let webTransportRefused = false;
+    /** Set when WebTransport was ready but the relay's SETUP did not arrive on it in time. */
+    let setupMissed: WebSocketSessionError | undefined;
+    let webSocketStarted = false;
+    let webSocketReady: WebSocketTransport | undefined;
+    let webSocketFailure: { error: unknown } | undefined;
+
+    const end = (info?: { closeCode?: number; reason?: string }) => {
+      this.#cancel = undefined;
+      clearTimeout(headStart);
+      clearTimeout(setupTimer);
+      for (const dial of this.#dials) closeQuietly(dial, info);
+      this.#dials.clear();
+    };
+    this.#cancel = (info) => {
+      // A WebTransport session the session already runs on is kept, and closed as the winner.
+      const provisional = this.#provisional;
+      if (provisional) {
+        settle(provisional, 'webtransport');
+        closeQuietly(provisional, info);
+        return;
+      }
+      end(info);
+      fail(new WebSocketSessionError('the dial was cancelled'));
+    };
+    /** `dial` carries the session for good: every other dial is closed. */
+    const settle = (dial: Dial, framing: 'webtransport' | 'websocket') => {
+      // A dial ready after the race ended lost it, or was cancelled.
+      if (!this.#cancel) return closeQuietly(dial);
+      this.#dials.delete(dial);
+      end();
+      if (framing === 'webtransport') for (const held of this.#held) held.keep();
+      this.#held.clear();
+      this.#provisional = undefined;
+      this.#winner = dial;
+      this.#framing = framing;
+      const stats = (dial as Dial & { getStats?: unknown }).getStats;
+      if (framing === 'webtransport' && typeof stats === 'function') {
+        this.getStats = () => (stats as () => Promise<unknown>).call(dial);
+      }
+      // Settled before the callback, so a close() from it closes the winner rather than cancelling a dial.
+      resolveReady(dial);
+      resolveSettled(dial);
+      // Nothing changes the report once the race has ended.
+      if (framing === 'websocket' && this.#fallback) {
+        try {
+          onFallback?.(this.#fallback);
+        } catch {}
+      }
+    };
+    /** WebTransport is ready: the session runs on it while the relay's SETUP is awaited. */
+    const provisional = (dial: Dial) => {
+      if (!this.#cancel) return closeQuietly(dial);
+      webTransportPending = false;
+      // With no WebSocket to move to, there is nothing to wait for.
+      if (webSocketFailure) return settle(dial, 'webtransport');
+      clearTimeout(headStart);
+      this.#provisional = dial;
+      this.#framing = 'webtransport';
+      const reader = dial.incomingUnidirectionalStreams.getReader();
+      const next = reader.read();
+      next.catch(() => {});
+      this.#watch = { dial, reader, next };
+      // The relay's first stream is its SETUP. One that ends the session before it, a credentials refusal among them,
+      // is the session's to report, and is not retried over WebSocket.
+      const keep = () => {
+        if (this.#provisional === dial) settle(dial, 'webtransport');
       };
-      this.#cancel = (info) => {
-        end(info);
-        reject(new WebSocketSessionError('the dial was cancelled'));
-      };
-      const win = (winner: Dial, framing: 'webtransport' | 'websocket') => {
-        // A dial ready after the race ended lost it, or was cancelled.
-        if (!this.#cancel) return closeQuietly(winner);
-        this.#dials.delete(winner);
-        end();
-        this.#winner = winner;
-        this.#framing = framing;
-        const stats = (winner as Dial & { getStats?: unknown }).getStats;
-        if (framing === 'webtransport' && typeof stats === 'function') {
-          this.getStats = () => (stats as () => Promise<unknown>).call(winner);
-        }
-        // Settled before the callback, so a close() from it closes the winner rather than cancelling a dial.
-        resolve(winner);
-        // The WebSocket dial set the report when it started, and nothing changes it once the race has ended.
-        if (framing === 'websocket' && this.#fallback) {
-          try {
-            onFallback?.(this.#fallback);
-          } catch {}
-        }
-      };
-      // Neither dial can still win: the connection fails with the WebSocket dial's failure.
-      const failIfLost = () => {
-        if (!this.#cancel || webTransportPending || !webSocketFailure) return;
-        end();
-        reject(webSocketFailure.error);
-      };
-      const dialWebSocket = () => {
-        if (!this.#cancel || webSocketStarted) return;
-        webSocketStarted = true;
-        this.#fallback = webTransportPending
+      next.then(keep, keep);
+      Promise.resolve(dial.closed).then(keep, keep);
+      setupTimer = setTimeout(() => missSetup(dial), setupDeadlineMs);
+      resolveReady(dial);
+    };
+    const missSetup = (dial: Dial) => {
+      if (this.#provisional !== dial || !this.#cancel) return;
+      setupMissed = new WebSocketSessionError(
+        `the relay sent no SETUP over WebTransport within ${setupDeadlineMs} ms of its session being ready`,
+      );
+      if (!webSocketStarted) return dialWebSocket();
+      this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'failed', error: setupMissed };
+      if (webSocketReady) moveTo(webSocketReady);
+    };
+    /** Move the session from the provisional WebTransport to the WebSocket, writing again what it wrote. */
+    const moveTo = (webSocket: WebSocketTransport) => {
+      const from = this.#provisional as Dial;
+      // The session's writes so far were encoded for the version WebTransport selected.
+      if (webSocket.protocol !== from.protocol) return settle(from, 'webtransport');
+      for (const held of this.#held) held.moveTo(webSocket.createUnidirectionalStream(held.options));
+      this.#held.clear();
+      this.#watch?.reader.cancel().catch(() => {});
+      this.#watch = undefined;
+      settle(webSocket, 'websocket');
+    };
+    // Neither dial can still carry the session: the connection fails with the WebSocket dial's failure.
+    const failIfLost = () => {
+      if (!this.#cancel || webTransportPending || !webSocketFailure) return;
+      if (this.#provisional) return settle(this.#provisional, 'webtransport');
+      end();
+      fail(webSocketFailure.error);
+    };
+    const webSocketFailed = (error: unknown) => {
+      webSocketFailure = { error };
+      if (this.#cancel && this.#fallback) this.#fallback = { ...this.#fallback, toError: error };
+      failIfLost();
+    };
+    const dialWebSocket = () => {
+      if (!this.#cancel || webSocketStarted) return;
+      // WebTransport is ready: the WebSocket is dialed only once its SETUP is late.
+      if (this.#provisional && !setupMissed) return;
+      webSocketStarted = true;
+      this.#fallback = setupMissed
+        ? { from: 'webtransport', to: 'websocket', reason: 'failed', error: setupMissed }
+        : webTransportPending
           ? { from: 'webtransport', to: 'websocket', reason: 'slow' }
           : webTransportFailed
             ? {
@@ -221,90 +446,121 @@ export class FallbackTransport implements MoqtTransport {
                 error: webTransportFailure,
               }
             : { from: 'webtransport', to: 'websocket', reason: 'unavailable' };
-        clearTimeout(timer);
-        let webSocket: WebSocketTransport;
-        try {
-          webSocket = new WebSocketTransport(toWebSocketUrl(url), protocols);
-        } catch (error) {
-          webSocketFailure = { error };
-          return failIfLost();
-        }
-        this.#dials.add(webSocket);
-        webSocket.ready.then(
-          () => win(webSocket, 'websocket'),
-          (error: unknown) => {
-            this.#dials.delete(webSocket);
-            webSocketFailure = { error };
-            failIfLost();
-          },
-        );
-      };
-
-      const NativeWebTransport = usableWebTransport();
-      let webTransport: Dial | undefined;
-      if (NativeWebTransport) {
-        try {
-          webTransport = new NativeWebTransport(url, { protocols: [...protocols] }) as unknown as Dial;
-        } catch (error) {
-          // A runtime that refuses the dial outright (a policy, a URL it will not take) falls back too.
-          webTransportFailure = error;
-          webTransportFailed = true;
-          webTransportRefused = true;
-        }
+      clearTimeout(headStart);
+      let webSocket: WebSocketTransport;
+      try {
+        webSocket = new WebSocketTransport(toWebSocketUrl(url), protocols);
+      } catch (error) {
+        return webSocketFailed(error);
       }
-      if (!webTransport) return dialWebSocket();
-      const dial = webTransport;
-      dial.closed.catch(() => {});
-      this.#dials.add(dial);
-      webTransportPending = true;
-      timer = setTimeout(dialWebSocket, delayMs);
-      dial.ready.then(
-        () => win(dial, 'webtransport'),
+      this.#dials.add(webSocket);
+      webSocket.ready.then(
+        () => {
+          if (!this.#cancel) return closeQuietly(webSocket);
+          webSocketReady = webSocket;
+          // Held while WebTransport's SETUP may still come; moved to at once when it is already late.
+          if (!this.#provisional) settle(webSocket, 'websocket');
+          else if (setupMissed) moveTo(webSocket);
+        },
         (error: unknown) => {
-          webTransportPending = false;
-          webTransportFailure = error;
-          webTransportFailed = true;
-          // Slow, then failed: the WebSocket dial is already under way, and now WebTransport could not have won.
-          if (this.#fallback?.reason === 'slow' && this.#cancel) {
-            this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'failed', error };
-          }
-          if (this.#dials.delete(dial)) closeQuietly(dial);
-          dialWebSocket();
-          failIfLost();
+          this.#dials.delete(webSocket);
+          webSocketFailed(error);
         },
       );
-    });
+    };
+
+    const NativeWebTransport = usableWebTransport();
+    let webTransport: Dial | undefined;
+    if (NativeWebTransport) {
+      try {
+        webTransport = new NativeWebTransport(url, { protocols: [...protocols] }) as unknown as Dial;
+      } catch (error) {
+        // A runtime that refuses the dial outright (a policy, a URL it will not take) falls back too.
+        webTransportFailure = error;
+        webTransportFailed = true;
+        webTransportRefused = true;
+      }
+    }
+    if (!webTransport) {
+      dialWebSocket();
+      return { ready, settled };
+    }
+    const dial = webTransport;
+    dial.closed.catch(() => {});
+    this.#dials.add(dial);
+    webTransportPending = true;
+    headStart = setTimeout(dialWebSocket, delayMs);
+    dial.ready.then(
+      () => provisional(dial),
+      (error: unknown) => {
+        webTransportPending = false;
+        webTransportFailure = error;
+        webTransportFailed = true;
+        // Slow, then failed: the WebSocket dial is already under way, and now WebTransport could not have won.
+        if (this.#fallback?.reason === 'slow' && this.#cancel) {
+          this.#fallback = {
+            from: 'webtransport',
+            to: 'websocket',
+            reason: 'failed',
+            error,
+            ...(webSocketFailure ? { toError: webSocketFailure.error } : {}),
+          };
+        }
+        if (this.#dials.delete(dial)) closeQuietly(dial);
+        dialWebSocket();
+        failIfLost();
+      },
+    );
+    return { ready, settled };
   }
 
-  /** The winner's incoming streams, one at a time; the readable ends with the winner's (TA-12). */
-  #incoming<S>(select: (winner: Dial) => ReadableStream<S>): ReadableStream<S> {
+  /**
+   * The incoming streams of the dial that carries the session, one at a time; the readable ends with that dial's
+   * (TA-12). `watched` is the unidirectional one, whose first stream a provisional WebTransport may already have read.
+   */
+  #incoming<S>(select: (winner: Dial) => ReadableStream<S>, watched: boolean): ReadableStream<S> {
     let reader: ReadableStreamDefaultReader<S> | undefined;
     let cancelled: { reason: unknown } | undefined;
+    /** Settles once the stream read while watching for the relay's SETUP, if any, is enqueued. */
+    let primed: Promise<void> = Promise.resolve();
     return new ReadableStream<S>(
       {
         start: (controller) => {
-          this.#won.then(
+          this.#settled.then(
             (winner) => {
-              // Cancelled before the dial was won: the winner's streams are refused, not left unread.
+              const watch = watched && this.#watch?.dial === winner ? this.#watch : undefined;
+              if (watched) this.#watch = undefined;
+              // Cancelled before the race was decided: the winner's streams are refused, not left unread.
               if (cancelled) {
-                select(winner)
-                  .cancel(cancelled.reason)
-                  .catch(() => {});
+                (watch ? watch.reader.cancel(cancelled.reason) : select(winner).cancel(cancelled.reason)).catch(
+                  () => {},
+                );
                 return;
               }
-              reader = select(winner).getReader();
-              reader.closed.then(
-                () => {
-                  try {
-                    controller.close();
-                  } catch {}
-                },
-                (error: unknown) => {
-                  try {
-                    controller.error(error);
-                  } catch {}
-                },
-              );
+              reader = (watch?.reader as ReadableStreamDefaultReader<S> | undefined) ?? select(winner).getReader();
+              const taken = reader;
+              primed = (async () => {
+                if (watch) {
+                  const first = await watch.next.catch(() => undefined);
+                  if (first && !first.done) {
+                    try {
+                      controller.enqueue(first.value as S);
+                    } catch {}
+                  }
+                }
+                taken.closed.then(
+                  () => {
+                    try {
+                      controller.close();
+                    } catch {}
+                  },
+                  (error: unknown) => {
+                    try {
+                      controller.error(error);
+                    } catch {}
+                  },
+                );
+              })();
             },
             (error: unknown) => {
               try {
@@ -315,12 +571,14 @@ export class FallbackTransport implements MoqtTransport {
         },
         pull: async (controller) => {
           try {
-            await this.#won;
+            await this.#settled;
           } catch {
             return;
           }
-          // `start` took the reader in the turn the dial was won, ahead of any pull.
-          const result = await (reader as ReadableStreamDefaultReader<S>).read().catch(() => undefined);
+          await primed;
+          // `start` took the reader in the turn the race was decided, ahead of any pull.
+          if (!reader) return;
+          const result = await reader.read().catch(() => undefined);
           if (!result || result.done) return;
           try {
             controller.enqueue(result.value);

@@ -7,6 +7,19 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
+  alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
+  relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after
+  `connectTimeoutMs`, and every reconnect did the same. Now the WebSocket dial is kept until the SETUP arrives, and if
+  it has not come within 2 seconds of WebTransport being ready, the session moves to the WebSocket (dialed then if it
+  was not already): the transport writes the session's CLIENT_SETUP again there and closes WebTransport. The connection
+  reports `framing: 'websocket'` and a `fallback` with `reason: 'failed'`. A relay that closes the WebTransport session
+  before its SETUP, as a credentials refusal does, is still not retried over WebSocket. Nothing to change in an
+  application.
+- `@caprid/relay`, `@caprid/relay-websocket`: a WebSocket dial that fails while WebTransport is still dialing or waiting
+  for the relay's SETUP is no longer hidden. The fallback report (`TransportFallback`, `WebSocketFallbackReport`) has a
+  new optional `toError` with that failure, client diagnostics' `fallback` event includes it, and a connection that then
+  times out carries it as the `CONNECTION_TIMEOUT`'s `cause`.
 - `@caprid/relay`: a frame reader (`createFrameReader`) starts its sequencer over when a later subscription is accepted
   after it read objects (`onSubscribed` with no Restart or Move since), as it already did at a want's Restart and Move,
   and marks the next frame `restart`. An application that keeps one reader across wants, for example for a video layer

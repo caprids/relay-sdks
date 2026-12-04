@@ -33,13 +33,17 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
   declares `framing: 'websocket'`.
 - `withWebSocketFallback({ webSocketDelayMs, onFallback })` dials the runtime's `WebTransport` first. If that
   handshake has not completed within `webSocketDelayMs` (default 250, as Happy Eyeballs), it dials WebSocket alongside
-  it; a WebTransport handshake that fails sooner starts the WebSocket at once. The first ready carries the session and
-  the other dial is closed. Where the runtime has no usable `WebTransport`, as in Node or a Safari without it, it dials
+  it; a WebTransport handshake that fails sooner starts the WebSocket at once. A WebSocket ready first carries the
+  session and WebTransport is closed. A WebTransport session ready first carries it once the relay's SETUP arrives on
+  it: until then the WebSocket dial is kept, and if the SETUP has not come within 2 seconds the session moves to the
+  WebSocket (the transport writes the session's CLIENT_SETUP again there) and WebTransport is closed. Where the runtime has no usable `WebTransport`, as in Node or a Safari without it, it dials
   WebSocket at once. The adapter calls `onFallback(report)` each time a connection ends up on WebSocket, and every
   connection decides afresh. `report.reason` says why: `'unavailable'` (no usable `WebTransport`, or the runtime
-  refused the dial), `'slow'` (the WebSocket was ready first) or `'failed'` (the WebTransport handshake failed), with
-  what failed in `report.error`. It is the same `WebSocketFallbackReport` the connection's `fallback` holds. After `ready`, the factory result's
-  `framing` and the transport's `framing` say which transport won: `'webtransport'` or `'websocket'`. Before `ready`,
+  refused the dial), `'slow'` (the WebSocket was ready first) or `'failed'` (the WebTransport handshake failed, or the
+  relay's SETUP did not arrive over it in time), with what failed in `report.error`. A WebSocket dial that failed while
+  WebTransport was still in play is in `report.toError`. It is the same `WebSocketFallbackReport` the connection's `fallback` holds. After `ready`, the factory result's
+  `framing` and the transport's `framing` say which transport carries the session: `'webtransport'` or `'websocket'`,
+  changing once to `'websocket'` if the session moves. Before `ready`,
   the transport's reads `undefined` and the factory result's reads `'webtransport'`. An application does not need
   either: every `@caprid/relay` connection, supervised or not, has a `framing` member that says which transport it
   is on.
