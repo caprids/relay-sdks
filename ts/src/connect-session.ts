@@ -72,7 +72,10 @@ export interface TransportFallback {
    * `failed`: it failed, or the connection moved off it, with `error`.
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
-  /** What the `from` dial failed with, or what refused it: with `failed`, and with `unavailable` when the runtime refused the dial outright. */
+  /**
+   * What the `from` dial failed with, or what refused it: with `failed`, with `unavailable` when the runtime refused the
+   * dial outright, and with `slow` when the relay's SETUP was late on it.
+   */
   readonly error?: unknown;
   /**
    * What the `to` dial failed with, when it failed while the `from` dial could still carry the connection: why the
