@@ -74,6 +74,7 @@
     "@caprid/moq-mediabunny": "workspace:*",
     "@caprid/relay-quic": "workspace:*",
     "@caprid/relay-websocket": "workspace:*",
+    "@sapphi-red/gtcrn-wasm": "0.0.3",
     "@types/node": "24.12.2",
     "@types/ws": "8.18.2",
     "mediabunny": "1.58.1",

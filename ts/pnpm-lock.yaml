@@ -30,6 +30,9 @@ importers:
       '@moq/qmux':
         specifier: 0.3.5
         version: 0.3.5
+      '@sapphi-red/gtcrn-wasm':
+        specifier: 0.0.3
+        version: 0.0.3
       '@types/node':
         specifier: 24.12.2
         version: 24.12.2
@@ -837,6 +840,9 @@ packages:
 
   '@rolldown/pluginutils@1.0.1':
     resolution: {integrity: sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw==}
+
+  '@sapphi-red/gtcrn-wasm@0.0.3':
+    resolution: {integrity: sha512-2GRgtytMrE+UsZwuKYY9u6RfTBhYD1O7x6IG8Uh+MeVPubRpECDfzOl2CjekdUtAxg5XC6S1nFI04z3qbDZxkg==}
 
   '@shikijs/engine-oniguruma@3.23.0':
     resolution: {integrity: sha512-1nWINwKXxKKLqPibT5f4pAFLej9oZzQTsby8942OTlsJzOBZ0MWKiwzMsd+jhzu8YPCHAswGnnN1YtQfirL35g==}
@@ -1930,6 +1936,8 @@ snapshots:
     optional: true
 
   '@rolldown/pluginutils@1.0.1': {}
+
+  '@sapphi-red/gtcrn-wasm@0.0.3': {}
 
   '@shikijs/engine-oniguruma@3.23.0':
     dependencies:

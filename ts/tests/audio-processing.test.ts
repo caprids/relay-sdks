@@ -1,0 +1,412 @@
+import { resolveObjectURL } from 'node:buffer';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import {
+  AUDIO_PROCESSOR_REFERENCE_INPUT,
+  type AudioKernelInit,
+  type AudioProcessingEngine,
+  type AudioProcessor,
+  type AudioProcessorStats,
+  createAudioProcessor,
+  GTCRN_WASM_VERSION,
+  gtcrnEngine,
+} from '@caprid/moq-media';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// A fake Web Audio graph that runs the processor's real worklet source and each engine's real kernel module: the
+// context renders 128-frame quanta through the node, with what the test puts on its microphone and reference inputs,
+// and ports deliver messages synchronously.
+const RATE = 48_000;
+const QUANTUM = 128;
+const REGISTRY = Symbol.for('caprid.audio-kernels');
+
+type ProcessorInstance = {
+  port: { onmessage: ((event: { data: unknown }) => void) | null; postMessage(message: unknown): void };
+  process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
+};
+type ProcessorClass = new (options: unknown) => ProcessorInstance;
+
+class FakeContext {
+  sampleRate: number;
+  processors = new Map<string, ProcessorClass>();
+  modules: string[] = [];
+  audioWorklet = {
+    addModule: vi.fn(async (url: string) => {
+      const blob = resolveObjectURL(url);
+      if (!blob) throw new Error('Not a blob URL');
+      const source = await blob.text();
+      this.modules.push(source);
+      class Base {
+        port = { onmessage: null as ((event: { data: unknown }) => void) | null, postMessage: (_: unknown) => {} };
+      }
+      vi.stubGlobal('sampleRate', this.sampleRate);
+      new Function('AudioWorkletProcessor', 'registerProcessor', source)(
+        Base,
+        (name: string, processor: ProcessorClass) => this.processors.set(name, processor),
+      );
+    }),
+  };
+  constructor(sampleRate = RATE) {
+    this.sampleRate = sampleRate;
+  }
+}
+
+let context: FakeContext;
+let node: FakeWorkletNode;
+class FakeWorkletNode {
+  processor: ProcessorInstance;
+  alive = true;
+  options: { numberOfInputs: number; outputChannelCount: number[]; channelCount: number };
+  connections: unknown[][] = [];
+  connect = vi.fn((...args: unknown[]) => this.connections.push(args));
+  disconnect = vi.fn();
+  port: { onmessage: ((event: { data: unknown }) => void) | null; postMessage(message: unknown): void; close(): void };
+  constructor(fake: FakeContext, name: string, options: FakeWorkletNode['options']) {
+    const Processor = fake.processors.get(name);
+    if (!Processor) throw new Error(`No processor ${name}`);
+    this.options = options;
+    this.processor = new Processor(options);
+    this.port = {
+      onmessage: null,
+      postMessage: (message) => this.processor.port.onmessage?.({ data: message }),
+      close: vi.fn(),
+    };
+    this.processor.port.postMessage = (message) => this.port.onmessage?.({ data: message });
+    node = this;
+  }
+  /** Render `input` (and `reference`, when given) through the processor, quantum by quantum; returns the output. */
+  render(input: Float32Array | null, reference?: Float32Array, frames = input?.length ?? 0): Float32Array {
+    const out = new Float32Array(frames);
+    for (let at = 0; at + QUANTUM <= frames; at += QUANTUM) {
+      const channel = new Float32Array(QUANTUM);
+      const inputs = [
+        input ? [input.slice(at, at + QUANTUM)] : [],
+        reference ? [reference.slice(at, at + QUANTUM)] : [],
+      ];
+      this.alive = this.processor.process(inputs, [[channel]]);
+      out.set(channel, at);
+    }
+    return out;
+  }
+}
+
+beforeEach(() => {
+  context = new FakeContext();
+  vi.stubGlobal('AudioWorkletNode', FakeWorkletNode);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  delete (globalThis as Record<symbol, unknown>)[REGISTRY];
+});
+
+/** Let the kernel factory's promise and the reports it causes settle. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** A JavaScript engine: scales the microphone and subtracts `reference × subtract`, on frames of `frameSize`. */
+function scaleEngine(options: { id?: string; frameSize?: number; latencyFrames?: number; fail?: string } = {}) {
+  const kernel = (init: AudioKernelInit) => {
+    const { frameSize, latencyFrames, scale, subtract, fail, throwAfter } = init.options as {
+      frameSize: number;
+      latencyFrames: number;
+      scale: number;
+      subtract: number;
+      fail?: string;
+      throwAfter?: number;
+    };
+    if (fail) throw new Error(fail);
+    let calls = 0;
+    return Promise.resolve({
+      frameSize,
+      latencyFrames,
+      process(input: Float32Array, reference: Float32Array | undefined, output: Float32Array) {
+        if (throwAfter !== undefined && ++calls > throwAfter) throw new Error('kernel broke');
+        for (let index = 0; index < frameSize; index++) {
+          output[index] = (input[index] as number) * scale - (reference ? (reference[index] as number) * subtract : 0);
+        }
+      },
+    });
+  };
+  const load = vi.fn(async () => ({
+    options: {
+      frameSize: options.frameSize ?? 480,
+      latencyFrames: options.latencyFrames ?? 0,
+      scale: 0.5,
+      subtract: 1,
+      fail: options.fail,
+    },
+  }));
+  return {
+    id: options.id ?? 'scale',
+    kind: 'echo-cancellation',
+    usesReference: true,
+    kernelSource: kernel.toString(),
+    load,
+  } satisfies AudioProcessingEngine;
+}
+
+/** A processor that reports after every quantum, so its stats are always current. */
+const create = (options: Parameters<typeof createAudioProcessor>[1] = {}) =>
+  createAudioProcessor(context, { reportIntervalMs: 1, ...options });
+
+const ramp = (frames: number) => Float32Array.from({ length: frames }, (_, index) => ((index % 1000) + 1) / 1000);
+
+describe('createAudioProcessor', () => {
+  it('passes audio through unchanged, with no delay, while off', async () => {
+    const processor = await create();
+    expect(processor.mode).toBe('off');
+    expect(processor.modes).toEqual(['off']);
+    expect(node.options).toMatchObject({ numberOfInputs: 2, outputChannelCount: [1], channelCount: 1 });
+    const input = ramp(QUANTUM * 10);
+    expect(node.render(input)).toEqual(input);
+    expect(processor.stats).toMatchObject({ state: 'off', latencyUs: 0, blocks: 0 });
+    expect(processor.stats.renderedUs).toBeGreaterThan(0);
+  });
+
+  it('runs a kernel on its own frame size, delayed just enough that a frame is always ready', async () => {
+    const engine = scaleEngine({ frameSize: 480, latencyFrames: 10 });
+    const processor = await create({ engines: [engine] });
+    node.render(null, undefined, QUANTUM);
+    await processor.setMode('scale');
+    expect(processor.stats.state).toBe('active');
+    const input = ramp(QUANTUM * 60);
+    const output = node.render(input);
+    // 480 − gcd(480, 128): the shortfall a 480-frame kernel can leave over 128-frame quanta.
+    const delay = 448;
+    expect(Array.from(output.subarray(0, delay))).toEqual(new Array(delay).fill(0));
+    for (let index = delay; index < output.length; index++) {
+      expect(output[index]).toBeCloseTo((input[index - delay] as number) * 0.5, 6);
+    }
+    expect(processor.latencyUs).toBe(Math.round(((delay + 10) * 1e6) / RATE));
+    expect(processor.stats.blocks).toBe(Math.floor(input.length / 480));
+    expect(processor.stats.processingMsP95).not.toBeNull();
+    expect(engine.load).toHaveBeenCalledTimes(1);
+  });
+
+  it('buffers a frame that is a whole number of quanta by one quantum less', async () => {
+    const processor = await create({
+      engines: [scaleEngine({ frameSize: 768, latencyFrames: 890 })],
+    });
+    await processor.setMode('scale');
+    const input = ramp(QUANTUM * 30);
+    const output = node.render(input);
+    expect(output[639]).toBe(0);
+    expect(output[640]).toBeCloseTo((input[0] as number) * 0.5, 6);
+    expect(processor.latencyUs).toBe(Math.round(((640 + 890) * 1e6) / RATE));
+  });
+
+  it('hands the kernel the reference only while something feeds the reference input', async () => {
+    const processor = await create({ engines: [scaleEngine({ frameSize: 128 })] });
+    await processor.setMode('scale');
+    const input = new Float32Array(QUANTUM * 4).fill(1);
+    expect(Array.from(new Set(node.render(input)))).toEqual([0.5]);
+    expect(Array.from(new Set(node.render(input, new Float32Array(input.length).fill(0.25))))).toEqual([0.25]);
+    expect(processor.stats.referenceUs).toBe(Math.round((QUANTUM * 4 * 1e6) / RATE));
+    expect(AUDIO_PROCESSOR_REFERENCE_INPUT).toBe(1);
+  });
+
+  it('starts in the asked mode, passing audio through until the engine runs', async () => {
+    const reports: AudioProcessorStats[] = [];
+    const processor = await create({
+      engines: [scaleEngine({ frameSize: 128 })],
+      mode: 'scale',
+      onstats: (stats) => reports.push(stats),
+    });
+    expect(processor.mode).toBe('scale');
+    expect(processor.stats.state).toBe('loading');
+    const input = new Float32Array(QUANTUM).fill(1);
+    expect(node.render(input)[0]).toBe(1);
+    await settle();
+    node.render(input);
+    expect(processor.stats.state).toBe('active');
+    expect(node.render(input)[0]).toBe(0.5);
+    expect(reports.map((report) => report.state)).toContain('active');
+  });
+
+  it('switches back to off, dropping the delay', async () => {
+    const processor = await create({ engines: [scaleEngine({ frameSize: 768 })] });
+    await processor.setMode('scale');
+    node.render(ramp(QUANTUM * 8));
+    expect(processor.latencyUs).toBeGreaterThan(0);
+    await processor.setMode('off');
+    const input = ramp(QUANTUM * 2);
+    expect(node.render(input)).toEqual(input);
+    expect(processor.stats).toMatchObject({ mode: 'off', state: 'off', latencyUs: 0 });
+  });
+
+  it('settles an earlier switch with a later one', async () => {
+    const processor = await create({
+      engines: [scaleEngine({ id: 'a', frameSize: 128 }), scaleEngine({ id: 'b', frameSize: 256 })],
+    });
+    const first = processor.setMode('a');
+    const second = processor.setMode('b');
+    await expect(Promise.all([first, second])).resolves.toBeDefined();
+    node.render(null, undefined, QUANTUM);
+    expect(processor.stats).toMatchObject({ mode: 'b', state: 'active' });
+  });
+
+  it('fails open when the kernel cannot start, and says why', async () => {
+    const processor = await create({ engines: [scaleEngine({ fail: 'no SIMD' })] });
+    await expect(processor.setMode('scale')).rejects.toThrow('no SIMD');
+    expect(processor.stats).toMatchObject({ mode: 'scale', state: 'failed', error: 'no SIMD', latencyUs: 0 });
+    const input = ramp(QUANTUM);
+    expect(node.render(input)).toEqual(input);
+  });
+
+  it('fails open when the engine cannot load', async () => {
+    const engine = scaleEngine();
+    engine.load.mockRejectedValueOnce(new Error('HTTP 404'));
+    const processor = await create({ engines: [engine] });
+    await expect(processor.setMode('scale')).rejects.toThrow('HTTP 404');
+    const input = ramp(QUANTUM);
+    expect(node.render(input)).toEqual(input);
+    expect(processor.stats).toMatchObject({ state: 'failed', error: 'HTTP 404' });
+    await processor.setMode('scale');
+    expect(processor.stats).toMatchObject({ state: 'active', error: null });
+  });
+
+  it('fails open when the kernel throws', async () => {
+    const engine = scaleEngine({ frameSize: 128 });
+    engine.load.mockResolvedValueOnce({
+      options: { frameSize: 128, latencyFrames: 0, scale: 0.5, subtract: 0, throwAfter: 2 },
+    });
+    const processor = await create({ engines: [engine] });
+    await processor.setMode('scale');
+    const input = new Float32Array(QUANTUM * 4).fill(1);
+    expect(Array.from(node.render(input))).toEqual([...new Array(256).fill(0.5), ...new Array(256).fill(1)]);
+    expect(processor.stats).toMatchObject({ state: 'failed', error: 'kernel broke', latencyUs: 0 });
+  });
+
+  it('counts the quanta in which the kernel took longer than the quantum lasts', async () => {
+    let nowMs = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => {
+      nowMs += 2;
+      return nowMs;
+    });
+    const processor = await create({ engines: [scaleEngine({ frameSize: 128 })] });
+    await processor.setMode('scale');
+    node.render(new Float32Array(QUANTUM * 3));
+    // Each frame "took" 2 ms, less than a 2.67 ms quantum.
+    expect(processor.stats.overruns).toBe(0);
+    vi.mocked(performance.now).mockImplementation(() => {
+      nowMs += 3;
+      return nowMs;
+    });
+    node.render(new Float32Array(QUANTUM * 4));
+    expect(processor.stats.overruns).toBe(4);
+    expect(processor.stats.processingMsMax).toBe(3);
+    expect(processor.stats.timing).toBe('performance');
+  });
+
+  it('refuses unknown modes and ambiguous engines', async () => {
+    await expect(create({ mode: 'gtcrn' })).rejects.toThrow(RangeError);
+    await expect(create({ engines: [scaleEngine(), scaleEngine()] })).rejects.toThrow('Two engines share the id scale');
+    await expect(create({ engines: [scaleEngine({ id: 'off' })] })).rejects.toThrow(RangeError);
+    const processor = await create();
+    await expect(processor.setMode('scale')).rejects.toThrow(RangeError);
+  });
+
+  it('loads each module once per context', async () => {
+    const engine = scaleEngine({ frameSize: 128 });
+    const first = await create({ engines: [engine] });
+    await first.setMode('scale');
+    const second = await create({ engines: [engine] });
+    await second.setMode('scale');
+    expect(context.audioWorklet.addModule).toHaveBeenCalledTimes(2);
+    const other = { ...scaleEngine({ frameSize: 128 }), kernelSource: '() => { throw new Error("other"); }' };
+    const third = await create({ engines: [other] });
+    await expect(third.setMode('scale')).rejects.toThrow('Another engine is already registered as scale');
+  });
+
+  it('stops the worklet on close', async () => {
+    const processor = await create({ engines: [scaleEngine({ frameSize: 128 })] });
+    await processor.setMode('scale');
+    processor.close();
+    node.render(new Float32Array(QUANTUM));
+    expect(node.alive).toBe(false);
+    expect(node.disconnect).toHaveBeenCalled();
+    await expect(processor.setMode('off')).rejects.toThrow('closed');
+  });
+});
+
+describe('gtcrnEngine', () => {
+  const require = createRequire(import.meta.url);
+  const wasmPath = require.resolve('@sapphi-red/gtcrn-wasm/gtcrn.wasm');
+
+  // A voice-like harmonic series, on for 250 ms and off for 250 ms, under steady noise.
+  function speechInNoise(seconds: number) {
+    const clean = new Float32Array(RATE * seconds);
+    const noisy = new Float32Array(clean.length);
+    let seed = 1;
+    for (let index = 0; index < clean.length; index++) {
+      const t = index / RATE;
+      let voice = 0;
+      if (Math.floor(t * 4) % 2 === 0) for (let h = 1; h <= 8; h++) voice += Math.sin(2 * Math.PI * 150 * h * t) / h;
+      seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
+      clean[index] = 0.1 * voice;
+      noisy[index] = clean[index] + 0.03 * ((seed / 0x7fffffff) * 2 - 1);
+    }
+    return { clean, noisy };
+  }
+  const rms = (samples: Float32Array) =>
+    Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length);
+
+  it('is the version the adapter is written against', async () => {
+    // The package exports no package.json: read the one beside its dist/gtcrn.wasm.
+    const manifest = JSON.parse(await readFile(new URL('../package.json', pathToFileURL(wasmPath)), 'utf8'));
+    expect(manifest).toMatchObject({ name: '@sapphi-red/gtcrn-wasm', version: GTCRN_WASM_VERSION });
+  });
+
+  it('suppresses noise at 48 kHz, as late as it reports', async () => {
+    const wasm = new Uint8Array(await readFile(wasmPath));
+    let processor: AudioProcessor | undefined;
+    try {
+      processor = await create({ engines: [gtcrnEngine({ wasm })] });
+      await processor.setMode('gtcrn');
+      const { clean, noisy } = speechInNoise(3);
+      const output = node.render(noisy);
+      expect(output.every(Number.isFinite)).toBe(true);
+      // 768 − 128 frames of buffering, then GTCRN's own 890.
+      const latency = 640 + 890;
+      expect(processor.latencyUs).toBe(Math.round((latency * 1e6) / RATE));
+      // The output lines up with the input best at that delay.
+      let best = { lag: 0, score: Number.NEGATIVE_INFINITY };
+      for (let lag = 1400; lag <= 1700; lag += 2) {
+        let score = 0;
+        for (let index = RATE; index < clean.length - 2_000; index++) {
+          score += (clean[index] as number) * (output[index + lag] as number);
+        }
+        if (score > best.score) best = { lag, score };
+      }
+      expect(Math.abs(best.lag - latency)).toBeLessThanOrEqual(2);
+      // A pause in the voice, 1.25 s to 1.5 s in: noise only. GTCRN takes it down by over 20 dB.
+      const pause = (samples: Float32Array, shift: number) => samples.subarray(RATE * 1.3 + shift, RATE * 1.45 + shift);
+      expect(20 * Math.log10(rms(pause(noisy, 0)) / rms(pause(output, latency)))).toBeGreaterThan(20);
+      // The voice comes through.
+      const voice = (samples: Float32Array, shift: number) => samples.subarray(RATE * 1.05 + shift, RATE * 1.2 + shift);
+      expect(rms(voice(output, latency)) / rms(voice(clean, 0))).toBeGreaterThan(0.5);
+      expect(processor.stats.state).toBe('active');
+      expect(processor.stats.blocks).toBe(Math.floor((RATE * 3) / 768));
+    } finally {
+      processor?.close();
+    }
+  });
+
+  it('refuses a module with another interface', async () => {
+    // The smallest valid module: no imports, no exports.
+    const empty = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const processor = await create({ engines: [gtcrnEngine({ wasm: empty, id: 'other' })] });
+    await expect(processor.setMode('other')).rejects.toThrow(
+      `gtcrn.wasm of @sapphi-red/gtcrn-wasm ${GTCRN_WASM_VERSION}`,
+    );
+    expect(processor.stats.state).toBe('failed');
+  });
+
+  it('refuses a sample rate GTCRN does not run at', async () => {
+    context = new FakeContext(44_100);
+    const wasm = new Uint8Array(await readFile(wasmPath));
+    const processor = await create({ engines: [gtcrnEngine({ wasm })] });
+    await expect(processor.setMode('gtcrn')).rejects.toThrow('not 44100 Hz');
+  });
+});
