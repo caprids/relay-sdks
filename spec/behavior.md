@@ -2485,6 +2485,13 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   frame carries `restart`, even when nothing was delivered before and even when that frame comes
   by a resync. A Move also brings the new subscription's track
   properties.
+- A later subscription accepted on a reader that already read objects (`onSubscribed` /
+  `on_subscribed` after an object, with no Restart or Move since) restarts the sequencer the same
+  way, before taking its track properties: an application may keep one reader across wants, and a
+  new want may read another track (another simulcast layer), whose group IDs are its own and may
+  sit far below the old track's. Judged against the old track's groups, every frame would be
+  dropped as behind until the new track's IDs passed them. The first subscription on a reader, and
+  one accepted right after a Restart (a want's retry), do not restart it again.
 - `poll()` returns the frames ready now, at most `maxFrames` / `max_frames` (a positive integer,
   default all), and how long until a wait can end: 0 when more is ready now, nothing when only a new
   object can change it.
@@ -2774,7 +2781,8 @@ fallback factory.
     Move is not a gap, nor is the silence before an accepted subscription's first object (each
     `onSubscribed` starts the measure over), so a reader the application keeps across wants counts
     no gap for the time between one want ending and a later want's first object. A Restart or Move
-    starts the reorder count's order and the delay spread over. `delaySpreadMs` is `{ p50, p95, max }`, by
+    starts the reorder count's order and the delay spread over, as does a later subscription that
+    restarts the sequencer (one accepted after the reader read objects). `delaySpreadMs` is `{ p50, p95, max }`, by
     nearest rank, over the objects of the last five seconds that carry a LOC Timestamp: each one's
     arrival time less its media time (in the Timescale the object or the track declares,
     microseconds without one), less the least of them in the window, so the two clocks need no

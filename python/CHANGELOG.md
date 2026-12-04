@@ -6,6 +6,14 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: a frame reader (`FrameReader`) starts its sequencer over when a later subscription is accepted after
+  it read objects (`on_subscribed` with no Restart or Move since), as it already did at a want's Restart and Move, and
+  marks the next frame `restart`, as in the TypeScript SDK. An application that keeps one reader across wants, for
+  example for a video layer change through none, had the new track's frames judged against the old track's groups: group
+  IDs count per track, so every frame of a track numbered below the old one was dropped as `behind` until it passed it.
+  The first subscription on a reader, and one right after a Restart, are unchanged. The restart resets the playout
+  clock, as a Move does, and the reader's diagnostics start their reorder count and delay spread over. Nothing to change
+  in an application.
 - `caprid-relay`: the native QUIC transport notices a relay that dies without closing the connection (a crash, a
   killed process, a host that vanishes) in 3 to 4 s on a low-latency path instead of 10 to 15 s. It offers a 3 s QUIC idle timeout instead of
   aioquic's 60 s, and sends its keepalive PING after 1 s of silence instead of 5 s. QUIC uses the lower of the two

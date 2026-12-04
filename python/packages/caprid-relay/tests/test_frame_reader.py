@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
+from unittest.mock import patch
 
 import pytest
 from core_helpers.waiting import wait_for
@@ -11,6 +12,7 @@ from relay_helpers.relay_hub import RelayHub, create_relay_hub
 from caprid_relay import (
     RelayGroupWriter,
     RelaySubscriber,
+    RelaySubscriptionHandlers,
     RelayTrackWriter,
     connect_relay_publisher,
     connect_relay_subscriber,
@@ -125,6 +127,56 @@ async def test_a_restart_and_a_move_start_over_and_reach_the_application() -> No
     assert ids(frames) == [(7, 0, None), (2, 0, "restart"), (0, 0, "restart")]
     assert frames[2].timestamp_us == 1000
     assert seen == ["stale", "moved"]
+
+
+async def test_a_later_subscription_after_reading_one_starts_over_so_the_new_track_is_not_judged_behind() -> None:
+    # A want handed the same reader again, for another track (one simulcast layer, then another): group IDs count per
+    # track, so the new one's may sit far below the old one's.
+    sequencer = FrameSequencer(PlayoutClock())
+    reader = FrameReader(sequencer)
+    handlers = reader.want_handlers()
+    assert handlers.on_subscribed is not None and handlers.on_object is not None
+    assert handlers.on_subgroup_end is not None
+
+    def read_groups(groups: list[int], start_us: int) -> None:
+        assert handlers.on_object is not None and handlers.on_subgroup_end is not None
+        for index, group in enumerate(groups):
+            handlers.on_object(obj(group, 0, start_us + index * 1_000_000))
+            handlers.on_object(obj(group, 1, start_us + index * 1_000_000 + 33_333))
+            handlers.on_subgroup_end(SubgroupEnd(group_id=group, subgroup_id=0, end_of_group=True))
+
+    handlers.on_subscribed(ok([]), ("a",), "video-mid")  # ty: ignore[too-many-positional-arguments]
+    read_groups([300, 301], 0)
+    assert len(await asyncio.wait_for(take(reader, 4), 1)) == 4
+    handlers.on_subscribed(ok([]), ("a",), "video-hi")  # ty: ignore[too-many-positional-arguments]
+    read_groups([140, 141, 142], 600_000_000)
+    assert sequencer.stats.behind == 0
+    assert ids(await asyncio.wait_for(take(reader, 6), 1)) == [
+        (140, 0, "restart"),
+        (140, 1, None),
+        (141, 0, None),
+        (141, 1, None),
+        (142, 0, None),
+        (142, 1, None),
+    ]
+
+
+def test_does_not_start_over_at_the_first_subscription_or_at_one_right_after_a_restart() -> None:
+    sequencer = FrameSequencer(PlayoutClock())
+    reader = FrameReader(sequencer)
+    handlers = reader.want_handlers()
+    assert handlers.on_subscribed is not None and handlers.on_object is not None
+    assert handlers.on_restarted is not None
+    with patch.object(sequencer, "restart", wraps=sequencer.restart) as restart:
+        handlers.on_subscribed(ok([]), ("a",), "video")  # ty: ignore[too-many-positional-arguments]
+        assert restart.call_count == 0
+        handlers.on_object(obj(0, 0, 0))
+        handlers.on_restarted("stale", ("a",))
+        handlers.on_subscribed(ok([]), ("a",), "video")  # ty: ignore[too-many-positional-arguments]
+        assert restart.call_count == 1
+        handlers.on_object(obj(5, 0, 0))
+        handlers.on_subscribed(ok([]), ("a",), "video")
+        assert restart.call_count == 2
 
 
 async def test_a_reset_group_is_passed_over() -> None:
@@ -325,3 +377,52 @@ async def test_replays_an_ended_group_and_its_end_to_a_later_subscriber(
     frames = await asyncio.wait_for(take(reading.reader, 10), 5)
     await wait_for(lambda: reading.ends == [0])
     assert [frame.object_id for frame in frames] == list(range(10))
+
+
+async def test_reads_a_later_subscription_of_another_track_numbered_below_the_first_on_the_same_reader() -> None:
+    # A reader kept across subscriptions (a want for one simulcast layer, then another) relies on each subscription's
+    # objects following its on_subscribed: the session holds a data stream that outraces SUBSCRIBE_OK until it is
+    # accepted. Here the second subscription's group arrives replayed from the relay's cache, at its acceptance.
+    hub = create_relay_hub()
+    publisher = await connect_relay_publisher(HUB_URL, namespace=HUB_NAMESPACE, create_transport=hub.connect_publisher)
+    subscriber = await connect_relay_subscriber(HUB_URL, create_transport=hub.connect_subscriber)
+    try:
+        mid, hi = publisher.register_track("video-mid"), publisher.register_track("video-hi")
+        sequencer = FrameSequencer(PlayoutClock())
+        reader: FrameReader[SequencedFrame] = FrameReader(sequencer)
+        order: list[str] = []
+        base = reader.subscription_handlers()
+        assert base.on_subscribed is not None and base.on_object is not None
+        on_subscribed, on_object = base.on_subscribed, base.on_object
+
+        def handlers(track: str) -> RelaySubscriptionHandlers:
+            def subscribed(info: SubscribeOk) -> None:
+                order.append(f"{track} subscribed")
+                on_subscribed(info)
+
+            def arrived(obj: MoqtObject) -> None:
+                order.append(f"{track} object")
+                on_object(obj)
+
+            return replace(base, on_subscribed=subscribed, on_object=arrived)
+
+        first = subscriber.subscribe(HUB_NAMESPACE, "video-mid", handlers("mid"))
+        await first.subscribed
+        for _ in range(3):
+            await (await write_group(mid, 2)).close()
+        frames = await asyncio.wait_for(take(reader, 6), 5)
+        assert [frame.group_id for frame in frames] == [0, 0, 1, 1, 2, 2]
+        first.cancel()
+
+        hub.subscribe_upstream("video-hi")
+        await (await write_group(hi, 2)).close()
+        await wait_for(lambda: hub.object_count("video-hi") == 2)
+        subscriber.subscribe(HUB_NAMESPACE, "video-hi", handlers("hi"))
+        frames = await asyncio.wait_for(take(reader, 2), 5)
+        assert [event for event in order if event.startswith("hi")] == ["hi subscribed", "hi object", "hi object"]
+        assert sequencer.stats.behind == 0
+        assert ids(frames) == [(0, 0, "restart"), (0, 1, None)]
+    finally:
+        subscriber.close()
+        await publisher.close()
+        hub.destroy()

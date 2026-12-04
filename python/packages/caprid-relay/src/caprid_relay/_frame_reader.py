@@ -80,6 +80,9 @@ class FrameReader(Generic[F]):
         self._sequencer = sequencer
         self._changed: asyncio.Event | None = None
         self._closed = False
+        # An object arrived since the sequencer last started over: a subscription accepted now is a later one on this
+        # reader (an application reuses it for a new want, or a want's next track), whose group IDs are its own.
+        self._read = False
         self._arrivals = None if reporting is None else ArrivalReport(reporting, sequencer)
 
     @property
@@ -141,7 +144,9 @@ class FrameReader(Generic[F]):
         on_switched: Callable[[WantSwitchedInfo], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> WantHandlers:
-        """Handlers for a want. A Restart and a Move start the sequencer over; the application's callbacks run after.
+        """Handlers for a want. A Restart and a Move start the sequencer over; the application's callbacks run after. So
+        does a later subscription accepted after the reader read objects (a new want handed the same reader), since its
+        group IDs are its own track's.
         ``on_subscribed`` gets the track as its third argument when it takes one, as a want's own does."""
         application_subscribed = None if on_subscribed is None else _with_track(on_subscribed)
 
@@ -155,7 +160,7 @@ class FrameReader(Generic[F]):
         def restarted(reason: RestartReason, namespace: tuple[str, ...]) -> None:
             if self._arrivals is not None:
                 self._arrivals.restarted()
-            self._event(self._sequencer.restart)
+            self._restart(self._sequencer.restart)
             if on_restarted is not None:
                 on_restarted(reason, namespace)
 
@@ -167,7 +172,7 @@ class FrameReader(Generic[F]):
             if self._arrivals is not None:
                 self._arrivals.restarted()
                 self._arrivals.target(info.to_namespace, info.to_track)
-            self._event(move)
+            self._restart(move)
             if on_switched is not None:
                 on_switched(info)
 
@@ -183,14 +188,29 @@ class FrameReader(Generic[F]):
         )
 
     def _subscribed(self, info: SubscribeOk) -> None:
-        if not self._closed:
+        if self._closed:
+            return
+        if self._read:
+            # A later subscription on a reader that already read one: start over, as at a Restart, so its frames are
+            # not judged behind the old track's groups. The first, and one right after a Restart (a want's retry), need
+            # not.
+            def resubscribe() -> None:
+                self._sequencer.restart()
+                self._sequencer.track_properties = info.track_properties
+
+            if self._arrivals is not None:
+                self._arrivals.restarted()
+            self._restart(resubscribe)
+        else:
             self._sequencer.track_properties = info.track_properties
             if self._arrivals is not None:
                 self._arrivals.subscribed()
 
     def _object(self, obj: MoqtObject) -> None:
-        if self._arrivals is not None and not self._closed:
-            self._arrivals.arrived(obj)
+        if not self._closed:
+            self._read = True
+            if self._arrivals is not None:
+                self._arrivals.arrived(obj)
         self._event(lambda: self._sequencer.object(obj))
 
     def _subgroup_end(self, end: SubgroupEnd) -> None:
@@ -200,6 +220,12 @@ class FrameReader(Generic[F]):
         self._event(lambda: self._sequencer.group_reset(reset.group_id))
 
     # --- delivery
+
+    def _restart(self, apply: Callable[[], None]) -> None:
+        """Start the sequencer over: what arrives next is a new subscription's."""
+        if not self._closed:
+            self._read = False
+        self._event(apply)
 
     def _event(self, apply: Callable[[], None]) -> None:
         if self._closed:

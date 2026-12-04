@@ -7,6 +7,16 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: a frame reader (`createFrameReader`) starts its sequencer over when a later subscription is accepted
+  after it read objects (`onSubscribed` with no Restart or Move since), as it already did at a want's Restart and Move,
+  and marks the next frame `restart`. An application that keeps one reader across wants, for example for a video layer
+  change through none (unwant video-mid, then want video-hi), had the new track's frames judged against the old track's
+  groups: group IDs count per track, so every frame of a track numbered below the old one was dropped as `behind` until
+  it passed it. On a Huddle call that hid a camera for 5 minutes (8,427 frames dropped), and froze video for 1.5 to
+  3.4 s on each layer change through none. The first subscription on a reader, and one right after a Restart, are
+  unchanged. The restart resets the playout clock, as a Move does: a clock the reader shares with an audio track is reset
+  too. The reader's diagnostics start their reorder count and delay spread over then. Nothing to change in an
+  application.
 - `@caprid/relay-quic`: a relay that dies without closing the connection (a crash, a killed process, a host that
   vanishes) is noticed in 3 to 4 s on a low-latency path instead of 10 to 14 s. The transport offers a 3 s QUIC idle timeout instead of 30 s,
   and sends its keep-alive PING after 1 s of silence instead of 4 s. QUIC uses the lower of the two ends' offers and

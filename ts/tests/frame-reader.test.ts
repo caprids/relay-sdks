@@ -33,12 +33,13 @@ function setup() {
   let nowUs = 0;
   const clock = createPlayoutClock({ now: () => nowUs });
   const frames: SequencedFrame[] = [];
-  const reader = createFrameReader(createFrameSequencer({ clock }), { onFrame: (frame) => frames.push(frame) });
+  const sequencer = createFrameSequencer({ clock });
+  const reader = createFrameReader(sequencer, { onFrame: (frame) => frames.push(frame) });
   const advance = (us: number) => {
     nowUs += us;
     vi.advanceTimersByTime(us / 1000);
   };
-  return { clock, frames, reader, advance };
+  return { clock, frames, sequencer, reader, advance };
 }
 
 afterEach(() => {
@@ -130,6 +131,49 @@ describe('createFrameReader', () => {
       [0, 0, 'restart'],
     ]);
     expect(frames[2]?.timestampUs).toBe(1000);
+  });
+
+  it('starts over when a later subscription is accepted after it read one, so the new track is not judged behind', () => {
+    // A want handed the same reader again, for another track (one simulcast layer, then another): group IDs count per
+    // track, so the new one's may sit far below the old one's.
+    const { frames, sequencer, reader } = setup();
+    const subscribed = { trackAlias: 1, parameters: {} as never, trackProperties: [] };
+    const readGroups = (groups: number[], startUs: number) => {
+      for (const [index, groupId] of groups.entries()) {
+        reader.onObject(object(groupId, 0, startUs + index * 1_000_000));
+        reader.onObject(object(groupId, 1, startUs + index * 1_000_000 + 33_333));
+        reader.onSubgroupEnd({ groupId });
+      }
+    };
+    reader.onSubscribed(subscribed);
+    readGroups([300, 301], 0);
+    expect(frames).toHaveLength(4);
+    reader.onSubscribed({ ...subscribed, trackAlias: 2 });
+    readGroups([140, 141, 142], 600_000_000);
+    expect(sequencer.stats.behind).toBe(0);
+    expect(ids(frames.slice(4))).toEqual([
+      [140, 0, 'restart'],
+      [140, 1],
+      [141, 0],
+      [141, 1],
+      [142, 0],
+      [142, 1],
+    ]);
+  });
+
+  it('does not start over at the first subscription, or at one right after a Restart', () => {
+    const { sequencer, reader } = setup();
+    const restart = vi.spyOn(sequencer, 'restart');
+    const subscribed = { trackAlias: 1, parameters: {} as never, trackProperties: [] };
+    reader.onSubscribed(subscribed);
+    expect(restart).not.toHaveBeenCalled();
+    reader.onObject(object(0, 0, 0));
+    reader.onRestarted();
+    reader.onSubscribed(subscribed);
+    expect(restart).toHaveBeenCalledOnce();
+    reader.onObject(object(5, 0, 0));
+    reader.onSubscribed(subscribed);
+    expect(restart).toHaveBeenCalledTimes(2);
   });
 
   it('ends the batch in hand when onFrame restarts the reader, and never interleaves batches', () => {
@@ -396,6 +440,54 @@ describe('createFrameReader through the relay hub', () => {
     group.abort();
     await vi.waitFor(() => expect(reading.resets).toEqual([0]));
     expect(reading.ends).toEqual([]);
+  });
+
+  // A reader kept across subscriptions (a want for one simulcast layer, then another) relies on each subscription's
+  // objects following its onSubscribed: the session holds a data stream that outraces SUBSCRIBE_OK until it is
+  // accepted. Here the second subscription's group arrives replayed from the relay's cache, at its acceptance.
+  it('reads a later subscription of another track, numbered below the first, on the same reader', async () => {
+    const hub = createRelayHub();
+    hubCleanup.push(() => hub.destroy());
+    const publisher = await connectRelayPublisher({ url, namespace, createTransport: hub.connectPublisher });
+    hubCleanup.push(() => publisher.close());
+    const subscriber = await connectRelaySubscriber({ url, createTransport: hub.connectSubscriber });
+    hubCleanup.push(() => subscriber.close());
+    const mid = publisher.registerTrack({ track: 'video-mid' });
+    const hi = publisher.registerTrack({ track: 'video-hi' });
+    const sequencer = createFrameSequencer({ clock: createPlayoutClock() });
+    const frames: SequencedFrame[] = [];
+    const order: string[] = [];
+    const reader = createFrameReader(sequencer, { onFrame: (frame) => frames.push(frame) });
+    const handlers = (track: string): RelaySubscriptionHandlers => ({
+      ...reader,
+      onSubscribed(info) {
+        order.push(`${track} subscribed`);
+        reader.onSubscribed(info);
+      },
+      onObject(object) {
+        order.push(`${track} object`);
+        reader.onObject(object);
+      },
+    });
+
+    const first = subscriber.subscribe({ namespace, track: 'video-mid' }, handlers('mid'));
+    await first.subscribed;
+    for (let index = 0; index < 3; index++) await (await writeGroup(mid, 2)).close();
+    await vi.waitFor(() => expect(frames).toHaveLength(6));
+    expect(frames.map((frame) => frame.groupId)).toEqual([0, 0, 1, 1, 2, 2]);
+    first.cancel();
+
+    hub.subscribeUpstream('video-hi');
+    await (await writeGroup(hi, 2)).close();
+    await vi.waitFor(() => expect(hub.objectCount('video-hi')).toBe(2));
+    subscriber.subscribe({ namespace, track: 'video-hi' }, handlers('hi'));
+    await vi.waitFor(() => expect(frames).toHaveLength(8));
+    expect(order.filter((event) => event.startsWith('hi'))).toEqual(['hi subscribed', 'hi object', 'hi object']);
+    expect(sequencer.stats.behind).toBe(0);
+    expect(ids(frames.slice(6))).toEqual([
+      [0, 0, 'restart'],
+      [0, 1],
+    ]);
   });
 
   it('replays an ended group, and its end, to a later subscriber', async () => {
