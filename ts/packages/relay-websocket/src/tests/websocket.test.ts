@@ -177,6 +177,9 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
     closed: 0,
     /** What the session wrote on each send stream it opened, in order. */
     sent: [] as number[][],
+    /** Set to hold every write on a send stream, as flow control does; aborts are counted in `aborted`. */
+    blockWrites: false,
+    aborted: 0,
     complete: () => {},
     fail: () => {},
     /** The relay opens its first stream, as its SETUP does. */
@@ -245,12 +248,22 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
       if (!this.#ready || this.#ended) return Promise.reject(new Error('not ready'));
       const chunks: number[] = [];
       control.sent.push(chunks);
-      return Promise.resolve(
-        new WritableStream<Uint8Array>({
-          write: (chunk) => {
-            chunks.push(...chunk);
-          },
-        }),
+      // Opened a task later, as a runtime's stream is once the peer has granted it.
+      return new Promise<void>((resolve) => setTimeout(resolve, 0)).then(
+        () =>
+          new WritableStream<Uint8Array>({
+            write: (chunk) => {
+              if (control.blockWrites) return new Promise<void>(() => {});
+              chunks.push(...chunk);
+              return undefined;
+            },
+            // As a runtime's stream does, it resets at once on abort, not after a write in flight.
+            start: (controller) => {
+              controller.signal.addEventListener('abort', () => {
+                control.aborted += 1;
+              });
+            },
+          }),
       );
     }
     createBidirectionalStream() {
@@ -574,16 +587,16 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
   it('moves the session to WebSocket, replaying what it wrote, once the SETUP deadline passes', async () => {
     const webTransport = fakeWebTransport('succeed');
     const onFallback = vi.fn();
-    const transport = new FallbackTransport(`${origin}/moq`, ['moqt-22'], { onFallback }, 100);
+    const transport = new FallbackTransport(`${origin}/moq`, ['moqt-22'], { onFallback }, 400);
     await transport.ready;
     expect(transport.framing).toBe('webtransport');
     // The session's CLIENT_SETUP goes out on WebTransport, which never answers.
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     await writer.write(Uint8Array.of(0x2f, 1, 2));
-    expect(webTransport.sent).toEqual([[0x2f, 1, 2]]);
     // No WebSocket until the deadline: a WebTransport ready this fast does not need one.
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(accepted).toEqual([]);
+    expect(webTransport.sent).toEqual([[0x2f, 1, 2]]);
 
     const peer = await nextAccepted();
     expect(peer.path).toBe('/moq');
@@ -597,7 +610,7 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     expect(onFallback).toHaveBeenCalledOnce();
     expect(onFallback.mock.calls[0]?.[0]).toBe(transport.fallback);
     expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
-    expect(String(transport.fallback?.error)).toMatch(/no SETUP .* within 100 ms/);
+    expect(String(transport.fallback?.error)).toMatch(/no SETUP .* within 400 ms/);
 
     // The relay's streams reach the session from WebSocket.
     const sent = (await peer.session.createUnidirectionalStream()).getWriter();
@@ -622,13 +635,13 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     expect(transport.framing).toBe('webtransport');
     expect(transport.fallback).toBeUndefined();
     await writer.write(Uint8Array.of(4));
-    expect(webTransport.sent).toEqual([[0x2f, 4]]);
+    await vi.waitFor(() => expect(webTransport.sent).toEqual([[0x2f, 4]]));
     transport.close();
   });
 
   it('keeps a WebSocket dial already under way until WebTransport has its SETUP, then moves to it', async () => {
     const webTransport = fakeWebTransport('manual');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 150);
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 400);
     // The WebSocket dial starts as `slow`, and WebTransport is ready before it.
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(transport.fallback).toEqual({ from: 'webtransport', to: 'websocket', reason: 'slow' });
@@ -689,5 +702,50 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     expect(connection.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'slow' });
     connection.transport.close();
     await expect(connection.ready).rejects.toBeDefined();
+  });
+
+  it('stays on WebTransport when the held WebSocket closes before the deadline', async () => {
+    const webTransport = fakeWebTransport('manual');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 600);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    webTransport.complete();
+    await transport.ready;
+    const peer = await nextAccepted();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    peer.session.close({ closeCode: 5, reason: 'gone' });
+    await vi.waitFor(() => expect(transport.fallback?.toError).toBeDefined());
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    expect(transport.framing).toBe('webtransport');
+    expect(webTransport.closed).toBe(0);
+    transport.close();
+  });
+
+  it('sends what was written while held, even when the caller reuses its buffer', async () => {
+    const webTransport = fakeWebTransport('succeed');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 1_000);
+    await transport.ready;
+    const writer = (await transport.createUnidirectionalStream()).getWriter();
+    const buffer = Uint8Array.of(1, 2, 3);
+    await writer.write(buffer);
+    buffer.fill(9);
+    await vi.waitFor(() => expect(webTransport.sent).toEqual([[1, 2, 3]]));
+    transport.close();
+  });
+
+  it('aborts a send stream at once while a write to it is blocked (TA-16)', async () => {
+    const webTransport = fakeWebTransport('succeed');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 1_000);
+    await transport.ready;
+    const writer = (await transport.createUnidirectionalStream()).getWriter();
+    webTransport.setup();
+    await vi.waitFor(() => expect(transport.fallback).toBeUndefined());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    webTransport.blockWrites = true;
+    const blocked = writer.write(Uint8Array.of(1));
+    blocked.catch(() => {});
+    await writer.abort(new Error('stop'));
+    await expect(blocked).rejects.toThrow('stop');
+    expect(webTransport.aborted).toBe(1);
+    transport.close();
   });
 });

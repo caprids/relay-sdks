@@ -109,22 +109,43 @@ class HeldSendStream {
   #aborted: { reason: unknown } | undefined;
   #target: Promise<WritableStreamDefaultWriter<Uint8Array>>;
   #controller!: WritableStreamDefaultController;
+  /** Rejects once the stream is aborted or fails, so a step blocked on the stream that carries it settles at once. */
+  readonly #failed: Promise<never>;
+  #fail!: (error: unknown) => void;
 
   constructor(opened: Promise<WritableStream<Uint8Array>>, options: MoqtSendStreamOptions | undefined) {
     this.options = options;
     this.#target = opened.then((stream) => stream.getWriter());
     this.#target.catch(() => {});
+    this.#failed = new Promise<never>((_, reject) => {
+      this.#fail = reject;
+    });
+    this.#failed.catch(() => {});
+    const pending = <T>(step: Promise<T>): Promise<T> => Promise.race([step, this.#failed]);
     this.writable = new WritableStream<Uint8Array>({
       start: (controller) => {
         this.#controller = controller;
+        // An abort reaches the stream that carries it at once, not after a write blocked on flow control (TA-16).
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            const reason = controller.signal.reason;
+            this.#aborted = { reason };
+            this.#fail(reason);
+            this.#target.then((writer) => writer.abort(reason)).catch(() => {});
+          },
+          { once: true },
+        );
       },
       write: async (chunk) => {
+        // A copy: the caller may reuse its buffer once the write resolves, which it does at once while held.
+        const bytes = chunk.slice();
         if (this.#chunks) {
-          this.#chunks.push(chunk.slice());
-          this.#target.then((writer) => writer.write(chunk)).catch(() => {});
+          this.#chunks.push(bytes);
+          this.#target.then((writer) => writer.write(bytes)).catch(() => {});
           return;
         }
-        await (await this.#target).write(chunk);
+        await pending(this.#target.then((writer) => writer.write(bytes)));
       },
       close: async () => {
         if (this.#chunks) {
@@ -132,12 +153,7 @@ class HeldSendStream {
           this.#target.then((writer) => writer.close()).catch(() => {});
           return;
         }
-        await (await this.#target).close();
-      },
-      abort: async (reason) => {
-        this.#aborted = { reason };
-        const writer = await this.#target.catch(() => undefined);
-        await writer?.abort(reason).catch(() => {});
+        await pending(this.#target.then((writer) => writer.close()));
       },
     });
   }
@@ -162,12 +178,15 @@ class HeldSendStream {
       if (this.#closing) writer.close().catch(() => {});
       return writer;
     });
+    this.#target.catch(() => {});
     this.#follow();
   }
 
   /** Fail the stream the session holds when the one that carries it fails. */
   #follow(): void {
     const fail = (error: unknown) => {
+      if (this.#aborted) return;
+      this.#fail(error);
       try {
         this.#controller.error(error);
       } catch {}
@@ -459,8 +478,22 @@ export class FallbackTransport implements MoqtTransport {
           if (!this.#cancel) return closeQuietly(webSocket);
           webSocketReady = webSocket;
           // Held while WebTransport's SETUP may still come; moved to at once when it is already late.
-          if (!this.#provisional) settle(webSocket, 'websocket');
-          else if (setupMissed) moveTo(webSocket);
+          if (!this.#provisional) return settle(webSocket, 'websocket');
+          if (setupMissed) return moveTo(webSocket);
+          // A held WebSocket that ends is no longer one to move to.
+          const lost = (outcome: unknown) => {
+            if (webSocketReady !== webSocket || this.#winner === webSocket || !this.#cancel) return;
+            webSocketReady = undefined;
+            this.#dials.delete(webSocket);
+            webSocketFailed(
+              outcome instanceof Error
+                ? outcome
+                : new WebSocketSessionError('the WebSocket closed while held in reserve', {
+                    close: outcome as CloseInfo,
+                  }),
+            );
+          };
+          webSocket.closed.then(lost, lost);
         },
         (error: unknown) => {
           this.#dials.delete(webSocket);
