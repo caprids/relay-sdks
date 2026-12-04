@@ -115,9 +115,16 @@ class HeldSendStream {
   /** Rejects once the stream is aborted or fails, so a step blocked on the stream that carries it settles at once. */
   readonly #failed: Promise<never>;
   #fail!: (error: unknown) => void;
+  /** The transport's `closed`, which a failure waits for (see {@link #follow}). */
+  readonly #transportClosed: Promise<unknown>;
 
-  constructor(opened: Promise<WritableStream<Uint8Array>>, options: MoqtSendStreamOptions | undefined) {
+  constructor(
+    opened: Promise<WritableStream<Uint8Array>>,
+    options: MoqtSendStreamOptions | undefined,
+    transportClosed: Promise<unknown>,
+  ) {
     this.options = options;
+    this.#transportClosed = transportClosed.catch(() => {});
     this.#target = opened.then((stream) => stream.getWriter());
     this.#target.catch(() => {});
     this.#failed = new Promise<never>((_, reject) => {
@@ -188,9 +195,15 @@ class HeldSendStream {
     this.#decide();
   }
 
-  /** Fail the stream the session holds when the one that carries it fails. */
+  /**
+   * Fail the stream the session holds when the one that carries it fails. Not before the transport's `closed` has had
+   * the chance to settle: a relay that ends the session before its SETUP, a credentials refusal among them, fails the
+   * streams too, and the session must read the close code first. The fallback's `closed` follows the dial's a few
+   * steps behind; a reset of this stream alone waits one task.
+   */
   #follow(): void {
-    const fail = (error: unknown) => {
+    const fail = async (error: unknown) => {
+      await Promise.race([this.#transportClosed, new Promise((resolve) => setTimeout(resolve, 0))]);
       if (this.#aborted) return;
       this.#fail(error);
       try {
@@ -302,7 +315,7 @@ export class FallbackTransport implements MoqtTransport {
   async createUnidirectionalStream(options?: MoqtSendStreamOptions): Promise<WritableStream<Uint8Array>> {
     const first = await this.#ready;
     if (this.#provisional === first) {
-      const held = new HeldSendStream(first.createUnidirectionalStream(options), options);
+      const held = new HeldSendStream(first.createUnidirectionalStream(options), options, this.closed);
       this.#held.add(held);
       return held.writable;
     }

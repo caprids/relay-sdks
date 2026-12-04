@@ -186,6 +186,72 @@ describe('framing on a WebSocket fallback connection', () => {
   });
 });
 
+describe('a credentials refusal before SETUP through the WebSocket fallback (#544)', () => {
+  // A WebTransport the relay refuses after reading CLIENT_SETUP: it errors the session's streams, then settles `closed`
+  // with UNAUTHORIZED, as a runtime may in either order.
+  class RefusingWebTransport {
+    #resolveClosed!: (info: { closeCode: number; reason: string }) => void;
+    #streams: WritableStreamDefaultController[] = [];
+    #incoming!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>;
+    get protocol() {
+      return 'moqt-22';
+    }
+    readonly ready = Promise.resolve();
+    readonly closed = new Promise<{ closeCode: number; reason: string }>((resolve) => {
+      this.#resolveClosed = resolve;
+    });
+    readonly incomingUnidirectionalStreams = new ReadableStream<ReadableStream<Uint8Array>>({
+      start: (controller) => {
+        this.#incoming = controller;
+      },
+    });
+    readonly incomingBidirectionalStreams = new ReadableStream();
+    close() {
+      this.#resolveClosed({ closeCode: 0, reason: '' });
+    }
+    async createUnidirectionalStream() {
+      return new WritableStream<Uint8Array>({
+        start: (controller) => {
+          this.#streams.push(controller);
+        },
+        // The relay reads the CLIENT_SETUP and refuses the token.
+        write: () => {
+          setTimeout(() => {
+            const error = Object.assign(new Error('session closed'), { source: 'session' });
+            for (const stream of this.#streams) stream.error(error);
+            try {
+              this.#incoming.error(error);
+            } catch {}
+            this.#resolveClosed({ closeCode: 0x2, reason: 'unauthorized' });
+          }, 0);
+        },
+      });
+    }
+    async createBidirectionalStream(): Promise<never> {
+      throw new Error('not used');
+    }
+  }
+
+  const factory: RelayTransportFactory = (endpoint, protocols) => {
+    const transport = new FallbackTransport(endpoint, protocols, {}, 1_000);
+    return { transport, ready: transport.ready, framing: 'webtransport' };
+  };
+
+  for (const [name, connect] of [
+    ['a publisher', () => connectRelayPublisher({ url, namespace: ['room'], createTransport: factory })],
+    ['a subscriber', () => connectRelaySubscriber({ url, createTransport: factory })],
+  ] as const) {
+    it(`reports UNAUTHORIZED to ${name}, not a transport error`, async () => {
+      vi.stubGlobal('WebTransport', RefusingWebTransport);
+      try {
+        await expect(connect()).rejects.toMatchObject({ code: 'UNAUTHORIZED', phase: 'connecting' });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  }
+});
+
 /** One supervised kind, driven through fake connections that each run on the framing given for them, in turn. */
 interface Kind {
   name: string;
