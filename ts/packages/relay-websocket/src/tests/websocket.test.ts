@@ -699,7 +699,9 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     const transport = new FallbackTransport('http://127.0.0.1:1/', ['moqt-22'], {}, 50);
     await transport.ready;
     await vi.waitFor(() => expect(transport.fallback?.toError).toBeDefined());
-    expect(transport.fallback).toMatchObject({ reason: 'failed' });
+    // WebTransport still carries the session: its SETUP was late, and it did not fail.
+    expect(transport.fallback).toMatchObject({ reason: 'slow' });
+    expect(String(transport.fallback?.error)).toMatch(/no SETUP/);
     expect(transport.framing).toBe('webtransport');
     transport.close();
   });
@@ -784,5 +786,27 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     await closing;
     expect(webTransport.sent).toEqual([[1]]);
     transport.close();
+  });
+
+  it('reports slow, not failed, when a late SETUP keeps WebTransport while the WebSocket still connects', async () => {
+    const silent = await silentServer();
+    try {
+      const webTransport = fakeWebTransport('succeed');
+      const onFallback = vi.fn();
+      const transport = new FallbackTransport(`${silent.origin}/`, ['moqt-22'], { onFallback }, 50);
+      await transport.ready;
+      // The deadline passes: the WebSocket dial starts, and cannot be ready.
+      await vi.waitFor(() => expect(silent.sockets.length).toBe(1));
+      expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'slow' });
+      expect(String(transport.fallback?.error)).toMatch(/no SETUP .* within 50 ms/);
+      webTransport.setup();
+      await vi.waitFor(() => expect(silent.ended).toBe(silent.sockets.length));
+      expect(transport.framing).toBe('webtransport');
+      expect(transport.fallback).toMatchObject({ reason: 'slow' });
+      expect(onFallback).not.toHaveBeenCalled();
+      transport.close();
+    } finally {
+      await stop(silent);
+    }
   });
 });

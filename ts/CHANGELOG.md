@@ -13,7 +13,8 @@ each section says what changed and what to do about it. How to cut a release is 
   `connectTimeoutMs`, and every reconnect did the same. Now the WebSocket dial is kept until the SETUP arrives, and if
   it has not come within 2 seconds of WebTransport being ready, the session moves to the WebSocket (dialed then if it
   was not already): the transport writes the session's CLIENT_SETUP again there and closes WebTransport. The connection
-  reports `framing: 'websocket'` and a `fallback` with `reason: 'failed'`. A relay that closes the WebTransport session
+  reports `framing: 'websocket'` and a `fallback` with `reason: 'failed'`; a SETUP that comes late, but before the
+  WebSocket is ready, keeps WebTransport, and the report says `slow`. A relay that closes the WebTransport session
   before its SETUP, as a credentials refusal does, is still not retried over WebSocket. Nothing to change in an
   application.
 - `@caprid/relay`, `@caprid/relay-websocket`: a WebSocket dial that fails while WebTransport is still dialing or waiting

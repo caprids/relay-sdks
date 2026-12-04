@@ -68,7 +68,8 @@ export interface TransportFallback {
   readonly to: TransportFraming;
   /**
    * `unavailable`: the runtime has no usable `from` transport. `slow`: its handshake had not completed within the
-   * factory's head start. `failed`: it failed, with `error`.
+   * factory's head start, or (with `error`) the relay's SETUP was late on it; `from` may still carry the connection.
+   * `failed`: it failed, or the connection moved off it, with `error`.
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
   /** What the `from` dial failed with, or what refused it: with `failed`, and with `unavailable` when the runtime refused the dial outright. */

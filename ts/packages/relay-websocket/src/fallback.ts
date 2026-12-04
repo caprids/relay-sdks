@@ -21,13 +21,14 @@ export interface WebSocketFallbackReport {
   readonly to: 'websocket';
   /**
    * `unavailable`: the runtime has no usable `WebTransport`, or refused the dial outright (`error`). `slow`: the
-   * WebTransport handshake had not completed within the WebSocket delay. `failed`: it failed, or the session it set
-   * up did not bring the relay's SETUP within 2 seconds, with `error`.
+   * WebTransport handshake had not completed within the WebSocket delay, or the relay's SETUP had not arrived on it
+   * within 2 seconds (with `error`); WebTransport may still carry the session. `failed`: the handshake failed, or the
+   * session moved to the WebSocket because the SETUP was late, with `error`.
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
   /**
-   * What the WebTransport dial failed with, or what refused it; or, with `failed` once WebTransport was ready, an error
-   * saying the relay's SETUP did not arrive on it in time.
+   * What the WebTransport dial failed with, or what refused it; or, once WebTransport was ready, an error saying the
+   * relay's SETUP did not arrive on it in time.
    */
   readonly error?: unknown;
   /**
@@ -49,8 +50,8 @@ export interface WebSocketFallbackOptions {
   /**
    * Called once when a connection ends up on WebSocket, with why WebTransport was not used. Branch on `report.reason`:
    * `unavailable` where the runtime has no usable `WebTransport` or refused the dial, `slow` where the WebSocket was
-   * ready before the WebTransport handshake completed, `failed` where that handshake failed or the relay's SETUP did not
-   * arrive on it within 2 seconds. `report.error` holds what failed or refused it. The report is the one the
+   * ready before the WebTransport handshake completed, `failed` where that handshake failed or the session moved off
+   * WebTransport because the relay's SETUP did not arrive on it within 2 seconds. `report.error` holds what failed or refused it. The report is the one the
    * connection's `fallback` holds. Not called for a connection
    * that stays on WebTransport, or one where both dials fail. For logging; it cannot change the outcome.
    */
@@ -283,9 +284,10 @@ export class FallbackTransport implements MoqtTransport {
   }
 
   /**
-   * Why the WebSocket dial started, once it has: set whichever dial then carries the session. Updated to `failed` when
-   * a slow WebTransport handshake fails, or when WebTransport is ready but the relay's SETUP does not arrive on it in
-   * time, and given `toError` when the WebSocket dial fails, while the race is undecided. It does not change once one
+   * Why the WebSocket dial started, once it has: set whichever dial then carries the session. Given the late-SETUP
+   * error, still `slow`, when WebTransport is ready but the relay's SETUP does not arrive on it in time; updated to
+   * `failed` when a slow WebTransport handshake fails or the session moves to the WebSocket; and given `toError` when
+   * the WebSocket dial fails, while the race is undecided. It does not change once one
    * dial carries the session for good. `undefined` while WebTransport alone is dialing, or once it won alone.
    */
   get fallback(): WebSocketFallbackReport | undefined {
@@ -427,7 +429,8 @@ export class FallbackTransport implements MoqtTransport {
         `the relay sent no SETUP over WebTransport within ${setupDeadlineMs} ms of its session being ready`,
       );
       if (!webSocketStarted) return dialWebSocket();
-      this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'failed', error: setupMissed };
+      // Late, not failed: WebTransport may yet carry the session if its SETUP comes before the WebSocket is ready.
+      this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'slow', error: setupMissed };
       if (webSocketReady) moveTo(webSocketReady);
     };
     /** Move the session from the provisional WebTransport to the WebSocket, writing again what it wrote. */
@@ -435,6 +438,8 @@ export class FallbackTransport implements MoqtTransport {
       const from = this.#provisional as Dial;
       // The session's writes so far were encoded for the version WebTransport selected.
       if (webSocket.protocol !== from.protocol) return settle(from, 'webtransport');
+      // Now WebTransport has failed to carry the session.
+      this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'failed', error: setupMissed };
       for (const held of this.#held) held.moveTo(webSocket.createUnidirectionalStream(held.options));
       this.#held.clear();
       this.#watch?.reader.cancel().catch(() => {});
@@ -459,7 +464,7 @@ export class FallbackTransport implements MoqtTransport {
       if (this.#provisional && !setupMissed) return;
       webSocketStarted = true;
       this.#fallback = setupMissed
-        ? { from: 'webtransport', to: 'websocket', reason: 'failed', error: setupMissed }
+        ? { from: 'webtransport', to: 'websocket', reason: 'slow', error: setupMissed }
         : webTransportPending
           ? { from: 'webtransport', to: 'websocket', reason: 'slow' }
           : webTransportFailed

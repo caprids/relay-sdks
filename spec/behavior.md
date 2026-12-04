@@ -78,8 +78,9 @@ against that file.
   WebSocket reports why, as one value on the connection and to the `onFallback` callback:
   `unavailable` (no usable WebTransport, or the runtime refused the dial), `slow` (WebSocket was
   ready before the WebTransport handshake completed) or `failed` (the handshake failed, including
-  after the WebSocket dial had started as `slow`, or the relay's SETUP did not arrive over
-  WebTransport in time). A WebSocket dial that fails while WebTransport is still dialing or waiting
+  after the WebSocket dial had started as `slow`, or the session moved because the relay's SETUP
+  did not arrive over WebTransport in time). While the late SETUP may still arrive, the report says
+  `slow` with an error naming the deadline, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
   for its SETUP is recorded on the report as `toError`, and a connection that then times out
   carries it as the `CONNECTION_TIMEOUT`'s cause. The connection fails only once both dials have
   failed, with the WebSocket dial's failure. Where the

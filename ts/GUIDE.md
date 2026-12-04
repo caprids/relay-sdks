@@ -572,8 +572,8 @@ SETUP arrives on it: until then the WebSocket dial is kept, and if that SETUP ha
 that fails sooner starts the WebSocket at once, and where the runtime has no usable WebTransport the
 fallback dials WebSocket straight away. `onFallback(report)` gets a `WebSocketFallbackReport`, the
 same one the connection's `fallback` holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket
-was ready first) or `'failed'` (the WebTransport handshake failed, or the relay's SETUP did not
-arrive over it in time), and `error` holds what went wrong on WebTransport. When the WebSocket dial
+was ready first, or the relay's SETUP was late over WebTransport) or `'failed'` (the WebTransport
+handshake failed, or the connection moved because that SETUP was late), and `error` holds what went wrong on WebTransport. When the WebSocket dial
 itself failed, `toError` holds why, and a connection that then times out carries it as its cause.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
