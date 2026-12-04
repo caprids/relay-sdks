@@ -24,7 +24,7 @@ export interface AudioKernel {
   readonly frameSize: number;
   /**
    * The delay the algorithm itself adds, in samples: output sample `n` answers input sample `n − latencyFrames`. The
-   * processor adds its own buffering on top (see {@link AudioProcessorReport.latencyFrames}).
+   * processor adds its own frame buffering on top, and reports the sum as its latency.
    */
   readonly latencyFrames: number;
   /**
