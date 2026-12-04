@@ -99,11 +99,15 @@ against that file.
 - Every connection says which transport it runs on, as `framing`: `webtransport`, `native-quic` or
   `websocket` ([TA-1](transport-adapter.md)), typed `TransportFraming` in TypeScript and `Framing` in
   Python ([#381](https://github.com/muxinc/relay-sdks/issues/381)). It is the transport factory's
-  `framing`, read once the transport is ready, the same value the connection's CLIENT_SETUP was
-  built for. A factory that leaves `framing` out is WebTransport, as SETUP takes it. On
-  `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the connection's life. A
-  `withWebSocketFallback()` connection reports the dial that won, never `webtransport` while both are
-  dialing, because the connection reads the factory only once `ready` has resolved. Python's default
+  `framing`, read once the transport is ready, the value the connection's CLIENT_SETUP is built
+  for, and read again in TypeScript once the relay's SETUP has arrived: a factory may move the
+  session between `webtransport` and `websocket`, which take the same SETUP, in between, and the
+  connection reports the second read. A factory that leaves `framing` out is WebTransport, as SETUP
+  takes it. On `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the
+  connection's life from then on. A `withWebSocketFallback()` connection reports the dial that
+  carries the session, never `webtransport` while both are dialing, because the connection reads
+  the factory only once `ready` has resolved, and `websocket` when the session moved there because
+  the relay's SETUP was late over WebTransport. Python's default
   factory gives `native-quic`; Python has no WebSocket transport, so `websocket` appears there only
   from an application's own factory. The supervised connections' `framing` follows the connection
   that serves ([supervised connections](#supervised-connections)).
