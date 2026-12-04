@@ -105,7 +105,9 @@ class HeldSendStream {
   readonly options: MoqtSendStreamOptions | undefined;
   /** What was written while held; unset once the dial is settled. */
   #chunks: Uint8Array[] | undefined = [];
-  #closing = false;
+  /** Resolves once the stream that carries it is decided: by {@link keep} or {@link moveTo}. */
+  readonly #decided: Promise<void>;
+  #decide!: () => void;
   #aborted: { reason: unknown } | undefined;
   #target: Promise<WritableStreamDefaultWriter<Uint8Array>>;
   #controller!: WritableStreamDefaultController;
@@ -121,6 +123,9 @@ class HeldSendStream {
       this.#fail = reject;
     });
     this.#failed.catch(() => {});
+    this.#decided = new Promise<void>((resolve) => {
+      this.#decide = resolve;
+    });
     const pending = <T>(step: Promise<T>): Promise<T> => Promise.race([step, this.#failed]);
     this.writable = new WritableStream<Uint8Array>({
       start: (controller) => {
@@ -148,12 +153,10 @@ class HeldSendStream {
         }
         await pending(this.#target.then((writer) => writer.write(bytes)));
       },
+      // Not before the stream that carries it is decided, so the close resolves only once that stream's FIN is sent
+      // (TA-15), and is not sent on a stream the session then moves off.
       close: async () => {
-        if (this.#chunks) {
-          this.#closing = true;
-          this.#target.then((writer) => writer.close()).catch(() => {});
-          return;
-        }
+        await pending(this.#decided);
         await pending(this.#target.then((writer) => writer.close()));
       },
     });
@@ -163,6 +166,7 @@ class HeldSendStream {
   keep(): void {
     this.#chunks = undefined;
     this.#follow();
+    this.#decide();
   }
 
   /** Carry it on `opened` instead, written again from the start. */
@@ -176,11 +180,11 @@ class HeldSendStream {
         return writer;
       }
       for (const chunk of chunks) writer.write(chunk).catch(() => {});
-      if (this.#closing) writer.close().catch(() => {});
       return writer;
     });
     this.#target.catch(() => {});
     this.#follow();
+    this.#decide();
   }
 
   /** Fail the stream the session holds when the one that carries it fails. */

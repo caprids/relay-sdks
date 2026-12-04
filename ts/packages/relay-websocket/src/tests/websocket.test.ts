@@ -752,4 +752,22 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     expect(webTransport.aborted).toBe(1);
     transport.close();
   });
+
+  it('resolves the close of a stream opened before SETUP only once the stream that carries it has closed (TA-15)', async () => {
+    const webTransport = fakeWebTransport('succeed');
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 1_000);
+    await transport.ready;
+    const writer = (await transport.createUnidirectionalStream()).getWriter();
+    await writer.write(Uint8Array.of(1));
+    let closed = false;
+    const closing = writer.close().then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(closed).toBe(false);
+    webTransport.setup();
+    await closing;
+    expect(webTransport.sent).toEqual([[1]]);
+    transport.close();
+  });
 });
