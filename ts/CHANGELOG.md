@@ -7,6 +7,17 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: `createAudioProcessor(context, { engines, mode })` runs microphone audio through a pluggable
+  engine in an `AudioWorklet` before it is encoded, the same in every browser. Its node takes the microphone on input
+  0 and, for an echo canceller, the far-end playback on input 1 (`AUDIO_PROCESSOR_REFERENCE_INPUT`). `setMode('off' |
+  id)` switches while audio flows. A failing engine passes audio through (`stats.state: 'failed'`). `stats` reports the
+  processing time per frame, the share of a core, overruns, and `latencyUs`, the delay to add to the source timeline's
+  `captureLatencyUs`. The first engine is `gtcrnEngine({ wasm })`, GTCRN neural noise suppression on
+  `@sapphi-red/gtcrn-wasm` 0.0.3's WebAssembly, which the application installs and serves: 31.9 ms added at 48 kHz,
+  31 dB less noise in the pauses of a test signal in headless Chromium. Other engines, such as DeepFilterNet3 or a
+  WebAssembly AEC3, implement `AudioProcessingEngine`. With a suppression engine, open the microphone with
+  `noiseSuppression: false`. Nothing changes for an application that does not call it, and the package still
+  carries no WebAssembly for it.
 - `@caprid/relay`: a frame reader (`createFrameReader`) starts its sequencer over when a later subscription is accepted
   after it read objects (`onSubscribed` with no Restart or Move since), as it already did at a want's Restart and Move,
   and marks the next frame `restart`. An application that keeps one reader across wants, for example for a video layer

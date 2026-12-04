@@ -41,7 +41,10 @@ export interface AudioKernel {
 export interface AudioKernelInit {
   /** The context's sample rate. A factory that cannot run at it throws. */
   sampleRate: number;
-  /** The engine's compiled WebAssembly module, from its `load()`, or `undefined` for an engine without one. */
+  /**
+   * The engine's WebAssembly, from its `load()`, compiled in the worklet scope; `undefined` for an engine without one.
+   * (Chromium cannot post a compiled module to a worklet, so the bytes travel and the worklet compiles them.)
+   */
   module: WebAssembly.Module | undefined;
   /** The engine's options, from its `load()`: anything structured clone carries. */
   options: unknown;
@@ -64,7 +67,7 @@ export type AudioProcessorCommand =
    * Run the engine `mode`, or pass audio through unchanged with `null`. `generation` counts the commands, and every
    * report names the latest one it reflects.
    */
-  | { type: 'use'; mode: string | null; generation: number; module?: WebAssembly.Module; options?: unknown }
+  | { type: 'use'; mode: string | null; generation: number; wasm?: ArrayBuffer | Uint8Array; options?: unknown }
   | { type: 'stop' };
 
 /** Where the processor stands. */
@@ -107,6 +110,8 @@ export interface AudioProcessorReport {
    */
   processingMsP95: number | null;
   processingMsMax: number | null;
+  /** Milliseconds kernels have spent processing, in all: over `processedFrames`, the share of a core they take. */
+  processingMs: number;
   timing: 'performance' | 'date';
   /**
    * Render quanta in which the kernel took longer than the quantum lasts: the rendering thread missed its deadline, or
@@ -159,6 +164,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
     blocks = 0;
     referenceFrames = 0;
     overruns = 0;
+    processingMs = 0;
     readonly timings: Float32Array;
     timed = 0;
     readonly reportFrames: number;
@@ -198,9 +204,13 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
       }
       // A newer command, or a stop, while the kernel is created makes it stale: it is destroyed unused.
       const current = () => !this.stopped && this.generation === generation;
-      try {
-        Promise.resolve(factory({ sampleRate, module: command.module, options: command.options })).then(
+      const { wasm, options } = command;
+      // Compiled off the rendering thread's critical path: a synchronous compile would stall a quantum.
+      (wasm ? WebAssembly.compile(wasm as Uint8Array<ArrayBuffer>) : Promise.resolve(undefined))
+        .then((module) => (current() ? factory({ sampleRate, module, options }) : undefined))
+        .then(
           (kernel) => {
+            if (!kernel) return;
             if (current()) this.start(kernel);
             else kernel.destroy?.();
           },
@@ -208,9 +218,6 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
             if (current()) this.fail(error);
           }
         );
-      } catch (error) {
-        this.fail(error);
-      }
     }
 
     start(kernel: AudioKernel) {
@@ -278,6 +285,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
         kernel.process(running.input, running.referenced ? running.reference : undefined, running.output);
         const took = now() - started;
         spent += took;
+        this.processingMs += took;
         running.referenced = false;
         this.timings[this.timed % this.timings.length] = took;
         this.timed++;
@@ -322,6 +330,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
         referenceFrames: this.referenceFrames,
         processingMsP95: p95,
         processingMsMax: max,
+        processingMs: this.processingMs,
         timing: clock ? 'performance' : 'date',
         overruns: this.overruns,
         error: this.error,

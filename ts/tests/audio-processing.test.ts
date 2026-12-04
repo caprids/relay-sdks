@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import {
   AUDIO_PROCESSOR_REFERENCE_INPUT,
+  type AudioEngineAssets,
   type AudioKernelInit,
   type AudioProcessingEngine,
   type AudioProcessor,
@@ -128,15 +129,17 @@ function scaleEngine(options: { id?: string; frameSize?: number; latencyFrames?:
       },
     });
   };
-  const load = vi.fn(async () => ({
-    options: {
-      frameSize: options.frameSize ?? 480,
-      latencyFrames: options.latencyFrames ?? 0,
-      scale: 0.5,
-      subtract: 1,
-      fail: options.fail,
-    },
-  }));
+  const load = vi.fn(
+    async (): Promise<AudioEngineAssets> => ({
+      options: {
+        frameSize: options.frameSize ?? 480,
+        latencyFrames: options.latencyFrames ?? 0,
+        scale: 0.5,
+        subtract: 1,
+        fail: options.fail,
+      },
+    }),
+  );
   return {
     id: options.id ?? 'scale',
     kind: 'echo-cancellation',
@@ -296,6 +299,8 @@ describe('createAudioProcessor', () => {
     node.render(new Float32Array(QUANTUM * 4));
     expect(processor.stats.overruns).toBe(4);
     expect(processor.stats.processingMsMax).toBe(3);
+    // 3 frames of 2 ms and 4 of 3 ms, over 7 × 128 frames.
+    expect(processor.stats.load).toBeCloseTo((18 * RATE) / 1000 / (7 * QUANTUM), 6);
     expect(processor.stats.timing).toBe('performance');
   });
 
@@ -345,7 +350,7 @@ describe('gtcrnEngine', () => {
       if (Math.floor(t * 4) % 2 === 0) for (let h = 1; h <= 8; h++) voice += Math.sin(2 * Math.PI * 150 * h * t) / h;
       seed = (seed * 1_103_515_245 + 12_345) & 0x7fffffff;
       clean[index] = 0.1 * voice;
-      noisy[index] = clean[index] + 0.03 * ((seed / 0x7fffffff) * 2 - 1);
+      noisy[index] = (clean[index] as number) + 0.03 * ((seed / 0x7fffffff) * 2 - 1);
     }
     return { clean, noisy };
   }
@@ -388,6 +393,8 @@ describe('gtcrnEngine', () => {
       expect(rms(voice(output, latency)) / rms(voice(clean, 0))).toBeGreaterThan(0.5);
       expect(processor.stats.state).toBe('active');
       expect(processor.stats.blocks).toBe(Math.floor((RATE * 3) / 768));
+      expect(processor.stats.load).toBeGreaterThan(0);
+      expect(processor.stats.load).toBeLessThan(1);
     } finally {
       processor?.close();
     }

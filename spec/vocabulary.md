@@ -919,6 +919,32 @@ bumped per start: `reports` counts reports, and two meanings in one counter woul
 to read. `dryAtUs` and `heldUntilUs` are timeline timestamps, so they end in `Us` like `fromUs` and
 `untilUs`.
 
+## Audio processing: `createAudioProcessor`, `AudioProcessingEngine`
+
+Microphone audio run through a pluggable engine (neural noise suppression, echo cancellation) in an
+`AudioWorklet` before it is encoded; its design is in
+[media-layer.md](media-layer.md#audio-processing). TypeScript only, in `@caprid/moq-media`. The
+engines' WebAssembly is the application's to install and serve: the format package depends on the
+core only, and carries none.
+
+| Concept | TypeScript | Python |
+| --- | --- | --- |
+| One processor per microphone path | `await createAudioProcessor<Node>(context, { engines, mode, onstats, reportIntervalMs })` → `AudioProcessor { node, mode, modes, setMode(mode), stats, latencyUs, close() }` (`AudioProcessorOptions`, `AudioProcessingContext`) | — |
+| The mode that runs no engine | `AUDIO_PROCESSING_OFF` (`'off'`) | — |
+| The node's input for the far-end audio an echo canceller removes | `AUDIO_PROCESSOR_REFERENCE_INPUT` (1): `player.output.connect(processor.node, 0, AUDIO_PROCESSOR_REFERENCE_INPUT)` | — |
+| Where it stands | `processor.stats`: `AudioProcessorStats { mode, state, latencyUs, renderedUs, processedUs, blocks, referenceUs, processingMsP95, processingMsMax, load, timing, overruns, error, reports }`; `AudioProcessorState` (`off`, `loading`, `active`, `failed`) | — |
+| An algorithm it can run | `AudioProcessingEngine { id, kind, usesReference, kernelSource, load() }` → `AudioEngineAssets { wasm?, options? }` | — |
+| What runs in the worklet | `AudioKernelFactory(init: AudioKernelInit { sampleRate, module, options })` → `AudioKernel { frameSize, latencyFrames, process(input, reference, output), destroy?() }` | — |
+| GTCRN noise suppression | `gtcrnEngine({ wasm, id? })` (`GtcrnEngineOptions`, `GtcrnWasmSource`); `GTCRN_WASM_VERSION` (`'0.0.3'`, the `@sapphi-red/gtcrn-wasm` release it adapts) | — |
+
+"Processor", not "filter" or "effect": it is the `AudioWorkletProcessor` that runs the engine, and it
+is not always a filter (an echo canceller reads a second input). "Engine" is the algorithm, "kernel"
+one instance of it in the worklet, as a WebAssembly module and its instance. "Mode", not "engine",
+for what `setMode` takes, because `off` is a mode and no engine. `latencyUs` is the delay the
+processor adds, which the application adds to the source timeline's `captureLatencyUs`. `load` is
+a share of a core (0.02 is 2 %), not milliseconds. "Reference" is AEC3's and the WebRTC audio
+processing module's word for the far-end signal.
+
 ## Video playout: `createVideoPlayer`
 
 A headless player for one video track. It decodes with WebCodecs and hands each decoded frame to a

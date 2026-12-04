@@ -177,6 +177,45 @@ const decision = playout.due(frame.timestamp);
 if (decision.action === 'wait') setTimeout(retry, decision.waitUs / 1000);
 ```
 
+## Audio processing before the encoder
+
+`createAudioProcessor(context, { engines, mode })` runs the microphone through a pluggable engine in an `AudioWorklet`
+before it is captured and encoded: neural noise suppression, or echo cancellation, the same in every browser.
+Connect the microphone's source node to `processor.node`, and the node to the capture worklet. `setMode('off')` or
+`setMode(engine.id)` switches while audio flows. A failing engine leaves audio passing through, with `stats.state`
+`failed` and `stats.error` saying why.
+
+- `gtcrnEngine({ wasm })` is GTCRN noise suppression, a small streaming network that removes steady and non-steady
+  noise such as typing and fans, but not other voices. It is about 2% of an Apple Silicon core, and it adds 31.9 ms at
+  48 kHz. Install `@sapphi-red/gtcrn-wasm` at `GTCRN_WASM_VERSION` and pass its `gtcrn.wasm` as bytes or a URL. This
+  package carries no WebAssembly for it.
+- Any other engine, such as DeepFilterNet3, a commercial suppressor, or a WebAssembly echo canceller, implements
+  `AudioProcessingEngine`. That is a kernel factory's source, which runs in the worklet, and a `load()` that fetches
+  its WebAssembly. The kernel processes fixed frames and gets the reference too: the far-end audio connected to input
+  `AUDIO_PROCESSOR_REFERENCE_INPUT`.
+- Open the microphone with `noiseSuppression: false` when a suppression engine runs, so the browser's own filter does
+  not run as well. With an echo canceller, set `echoCancellation: false`, connect `player.output` to the reference
+  input too, and play it directly instead of through `createEchoCancellationLoopback`.
+- `processor.latencyUs` is the delay the processor adds: frame buffering plus the engine's own. Add it to the source
+  timeline's `captureLatencyUs`, or audio is stamped that much late.
+- `processor.stats` reports processed audio, the 95th percentile and the longest frame time, the share of a core
+  (`load`), and `overruns`, the render quanta in which the engine took longer than the quantum lasts.
+
+```ts
+import gtcrnWasmUrl from '@sapphi-red/gtcrn-wasm/gtcrn.wasm?url'; // Vite; any bundler's asset URL will do
+
+const stream = await navigator.mediaDevices.getUserMedia({ audio: { noiseSuppression: false } });
+const processor = await createAudioProcessor<AudioWorkletNode>(context, {
+  engines: [gtcrnEngine({ wasm: gtcrnWasmUrl })],
+});
+context.createMediaStreamSource(stream).connect(processor.node);
+processor.node.connect(captureNode);
+await processor.setMode('gtcrn'); // rejects, passing audio through, if GTCRN cannot run
+timeline.captureLatencyUs = microphoneLatencyUs + processor.latencyUs; // again after each setMode
+```
+
+See [audio processing](https://github.com/caprids/relay-sdks/blob/main/spec/media-layer.md#audio-processing).
+
 ## Reading subscribed media
 
 A subscriber reads an object's timestamp with `locTimestampUs(object.properties, { trackProperties })`, passing the

@@ -35,8 +35,11 @@ export const AUDIO_PROCESSOR_REFERENCE_INPUT = 1;
 
 /** What an engine's `load()` resolves with, handed to its kernel factory in the worklet. */
 export interface AudioEngineAssets {
-  /** The engine's WebAssembly, compiled on the main thread, which the worklet scope cannot fetch from. */
-  module?: WebAssembly.Module;
+  /**
+   * The engine's WebAssembly bytes, fetched on the main thread (the worklet scope cannot fetch) and compiled in the
+   * worklet scope for the kernel. Copied to each processor that selects the engine.
+   */
+  wasm?: ArrayBuffer | Uint8Array<ArrayBuffer>;
   /** Anything else the kernel needs: anything structured clone carries. */
   options?: unknown;
 }
@@ -61,7 +64,7 @@ export interface AudioProcessingEngine {
    * it is evaluated in the worklet scope. A function's `toString()` qualifies.
    */
   readonly kernelSource: string;
-  /** Fetch and compile what the kernel needs. Called once per processor that selects it; cache it to share. */
+  /** Fetch what the kernel needs. Called each time a processor selects it: cache what it fetched. */
   load(): Promise<AudioEngineAssets>;
 }
 
@@ -99,16 +102,24 @@ export interface AudioProcessorStats {
    * frame buffering; 0 when passing through. Add it to the capture latency the source timeline subtracts.
    */
   latencyUs: number;
-  /** Microseconds of audio rendered, and of audio an engine processed. */
+  /** Microseconds of audio rendered. */
   renderedUs: number;
+  /** Microseconds of audio an engine processed. */
   processedUs: number;
   /** Engine frames processed. */
   blocks: number;
   /** Microseconds rendered while something was connected to the reference input. */
   referenceUs: number;
-  /** The 95th percentile and the longest time one engine frame took, in milliseconds, over the latest frames. */
+  /** The 95th percentile of the time one engine frame took, in milliseconds, over the latest frames. */
   processingMsP95: number | null;
+  /** The longest time one engine frame took over the latest frames, in milliseconds. */
   processingMsMax: number | null;
+  /**
+   * The share of one core the engine has taken, in all: its processing time over the audio it processed (0.02 is 2%).
+   * `null` before it processed any. With `date` timing each frame's time is whole milliseconds, but over many frames
+   * the share stays close.
+   */
+  load: number | null;
   /** The clock those were measured with: `date` (whole milliseconds) in a worklet scope without `performance`. */
   timing: 'performance' | 'date';
   /** Render quanta in which the engine took longer than the quantum lasts: the device is too slow for it. */
@@ -273,6 +284,7 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
     referenceUs: 0,
     processingMsP95: null,
     processingMsMax: null,
+    load: null,
     timing: 'performance',
     overruns: 0,
     error: null,
@@ -302,6 +314,7 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
     stats.referenceUs = toUs(data.referenceFrames);
     stats.processingMsP95 = data.processingMsP95;
     stats.processingMsMax = data.processingMsMax;
+    stats.load = data.processedFrames > 0 ? (data.processingMs * sampleRate) / 1000 / data.processedFrames : null;
     stats.timing = data.timing;
     stats.overruns = data.overruns;
     stats.error = localError ?? data.error;
@@ -348,7 +361,7 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
       return;
     }
     const command: AudioProcessorCommand = { type: 'use', mode: engine.id, generation: at };
-    if (assets.module) command.module = assets.module;
+    if (assets.wasm) command.wasm = assets.wasm;
     if (assets.options !== undefined) command.options = assets.options;
     node.port.postMessage(command);
     return ran;

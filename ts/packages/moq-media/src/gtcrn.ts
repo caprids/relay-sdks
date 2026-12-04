@@ -9,46 +9,18 @@ import type { AudioEngineAssets, AudioKernel, AudioKernelInit, AudioProcessingEn
 /** The `@sapphi-red/gtcrn-wasm` release whose `gtcrn.wasm` the adapter is written against. */
 export const GTCRN_WASM_VERSION = '0.0.3';
 
-/** Where the GTCRN WebAssembly comes from: its bytes, its compiled module, a URL to fetch, or a function giving one. */
-export type GtcrnWasmSource =
-  | ArrayBuffer
-  | ArrayBufferView<ArrayBuffer>
-  | WebAssembly.Module
-  | URL
-  | string
-  | (() => Promise<ArrayBuffer | ArrayBufferView<ArrayBuffer> | WebAssembly.Module>);
+/** Where the GTCRN WebAssembly comes from: its bytes, a URL to fetch, or a function giving its bytes. */
+export type GtcrnWasmSource = ArrayBuffer | Uint8Array<ArrayBuffer> | URL | string | (() => Promise<ArrayBuffer>);
 
 /** Options for {@link gtcrnEngine}. */
 export interface GtcrnEngineOptions {
   /**
    * `gtcrn.wasm` from `@sapphi-red/gtcrn-wasm` {@link GTCRN_WASM_VERSION} (its `@sapphi-red/gtcrn-wasm/gtcrn.wasm`
-   * export). Fetched and compiled the first time a processor selects the engine.
+   * export). Fetched the first time a processor selects the engine, and compiled in each processor's worklet.
    */
   wasm: GtcrnWasmSource;
   /** The engine's mode id. Default `gtcrn`. */
   id?: string;
-}
-
-// The module's minified Emscripten interface: what the adapter imports and calls, checked before a kernel runs.
-const IMPORTS = ['a.a:function', 'a.b:function'];
-const EXPORTS = [
-  'c:memory',
-  'd:function',
-  'e:function',
-  'f:function',
-  'g:function',
-  'i:function',
-  'j:function',
-  'k:function',
-];
-
-/** Fails unless `module` has the interface of the `gtcrn.wasm` the adapter knows. */
-function checkGtcrnModule(module: WebAssembly.Module): void {
-  const imports = WebAssembly.Module.imports(module).map(({ module, name, kind }) => `${module}.${name}:${kind}`);
-  const exports = new Set(WebAssembly.Module.exports(module).map(({ name, kind }) => `${name}:${kind}`));
-  if (imports.join() !== IMPORTS.join() || EXPORTS.some((name) => !exports.has(name))) {
-    throw new Error(`Not the gtcrn.wasm of @sapphi-red/gtcrn-wasm ${GTCRN_WASM_VERSION}: its interface differs`);
-  }
 }
 
 /**
@@ -63,6 +35,22 @@ function gtcrnKernel(init: AudioKernelInit): Promise<AudioKernel> {
   }
   const module = init.module;
   if (!module) return Promise.reject(new Error('GTCRN needs its WebAssembly module'));
+  // The module's minified Emscripten interface, which the calls below depend on: `@sapphi-red/gtcrn-wasm` 0.0.3's.
+  const imports = WebAssembly.Module.imports(module).map((entry) => `${entry.module}.${entry.name}:${entry.kind}`);
+  const exports = new Set(WebAssembly.Module.exports(module).map((entry) => `${entry.name}:${entry.kind}`));
+  const expected = [
+    'c:memory',
+    'd:function',
+    'e:function',
+    'f:function',
+    'g:function',
+    'i:function',
+    'j:function',
+    'k:function',
+  ];
+  if (imports.join() !== 'a.a:function,a.b:function' || expected.some((name) => !exports.has(name))) {
+    return Promise.reject(new Error('Not the gtcrn.wasm of @sapphi-red/gtcrn-wasm 0.0.3: its interface differs'));
+  }
   interface Exports {
     c: WebAssembly.Memory;
     d(): void;
@@ -74,7 +62,7 @@ function gtcrnKernel(init: AudioKernelInit): Promise<AudioKernel> {
     k(size: number): number;
   }
   let memory: WebAssembly.Memory | undefined;
-  const imports = {
+  const environment = {
     a: {
       // __assert_fail
       a: () => {
@@ -94,7 +82,7 @@ function gtcrnKernel(init: AudioKernelInit): Promise<AudioKernel> {
       },
     },
   };
-  return WebAssembly.instantiate(module, imports).then((instance) => {
+  return WebAssembly.instantiate(module, environment).then((instance) => {
     const wasm = instance.exports as unknown as Exports;
     memory = wasm.c;
     wasm.d();
@@ -138,15 +126,12 @@ function gtcrnKernel(init: AudioKernelInit): Promise<AudioKernel> {
   });
 }
 
-async function resolveWasm(source: GtcrnWasmSource): Promise<WebAssembly.Module> {
+async function fetchWasm(source: GtcrnWasmSource): Promise<ArrayBuffer | Uint8Array<ArrayBuffer>> {
   const resolved = typeof source === 'function' ? await source() : source;
-  if (resolved instanceof WebAssembly.Module) return resolved;
-  if (typeof resolved === 'string' || resolved instanceof URL) {
-    const response = await fetch(resolved);
-    if (!response.ok) throw new Error(`Could not fetch the GTCRN WebAssembly: HTTP ${response.status}`);
-    return WebAssembly.compile(await response.arrayBuffer());
-  }
-  return WebAssembly.compile(resolved);
+  if (typeof resolved !== 'string' && !(resolved instanceof URL)) return resolved;
+  const response = await fetch(resolved);
+  if (!response.ok) throw new Error(`Could not fetch the GTCRN WebAssembly: HTTP ${response.status}`);
+  return response.arrayBuffer();
 }
 
 /**
@@ -160,7 +145,8 @@ async function resolveWasm(source: GtcrnWasmSource): Promise<WebAssembly.Module>
  * const engine = gtcrnEngine({ wasm: gtcrnWasmUrl });
  * ```
  *
- * The module is fetched and compiled once per engine, the first time a processor selects it.
+ * The WebAssembly is fetched once per engine, the first time a processor selects it. The kernel checks that it has
+ * the interface of the version the adapter is written against before running it.
  */
 export function gtcrnEngine(options: GtcrnEngineOptions): AudioProcessingEngine {
   let loading: Promise<AudioEngineAssets> | undefined;
@@ -170,11 +156,8 @@ export function gtcrnEngine(options: GtcrnEngineOptions): AudioProcessingEngine 
     usesReference: false,
     kernelSource: gtcrnKernel.toString(),
     load() {
-      loading ??= resolveWasm(options.wasm).then(
-        (module) => {
-          checkGtcrnModule(module);
-          return { module };
-        },
+      loading ??= fetchWasm(options.wasm).then(
+        (wasm) => ({ wasm }),
         (error: unknown) => {
           loading = undefined;
           throw error;
