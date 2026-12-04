@@ -7,6 +7,8 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+## 0.8.0
+
 - `@caprid/relay`: a frame reader (`createFrameReader`) starts its sequencer over when a later subscription is accepted
   after it read objects (`onSubscribed` with no Restart or Move since), as it already did at a want's Restart and Move,
   and marks the next frame `restart`. An application that keeps one reader across wants, for example for a video layer
@@ -38,17 +40,19 @@ each section says what changed and what to do about it. How to cut a release is 
   unidirectional stream a second on an idle session and none on one that carries media. Pass
   `keepAlive: { intervalMs }` to change the interval, or `keepAlive: false` for the old behavior, for example in a test
   that counts the streams a connection opens.
-- `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the supervised subscriber's
-  `fill(key, range, options)` ask the relay again for groups a subscription missed while it keeps delivering. They are
-  opt-in and for completeness (speech-to-text, recording, agents), never for live playout: fetched audio arrives
-  seconds after capture, and the live audio player drops audio more than 40 ms late. The objects arrive on the new
-  `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live objects, and carry
-  no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone FETCH per group, at
-  most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through 0.17.18 serves one
-  group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with cause `groups` or
-  `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a failed group does
-  not stop the others. A fill ends with its subscription. A test double of `SubscriptionEvent` consumers needs a
-  `fillObject` case.
+- **Breaking** (types only), `@caprid/relay`: fills. `subscription.fill({ startGroup, endGroup }, options)` and the
+  supervised subscriber's `fill(key, range, options)` ask the relay again for groups a subscription missed while it
+  keeps delivering. They are opt-in and for completeness (speech-to-text, recording, agents), never for live playout:
+  fetched audio arrives seconds after capture, and the live audio player drops audio more than 40 ms late. The objects
+  arrive on the new `onFillObject` (a `fillObject` event; on `WantHandlers` too), never on `onObject`, may repeat live
+  objects, and carry no LOC timestamp from moq-relay 0.17.x, so place them by group ID. A fill sends one standalone
+  FETCH per group, at most `maxInFlight` (default 8) at once and at `priority` 255 by default, because moq-relay through
+  0.17.18 serves one group per FETCH. The returned `RelayFill`'s `ended` resolves a `FillEnd` (`complete`, `failed` with
+  cause `groups` or `subscription-ended`, or `cancelled`) whose `failedGroups` lists every group that failed and why: a
+  failed group does not stop the others. A fill ends with its subscription. What breaks is type checking, not behaviour:
+  a `switch` over `SubscriptionEvent` that must be exhaustive (one that ends in a `never` check) needs a `fillObject`
+  case, and a hand-written `RelaySubscription` or `SupervisedSubscriber`, such as a test double, needs the new `fill`
+  method.
 - `@caprid/relay`: the supervised subscriber's `catchUp(key)` is make-before-break. It opens the replacement while the
   late subscription keeps delivering and cancels the late one at the replacement's first object, dropping the
   objects it already delivered; `onRestarted('catch-up')` and then `onSubscribed` run at that cutover instead of at
