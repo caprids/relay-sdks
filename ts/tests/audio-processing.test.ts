@@ -320,6 +320,25 @@ describe('createAudioProcessor', () => {
     expect(processor.stats).toMatchObject({ state: 'active', error: null });
   });
 
+  it('reports no delay once a switch away from a running engine fails, before the worklet reports', async () => {
+    const failing = scaleEngine({ id: 'failing' });
+    failing.load.mockRejectedValueOnce(new Error('HTTP 404'));
+    const processor = await create({ engines: [scaleEngine({ frameSize: 768, latencyFrames: 890 }), failing] });
+    await processor.setMode('scale');
+    expect(processor.latencyUs).toBeGreaterThan(0);
+    // Messages to the worklet arrive a task later, as across a real port: the load fails first.
+    const deliver = node.port.postMessage;
+    node.port.postMessage = (message) => setTimeout(() => deliver(message), 0);
+    const switching = processor.setMode('failing');
+    expect(processor.latencyUs).toBe(0);
+    await expect(switching).rejects.toThrow('HTTP 404');
+    expect(processor.stats).toMatchObject({ state: 'failed', error: 'HTTP 404', latencyUs: 0 });
+    await settle();
+    expect(processor.stats).toMatchObject({ state: 'failed', latencyUs: 0 });
+    const input = ramp(QUANTUM);
+    expect(node.render(input)).toEqual(input);
+  });
+
   it('fails open when the kernel throws', async () => {
     const engine = scaleEngine({ frameSize: 128 });
     engine.load.mockResolvedValueOnce({

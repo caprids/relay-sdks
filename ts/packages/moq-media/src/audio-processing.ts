@@ -336,6 +336,9 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
     stats.error = null;
     const at = ++generation;
     stats.state = engine ? 'loading' : 'off';
+    // The worklet drops the current engine on this switch's first message, so audio passes through with no delay
+    // until the next one runs: say so now, not when its report comes back.
+    stats.latencyUs = 0;
     // A later switch settles every earlier one at once: they ran, or were replaced, which the caller asked for.
     for (const waiter of waiting.values()) waiter.resolve();
     waiting.clear();
@@ -365,6 +368,7 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
         localError = failure.message;
         stats.state = 'failed';
         stats.error = failure.message;
+        stats.latencyUs = 0;
         waiting.get(at)?.reject(failure);
         waiting.delete(at);
         node.port.postMessage({ type: 'use', mode: null, generation: at });
