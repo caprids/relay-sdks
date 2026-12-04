@@ -26,6 +26,10 @@ is in [docs/releasing.md](../docs/releasing.md).
   TypeScript SDK. Each accepted subscription (`on_subscribed`) measures from its own first object, so a reader the
   application keeps across wants no longer reports the time between one want ending and a later want's first object
   as an `arrival-gap`. A stall within a want is still a gap. Nothing to change in an application.
+- `caprid-relay`: a `FrameWriter` with `diagnostics` sends a frame whose `timestamp_us` is an `int` too large for a
+  float, such as `10**400` (#586). It used to raise `OverflowError` from `write` while counting input gaps, so the frame
+  was never sent. Gap counting now treats such a timestamp like a non-finite one and uses the LOC Timestamp in the
+  frame's properties. Nothing to change in an application.
 
 ## 0.7.0
 

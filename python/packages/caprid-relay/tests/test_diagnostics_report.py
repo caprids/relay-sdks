@@ -725,6 +725,22 @@ async def test_the_frame_writer_reports_a_gap_in_the_media_timestamps_handed_to_
     await writer.close()
 
 
+@pytest.mark.parametrize("timestamp_us", [10**400, -(10**400)], ids=["huge", "huge-negative"])
+async def test_the_frame_writer_sends_a_frame_whose_timestamp_us_is_too_large_for_a_float(timestamp_us: int) -> None:
+    diagnostics = create_diagnostics()
+    writer = FrameWriter(FakeTrackWriter(), grouping="frame", diagnostics=diagnostics)
+
+    async def at(ms: int) -> str:
+        properties = (KeyValuePair(0x10, ms), KeyValuePair(0x08, 1_000))
+        return (await writer.write(Frame(b"\x01", properties=properties, timestamp_us=timestamp_us))).kind
+
+    # Gap counting never stops a frame: it falls back to the LOC Timestamp, as for a timestamp_us that is not finite.
+    assert [await at(ms) for ms in range(0, 181, 20)] == ["sent"] * 10
+    assert await at(980) == "sent"
+    assert brief(recorded(diagnostics), "ms") == [(None, "input-gap", 800)]
+    await writer.close()
+
+
 async def test_the_frame_writer_measures_input_gaps_from_the_latest_media_time_so_b_frames_are_no_gap() -> None:
     diagnostics = create_diagnostics()
     writer = FrameWriter(FakeTrackWriter(), grouping="frame", diagnostics=diagnostics)
