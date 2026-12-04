@@ -2701,7 +2701,9 @@ fallback factory.
     (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`; TypeScript only,
     since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the framings), and `reason`: `unavailable` (no
     usable `WebTransport`, or the runtime refused the dial, with `error`), `slow` (its handshake had
-    not completed within the WebSocket delay, 250 ms by default) or `failed` (with `error`), and
+    not completed within the WebSocket delay, 250 ms by default, or the relay's SETUP had not arrived
+    over it within 2 seconds, with `error`) or `failed` (the handshake failed, or the session moved
+    to the WebSocket, with `error`), and
     `toError` when the WebSocket dial failed while WebTransport could still carry the attempt. It is
     reported whichever dial then won, and whether the attempt succeeded: a WebSocket dial stuck
     behind a proxy reads as a `fallback` then a `dial` that timed out on `websocket`. A factory
