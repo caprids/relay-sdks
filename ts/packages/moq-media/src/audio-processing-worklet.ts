@@ -68,6 +68,8 @@ export type AudioProcessorCommand =
    * report names the latest one it reflects.
    */
   | { type: 'use'; mode: string | null; generation: number; wasm?: ArrayBuffer | Uint8Array; options?: unknown }
+  /** The engine `mode` is loading on the main thread: stop the current one, and pass audio through meanwhile. */
+  | { type: 'pending'; mode: string; generation: number }
   | { type: 'stop' };
 
 /** Where the processor stands. */
@@ -193,6 +195,11 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
       this.mode = command.mode;
       this.generation = command.generation;
       this.error = null;
+      if (command.type === 'pending') {
+        this.state = 'loading';
+        this.report();
+        return;
+      }
       if (command.mode === null) {
         this.state = 'off';
         this.report();
@@ -275,12 +282,13 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
       let spent = 0;
       for (let offset = 0; offset < frames; ) {
         const count = Math.min(frames - offset, size - running.filled);
-        if (input) running.input.set(input.subarray(offset, offset + count), running.filled);
-        else running.input.fill(0, running.filled, running.filled + count);
-        if (reference) {
-          running.reference.set(reference.subarray(offset, offset + count), running.filled);
-          running.referenced = true;
-        } else running.reference.fill(0, running.filled, running.filled + count);
+        // Indexed copies: a subarray() per fragment would allocate on the rendering thread.
+        const at = running.filled - offset;
+        for (let index = offset; index < offset + count; index++) {
+          running.input[at + index] = input ? (input[index] as number) : 0;
+          running.reference[at + index] = reference ? (reference[index] as number) : 0;
+        }
+        if (reference) running.referenced = true;
         running.filled += count;
         offset += count;
         if (running.filled < size) continue;
@@ -367,7 +375,8 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
         else output.fill(0);
       }
       // Any further output channels carry the same audio.
-      for (const channel of (outputs[0] ?? []).slice(1)) channel.set(output);
+      const channels = outputs[0] ?? [];
+      for (let channel = 1; channel < channels.length; channel++) (channels[channel] as Float32Array).set(output);
       this.frames += frames;
       this.sinceReport += frames;
       if (this.sinceReport >= this.reportFrames) this.report();

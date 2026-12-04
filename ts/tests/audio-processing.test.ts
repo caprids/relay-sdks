@@ -251,6 +251,55 @@ describe('createAudioProcessor', () => {
     expect(processor.stats).toMatchObject({ mode: 'b', state: 'active' });
   });
 
+  it('stops the previous engine at once and passes audio through while the next one loads', async () => {
+    const slow = scaleEngine({ id: 'slow', frameSize: 128 });
+    let finish: (() => void) | undefined;
+    slow.load.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ options: { frameSize: 128, latencyFrames: 0, scale: 0.25, subtract: 0 } });
+        }),
+    );
+    const processor = await create({ engines: [scaleEngine({ frameSize: 128 }), slow] });
+    await processor.setMode('scale');
+    const input = new Float32Array(QUANTUM).fill(1);
+    expect(node.render(input)[0]).toBe(0.5);
+    const switching = processor.setMode('slow');
+    await settle();
+    expect(processor.stats).toMatchObject({ mode: 'slow', state: 'loading', latencyUs: 0 });
+    expect(node.render(input)[0]).toBe(1);
+    finish?.();
+    await switching;
+    expect(processor.stats.state).toBe('active');
+    expect(node.render(input)[0]).toBe(0.25);
+  });
+
+  it('settles a switch still loading when a later switch or close comes', async () => {
+    const slow = scaleEngine({ id: 'slow', frameSize: 128 });
+    let finish: (() => void) | undefined;
+    slow.load.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ options: { frameSize: 128, latencyFrames: 0, scale: 0.25, subtract: 0 } });
+        }),
+    );
+    const processor = await create({ engines: [slow] });
+    const loading = processor.setMode('slow');
+    await settle();
+    await processor.setMode('off');
+    await expect(loading).resolves.toBeUndefined();
+    // The load finishing late changes nothing.
+    finish?.();
+    await settle();
+    expect(processor.stats).toMatchObject({ mode: 'off', state: 'off' });
+    const input = ramp(QUANTUM);
+    expect(node.render(input)).toEqual(input);
+    const again = processor.setMode('slow');
+    await settle();
+    processor.close();
+    await expect(again).resolves.toBeUndefined();
+  });
+
   it('fails open when the kernel cannot start, and says why', async () => {
     const processor = await create({ engines: [scaleEngine({ fail: 'no SIMD' })] });
     await expect(processor.setMode('scale')).rejects.toThrow('no SIMD');

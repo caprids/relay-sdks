@@ -146,7 +146,8 @@ export interface AudioProcessor<Node extends AudioPlayerNode = AudioPlayerNode> 
   /** The modes it can switch to: `off` and each engine's id. */
   readonly modes: readonly string[];
   /**
-   * Switch engines, or to `off`. Resolves once the worklet runs it (a later switch resolves an earlier one too); rejects
+   * Switch engines, or to `off`. The previous engine stops at once, and audio passes through while the next one
+   * loads. Resolves once the worklet runs it (a later switch, or `close`, resolves an earlier one at once); rejects
    * when the engine fails, leaving audio passing through. The output jumps by the change in delay: a switch is a gap or
    * a skip of up to a few tens of milliseconds, so switch at a user's request, not continuously.
    */
@@ -290,16 +291,14 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
     error: null,
     reports: 0,
   };
-  /** setMode calls waiting for the worklet, by generation. */
+  /** The latest setMode call waiting for the worklet, by generation: a later call settles the earlier ones. */
   const waiting = new Map<number, { resolve(): void; reject(error: Error): void }>();
-  const settle = (upTo: number, error?: Error) => {
-    for (const [at, waiter] of waiting) {
-      if (at > upTo) continue;
-      waiting.delete(at);
-      // An earlier switch is settled by a later one: it ran, or was replaced, which the caller asked for.
-      if (error && at === upTo) waiter.reject(error);
-      else waiter.resolve();
-    }
+  const settle = (at: number, error?: Error) => {
+    const waiter = waiting.get(at);
+    if (!waiter) return;
+    waiting.delete(at);
+    if (error) waiter.reject(error);
+    else waiter.resolve();
   };
 
   node.port.onmessage = ({ data }) => {
@@ -325,45 +324,52 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
     options.onstats?.({ ...stats });
   };
 
-  const setMode = async (next: string): Promise<void> => {
-    if (closed) throw new Error('The audio processor is closed');
+  const setMode = (next: string): Promise<void> => {
+    if (closed) return Promise.reject(new Error('The audio processor is closed'));
     const engine = engines.get(next);
-    if (next !== AUDIO_PROCESSING_OFF && !engine) throw new RangeError(`Unknown audio processing mode: ${next}`);
+    if (next !== AUDIO_PROCESSING_OFF && !engine) {
+      return Promise.reject(new RangeError(`Unknown audio processing mode: ${next}`));
+    }
     mode = next;
     stats.mode = next;
     localError = null;
     stats.error = null;
     const at = ++generation;
     stats.state = engine ? 'loading' : 'off';
+    // A later switch settles every earlier one at once: they ran, or were replaced, which the caller asked for.
+    for (const waiter of waiting.values()) waiter.resolve();
+    waiting.clear();
     const ran = new Promise<void>((resolve, reject) => waiting.set(at, { resolve, reject }));
     if (!engine) {
       node.port.postMessage({ type: 'use', mode: null, generation: at });
       return ran;
     }
-    let assets: AudioEngineAssets;
-    try {
+    // The previous engine stops now, not once this one has loaded: audio passes through meanwhile.
+    node.port.postMessage({ type: 'pending', mode: engine.id, generation: at });
+    const current = () => at === generation && !closed;
+    (async () => {
       await loadModule(context, engine.id, audioKernelModuleSource(engine.id, engine.kernelSource));
-      assets = await engine.load();
-    } catch (error) {
-      const failure = error instanceof Error ? error : new Error(String(error));
-      if (at === generation && !closed) {
-        // Nothing reached the worklet: tell it to pass through, and report the failure here.
+      return engine.load();
+    })().then(
+      (assets) => {
+        if (!current()) return;
+        const command: AudioProcessorCommand = { type: 'use', mode: engine.id, generation: at };
+        if (assets.wasm) command.wasm = assets.wasm;
+        if (assets.options !== undefined) command.options = assets.options;
+        node.port.postMessage(command);
+      },
+      (error: unknown) => {
+        if (!current()) return;
+        // Nothing reached the worklet but the switch: report the failure here, and reject the caller.
+        const failure = error instanceof Error ? error : new Error(String(error));
         localError = failure.message;
-        node.port.postMessage({ type: 'use', mode: null, generation: at });
         stats.state = 'failed';
         stats.error = failure.message;
+        waiting.get(at)?.reject(failure);
+        waiting.delete(at);
+        node.port.postMessage({ type: 'use', mode: null, generation: at });
       }
-      waiting.delete(at);
-      throw failure;
-    }
-    if (at !== generation || closed) {
-      waiting.delete(at);
-      return;
-    }
-    const command: AudioProcessorCommand = { type: 'use', mode: engine.id, generation: at };
-    if (assets.wasm) command.wasm = assets.wasm;
-    if (assets.options !== undefined) command.options = assets.options;
-    node.port.postMessage(command);
+    );
     return ran;
   };
 
