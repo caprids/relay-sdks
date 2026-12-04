@@ -180,6 +180,9 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
     /** Set to hold every write on a send stream, as flow control does; aborts are counted in `aborted`. */
     blockWrites: false,
     aborted: 0,
+    /** Set to hold a send stream's close (its FIN) until the test calls it. */
+    finishClose: undefined as (() => void) | undefined,
+    holdCloses: false,
     complete: () => {},
     fail: () => {},
     /** The relay opens its first stream, as its SETUP does. */
@@ -256,6 +259,12 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
               if (control.blockWrites) return new Promise<void>(() => {});
               chunks.push(...chunk);
               return undefined;
+            },
+            close: () => {
+              if (!control.holdCloses) return undefined;
+              return new Promise<void>((resolve) => {
+                control.finishClose = resolve;
+              });
             },
             // As a runtime's stream does, it resets at once on abort, not after a write in flight.
             start: (controller) => {
@@ -759,6 +768,7 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     await transport.ready;
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     await writer.write(Uint8Array.of(1));
+    webTransport.holdCloses = true;
     let closed = false;
     const closing = writer.close().then(() => {
       closed = true;
@@ -766,6 +776,11 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(closed).toBe(false);
     webTransport.setup();
+    // Decided, and the close reached the stream, whose FIN has not gone out yet.
+    await vi.waitFor(() => expect(webTransport.finishClose).toBeDefined());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(closed).toBe(false);
+    webTransport.finishClose?.();
     await closing;
     expect(webTransport.sent).toEqual([[1]]);
     transport.close();
