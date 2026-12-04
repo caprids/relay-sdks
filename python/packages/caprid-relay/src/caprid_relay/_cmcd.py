@@ -14,6 +14,7 @@ import contextlib
 import inspect
 import logging
 import math
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
@@ -749,8 +750,17 @@ def _code(event: Mapping[str, object]) -> str:
     return code if isinstance(code, str) else "error"
 
 
+def _is_finite(value: float) -> bool:
+    """Whether ``value`` is a finite float, as JavaScript's ``Number.isFinite`` would see it.
+
+    The comparison refuses NaN and infinity, and unlike ``math.isfinite`` it does not raise
+    ``OverflowError`` on an ``int`` too large for a float: it refuses it.
+    """
+    return abs(value) <= sys.float_info.max
+
+
 def _finite(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, int | float) or not _is_finite(value):
         return None
     return value
 
@@ -779,7 +789,7 @@ def _app_value(key: str, value: object) -> bool:
     if isinstance(value, bool):
         return True
     if isinstance(value, int | float):
-        return math.isfinite(value)
+        return _is_finite(value)
     return isinstance(value, str)
 
 
