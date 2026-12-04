@@ -603,10 +603,11 @@ async def test_lets_the_application_add_and_override_keys_per_track_within_the_a
             "sn": 99,
             "ot": "v",
             "pt": float("nan"),
+            "br": 10**400,
             "com.example-long": "x" * 65,
         }
 
-    s = start(events=["t"], enabled_keys=["cid", "dfa", "bs", "com.example-freezes", "pt"], keys=keys)
+    s = start(events=["t"], enabled_keys=["cid", "dfa", "bs", "com.example-freezes", "pt", "br"], keys=keys)
     RemoteTrack(s.diagnostics, "p2/video", ["rooms", "p2"], "video")
     s.diagnostics.scope("p2/video").event("arrival-gap", {"ms": 600})
     await timers.advance(30_000)
