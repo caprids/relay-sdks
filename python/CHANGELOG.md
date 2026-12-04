@@ -6,6 +6,8 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+## 0.7.1
+
 - `caprid-relay`: a frame reader (`FrameReader`) starts its sequencer over when a later subscription is accepted after
   it read objects (`on_subscribed` with no Restart or Move since), as it already did at a want's Restart and Move, and
   marks the next frame `restart`, as in the TypeScript SDK. An application that keeps one reader across wants, for
@@ -30,6 +32,10 @@ is in [docs/releasing.md](../docs/releasing.md).
   float, such as `10**400` (#586). It used to raise `OverflowError` from `write` while counting input gaps, so the frame
   was never sent. Gap counting now treats such a timestamp like a non-finite one and uses the LOC Timestamp in the
   frame's properties. Nothing to change in an application.
+- `caprid-relay`: `publish_cmcd` drops a value from the application's `keys` callback that is an `int` too large for a
+  float, such as `10**400`, as it drops NaN and infinity, and still sends the record (#585). It used to raise
+  `OverflowError` from the timer tick, so every record of that tick was lost, on every tick while the callback returned
+  the value. Nothing to change in an application.
 
 ## 0.7.0
 
