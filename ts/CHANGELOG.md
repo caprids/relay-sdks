@@ -7,6 +7,8 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+## 0.8.0
+
 - `@caprid/relay`: a frame reader (`createFrameReader`) starts its sequencer over when a later subscription is accepted
   after it read objects (`onSubscribed` with no Restart or Move since), as it already did at a want's Restart and Move,
   and marks the next frame `restart`. An application that keeps one reader across wants, for example for a video layer
