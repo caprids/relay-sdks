@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from moq_core import MoqtObject, PublishDone, RequestError, SubscribeOk
 
+from ._subscription import synchronous_callback
 from .connect import RelaySubscriptionHandlers
 from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo, _with_track
 
@@ -112,7 +113,13 @@ class LatestValueReader:
         groups afresh; so does a later accepted subscription after the reader judged a value (a new want handed the
         same reader). The application's callbacks run after. ``on_subscribed`` gets the track as its third argument
         when it takes one, as a want's own does."""
-        application_subscribed = None if on_subscribed is None else _with_track(on_subscribed)
+        # Guarded here, since the want's own guard sees only the wrapper: an async callback is refused, a returned
+        # awaitable observed.
+        application_subscribed = (
+            None
+            if on_subscribed is None
+            else _with_track(on_subscribed, synchronous_callback("on_subscribed", on_subscribed))
+        )
 
         def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str | None = None) -> None:
             self._subscribed(info)

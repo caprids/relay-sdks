@@ -144,9 +144,7 @@ def test_a_later_subscription_after_a_value_starts_the_reader_over_so_a_new_trac
     assert reader.stats == LatestValueStats(delivered=4, superseded=1, late=0, catch_ups=0)
 
 
-def test_a_later_want_subscription_starts_the_reader_over_without_rearming_the_catch_up_and_reaches_the_application() -> (
-    None
-):
+def test_a_later_want_subscription_starts_over_without_rearming_the_catch_up_and_reaches_the_application() -> None:
     seen = Seen()
     accepted: list[tuple[int, tuple[str, ...], str]] = []
     reader = LatestValueReader(seen.value, late=is_late, on_catch_up=seen.catch_up)
@@ -176,6 +174,20 @@ def test_a_want_without_the_track_still_gets_its_on_subscribed() -> None:
     assert handlers.on_subscribed is not None
     handlers.on_subscribed(SubscribeOk(track_alias=1), ("room",), "a")  # ty: ignore[too-many-positional-arguments]
     assert accepted == [("room",)]
+
+
+def test_a_wants_on_subscribed_is_held_to_the_synchronous_callback_policy() -> None:
+    reader = LatestValueReader(lambda _o: None)
+
+    async def declared_async(_info: SubscribeOk, _namespace: tuple[str, ...]) -> None:
+        pass
+
+    with pytest.raises(TypeError, match="on_subscribed must be synchronous"):
+        reader.want_handlers(on_subscribed=declared_async)  # ty: ignore[invalid-argument-type]
+    handlers = reader.want_handlers(on_subscribed=lambda info, namespace: declared_async(info, namespace))  # ty: ignore[invalid-argument-type]
+    assert handlers.on_subscribed is not None
+    with pytest.warns(RuntimeWarning, match="on_subscribed returned an awaitable"):
+        handlers.on_subscribed(SubscribeOk(track_alias=1), ("room",), "a")  # ty: ignore[too-many-positional-arguments]
 
 
 def test_a_restart_does_not_rearm_the_catch_up_until_a_value_is_delivered() -> None:
