@@ -7,6 +7,14 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: a latest-value reader (`createLatestValueReader`) has an `onSubscribed`, which starts it over when a
+  later subscription is accepted after it judged a value, as it already did at a want's Restart and Move. An application
+  that keeps one reader across wants (unwant a track, then want another or a republished one) had the new track's values
+  judged against the old track's newest group: group IDs count per track, so every value of a track numbered below the
+  old one was dropped as superseded until it passed it. The first subscription on a reader, and one right after a
+  Restart, are unchanged, and the catch-up is not re-armed, as at a Restart. Spreading the reader into handlers picks it
+  up; an application whose own `onSubscribed` replaces the reader's should call `reader.onSubscribed()` from it.
+
 ## 0.8.0
 
 - `@caprid/relay`: a frame reader (`createFrameReader`) starts its sequencer over when a later subscription is accepted

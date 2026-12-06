@@ -127,6 +127,57 @@ def test_a_want_move_starts_the_reader_over_and_then_runs_the_applications_callb
     assert reader.stats == LatestValueStats(delivered=2)
 
 
+def test_a_later_subscription_after_a_value_starts_the_reader_over_so_a_new_track_is_not_superseded() -> None:
+    # A reader an application keeps across subscriptions (one track, then another or a republished one): group IDs
+    # count per track, so the new subscription's may sit far below the old one's.
+    seen = Seen()
+    reader = LatestValueReader(seen.value)
+    handlers = reader.subscription_handlers()
+    assert handlers.on_subscribed is not None and handlers.on_object is not None
+    handlers.on_subscribed(SubscribeOk(track_alias=1))
+    handlers.on_object(obj(300))
+    handlers.on_object(obj(301))
+    handlers.on_subscribed(SubscribeOk(track_alias=2))
+    for o in (obj(140), obj(141), obj(140)):
+        handlers.on_object(o)
+    assert seen.values == [(300, 0), (301, 0), (140, 0), (141, 0)]
+    assert reader.stats == LatestValueStats(delivered=4, superseded=1, late=0, catch_ups=0)
+
+
+def test_a_later_want_subscription_starts_the_reader_over_without_rearming_the_catch_up_and_reaches_the_application() -> (
+    None
+):
+    seen = Seen()
+    accepted: list[tuple[int, tuple[str, ...], str]] = []
+    reader = LatestValueReader(seen.value, late=is_late, on_catch_up=seen.catch_up)
+
+    def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str) -> None:
+        accepted.append((info.track_alias, namespace, track))
+
+    handlers = reader.want_handlers(on_subscribed=subscribed)
+    assert handlers.on_subscribed is not None and handlers.on_object is not None
+    handlers.on_subscribed(SubscribeOk(track_alias=1), ("room",), "a")  # ty: ignore[too-many-positional-arguments]
+    handlers.on_object(obj(300))
+    handlers.on_object(obj(301, late=True))
+    handlers.on_subscribed(SubscribeOk(track_alias=2), ("room",), "b")  # ty: ignore[too-many-positional-arguments]
+    handlers.on_object(obj(140, late=True))
+    handlers.on_object(obj(141))
+    assert accepted == [(1, ("room",), "a"), (2, ("room",), "b")]
+    assert seen.values == [(300, 0), (141, 0)]
+    assert seen.catch_ups == 1
+    assert reader.stats == LatestValueStats(delivered=2, superseded=0, late=2, catch_ups=1)
+
+
+def test_a_want_without_the_track_still_gets_its_on_subscribed() -> None:
+    accepted: list[tuple[str, ...]] = []
+    handlers = LatestValueReader(lambda _o: None).want_handlers(
+        on_subscribed=lambda _info, namespace: accepted.append(namespace)
+    )
+    assert handlers.on_subscribed is not None
+    handlers.on_subscribed(SubscribeOk(track_alias=1), ("room",), "a")  # ty: ignore[too-many-positional-arguments]
+    assert accepted == [("room",)]
+
+
 def test_a_restart_does_not_rearm_the_catch_up_until_a_value_is_delivered() -> None:
     seen = Seen()
     reader = LatestValueReader(seen.value, late=is_late, on_catch_up=seen.catch_up)
@@ -227,6 +278,37 @@ async def test_a_late_run_catches_a_want_up_to_the_live_edge() -> None:
         assert reasons == ["catch-up"]
         assert seen.values == [(10, 0), (1, 0)]
         assert reader.stats == LatestValueStats(delivered=2, superseded=0, late=1, catch_ups=1)
+    finally:
+        subscriber.close()
+
+
+async def test_takes_a_later_want_of_another_track_numbered_below_the_first_on_the_same_reader() -> None:
+    connections: list[FakeSubscriber] = []
+
+    async def connect(_attempt: CancellationToken) -> Any:
+        fake = FakeSubscriber()
+        connections.append(fake)
+        return fake
+
+    subscriber = await _supervise_relay_subscriber(connect, reconnect=SupervisionBackoff(initial_delay=0, max_delay=0))
+    try:
+        seen = Seen()
+        reader = LatestValueReader(seen.value)
+        subscriber.want("control", ["room"], "control-a", reader.want_handlers())
+        await until(lambda: len(connections[0].subscriptions) == 1, "subscribe a")
+        first = connections[0].latest
+        first.accept()
+        deliver(first, obj(300))
+        deliver(first, obj(301))
+        subscriber.unwant("control")
+        subscriber.want("control", ["room"], "control-b", reader.want_handlers())
+        await until(lambda: len(connections[0].subscriptions) == 2, "subscribe b")
+        second = connections[0].latest
+        second.accept()
+        deliver(second, obj(140))
+        deliver(second, obj(141))
+        assert seen.values == [(300, 0), (301, 0), (140, 0), (141, 0)]
+        assert reader.stats == LatestValueStats(delivered=4, superseded=0, late=0, catch_ups=0)
     finally:
         subscriber.close()
 

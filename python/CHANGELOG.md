@@ -6,6 +6,14 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
+  judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
+  TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged
+  against the old track's newest group: group IDs count per track, so every value of a track numbered below the old one
+  was dropped as superseded until it passed it. The first subscription on a reader, and one right after a Restart, are
+  unchanged, and the catch-up is not re-armed. `want_handlers`' `on_subscribed` now also gets the track as a third
+  argument when it takes one, as a want's own does. Nothing to change in an application.
+
 ## 0.7.1
 
 - `caprid-relay`: a frame reader (`FrameReader`) starts its sequencer over when a later subscription is accepted after
