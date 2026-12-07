@@ -255,6 +255,7 @@ describe('connectSupervisedRelay publishing a root that keeps its namespace (gen
   it('checks its options at once', async () => {
     const { relay } = await start();
     expect(() => relay.publish(['a'], { generations: 1 as never })).toThrow(TypeError);
+    expect(() => relay.publish(['c'], { generations: null as never })).toThrow(TypeError);
     expect(() => relay.publish(['b'], 'x' as never)).toThrow(TypeError);
   });
 });

@@ -229,7 +229,8 @@ export async function superviseRelay(
       const root = namespaceFields(given);
       if (publishOptions !== undefined && (typeof publishOptions !== 'object' || publishOptions === null))
         throw new TypeError('publish takes an options object');
-      const generations = publishOptions?.generations ?? true;
+      const asked = publishOptions?.generations;
+      const generations = asked === undefined ? true : asked;
       if (typeof generations !== 'boolean') throw new TypeError('generations must be a boolean');
       // A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
       if (generations) namespaceFields([...root, newGeneration()]);
