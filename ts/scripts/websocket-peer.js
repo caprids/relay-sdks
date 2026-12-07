@@ -13,7 +13,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { createInterface } from 'node:readline';
-import Session, { StreamError } from '@moq/qmux';
+import { Session, StreamError } from '@moq/qmux';
 import { WebSocketServer } from 'ws';
 
 // `::` takes IPv4 too, so a dialer that resolves `localhost` to either address reaches it.
@@ -64,10 +64,8 @@ server.on('upgrade', async (request, socket, head) => {
     if (socket.destroyed) return;
   }
   sockets.handleUpgrade(request, socket, head, (ws) => {
-    const config =
-      plan.maxStreams === undefined
-        ? undefined
-        : { maxStreamsUni: BigInt(plan.maxStreams), maxStreamsBidi: BigInt(plan.maxStreams) };
+    // `maxStreams` is the stream credit the peer grants in each direction.
+    const config = plan.maxStreams === undefined ? undefined : { maxStreams: plan.maxStreams };
     const session = Session.accept(ws, { protocol: ws.protocol, ...(config ? { config } : {}) });
     session.closed.catch(() => {});
     current = {

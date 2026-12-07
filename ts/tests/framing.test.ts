@@ -3,7 +3,7 @@
  * the three supervised ones, following the connection that serves (spec/behavior.md, "Supervised connections").
  */
 import type { AddressInfo } from 'node:net';
-import Session from '@moq/qmux';
+import { Session } from '@moq/qmux';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { encodeSetup } from '../packages/moq-core/src/protocol/control-messages.js';

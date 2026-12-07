@@ -14,6 +14,15 @@ each section says what changed and what to do about it. How to cut a release is 
   old one was dropped as superseded until it passed it. The first subscription on a reader, and one right after a
   Restart, are unchanged, and the catch-up is not re-armed, as at a Restart. Spreading the reader into handlers picks it
   up; an application whose own `onSubscribed` replaces the reader's should call `reader.onSubscribed()` from it.
+- `@caprid/relay-websocket`: `@moq/qmux` 0.3.5 to 0.4.0, which fixes the final size of a RESET_STREAM sent while a
+  write is in flight. In 0.3.5 a STREAM frame counted as sent only once the socket had drained, so a peer STOP_SENDING
+  (a subscriber cancelling mid-group) that arrived while the uplink was backed up was answered with a RESET_STREAM
+  whose final size left that frame out, and the rest of the write still went out after the reset. moq-relay 0.22.0
+  enforces final size (RFC 9000 §4.5) and closed the publisher's whole WebSocket connection with FINAL_SIZE_ERROR
+  after two such cancels. 0.4.0 counts bytes as sent once they take flow-control credit and sends nothing after the
+  reset (moq-dev/moq #8230). It also ends a write parked on the peer's credit when the stream is aborted, so the
+  RESET_STREAM goes out at once instead of when the peer next grants credit: a Known deviation of TA-16 is gone.
+  `@moq/qmux` now depends on `@moq/clock` instead of `@moq/web-socket-stream`. Nothing to change in an application.
 
 ## 0.8.0
 

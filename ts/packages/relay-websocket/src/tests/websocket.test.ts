@@ -4,7 +4,7 @@
  * (`conformance/websocket.conformance.js`); these cover the factories, the URL mapping and the fallback policy.
  */
 import { type AddressInfo, createServer, type Server, type Socket } from 'node:net';
-import Session, { StreamError } from '@moq/qmux';
+import { Session, StreamError } from '@moq/qmux';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { resetCode, resetReason, WebSocketSessionError } from '../errors.js';
