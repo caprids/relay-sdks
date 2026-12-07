@@ -152,6 +152,26 @@ export const MOVED_OFF: unique symbol = Symbol('movedOff');
 export type MaybeMovedOff = { readonly [MOVED_OFF]?: boolean };
 
 /**
+ * A track's group numbering: the next Group ID to use. A supervised publisher that keeps one namespace across
+ * connections hands one sequence to the writer of each connection, so the track's Group IDs keep increasing across a
+ * rotation or a reconnect instead of starting again at 0: to its subscribers it is the same track (draft-22 §2.5).
+ */
+export interface GroupSequence {
+  next: number;
+}
+
+/** How each slot's writer adopts a shared {@link GroupSequence}; kept off the public writer. */
+const groupSequences = new WeakMap<RelayTrackWriter, (sequence: GroupSequence) => void>();
+
+/**
+ * Number `writer`'s groups from `sequence` from now on, which continues from the larger of the two counts. For a
+ * writer a slot made; any other is left alone.
+ */
+export function continueGroups(writer: RelayTrackWriter, sequence: GroupSequence): void {
+  groupSequences.get(writer)?.(sequence);
+}
+
+/**
  * The failure for publishing on a connection whose token grants no publishing: it has a `get` claim and no `put` claim
  * ("Publishing" in spec/behavior.md). A session's grant cannot change, so the relay will never solicit the namespace.
  */
@@ -177,7 +197,8 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
   } = deps;
   let alias: number | undefined;
   let ended = false;
-  let nextGroupId = 0;
+  /** This track's numbering: its own, until a supervised publisher shares one across connections. */
+  let groups: GroupSequence = { next: 0 };
   let active: Operation | undefined;
   const watchers = new Set<(value: boolean | undefined) => void>();
   // Subgroup timers of this track's settling groups. They outlive the subscription and the track;
@@ -381,7 +402,7 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
     }
     check(operation);
     operation.alias = alias;
-    const groupId = nextGroupId++;
+    const groupId = groups.next++;
     operation.phase = 'opening-stream';
     // At the settling-group limit this waits under the write deadline, which reports it as a
     // WRITE_TIMEOUT in this phase rather than letting the transport refuse the stream.
@@ -632,6 +653,11 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
       return groupWriter;
     },
   };
+
+  groupSequences.set(writer, (sequence) => {
+    sequence.next = Math.max(sequence.next, groups.next);
+    groups = sequence;
+  });
 
   return {
     writer,

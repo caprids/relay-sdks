@@ -1,6 +1,7 @@
 /**
  * The supervised publisher: one publisher connection at a time, replaced with backoff whenever it ends, each serving
- * the application's root namespace plus a fresh generation field. Track writers outlive the connections: the
+ * the application's root namespace plus a fresh generation field, or with `generations: false` the root itself on
+ * every connection. Track writers outlive the connections: the
  * application registers a track once and keeps writing to the same writer, which binds to each generation's track in
  * turn. Nothing written is replayed onto a new generation; a write made while no generation is up fails at once with
  * `RECONNECTING`. See spec/behavior.md, "Supervised connections".
@@ -31,9 +32,21 @@ import { namespaceFields } from './validation.js';
 export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
   /**
    * The root namespace. Each connection serves the root followed by one generation field the SDK chooses, so the
-   * token must grant the root, not just one namespace under it.
+   * token must grant the root, not just one namespace under it. With `generations: false`, every connection serves the
+   * root itself.
    */
   namespace: readonly string[];
+  /**
+   * Whether each connection serves its own namespace, the root followed by its generation field (the default), or
+   * every connection the root itself. Generations are what a want with `generations: true` follows, and a reconnect is
+   * a new namespace no subscription of the old one is held on. With `false`, a viewer that subscribes to the root
+   * directly, as any MOQT client can, survives the publisher's rotations: a rotation's replacement announces the same
+   * namespace while the old connection still serves, the relay prefers the newest publisher (moq-relay 0.17.16 and
+   * later), and the old connection closes once every track has moved. Each track's Group IDs carry on across
+   * connections rather than starting again at 0. Its subscribers see `PUBLISH_DONE` when the old connection closes,
+   * and resubscribe. See spec/behavior.md, "Supervised publisher". Default true.
+   */
+  generations?: boolean;
   /** Backoff between connection attempts. Default from 500 ms, doubling up to 10 s, with jitter. */
   reconnect?: SupervisionBackoff;
   /**
@@ -71,7 +84,7 @@ export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
 export interface PublisherGeneration {
   /** The generation field: start time in fixed-width base 36, then four random characters, so it sorts by age. */
   generation: string;
-  /** The namespace this generation serves: the root followed by `generation`. */
+  /** The namespace this generation serves: the root followed by `generation`, or with `generations: false` the root. */
   namespace: string[];
 }
 
@@ -143,6 +156,7 @@ export async function superviseRelayPublisher(
   }
   const {
     namespace: given,
+    generations = true,
     reconnect,
     rotateBeforeMs: rotateBefore,
     allowGoawayHostChange,
@@ -154,8 +168,11 @@ export async function superviseRelayPublisher(
   } = options;
   const reporting = diagnosticsOption(diagnostics)?.scope('publisher');
   const root = namespaceFields(given);
+  if (typeof generations !== 'boolean') throw new TypeError('generations must be a boolean');
   // A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
-  namespaceFields([...root, newGeneration()]);
+  if (generations) namespaceFields([...root, newGeneration()]);
+  /** The namespace a connection with `generation` serves. */
+  const served = (generation: string) => (generations ? [...root, generation] : [...root]);
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
   goawayHostOption(allowGoawayHostChange);
@@ -163,8 +180,8 @@ export async function superviseRelayPublisher(
 
   const supervisor = createSupervisor<ConnectRelayOptions>(
     async (attempt, generation) => {
-      // A publisher connection announces one namespace, chosen as it connects: this generation's.
-      const namespace = [...root, generation];
+      // A publisher connection announces one namespace, chosen as it connects: this generation's, or the root.
+      const namespace = served(generation);
       const publisher = await connect({ ...attempt, namespace });
       return {
         publish(announced) {
@@ -194,18 +211,18 @@ export async function superviseRelayPublisher(
       allowGoawayHostChange,
       onStatus,
       onGeneration: onGeneration
-        ? (generation) => onGeneration({ generation, namespace: [...root, generation] })
+        ? (generation) => onGeneration({ generation, namespace: served(generation) })
         : undefined,
       diagnostics: reporting,
     },
   );
-  const publication = supervisor.publish(root);
+  const publication = supervisor.publish(root, generations);
   await supervisor.start();
 
   return {
     get generation() {
       const generation = supervisor.generation;
-      return generation === undefined ? undefined : { generation, namespace: [...root, generation] };
+      return generation === undefined ? undefined : { generation, namespace: served(generation) };
     },
     get framing() {
       return supervisor.framing;
