@@ -575,15 +575,22 @@ The supervised publisher reconnects with backoff, from 0.5 s up to 10 s, wheneve
 ends. Each connection is a new **generation** with its own namespace: the root plus a field that sorts
 by start time. Each generation gets a fresh namespace because moq-relay 0.17.0 never hands existing
 subscriptions to a reconnected publisher, and can keep serving a dead one's cached objects
-([publisher recovery](../spec/publisher-recovery.md)). The publisher registers every track again on
-each generation. It never replays writes. While no generation is up, a write raises `RECONNECTING` at
+([publisher recovery](../spec/publisher-recovery.md)). Only the SDKs' wants follow generations,
+though. For viewers that subscribe to one namespace directly, such as a Rust or `@moq/watch` player,
+pass `generations=False`: every connection then announces the root itself, the next one while the
+old one still serves, and each track's group IDs carry on across connections. It needs moq-relay
+0.17.16 or later, which sends new subscriptions to the newest publisher. Viewers of the old
+connection get `PUBLISH_DONE` when it closes and subscribe again; a want does that at once. The
+publisher registers every track again on each generation. It never replays writes. While no generation is up, a write raises `RECONNECTING` at
 once, and so does an operation that the connection's end interrupted. Write the next object, or the
 next keyframe, when the publisher is live again. A `caprid_relay.media.FrameWriter` on a supervised
 track treats `RECONNECTING` as an interruption and resumes at the next keyframe.
 
 `want(key, namespace, track, handlers, ...)` keeps one track subscribed until `unwant(key)`. It
-retries the announce race, and resubscribes after `PUBLISH_DONE` or after a rejection that waiting may
-fix, with backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again (after
+retries the announce race. On a fixed namespace it resubscribes at once after `PUBLISH_DONE` ends a
+subscription that was making progress, which is what a publisher replaced on the same namespace looks
+like. It resubscribes after any other `PUBLISH_DONE` or after a rejection that waiting may fix, with
+backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again (after
 `TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up within about
 a round trip of its announcement. It also moves to the replacement connection. With
 `stale_after` in seconds, it resubscribes a track that went silent. Set that only for tracks that are

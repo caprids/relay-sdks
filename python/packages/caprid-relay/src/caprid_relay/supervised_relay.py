@@ -3,7 +3,8 @@ backoff whenever it ends and make-before-break before its credential expires.
 
 Each connection is a generation. The supervisor serves every published root as the root followed by that
 connection's generation field, so all of a client's namespaces change generation together, and every want and
-publishing-roots view moves with them. It is a view over the one supervision loop (``_supervisor.py``) whose
+publishing-roots view moves with them. A root published with ``generations=False`` is served as itself on
+every connection instead. It is a view over the one supervision loop (``_supervisor.py``) whose
 connections both publish and subscribe. See ``spec/behavior.md``, "Supervised relay". The counterpart of
 ``ts/src/supervised-relay.ts``.
 """
@@ -90,19 +91,24 @@ class SupervisedRelay:
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
         return self._closed
 
-    def publish(self, root: Sequence[str]) -> SupervisedPublication:
-        """Publish ``root`` on every connection, as the root followed by the connection's generation field.
+    def publish(self, root: Sequence[str], *, generations: bool = True) -> SupervisedPublication:
+        """Publish ``root`` on every connection, as the root followed by the connection's generation field,
+        or with ``generations=False`` as the root itself, as :func:`connect_supervised_publisher` describes.
 
-        This call checks the root at once. The root plus one field must satisfy the namespace rules. The
-        token must grant publishing under it. A root published once stays taken, also after its publication
-        closes, so publishing it again raises ``ValueError``. When the relay stops soliciting one of the roots
+        This call checks the root at once. The root plus one field must satisfy the namespace rules, or with
+        ``generations=False`` the root itself. The token must grant publishing under it. A root published
+        once stays taken, also after its publication closes, so publishing it again raises ``ValueError``.
+        When the relay stops soliciting one of the roots
         while the connection is open, the supervisor replaces the connection, and every root changes
         generation together. Raises :class:`RelayError` with code ``CLOSED`` once the relay is closed.
         """
         fields = namespace_fields(root)
+        if not isinstance(generations, bool):
+            raise TypeError("generations must be a bool")
         # A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
-        namespace_fields((*fields, new_generation()))
-        return self._supervisor.publish(fields)
+        if generations:
+            namespace_fields((*fields, new_generation()))
+        return self._supervisor.publish(fields, generations=generations)
 
     def want(
         self,

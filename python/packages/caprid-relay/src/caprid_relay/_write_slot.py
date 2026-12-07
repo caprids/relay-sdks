@@ -610,6 +610,28 @@ class RelayGroupWriter:
         )
 
 
+class GroupSequence:
+    """A track's group numbering: the next Group ID to use.
+
+    A supervised publisher that keeps one namespace across connections hands one sequence to the writer
+    of each connection, so the track's Group IDs keep increasing across a rotation or a reconnect instead
+    of starting again at 0: to its subscribers it is the same track (draft-22 section 2.5).
+    """
+
+    __slots__ = ("next",)
+
+    def __init__(self) -> None:
+        self.next = 0
+
+
+def continue_groups(writer: object, sequence: GroupSequence) -> None:
+    """Number ``writer``'s groups from ``sequence`` from now on, which continues from the larger of the two
+    counts. For a writer a publisher connection registered; any other is left alone."""
+    if type(writer) is RelayTrackWriter:
+        sequence.next = max(sequence.next, writer._groups.next)
+        writer._groups = sequence
+
+
 class RelayTrackWriter:
     """One registered track on a publisher connection. Create one with :meth:`RelayPublisher.register_track`.
 
@@ -624,7 +646,7 @@ class RelayTrackWriter:
         "_clock",
         "_deps",
         "_ended",
-        "_next_group_id",
+        "_groups",
         "_subscriber_timeouts",
         "_track_timeouts",
         "_watchers",
@@ -642,7 +664,8 @@ class RelayTrackWriter:
         """The current relay subscription's delivery timeouts; none while there is no binding."""
         self._alias: int | None = None
         self._ended = False
-        self._next_group_id = 0
+        self._groups = GroupSequence()
+        """This track's numbering: its own, until a supervised publisher shares one across connections."""
         self._active: _Operation | None = None
         self._watchers: set[asyncio.Queue[bool | None]] = set()
 
@@ -912,8 +935,8 @@ class RelayTrackWriter:
     async def _open_stream(self, operation: _Operation) -> SubgroupStream:
         alias = await self._await_demand(operation)
         operation.alias = alias
-        group_id = self._next_group_id
-        self._next_group_id += 1
+        group_id = self._groups.next
+        self._groups.next += 1
         operation.phase = "opening-stream"
         settling_groups = self._deps.settling_groups
 

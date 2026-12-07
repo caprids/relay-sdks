@@ -7,6 +7,26 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: a supervised publisher, or a supervised relay's publication, can keep its root across connections
+  with `generations: false` (`ConnectSupervisedPublisherOptions.generations`, `relay.publish(root, { generations })`).
+  Every connection, a reconnect included, then announces the root itself rather than the root plus a generation field,
+  so a viewer that subscribes to the root directly (a Rust or `@moq/watch` viewer, or a want on a fixed namespace)
+  survives the publisher's rotations: a rotation's replacement announces the same namespace while the old connection
+  still serves, and the old one closes once every track has moved (draft-22 §7.6.1). It needs a relay that prefers the
+  newest of two publishers on one namespace, moq-relay 0.17.16 or later. Each track's Group IDs carry on across
+  connections instead of starting again at 0. Generations stay the default and are unchanged. Nothing to change in an
+  application that keeps them.
+- `@caprid/relay`: a supervised subscriber's want on a fixed namespace resubscribes at once, with no backoff, when
+  `PUBLISH_DONE` ends a subscription that had made progress: a publisher replaced on the same namespace, or a relay
+  retiring its route, used to cost the want its first retry delay (about 250 ms) before it asked the replacement. A
+  resubscribe that then only replays the finished track's cached group, or is refused, backs off as before, so a broken
+  upstream cannot make it spin. Wants that follow generations are unchanged.
+- `@caprid/relay`: a want no longer stalls when a rotation's replacement subscription is served by a publisher that
+  numbers its groups lower than the old subscription's, as one restarted on the same namespace does: every object of
+  the replacement was dropped as a repeat until its Group IDs passed the old ones. Once its repeats keep moving on a
+  second after the cutover, with nothing new delivered, the want restarts there with `onRestarted` reporting
+  `publisher-done`, then `onSubscribed`, then the object.
+
 - `@caprid/relay`: a latest-value reader (`createLatestValueReader`) has an `onSubscribed`, which starts it over when a
   later subscription is accepted after it judged a value, as it already did at a want's Restart and Move. An application
   that keeps one reader across wants (unwant a track, then want another or a republished one) had the new track's values

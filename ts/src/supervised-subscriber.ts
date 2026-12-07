@@ -1,8 +1,9 @@
 /**
  * The supervised subscriber: one subscriber connection at a time, replaced with backoff whenever it ends, and one
  * supervisor per wanted track that keeps a subscription to it open across connections, publisher restarts and
- * generations. Each want retries the announce race, backs off after a publisher's done or a rejection (cut short when
- * its namespace is announced again), resubscribes a subscription that went stale, and follows a supervised publisher's
+ * generations. Each want retries the announce race, resubscribes at once after a publisher's done on a fixed namespace
+ * that had made progress, backs off after any other done or a rejection (cut short when its namespace is announced
+ * again), resubscribes a subscription that went stale, and follows a supervised publisher's
  * newest generation through namespace discovery. Objects are never fetched to fill a gap on their own: a replacement
  * subscription starts live, and `onRestarted` tells the application to drop state that assumed continuity; the
  * application asks for a gap with `fill(key, range)`. A catch-up (`catchUp(key)`) opens its replacement before it
@@ -181,8 +182,10 @@ export interface WantHandlers {
   /** A subgroup stream was reset. */
   onSubgroupReset?(info: { groupId: number; error: unknown }): void;
   /**
-   * The relay sent PUBLISH_DONE on the current subscription. The want resubscribes after its backoff, or as soon as its
-   * namespace is announced again (after TRACK_ENDED, announced again after a withdrawal).
+   * The relay sent PUBLISH_DONE on the current subscription. A want on a fixed namespace whose subscription had made
+   * progress resubscribes at once, as a publisher replaced on the same namespace needs. Otherwise the want resubscribes
+   * after its backoff, or as soon as its namespace is announced again (after TRACK_ENDED, announced again after a
+   * withdrawal).
    */
   onPublisherDone?(info: PublishDone): void;
   /**
