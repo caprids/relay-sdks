@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+from collections.abc import Coroutine
 from typing import Any
 
 import pytest
@@ -188,6 +190,35 @@ def test_a_wants_on_subscribed_is_held_to_the_synchronous_callback_policy() -> N
     assert handlers.on_subscribed is not None
     with pytest.warns(RuntimeWarning, match="on_subscribed returned an awaitable"):
         handlers.on_subscribed(SubscribeOk(track_alias=1), ("room",), "a")  # ty: ignore[too-many-positional-arguments]
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [("on_restarted", ("catch-up", ("room",))), ("on_switched", (switched(),))],
+)
+def test_a_wants_wrapped_restart_and_move_callbacks_are_held_to_the_synchronous_callback_policy(
+    name: str, args: tuple[object, ...]
+) -> None:
+    # The want's own guard sees only the reader's wrapper, so the reader guards the application's callback itself.
+    reader = LatestValueReader(lambda _o: None)
+
+    async def declared_async(*_args: object) -> None:
+        pass
+
+    with pytest.raises(TypeError, match=f"{name} must be synchronous"):
+        reader.want_handlers(**{name: declared_async})  # ty: ignore[invalid-argument-type]
+    returned: list[Coroutine[object, object, None]] = []
+
+    def returns_awaitable(*args: object) -> Coroutine[object, object, None]:
+        returned.append(declared_async(*args))
+        return returned[-1]
+
+    wrapped = getattr(reader.want_handlers(**{name: returns_awaitable}), name)  # ty: ignore[invalid-argument-type]
+    assert wrapped is not None
+    with pytest.warns(RuntimeWarning, match=f"{name} returned an awaitable"):
+        wrapped(*args)
+    # Closed, never left to warn that it was not awaited.
+    assert len(returned) == 1 and inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
 
 
 def test_a_restart_does_not_rearm_the_catch_up_until_a_value_is_delivered() -> None:

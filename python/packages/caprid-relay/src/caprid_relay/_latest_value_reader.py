@@ -113,13 +113,15 @@ class LatestValueReader:
         groups afresh; so does a later accepted subscription after the reader judged a value (a new want handed the
         same reader). The application's callbacks run after. ``on_subscribed`` gets the track as its third argument
         when it takes one, as a want's own does."""
-        # Guarded here, since the want's own guard sees only the wrapper: an async callback is refused, a returned
+        # Guarded here, since the want's own guard sees only the wrappers: an async callback is refused, a returned
         # awaitable observed.
         application_subscribed = (
             None
             if on_subscribed is None
             else _with_track(on_subscribed, synchronous_callback("on_subscribed", on_subscribed))
         )
+        application_restarted = None if on_restarted is None else synchronous_callback("on_restarted", on_restarted)
+        application_switched = None if on_switched is None else synchronous_callback("on_switched", on_switched)
 
         def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str | None = None) -> None:
             self._subscribed(info)
@@ -128,13 +130,13 @@ class LatestValueReader:
 
         def restarted(reason: RestartReason, namespace: tuple[str, ...]) -> None:
             self._restart()
-            if on_restarted is not None:
-                on_restarted(reason, namespace)
+            if application_restarted is not None:
+                application_restarted(reason, namespace)
 
         def switched(info: WantSwitchedInfo) -> None:
             self._restart()
-            if on_switched is not None:
-                on_switched(info)
+            if application_switched is not None:
+                application_switched(info)
 
         return WantHandlers(
             on_subscribed=subscribed,
