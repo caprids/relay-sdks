@@ -3,13 +3,14 @@
  *
  * RFC 9000 §4.5: a RESET_STREAM's final size is the stream's whole length, so it must cover every STREAM frame the
  * sender put on the wire, before or after the reset, and nothing may follow beyond it. A peer that enforces this (kuic's
- * QMux in moq-relay 0.22.0, `@moq/qmux` 0.4.0's accepting end) closes the whole connection with FINAL_SIZE_ERROR on a
- * lower one. `@moq/qmux` up to 0.3.6 counted a STREAM frame as sent only once the socket had drained below the
- * send-buffer mark, so a STOP_SENDING that arrived while the socket was backed up answered with the offset before that
- * frame, and the rest of the write then went out after the reset (moq-dev/moq #8230, fixed in 0.4.0). The relay closed a
- * WebSocket publisher's connection after two mid-group subscriber cancels.
+ * QMux in moq-relay 0.22.0) closes the whole connection with FINAL_SIZE_ERROR on a lower one. `@moq/qmux` up to 0.3.6
+ * counted a STREAM frame as sent only once the socket had drained below the send-buffer mark, so a STOP_SENDING that
+ * arrived while the socket was backed up answered with the offset before that frame, and the rest of the write then
+ * went out after the reset (moq-dev/moq #8230, fixed in 0.4.0). The relay closed a WebSocket publisher's connection
+ * after two mid-group subscriber cancels.
  *
- * The peer here is `@moq/qmux`'s accepting end over `ws`, with every message the adapter sends decoded on the side. The
+ * The peer here is `@moq/qmux`'s accepting end over `ws`, with every message the adapter sends decoded on the side: that
+ * decoding is the check, since `@moq/qmux` 0.4.0 itself tolerates a final size below the bytes it received. The
  * adapter's WebSocket reports a full send buffer while the test holds it, so the write it started stays in flight, as
  * on a slow uplink, while the stop arrives.
  */
@@ -222,7 +223,7 @@ describe('a peer STOP_SENDING in the middle of a write', () => {
     expect(end).toBeGreaterThan(100n);
     expect(reset.finalSize).toBeGreaterThanOrEqual(end);
 
-    // The session outlives the stream: a peer that enforces final size would have closed it instead.
+    // The session outlives the stream and carries the next one.
     expect(await pending(peer.session.closed)).toBe(true);
     const next = (await transport.createUnidirectionalStream()).getWriter();
     await next.write(Uint8Array.of(7));
