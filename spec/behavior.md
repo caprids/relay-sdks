@@ -2559,6 +2559,13 @@ is a subscription's or a want's handlers that deliver only values newer than the
     same run caught up every 0.6 s and delivered nothing either.
 - A want's Restart or Move restarts the reader, because the new subscription numbers its groups
   afresh. A want read through a reader keeps `drainMs` / `drain` at 0, as with a frame reader.
+- A later subscription accepted on a reader that already judged a value (`onSubscribed` /
+  `on_subscribed` after a value, with no Restart or Move since) restarts the reader the same way,
+  as with a frame reader: an application may keep one reader across wants, and a new want may read
+  another track or a republished one, whose group IDs are its own and may sit far below the old
+  track's. Judged against the old track's newest group, every value would be superseded until the
+  new track's IDs passed it. The first subscription on a reader, and one accepted right after a
+  Restart (a want's retry), have nothing to forget. Like a restart, it does not re-arm the catch-up.
 - An exception from `onValue`, `late` or `onCatchUp` is logged, and the reader carries on. A `late`
   predicate that raises counts as false, so the value is delivered.
 - Counters: delivered, superseded, late, catch-ups.

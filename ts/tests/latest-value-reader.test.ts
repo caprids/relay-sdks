@@ -84,6 +84,31 @@ describe('createLatestValueReader', () => {
     expect(reader.stats).toEqual({ delivered: 3, superseded: 1, late: 0, catchUps: 0 });
   });
 
+  it('forgets the newest group when a later subscription is accepted after a value, so a new track is not superseded', () => {
+    // A reader an application keeps across wants (unwant one track, want another or a republished one): group IDs
+    // count per track, so the new subscription's may sit far below the old one's.
+    const { reader, values } = setup();
+    reader.onSubscribed();
+    reader.onObject(object(300));
+    reader.onObject(object(301));
+    reader.onSubscribed();
+    reader.onObject(object(140));
+    reader.onObject(object(141));
+    reader.onObject(object(140));
+    expect(values).toEqual(['300.0', '301.0', '140.0', '141.0']);
+    expect(reader.stats).toEqual({ delivered: 4, superseded: 1, late: 0, catchUps: 0 });
+  });
+
+  it('does not re-arm the catch-up at a later subscription', () => {
+    const { reader, catchUps } = setup({ late: () => true });
+    reader.onSubscribed();
+    reader.onObject(object(7));
+    reader.onSubscribed();
+    reader.onObject(object(0));
+    expect(catchUps()).toBe(1);
+    expect(reader.stats).toEqual({ delivered: 0, superseded: 0, late: 2, catchUps: 1 });
+  });
+
   it('drops late values, signals one catch-up until a value is delivered, and lets a late value supersede', () => {
     const lateGroups = new Set([2, 3, 4, 6]);
     const { reader, values, catchUps } = setup({ late: (o) => lateGroups.has(o.groupId) });
@@ -206,6 +231,39 @@ describe('createLatestValueReader on a supervised want', () => {
       third.object(1);
       expect(values).toEqual([4, 5, 9, 0, 1]);
       expect(reader.stats).toEqual({ delivered: 5, superseded: 0, late: 1, catchUps: 1 });
+    } finally {
+      await subscriber.close();
+    }
+  });
+
+  it('takes a later want of another track, numbered below the first, on the same reader', async () => {
+    const connections: FakeSubscriber[] = [];
+    const subscriber = await superviseRelaySubscriber(
+      async () => {
+        const fake = fakeSubscriber();
+        connections.push(fake);
+        return fake;
+      },
+      { url: 'https://relay.example.com/moq', reconnect: { initialDelayMs: 0, maxDelayMs: 0 } },
+    );
+    try {
+      const values: string[] = [];
+      const reader = createLatestValueReader({ onValue: (o) => values.push(at(o)) });
+      subscriber.want('control', { namespace: ['room'], track: 'control-a' }, { ...reader, onError() {} });
+      await until(() => connections[0]!.subscriptions.length === 1, 'subscribe a');
+      const first = connections[0]!.subscriptions[0]!;
+      first.accept();
+      first.object(300);
+      first.object(301);
+      subscriber.unwant('control');
+      subscriber.want('control', { namespace: ['room'], track: 'control-b' }, { ...reader, onError() {} });
+      await until(() => connections[0]!.subscriptions.length === 2, 'subscribe b');
+      const second = connections[0]!.subscriptions[1]!;
+      second.accept();
+      second.object(140);
+      second.object(141);
+      expect(values).toEqual(['300.0', '301.0', '140.0', '141.0']);
+      expect(reader.stats).toEqual({ delivered: 4, superseded: 0, late: 0, catchUps: 0 });
     } finally {
       await subscriber.close();
     }

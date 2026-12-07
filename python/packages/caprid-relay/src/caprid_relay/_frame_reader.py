@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Generic, Protocol, TypeVar
 from moq_core import KeyValuePair, MoqtObject, PublishDone, RequestError, SubgroupEnd, SubgroupReset, SubscribeOk
 
 from ._diagnostics_report import ArrivalReport, diagnostics_option
+from ._subscription import synchronous_callback
 from .connect import RelaySubscriptionHandlers
 from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo, _with_track
 
@@ -148,7 +149,15 @@ class FrameReader(Generic[F]):
         does a later subscription accepted after the reader read objects (a new want handed the same reader), since its
         group IDs are its own track's.
         ``on_subscribed`` gets the track as its third argument when it takes one, as a want's own does."""
-        application_subscribed = None if on_subscribed is None else _with_track(on_subscribed)
+        # Guarded here, since the want's own guard sees only the wrappers: an async callback is refused, a returned
+        # awaitable observed.
+        application_subscribed = (
+            None
+            if on_subscribed is None
+            else _with_track(on_subscribed, synchronous_callback("on_subscribed", on_subscribed))
+        )
+        application_restarted = None if on_restarted is None else synchronous_callback("on_restarted", on_restarted)
+        application_switched = None if on_switched is None else synchronous_callback("on_switched", on_switched)
 
         def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str | None = None) -> None:
             self._subscribed(info)
@@ -161,8 +170,8 @@ class FrameReader(Generic[F]):
             if self._arrivals is not None:
                 self._arrivals.restarted()
             self._restart(self._sequencer.restart)
-            if on_restarted is not None:
-                on_restarted(reason, namespace)
+            if application_restarted is not None:
+                application_restarted(reason, namespace)
 
         def switched(info: WantSwitchedInfo) -> None:
             def move() -> None:
@@ -173,8 +182,8 @@ class FrameReader(Generic[F]):
                 self._arrivals.restarted()
                 self._arrivals.target(info.to_namespace, info.to_track)
             self._restart(move)
-            if on_switched is not None:
-                on_switched(info)
+            if application_switched is not None:
+                application_switched(info)
 
         return WantHandlers(
             on_subscribed=subscribed,

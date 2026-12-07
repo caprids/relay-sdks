@@ -1,7 +1,8 @@
 """The frame reader over a real sequencer: events in, frames out in decode order, polled again when a wait ends."""
 
 import asyncio
-from collections.abc import AsyncIterator
+import inspect
+from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass, field, replace
 from unittest.mock import patch
 
@@ -177,6 +178,39 @@ def test_does_not_start_over_at_the_first_subscription_or_at_one_right_after_a_r
         handlers.on_object(obj(5, 0, 0))
         handlers.on_subscribed(ok([]), ("a",), "video")
         assert restart.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("on_subscribed", (ok([]), ("a",), "video")),
+        ("on_restarted", ("stale", ("a",))),
+        ("on_switched", (WantSwitchedInfo(("a",), "video", ("b",), "video", ok([])),)),
+    ],
+)
+def test_a_wants_wrapped_callbacks_are_held_to_the_synchronous_callback_policy(
+    name: str, args: tuple[object, ...]
+) -> None:
+    # The want's own guard sees only the reader's wrapper, so the reader guards the application's callback itself.
+    reader = FrameReader(FrameSequencer(PlayoutClock()))
+
+    async def declared_async(*_args: object) -> None:
+        pass
+
+    with pytest.raises(TypeError, match=f"{name} must be synchronous"):
+        reader.want_handlers(**{name: declared_async})  # ty: ignore[invalid-argument-type]
+    returned: list[Coroutine[object, object, None]] = []
+
+    def returns_awaitable(*args: object) -> Coroutine[object, object, None]:
+        returned.append(declared_async(*args))
+        return returned[-1]
+
+    wrapped = getattr(reader.want_handlers(**{name: returns_awaitable}), name)  # ty: ignore[invalid-argument-type]
+    assert wrapped is not None
+    with pytest.warns(RuntimeWarning, match=f"{name} returned an awaitable"):
+        wrapped(*args)
+    # Closed, never left to warn that it was not awaited.
+    assert len(returned) == 1 and inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
 
 
 async def test_a_reset_group_is_passed_over() -> None:
