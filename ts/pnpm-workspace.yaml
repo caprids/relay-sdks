@@ -1,2 +1,8 @@
 packages:
   - 'packages/*'
+# pnpm 11 refuses a lockfile entry published less than a day ago (minimumReleaseAge). @moq/qmux 0.4.0 fixes the
+# RESET_STREAM final-size race that makes moq-relay 0.22.0 close a WebSocket publisher's connection, so it and its new
+# dependency are let in by exact version. Each entry stops mattering once that version is a day old.
+minimumReleaseAgeExclude:
+  - '@moq/clock@0.22.0'
+  - '@moq/qmux@0.4.0'

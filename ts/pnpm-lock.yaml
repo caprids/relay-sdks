@@ -28,8 +28,8 @@ importers:
         specifier: workspace:*
         version: link:packages/relay-websocket
       '@moq/qmux':
-        specifier: 0.3.5
-        version: 0.3.5
+        specifier: 0.4.0
+        version: 0.4.0
       '@types/node':
         specifier: 24.12.2
         version: 24.12.2
@@ -92,8 +92,8 @@ importers:
         specifier: workspace:*
         version: link:../moq-core
       '@moq/qmux':
-        specifier: 0.3.5
-        version: 0.3.5
+        specifier: 0.4.0
+        version: 0.4.0
 
 packages:
 
@@ -312,11 +312,11 @@ packages:
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
 
-  '@moq/qmux@0.3.5':
-    resolution: {integrity: sha512-3cPnK8nR8gooXo/kGDUSoZJjTozJBavXFYkggwpPB7RFRSOaXpGmEhpqt04obX508w7ZEzvbaaB5iw0wNSRDGA==}
+  '@moq/clock@0.22.0':
+    resolution: {integrity: sha512-LqkPhA6HKrSkETyvnYI+4SBlzeFTvSvOrQwLJzU7NuEuJCGcD2K2uUfNmPOWj2e1tQd9zwIqzUpN3kfV0+TK/Q==}
 
-  '@moq/web-socket-stream@0.1.1':
-    resolution: {integrity: sha512-VKi/GE/CLqmbEZlgNbBLbAFk2pQTxT+KUD2DjCSoxqZxbS3KBe5BBZ0m3fila4fEGyll2JT5MmgEyVr4zkZEVA==}
+  '@moq/qmux@0.4.0':
+    resolution: {integrity: sha512-MIV4zIJcy9ar6CNy9vHrFbbJtawg3uutDa4TF3hjhKawJW4weA0WoCzFQtuKBQ0KAakpxnvYyQBb/QiL0vvQMA==}
 
   '@napi-rs/cli@3.10.5':
     resolution: {integrity: sha512-GF4WXmLLQk3uQvkPuLCOSH50DN4GUKZw1zHlMDh4rRF5TWpfOj3a8DkZ2PWCTwpPDMD4ex05sAjrCEwNdukEjg==}
@@ -1549,11 +1549,11 @@ snapshots:
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
 
-  '@moq/qmux@0.3.5':
-    dependencies:
-      '@moq/web-socket-stream': 0.1.1
+  '@moq/clock@0.22.0': {}
 
-  '@moq/web-socket-stream@0.1.1': {}
+  '@moq/qmux@0.4.0':
+    dependencies:
+      '@moq/clock': 0.22.0
 
   '@napi-rs/cli@3.10.5(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.2)(@types/node@24.12.2)':
     dependencies:

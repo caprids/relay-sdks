@@ -43,7 +43,7 @@ function packageDirectory(specifier, from) {
 
 const adapter = resolve(root, 'packages/relay-websocket/dist');
 const qmux = packageDirectory('@moq/qmux', resolve(root, 'packages/relay-websocket/package.json'));
-const socketStream = packageDirectory('@moq/web-socket-stream', resolve(qmux, 'package.json'));
+const clock = packageDirectory('@moq/clock', resolve(qmux, 'package.json'));
 
 const peer = await startConformancePeer({ framing: 'websocket' });
 const server = await startModuleServer({
@@ -51,14 +51,14 @@ const server = await startModuleServer({
     '/core/': resolve(root, 'packages/moq-core/dist'),
     '/websocket/': adapter,
     '/qmux/': qmux,
-    '/web-socket-stream/': socketStream,
+    '/clock/': clock,
     '/conformance/': resolve(root, 'conformance'),
   },
   importMap: {
     '@caprid/moq-core': '/core/index.js',
     '@caprid/relay-websocket': '/websocket/index.js',
     '@moq/qmux': '/qmux/index.js',
-    '@moq/web-socket-stream': '/web-socket-stream/index.js',
+    '@moq/clock': '/clock/index.js',
   },
 });
 
