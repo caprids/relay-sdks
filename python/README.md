@@ -699,7 +699,10 @@ room/standup/ada                 a root: one live party, named by its last field
 room/standup/ada/0mwmoh58v0da3   a generation: one connection of ada's supervised publisher
 ```
 
-- The **prefix** is any namespace the subscriber's token allows it to discover.
+- The **prefix** is any namespace the subscriber's token allows it to discover, or `()` for the
+  connection's whole scope. On a [room-rooted endpoint](#endpoint-and-credentials), `()` makes each
+  participant a root directly under the room. Use a subspace such as `("p",)` instead when the room
+  also holds namespaces that are not participants.
 - Each namespace one field below the prefix is a **root**. A root is one entry in the list, and its
   last field is its `id`.
 - A [supervised publisher](#stay-connected-supervised-connections) on `[*prefix, id]` announces each
@@ -979,7 +982,7 @@ loads empty, because every generation is three fields below it.
 - **Views and wants can overlap.** One connection can hold a view on a prefix, more views on
   prefixes under it, and wants on the roots, all at once. They share one discovery request. Only
   `namespace_events`, on an unsupervised subscriber, refuses an overlapping prefix with
-  `PREFIX_OVERLAP`.
+  `PREFIX_OVERLAP`, and `()` overlaps every other prefix.
 - **A publisher's own reconnect can look like a leave.** A rotation opens the new connection before
   it closes the old one, so it reports nothing. A reconnect after a lost connection has no old
   connection to overlap with. If the relay sees the old connection close before the new one
@@ -1029,7 +1032,10 @@ through 0.15.1 answered `404 Broadcast not found`. A subscriber on another relay
 longer, until its relay learns the route.
 
 The SDK does not retry a subscribe. A subscriber can wait for `subscriber.namespace_events(prefix)`
-to report the namespace `announced`, which avoids the race. It can instead retry that rejection within
+to report the namespace `announced`, which avoids the race. The prefix matches whole fields, and
+a namespace equal to the prefix is reported as the prefix itself, so `("program",)` discovers a
+publisher on `("program",)`. The empty prefix `()` discovers the connection's whole scope: every
+namespace in the room on a room-rooted endpoint, and nothing from other rooms. It can instead retry that rejection within
 its own budget, as a supervised subscriber's [want](#stay-connected-supervised-connections) does. A
 process that owns both sides awaits `announced` before subscribing, which narrows the race but does
 not close it. On moq-relay 0.17.0, a subscribe sent on the discovering connection once `announced`

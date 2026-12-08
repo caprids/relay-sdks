@@ -216,7 +216,7 @@ describe('createPresenceView', () => {
     expect([...view.present.values()]).toEqual([entry]);
   });
 
-  it('loads an empty prefix at once, with nobody', () => {
+  it('loads at once with nobody when nothing is under the prefix', () => {
     const room = fakeRoom();
     const { changes, handlers } = recorder();
     const view = createPresenceView(room.subscriber, { prefix: PREFIX }, handlers);

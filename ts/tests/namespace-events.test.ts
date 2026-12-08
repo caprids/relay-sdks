@@ -89,14 +89,31 @@ it('sends SUBSCRIBE_NAMESPACE for the prefix and yields full namespaces, edge-tr
   expect(await events.next()).toMatchObject({ done: true });
 });
 
+it("discovers the connection's whole scope for an empty prefix, which overlaps every other prefix", async () => {
+  const { fake, connection } = await setup();
+  const events = connection.namespaceEvents({ prefix: [] });
+  const request = await fake.nextRequestStream();
+  expect(await request.firstMessage).toMatchObject({ kind: 'subscribe-namespace', trackNamespacePrefix: [] });
+  await request.send(encodeRequestOk());
+  await request.send(encodeNamespace(['alice']));
+  await request.send(encodeNamespace(['peers', 'carol']));
+  expect((await events.next()).value).toEqual({ type: 'announced', namespace: ['alice'] });
+  expect((await events.next()).value).toEqual({ type: 'announced', namespace: ['peers', 'carol'] });
+  expect(() => connection.namespaceEvents({ prefix: ['peers'] })).toThrow(
+    expect.objectContaining({ code: 'PREFIX_OVERLAP', phase: 'subscription' }),
+  );
+  events.close();
+});
+
 it('checks the prefix before connection state and before sending anything', async () => {
   const { connection } = await setup();
-  expect(() => connection.namespaceEvents({ prefix: [] })).toThrow(TypeError);
   expect(() => connection.namespaceEvents({ prefix: ['ok', ''] })).toThrow(TypeError);
+  expect(() => connection.namespaceEvents({ prefix: 'room' as never })).toThrow(TypeError);
+  expect(() => connection.namespaceEvents({ prefix: Array.from({ length: 33 }, () => 'f') })).toThrow(RangeError);
   expect(() => connection.namespaceEvents(undefined as never)).toThrow(TypeError);
   expect(() => connection.namespaceEvents({ prefix: ['room'], capacity: 0 })).toThrow(RangeError);
   connection.close();
-  expect(() => connection.namespaceEvents({ prefix: [] })).toThrow(TypeError);
+  expect(() => connection.namespaceEvents({ prefix: [''] })).toThrow(TypeError);
   expect(() => connection.namespaceEvents({ prefix: ['room'] })).toThrow(expect.objectContaining({ code: 'CLOSED' }));
 });
 
@@ -285,7 +302,7 @@ describe("'loaded' without MoQ Active Count", () => {
     expect(seen).toEqual([announced('room', 'alice'), announced('room', 'bob'), LOADED, announced('room', 'carol')]);
   });
 
-  it("yields 'loaded' alone on an empty prefix: REQUEST_OK, then nothing", async () => {
+  it("yields 'loaded' alone when nothing is under the prefix: REQUEST_OK, then nothing", async () => {
     const { fake, connection } = await setup();
     const seen = collect(connection.namespaceEvents({ prefix: ['room'] }));
     const request = await fake.nextRequestStream();

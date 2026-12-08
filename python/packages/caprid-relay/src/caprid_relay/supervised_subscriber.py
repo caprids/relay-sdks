@@ -75,7 +75,7 @@ from ._supervision import (
     wait_any,
 )
 from ._supervisor import SupervisedConnection, Supervisor, _Connection
-from ._validation import namespace_fields, track_name
+from ._validation import namespace_fields, prefix_fields, track_name
 from ._write_slot import _observe
 from .cancellation import CancellationToken
 from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
@@ -359,7 +359,7 @@ class _WantSurface:
         on_changed = guarded.get("on_changed")
         if on_changed is None:
             raise TypeError("on_changed must be callable")
-        fields_ = namespace_fields(prefix)
+        fields_ = prefix_fields(prefix)
         namespace_fields((*fields_, "x", "x"))
         supervisor = self._supervisor
         if supervisor.stopped:
@@ -522,7 +522,9 @@ class SupervisedSubscriber:
         timeout after a crash). The layout is a contract: a namespace one field below a root, two below the
         prefix, is read as that root's generation, so a supervised publisher's generations count as one
         root, and anything deeper is ignored. The prefix follows the namespace rules with room for the two
-        fields under it (1 to 30 fields), and the subscriber's token must allow discovering it. Shares the
+        fields under it (0 to 30 fields): ``()`` follows the roots directly under the connection's scope,
+        such as every participant directly under a room-rooted endpoint. The subscriber's token must allow
+        discovering it. Shares the
         connection's discovery with every want and view under the same prefix tree. Arguments are checked
         at once; handlers run from a later turn on. Raises :class:`RelayError` with code ``CLOSED`` when the
         subscriber is already closed. See ``spec/behavior.md``, "Publishing roots".

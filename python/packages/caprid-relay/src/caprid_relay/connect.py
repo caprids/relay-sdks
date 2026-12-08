@@ -45,7 +45,7 @@ from ._subscription import (
     UpdateOkEvent,
     synchronous_callback,
 )
-from ._validation import namespace_fields, track_name
+from ._validation import namespace_fields, prefix_fields, track_name
 from .cancellation import CancellationToken
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
@@ -408,12 +408,15 @@ class _Subscribing:
         :class:`SubscriptionConnectionClosedError`, a full queue with
         :class:`SubscriptionOverflowError`, with no withdrawals; a relay that finishes the request ends
         it cleanly, after the queued events and an ``unannounced`` for each namespace still announced. See
-        spec/behavior.md, "Discovery", for the timing. ``prefix`` follows the namespace rules; one that
-        equals, contains or falls under a prefix this connection is already discovering raises a
-        ``RelayError`` with code ``PREFIX_OVERLAP`` before anything is sent.
+        spec/behavior.md, "Discovery", for the timing. ``prefix`` follows the namespace rules, except that
+        it may be empty: ``()`` discovers the connection's whole scope, which on a room-rooted endpoint is
+        every namespace in the room, and a namespace equal to the prefix is reported as the prefix itself.
+        A prefix that equals, contains or falls under a prefix this connection is already discovering
+        raises a ``RelayError`` with code ``PREFIX_OVERLAP`` before anything is sent; ``()`` overlaps every
+        other prefix.
         """
         # Arguments before connection state, as on the other entry points.
-        fields = namespace_fields(prefix)
+        fields = prefix_fields(prefix)
         self._lifetime.assert_open()
         session = self._lifetime.session
         return NamespaceEvents(

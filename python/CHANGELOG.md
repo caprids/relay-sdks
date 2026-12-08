@@ -6,6 +6,11 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: `namespace_events(())` and `publishing_roots((), ...)` accept the empty prefix, which discovers the
+  connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing from other rooms. Both
+  used to raise `TypeError`. The empty prefix overlaps every other prefix, so `namespace_events` refuses another
+  discovery on the same connection with `PREFIX_OVERLAP` while it is open. A prefix that is not a sequence of non-empty
+  strings now raises a `TypeError` that names the prefix. Nothing to change in an application.
 - `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
   judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
   TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged

@@ -707,9 +707,16 @@ estimate there: it comes once no namespace has arrived for 50 ms (`SNAPSHOT_QUIE
 up as `unannounced` within a few hundred milliseconds. A crashed publisher shows up only at the relay's QUIC idle timeout: about 12 s
 later for a publisher in a browser, about 3 s for one in Node or Python, whose transports offer a 3 s idle timeout. An announce on another relay of the cluster looks the same as a local one.
 
-A prefix matches whole fields. A prefix the token does not cover stays silent rather than being
-rejected. One connection discovers each prefix tree once. A prefix that equals, contains, or falls
-under one already being discovered throws `PREFIX_OVERLAP` until that iterator ends. If the relay
+A prefix matches whole fields: `['room', 'a']` does not cover `['room', 'ab']`. A namespace equal
+to the prefix is reported as the prefix itself, so `['program']` discovers a publisher on
+`['program']`. The empty prefix `[]` discovers the connection's whole scope. On a
+[room-rooted endpoint](#endpoint-and-credentials) that is every namespace in the room, and nothing
+from other rooms. On a connection to the token's root it is every room the token can discover. If
+the room also holds namespaces that are not participants, such as a shared `program` feed, publish
+the participants under a subspace like `['p', id]` and discover `['p']` instead. A prefix the token
+does not cover stays silent rather than being rejected. One connection discovers each prefix tree
+once. A prefix that equals, contains, or falls under one already being discovered throws
+`PREFIX_OVERLAP` until that iterator ends, and `[]` overlaps every other prefix. If the relay
 ends the request, the iterator first reports every remaining namespace `unannounced`, then finishes.
 `announced` means the relay routes the namespace, not that its tracks have content.
 
@@ -883,7 +890,10 @@ room/standup/ada                 a root: one live party, named by its last field
 room/standup/ada/0mwmoh58v0da3   a generation: one connection of ada's supervised publisher
 ```
 
-- The **prefix** is any namespace the subscriber's token allows it to discover.
+- The **prefix** is any namespace the subscriber's token allows it to discover, or `[]` for the
+  connection's whole scope. On a [room-rooted endpoint](#endpoint-and-credentials), `[]` makes each
+  participant a root directly under the room. Use a subspace such as `['p']` instead when the room
+  also holds namespaces that are not participants.
 - Each namespace one field below the prefix is a **root**. A root is one entry in the list, and its
   last field is its `id`.
 - A [supervised publisher](#stay-connected-supervised-connections) on `[...prefix, id]` announces

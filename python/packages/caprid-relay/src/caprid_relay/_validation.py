@@ -56,6 +56,22 @@ def namespace_fields(namespace: object) -> tuple[str, ...]:
     return fields
 
 
+def prefix_fields(prefix: object) -> tuple[str, ...]:
+    """Check a discovery prefix and return an immutable copy of its fields.
+
+    A prefix follows the namespace rules, except that it may be empty: ``()`` is the connection's whole
+    scope, which on a room-rooted endpoint is the room.
+    """
+    if isinstance(prefix, _NOT_A_SEQUENCE_OF_FIELDS) or not isinstance(prefix, Sequence):
+        raise TypeError("A namespace prefix must be a sequence of non-empty string fields; () is the whole scope")
+    fields = tuple(prefix)
+    if any(not isinstance(field, str) or not field for field in fields):
+        raise TypeError("A namespace prefix must be a sequence of non-empty string fields; () is the whole scope")
+    if len(fields) > MAX_NAMESPACE_FIELDS:
+        raise ValueError(f"A namespace prefix must contain at most {MAX_NAMESPACE_FIELDS} fields")
+    return fields
+
+
 def track_name(track: object) -> str:
     """Check a track name: the string part of a full track name."""
     if not isinstance(track, str) or not track:

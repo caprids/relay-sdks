@@ -171,7 +171,23 @@ async def test_loads_with_every_snapshot_root_in_added_and_calls_nothing_before(
     assert view.present is r.changes[0].present
 
 
-async def test_loads_an_empty_prefix_once_with_no_root(cleanup: list[Callable[[], object]]) -> None:
+async def test_follows_the_roots_directly_under_the_connections_scope_for_an_empty_prefix(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, relay = await start(cleanup)
+    r = Recorder()
+    subscriber.publishing_roots((), r.handlers)
+    d = await relay.discovery()
+    assert d.prefix == ()
+    d.push("announced", ("alice", new_generation()))
+    d.push("announced", ("bob",))
+    d.push("loaded")
+    await until(lambda: len(r.changes) == 1, "load")
+    assert summary(r.changes[0]) == change(["alice", "bob"], [], ["alice", "bob"], initial=True)
+    assert r.changes[0].added[0].namespace == ("alice",)
+
+
+async def test_loads_a_prefix_with_nothing_under_it_once_with_no_root(cleanup: list[Callable[[], object]]) -> None:
     subscriber, relay = await start(cleanup)
     r = Recorder()
     view = subscriber.publishing_roots(PREFIX, r.handlers)
@@ -458,7 +474,7 @@ async def test_checks_its_arguments_at_once(cleanup: list[Callable[[], object]])
     with pytest.raises(TypeError):
         subscriber.publishing_roots(PREFIX, None)  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError):
-        subscriber.publishing_roots([], quiet())
+        subscriber.publishing_roots([""], quiet())
     with pytest.raises(TypeError):
         subscriber.publishing_roots("room", quiet())
     with pytest.raises(ValueError):
