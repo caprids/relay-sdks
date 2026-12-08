@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other
+  transports already kept their error classes private: a transport failure is classified by its fields, not its class.
+  Replace `error instanceof WebSocketSessionError` with `error.source === 'session'` (the peer's close, when there was
+  one, is in `closeCode` and `reason`), or use `isStreamError` from `@caprid/moq-core` for stream failures. Where you
+  typed a close as `CloseInfo`, use `{ closeCode: number; reason: string }`, the type `FallbackTransport.closed` now
+  spells out. The SDK's own errors (`RelayError` and its codes) are unchanged.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
   alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
   relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after
