@@ -480,14 +480,23 @@ Messages are not a compatibility contract. The class and the point of rejection 
   ([relay-interop.md](relay-interop.md#on-0179-behind-relaymuxglobal)). To follow a publisher that
   restarts, use the [supervised subscriber](#supervised-subscriber): a plain subscription reports
   the done and never subscribes again.
-- Replacing a publisher on the same namespace does not hand off existing subscriptions: moq-relay
-  0.15.8 and 0.17.0 never move them to the replacement. After a clean end, new subscriptions fail
-  with request error 16 `unroutable` until the replacement announces, and are served by it at once
-  after that. After a crash, the relay still holds the dead publisher's announcement until its QUIC
-  idle timeout (about 11 s on 0.17.0), so new subscriptions are accepted and served only the old
-  publisher's cached last object. On 0.17.0 that can continue after the replacement announces, until
-  the timeout, because the relay does not prefer the newer announcement
-  ([duplicate announce](relay-interop.md#duplicate-announce)).
+- Replacing a publisher on the same namespace hands off existing subscriptions only in part, and
+  how depends on the relay. From moq-relay 0.17.16 (measured on 0.17.16 and again on 0.17.18) the
+  relay prefers the newest publisher: new subscriptions go to a replacement as soon as it announces,
+  while the old one still serves. A subscription the old publisher serves stays on it while it
+  stays. When the old one went first, the relay moved existing subscriptions to the replacement in
+  0-8 ms (0.17.16); when both overlapped, they got `PUBLISH_DONE` as the old one closed and had to
+  subscribe again, which then reached the replacement. moq-relay 0.15.8 and 0.17.0 never moved existing subscriptions.
+  On those versions, after a clean end, new subscriptions fail with request error 16 `unroutable`
+  until the replacement announces, and are served by it at once after that. After a crash, the relay
+  still holds the dead publisher's announcement until its QUIC idle timeout (about 11 s on 0.17.0),
+  so new subscriptions are accepted and served only the old publisher's cached last object. On
+  0.17.0 that can continue after the replacement announces, until the timeout, because the relay
+  does not prefer the newer announcement
+  ([duplicate announce](relay-interop.md#duplicate-announce)). A replacement that numbers its groups
+  from 0 again works on moq-relay, but a subscriber that compares Group IDs across the change sees
+  them go back: the [supervised publisher](#supervised-publisher) that keeps its root numbers on
+  instead.
   Re-subscribing to a track that finished while its namespace stays announced replays the cached
   last group and another done, one round trip later each time, because the relay keeps a finished
   track cached by design. Once nobody has read it for about 30 s, moq-relay 0.17.0 forgets it and a
@@ -990,6 +999,10 @@ taken over.
   most, or sooner if it ends on its own.
 - **Publisher.** The replacement is the next generation. Every registered track is registered on it,
   and `onGeneration` / `on_generation` runs for it once it is up. `generation` names it from then on.
+  A publication that keeps its root (`generations: false` / `generations=False`,
+  [supervised publisher](#supervised-publisher)) is announced on the replacement under the same
+  namespace while the old connection still serves it, as draft-22 §7.6.1 describes for a publisher
+  moving to a new session, and each track's Group IDs carry on from the old connection's.
   Each track's writer keeps writing to the old generation until the track has demand on the new one
   or has none on the old one, and then moves at the start of its next write or group, never under
   one: a group opened on the old generation finishes there. Subscribers following generations move
@@ -1017,6 +1030,17 @@ taken over.
     and nothing is lost or repeated, so decoders keep their state. The old subscription is
     cancelled, not drained. Once any of the want's subscriptions has heard `PUBLISH_DONE`, nothing
     is dropped: a restarted publisher numbers its groups from 0 again.
+  - **Same target, a publisher that numbers lower**: a publisher that restarted on the same
+    namespace without the want hearing `PUBLISH_DONE` (one outside the SDKs, or a supervised
+    publisher's own crash) can number its groups below what the old subscription delivered, and
+    every object of the replacement would then be dropped as a repeat until its Group IDs caught up:
+    an hour-old stream would stall for an hour. A replacement repeats the relay's latest group at
+    once, and a relay further behind only by its lag on the mesh. So once a second has passed since
+    the cutover, with nothing new delivered, an object that is still at or before that line but later
+    than every repeat before it shows the publisher moving on below it: the want restarts there, with
+    `onRestarted` / `on_restarted` reporting `publisher-done`, then `onSubscribed` / `on_subscribed`
+    with the replacement's acceptance, then that object and those after it. An earlier object arriving
+    late is still dropped. Up to a second, plus the time to the next object, is lost.
   - **Same target, nothing delivered yet**: a want whose track has delivered no object has no
     first object to wait for, and waiting would hold the old connection for the whole overlap. Its
     replacement cuts over when its SUBSCRIBE is accepted, with no callback, and the old subscription
@@ -1039,11 +1063,35 @@ taken over.
   root plus one field must satisfy the namespace rules, checked when the supervisor starts.
   `generation` exposes the live generation's field and namespace, and a callback runs once each
   generation is up and every track is bound to it.
-- A fresh namespace per connection is what `publisher-recovery.md` recommends for predictable
-  handoff on moq-relay 0.17.0: a reconnect on the same namespace is a new publisher to the relay,
-  and duplicate announces are ranked arbitrarily ([duplicate announce](relay-interop.md#duplicate-announce)).
-  If the relay later supports taking over a route, the same API can keep one namespace across
-  reconnects without applications changing.
+- **Two handover mechanisms.** Generations are the default and are unchanged: a fresh namespace per
+  connection, which a want with `generations: true` follows through discovery and moves to before
+  the old one goes, on any relay version. It needs a viewer that discovers generations, so only the
+  SDKs' supervised subscribers follow it. A publication can instead keep its root
+  (`generations: false` / `generations=False` on `connectSupervisedPublisher` /
+  `connect_supervised_publisher`, and on a supervised relay's `publish`): every connection, a
+  reconnect included, announces the root itself, with no generation field, so any viewer that
+  subscribes to the root directly, as any MOQT client can, survives the publisher's rotations.
+  - **Rotation.** The replacement announces the same namespace while the old connection still
+    serves, both serve during the overlap, and the old one closes once every track has moved, as
+    draft-22 §7.6.1 describes. The tracks move as for generations: at the next write or group once
+    a track has demand on the replacement, which a new subscription creates, since the relay prefers
+    the newest publisher, or has none on the old one, and all of them once the overlap runs out. A
+    viewer the old connection served gets `PUBLISH_DONE` as it closes and subscribes again, which a
+    supervised subscriber does at once ([supervised subscriber](#supervised-subscriber)).
+  - **Group IDs carry on.** To its subscribers the namespace's track is one track across
+    connections, so each connection's writer numbers its groups on from where the last one stopped,
+    overlap included, instead of from 0. Starting again at 0 made a supervised subscriber that
+    rotated in the same moment skip every group as a repeat until the IDs passed the old ones
+    (measured on moq-relay 0.17.18: a 13-14 s stall, until the new IDs passed the old ones). The numbering lives in
+    the process: a publisher process that restarts numbers from 0 again, which a supervised
+    subscriber detects ([rotation](#rotation)).
+  - **Relay versions.** It needs a relay that prefers the newest of two publishers on one
+    namespace: moq-relay 0.17.16 or later (measured on 0.17.16 and on 0.17.18, with relay-sdks,
+    Rust and moq-dev's own viewers). moq-relay 0.17.0 ranks the two arbitrarily, and 0.15.8 gave new
+    subscribers to the newest ([duplicate announce](relay-interop.md#duplicate-announce)).
+  - `generation` and `onGeneration` / `on_generation` still name each connection; its namespace is
+    the root. A want with `generations: true` finds nothing to follow under such a root: subscribe
+    to the root itself.
 - `registerTrack` checks its options at once, under the same rules as the primitive's, and returns
   a writer that outlives the generations. The supervisor registers the track again on every
   generation. Track names are unique per supervised publisher, including after their writer
@@ -1077,10 +1125,19 @@ taken over.
   subscription (below). Another namespace or generation-following replaces the want.
 - Each want runs one subscription at a time on the live connection, two while a move is pending:
   - **Retried at once**, without backoff: the connection ended (the want moves to the replacement
-    connection), the followed generation was withdrawn with none newer, or a move came before the
-    subscription was accepted.
+    connection), the followed generation was withdrawn with none newer, a move came before the
+    subscription was accepted, or, on a fixed namespace (not following generations), `PUBLISH_DONE`
+    ended a subscription that had made progress (an object with a payload from a later group than its
+    first). That is the signature of a publisher replaced on the same namespace, by a handover that
+    keeps its root or a relay retiring its route, and the replacement serves a new subscription at
+    once: waiting out the backoff cost 170-210 ms of a 208-294 ms gap (moq-relay 0.17.18), where a
+    subscription made then is accepted in 31-55 ms. It happens once per progress. A subscription that
+    then only replays the cached last group and another done made no progress, and a refusal (the
+    namespace withdrawn for a moment) is a rejection, so both wait out the backoff below and the
+    namespace being announced again cuts it short: a broken upstream cannot make the want spin.
   - **Retried after backoff** (from 250 ms, doubling up to 8 s, with jitter): the announce race
-    (16 `unroutable`, or the older 404), every other rejection not listed below, `PUBLISH_DONE`,
+    (16 `unroutable`, or the older 404), every other rejection not listed below, any other
+    `PUBLISH_DONE`,
     a REQUEST_ERROR after acceptance, and a subscription that went stale. Only an object with a
     payload from a later group than the subscription's first resets the backoff. Cached objects
     followed by a done are not progress, and neither is a status object such as the end-of-track
@@ -1436,7 +1493,10 @@ and every publishing-roots view.
   they never verify them. Code that matched `WRITE_TIMEOUT` for a get-only token now sees
   `NAMESPACE_NOT_SOLICITED`.
 - Two publishers may announce the same namespace, and nothing warns either one or any subscriber.
-  On moq-relay 0.17.0 the relay picks one of the two announcing connections for new subscribers,
+  From moq-relay 0.17.16 the relay gives new subscribers to the newest of them (measured on 0.17.16
+  and 0.17.18), which is what a [supervised publisher](#supervised-publisher) that keeps its root
+  relies on during its own rotation's overlap; existing viewers stay on the publisher that served
+  them until it goes. On moq-relay 0.17.0 the relay picks one of the two announcing connections for new subscribers,
   effectively at random (a hash of the namespace and each connection's random hop id ranks the
   routes before their age does). The choice is stable while both stay connected, and the other
   publisher gets no demand at all. Existing viewers stay on the publisher that served them, and
@@ -1444,7 +1504,8 @@ and every publishing-roots view.
   do not move. New subscribers then go to the remaining one. After a crash, new subscribers may be
   routed to the dead publisher and served its cached last object until the relay's idle timeout.
   moq-relay 0.15.8 instead gave every new subscriber to the newest announcer. Neither SDK can detect
-  which publisher serves a viewer. Keep one publisher per namespace.
+  which publisher serves a viewer. Keep one publisher per namespace, apart from a supervised
+  publisher's own overlap.
 - The default write deadline is 10 seconds and covers both waiting for demand and the transport
   write.
 - A timeout, cancellation, transport write failure, or relay subscription change resets the

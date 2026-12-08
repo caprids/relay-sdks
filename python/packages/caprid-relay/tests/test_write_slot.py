@@ -13,7 +13,13 @@ from core_helpers.waiting import settle, wait_for
 
 from caprid_relay import RelayError
 from caprid_relay._settling_groups import SETTLING_GROUP_LIMIT, SettlingGroups
-from caprid_relay._write_slot import RelayTrackWriter, StreamReset, WriteSlotDependencies
+from caprid_relay._write_slot import (
+    GroupSequence,
+    RelayTrackWriter,
+    StreamReset,
+    WriteSlotDependencies,
+    continue_groups,
+)
 from caprid_relay.quic._errors import QuicTransportError, _session_error, _stream_error
 from moq_core import KeyValuePair, ObjectStatus
 from moq_core.control_messages import STREAM_RESET_CODE
@@ -1400,3 +1406,65 @@ def test_stream_reset_carries_the_moqt_code_and_the_cause() -> None:
     cause = RelayError("why", code="WRITE_TIMEOUT", phase="writing")
     reset = StreamReset(STREAM_RESET_CODE.DELIVERY_TIMEOUT, cause)
     assert (reset.stream_error_code, str(reset), reset.__cause__) == (2, "why", cause)
+
+
+class TestGroupNumberingAcrossConnections:
+    async def test_numbers_from_0_on_its_own_and_resets_nothing_when_the_relay_rebinds(self) -> None:
+        h = Harness()
+        h.writer._bind(1)
+        await h.writer.write(b"\x01")
+        h.writer._bind(None)
+        h.writer._bind(2)
+        await h.writer.write(b"\x02")
+        assert [subgroup.group_id for subgroup in h.opened] == [0, 1]
+
+    async def test_continues_a_shared_sequence_on_the_next_connections_writer_instead_of_starting_at_0(self) -> None:
+        # The trap: a publisher that keeps one namespace across connections and numbers each connection from 0
+        # makes a subscriber skip every group until the new IDs pass the old ones.
+        sequence = GroupSequence()
+        first = Harness()
+        continue_groups(first.writer, sequence)
+        first.writer._bind(1)
+        await first.writer.write(b"\x01")
+        await first.writer.write(b"\x02")
+        first.disconnect()
+
+        second = Harness()
+        continue_groups(second.writer, sequence)
+        second.writer._bind(1)
+        await second.writer.write(b"\x03")
+        group = await second.writer.open_group()
+        await group.close()
+        assert [subgroup.group_id for subgroup in first.opened] == [0, 1]
+        assert [subgroup.group_id for subgroup in second.opened] == [2, 3]
+        assert sequence.next == 4
+
+    async def test_numbers_both_writers_from_the_one_sequence_while_two_connections_overlap(self) -> None:
+        sequence = GroupSequence()
+        old, new = Harness(), Harness()
+        continue_groups(old.writer, sequence)
+        continue_groups(new.writer, sequence)
+        old.writer._bind(1)
+        new.writer._bind(1)
+        await old.writer.write(b"\x01")
+        await new.writer.write(b"\x02")
+        await old.writer.write(b"\x03")
+        assert [subgroup.group_id for subgroup in old.opened] == [0, 2]
+        assert [subgroup.group_id for subgroup in new.opened] == [1]
+
+    async def test_keeps_the_larger_count_when_a_writer_that_numbered_further_joins_a_sequence(self) -> None:
+        h = Harness()
+        h.writer._bind(1)
+        await h.writer.write(b"\x01")
+        await h.writer.write(b"\x02")
+        sequence = GroupSequence()
+        sequence.next = 1
+        continue_groups(h.writer, sequence)
+        await h.writer.write(b"\x03")
+        assert [subgroup.group_id for subgroup in h.opened] == [0, 1, 2]
+        assert sequence.next == 3
+
+    def test_leaves_a_writer_it_did_not_make_alone(self) -> None:
+        sequence = GroupSequence()
+        continue_groups(object(), sequence)
+        assert sequence.next == 0

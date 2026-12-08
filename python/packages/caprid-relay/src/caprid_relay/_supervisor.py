@@ -2,8 +2,9 @@
 
 It holds one connection at a time, replaces it with backoff whenever it ends, and replaces it
 make-before-break before its credential expires. Each connection is a generation. What it carries
-moves with it: every publication's tracks (registered once, rebound to each generation's namespace)
-and, on a connection that subscribes, every want and publishing-roots view. The supervised publisher,
+moves with it: every publication's tracks (registered once, rebound to each generation's namespace,
+or to the same namespace on every connection for a publication that keeps its root) and, on a
+connection that subscribes, every want and publishing-roots view. The supervised publisher,
 subscriber and relay are views over this loop that differ only in the connection they open. See
 ``spec/behavior.md``, "Supervised connections". The counterpart of ``ts/src/supervisor.ts``.
 """
@@ -102,6 +103,11 @@ class _Publication:
     """One publication across generations: its root and its tracks."""
 
     root: tuple[str, ...]
+    generations: bool = True
+    """Whether each connection serves the root followed by its generation field (the default), or the root
+    itself: then every connection announces the same namespace, a rotation's replacement announces it beside
+    the connection it replaces (draft-22 section 7.6.1), and each track numbers its groups on across
+    connections."""
     tracks: dict[str, SupervisedTrackWriter] = field(default_factory=dict)
     names: set[str] = field(default_factory=set)
     """Every name ever registered: a closed track's name stays taken, as on a single connection."""
@@ -299,6 +305,8 @@ class Supervisor:
         self._publications: list[_Publication] = []
         # Every root ever published. A closed publication's root stays taken.
         self._roots: set[tuple[str, ...]] = set()
+        self._kept_roots: set[tuple[str, ...]] = set()
+        """The roots published with ``generations`` false: announced themselves, not one field below."""
         self._stop_listeners: list[Callable[[], None]] = []
         # Connections ended or given up and still closing, while they drain groups the relay has not acknowledged.
         # `stop()` waits for them, and a publication's `close()` for those that carry it.
@@ -353,8 +361,11 @@ class Supervisor:
         return supervisor_closed(self.name)
 
     def owns_namespace(self, namespace: Sequence[str]) -> bool:
-        """Whether ``namespace`` lies under a root this supervisor publishes, or ever did."""
-        return any(len(root) < len(namespace) and tuple(namespace[: len(root)]) == root for root in self._roots)
+        """Whether ``namespace`` is one this supervisor publishes, or ever did: under a root, or a root kept
+        across connections."""
+        return tuple(namespace) in self._kept_roots or any(
+            len(root) < len(namespace) and tuple(namespace[: len(root)]) == root for root in self._roots
+        )
 
     def on_stop(self, listener: Callable[[], None]) -> None:
         """Add a listener that stops everything subscribing on a connection. The loop calls it first when it stops."""
@@ -378,14 +389,17 @@ class Supervisor:
 
     # ------------------------------------------------------------------ what the views call
 
-    def publish(self, root: tuple[str, ...]) -> SupervisedPublication:
-        """Serve ``root`` plus each generation's field on every connection. Raises ``CLOSED`` once stopped."""
+    def publish(self, root: tuple[str, ...], *, generations: bool = True) -> SupervisedPublication:
+        """Serve ``root`` plus each generation's field on every connection, or with ``generations`` false the
+        root itself on every connection. Raises ``CLOSED`` once stopped."""
         if self.stopped:
             raise self.closed_error()
         if root in self._roots:
             raise ValueError("Namespace is already published on this supervised connection")
         self._roots.add(root)
-        publication = _Publication(root)
+        if not generations:
+            self._kept_roots.add(root)
+        publication = _Publication(root, generations)
         self._publications.append(publication)
         if self._link is not None:
             self._link.publication(root, "published")
@@ -753,7 +767,7 @@ class Supervisor:
         publish = live.session.publish
         if publish is None:
             return []
-        namespace = (*publication.root, live.generation)
+        namespace = (*publication.root, live.generation) if publication.generations else publication.root
         try:
             announced = publish(namespace)
         except Exception:
@@ -1158,7 +1172,8 @@ def _host(netloc: str) -> str:
 
 class SupervisedPublication:
     """One root a supervisor publishes on every connection, as the root followed by the connection's
-    generation field. The track writers :meth:`register_track` returns outlive the connections."""
+    generation field, or with ``generations=False`` as the root itself. The track writers
+    :meth:`register_track` returns outlive the connections."""
 
     __slots__ = ("_closing", "_publication", "_supervisor")
 
@@ -1174,8 +1189,8 @@ class SupervisedPublication:
 
     @property
     def namespace(self) -> tuple[str, ...] | None:
-        """The namespace the live connection serves, which is the root followed by its generation. ``None``
-        between connections."""
+        """The namespace the live connection serves, which is the root followed by its generation, or with
+        ``generations=False`` the root. ``None`` between connections."""
         current = self._supervisor.current
         state = None if current is None else current.publications.get(self._publication)
         return None if state is None else state.namespace
@@ -1206,7 +1221,8 @@ class SupervisedPublication:
         def forget() -> None:
             tracks.pop(name, None)
 
-        writer = SupervisedTrackWriter(name, properties, write_timeout, forget)
+        # One namespace across connections is one track to its subscribers: its Group IDs carry on.
+        writer = SupervisedTrackWriter(name, properties, write_timeout, forget, continuous=not publication.generations)
         tracks[name] = writer
         publication.names.add(name)
         current = supervisor.current

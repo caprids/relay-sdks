@@ -18,7 +18,7 @@ from moq_core import Closed, KeyValuePair, ObjectStatus
 from ._awaitable import RelayAwaitable
 from ._supervision import CLOSURE_GRACE, wait_any
 from ._validation import object_property_pairs, payload_bytes
-from ._write_slot import RelayGroupWriter, RelayTrackWriter, _observe
+from ._write_slot import GroupSequence, RelayGroupWriter, RelayTrackWriter, _observe, continue_groups
 from .errors import RelayError
 from .payload import _encode_json, _encode_text
 
@@ -140,6 +140,7 @@ class SupervisedTrackWriter(RelayTrackWriter):
         "_binding",
         "_demand_queues",
         "_group_holds",
+        "_groups",
         "_last_demand",
         "_pending",
         "_release",
@@ -150,10 +151,20 @@ class SupervisedTrackWriter(RelayTrackWriter):
     )
 
     def __init__(
-        self, name: str, track_properties: list[KeyValuePair], write_timeout: float, release: Callable[[], None]
+        self,
+        name: str,
+        track_properties: list[KeyValuePair],
+        write_timeout: float,
+        release: Callable[[], None],
+        *,
+        continuous: bool = False,
     ) -> None:
         # Deliberately no super().__init__(): this writer owns no write slot of its own.
         self.name = name
+        # The track's Group IDs across generations, when every generation serves the same namespace: each
+        # generation's writer numbers on from where the last one stopped, since to a subscriber it is one track.
+        # None when each generation is a namespace of its own, numbered from 0.
+        self._groups = GroupSequence() if continuous else None
         self._track_properties = track_properties
         self._wt = write_timeout
         self._release = release
@@ -309,14 +320,22 @@ class SupervisedTrackWriter(RelayTrackWriter):
         finally:
             release()
 
+    def _register(self, generation: TrackGeneration) -> RelayTrackWriter:
+        """Register the track on ``generation``, numbering its groups on from the last generation's when they
+        share one."""
+        writer = generation.publisher.register_track(
+            self.name, track_properties=self._track_properties, write_timeout=self._wt
+        )
+        if self._groups is not None:
+            continue_groups(writer, self._groups)
+        return writer
+
     def _bind_generation(self, generation: TrackGeneration) -> None:
         """Register this track on a new generation. A registration the new connection refuses leaves it unbound."""
         if self._retired:
             return
         try:
-            writer = generation.publisher.register_track(
-                self.name, track_properties=self._track_properties, write_timeout=self._wt
-            )
+            writer = self._register(generation)
         except Exception:
             # Its arguments were checked when the application registered it, so only the connection's end lands here.
             return
@@ -337,9 +356,7 @@ class SupervisedTrackWriter(RelayTrackWriter):
             moved.set_result(None)
             return moved
         try:
-            writer = generation.publisher.register_track(
-                self.name, track_properties=self._track_properties, write_timeout=self._wt
-            )
+            writer = self._register(generation)
         except Exception:
             # As in `_bind_generation`: only the new connection's end lands here.
             moved.set_result(None)

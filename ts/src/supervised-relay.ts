@@ -2,7 +2,8 @@
  * The supervised relay: one connection that publishes and subscribes (`connectRelay`), replaced with backoff whenever
  * it ends and make-before-break before its credential expires. Each connection is a generation. Every published root
  * is served as the root followed by that connection's generation field, so all of a client's namespaces change
- * generation together, and every want and publishing-roots view moves with them. See spec/behavior.md, "Supervised
+ * generation together, and every want and publishing-roots view moves with them. A root published with
+ * `generations: false` is served as itself on every connection instead. See spec/behavior.md, "Supervised
  * connections".
  */
 import type { Diagnostics } from './client-diagnostics.js';
@@ -59,14 +60,27 @@ export interface ConnectSupervisedRelayOptions extends ConnectRelaySessionOption
   diagnostics?: Diagnostics;
 }
 
+/** Options for `SupervisedRelay.publish`. */
+export interface SupervisedPublishOptions {
+  /**
+   * Whether each connection serves the root followed by its generation field (the default), or the root itself, as
+   * `ConnectSupervisedPublisherOptions.generations` describes. Default true.
+   */
+  generations?: boolean;
+}
+
 /**
  * A root published on a supervised relay. Each connection serves it as the root followed by that connection's
- * generation field; the track writers `registerTrack` returns outlive the connections.
+ * generation field, or with `generations: false` as the root itself; the track writers `registerTrack` returns outlive
+ * the connections.
  */
 export interface SupervisedPublication {
   /** The root, as published. */
   readonly root: readonly string[];
-  /** The namespace the live connection serves: the root followed by its generation. `undefined` between connections. */
+  /**
+   * The namespace the live connection serves: the root followed by its generation, or with `generations: false` the
+   * root. `undefined` between connections.
+   */
   readonly namespace: string[] | undefined;
   /**
    * Register a track every generation serves under this root, and return the writer that outlives the connections.
@@ -108,12 +122,12 @@ export interface SupervisedRelay extends WantSurface {
     error?: unknown;
   }>;
   /**
-   * Publish `root` on every connection, as the root followed by the connection's generation field. The token must
-   * grant publishing under the root. A root published once stays taken, also after its publication closes. A
-   * connection on which the relay stops soliciting one of the roots is replaced: every root changes generation
-   * together.
+   * Publish `root` on every connection, as the root followed by the connection's generation field, or with
+   * `generations: false` as the root itself. The token must grant publishing under the root. A root published once
+   * stays taken, also after its publication closes. A connection on which the relay stops soliciting one of the roots
+   * is replaced: every root changes generation together.
    */
-  publish(root: readonly string[]): SupervisedPublication;
+  publish(root: readonly string[], options?: SupervisedPublishOptions): SupervisedPublication;
   /**
    * Replace the connection make-before-break, as happens on its own `rotateBeforeMs` before the credential expires: a
    * new connection opens with a fresh token and the next generation. Every track is registered on it and moves at its
@@ -211,11 +225,16 @@ export async function superviseRelay(
     },
     closed: supervisor.closed,
     ...wants,
-    publish(given) {
+    publish(given, publishOptions) {
       const root = namespaceFields(given);
+      if (publishOptions !== undefined && (typeof publishOptions !== 'object' || publishOptions === null))
+        throw new TypeError('publish takes an options object');
+      const asked = publishOptions?.generations;
+      const generations = asked === undefined ? true : asked;
+      if (typeof generations !== 'boolean') throw new TypeError('generations must be a boolean');
       // A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
-      namespaceFields([...root, newGeneration()]);
-      const publication = supervisor.publish(root);
+      if (generations) namespaceFields([...root, newGeneration()]);
+      const publication = supervisor.publish(root, generations);
       return {
         root: [...root],
         get namespace() {

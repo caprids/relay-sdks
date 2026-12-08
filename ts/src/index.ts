@@ -80,6 +80,7 @@ export { connectSupervisedPublisher } from './supervised-publisher.js';
 export type {
   ConnectSupervisedRelayOptions,
   SupervisedPublication,
+  SupervisedPublishOptions,
   SupervisedRelay,
 } from './supervised-relay.js';
 export { connectSupervisedRelay } from './supervised-relay.js';
