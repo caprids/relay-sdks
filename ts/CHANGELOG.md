@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: `namespaceEvents` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay
+  can deliver its snapshot in one stream read, and the SDK queued all of it in one turn, so at the default capacity of
+  64 a prefix with more than about 65 namespaces announced overflowed even a reader that was already waiting. A clean
+  end's `unannounced` for every namespace did the same. Now only changes after `loaded` take `capacity`; the snapshot,
+  `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that falls `capacity` changes
+  behind still overflows. Nothing to change in an application.
 - **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other
   transports already kept their error classes private: a transport failure is classified by its fields, not its class.
   Replace `error instanceof WebSocketSessionError` with `error.source === 'session'` (the peer's close, when there was

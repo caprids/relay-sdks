@@ -679,7 +679,9 @@ subscription, so later assignments do not change that subscription.
 
 `namespaceEvents` tells a subscriber which namespaces under a prefix are announced. It is the raw
 discovery stream, and the same bounded iterator as `subscribeEvents`, with the same capacity,
-signal, overflow, and error classes. It owns one request, never the connection. To keep a list of
+signal, overflow, and error classes. Only changes after `loaded` take capacity, so a room of any
+size loads; the queue overflows only when the reader falls `capacity` changes behind. It owns one
+request, never the connection. To keep a list of
 live publishers, such as a call roster or a set of cameras, use
 [`publishingRoots()`](#discover-who-is-publishing-with-no-server) on a supervised subscriber
 instead. It reads these events for you and stays correct across reconnects and rotations.

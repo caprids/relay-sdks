@@ -832,8 +832,14 @@ The iterator owns the request, never the connection.
   change. It is `{ type: 'loaded' }` in TS, and in Python a `NamespaceEvent` whose `type` is
   `"loaded"` and whose `namespace` is `None`. An application that tracks the `announced` set holds
   the relay's view at that point, and an empty set then means nothing is announced, not that nothing
-  has arrived yet. `loaded` takes no capacity, so a snapshot that exactly fills the iterator's queue
-  still loads, and one more namespace still overflows it.
+  has arrived yet.
+- **What takes capacity.** Only the changes after `loaded` do. The snapshot's events, `loaded`
+  itself, and the `unannounced` events a clean end yields take none: the relay can deliver either
+  burst in one stream read, which the core dispatches in one turn, so no reader keeps up, and the
+  relay bounds both by what is announced. The queue then holds the snapshot plus at most `capacity`
+  later changes, and a reader that falls `capacity` changes behind still overflows. Without MoQ
+  Active Count, an announce or withdrawal that lands before the estimated `loaded` counts as
+  snapshot.
   - With MoQ Active Count negotiated (draft-lcurley-moq-active-count), the boundary is exact. The
     subscriber connection's SETUP declares the option (`0x40B64` = 1). When the relay's SETUP declares
     it too, the REQUEST_OK answering SUBSCRIBE_NAMESPACE carries the count of NAMESPACE messages that
