@@ -124,6 +124,9 @@ function recordingPublisher(
           closed = true;
           end();
         },
+        abort() {
+          writer.close();
+        },
         async openGroup(options) {
           if (!writer.hasDemand) throw new Error('Opened a group without demand');
           const frames: { payload: ArrayBufferView; properties: readonly PublishProperty[]; timeMs: number }[] = [];

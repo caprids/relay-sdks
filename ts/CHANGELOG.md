@@ -19,6 +19,13 @@ each section says what changed and what to do about it. How to cut a release is 
   `unannounced` for every namespace did the same. Now only changes after `loaded` take `capacity`; the snapshot,
   `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that falls more than `capacity`
   changes behind still overflows. Nothing to change in an application.
+- `@caprid/relay`, `@caprid/moq-core`: added `RelayTrackWriter.abort(reason?)` (and `RegisteredTrack.abort()` in
+  moq-core) to end a track as failed instead of complete. Viewers see status `0` (`internal error`) rather than `2`
+  (`track ended`), so a stream that stopped part-way, like a transcode whose source failed, no longer looks finished.
+  The relay forwards only the failed status, not `reason`; locally, any in-flight write or open group fails with
+  `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call to
+  `close()` or `abort()` takes effect. Custom `RelayTrackWriter` or `RegisteredTrack` implementations (such as test
+  fakes) need an `abort` method.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
   alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
   relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after

@@ -196,20 +196,26 @@ export class SupervisedTrack {
       },
       writeText: (text, options?: WriteOptions) => onLive((writer) => writer.writeText(text, options)),
       writeJSON: (value, options?: WriteOptions) => onLive((writer) => writer.writeJSON(value, options)),
-      close: () => {
-        if (track.#closed) return;
-        track.#closed = true;
-        release();
-        track.#binding?.writer.close();
-        track.#binding = undefined;
-        for (const retired of track.#retired.values()) retired.close();
-        track.#retired.clear();
-        // Closing the writers ended their groups: none holds a rotating generation open any more.
-        for (const release of [...track.#groupHolds]) release();
-        track.#dropPending(true);
-        track.#endDemand();
-      },
+      close: () => track.#end(release, (writer) => writer.close()),
+      abort: (reason) => track.#end(release, (writer) => writer.abort(reason)),
     };
+  }
+
+  /** The application ended the track: end every generation's writer with `end`, then the track. */
+  #end(release: () => void, end: (writer: RelayTrackWriter) => void): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    release();
+    if (this.#binding) end(this.#binding.writer);
+    this.#binding = undefined;
+    for (const retired of this.#retired.values()) end(retired);
+    this.#retired.clear();
+    // Ending the writers ended their groups: none holds a rotating generation open any more.
+    for (const hold of [...this.#groupHolds]) hold();
+    const pending = this.#pending;
+    if (pending) end(pending.writer);
+    this.#dropPending();
+    this.#endDemand();
   }
 
   /** Register this track on a new generation. A registration the new connection refuses leaves it unbound. */
@@ -265,7 +271,7 @@ export class SupervisedTrack {
     const pending = this.#pending;
     if (!pending) return;
     if (pending.generation.ended) {
-      this.#dropPending(false);
+      this.#dropPending();
       return;
     }
     const binding = this.#binding;
@@ -283,18 +289,17 @@ export class SupervisedTrack {
     pending.moved();
   }
 
-  /** Give up the pending generation, closing its writer when the track itself closed. */
-  #dropPending(close: boolean): void {
+  /** Give up the pending generation; a writer the track itself ended was ended by then. */
+  #dropPending(): void {
     const pending = this.#pending;
     if (!pending) return;
     this.#pending = undefined;
-    if (close) pending.writer.close();
     pending.moved();
   }
 
   /** The generation ended: writes fail with RECONNECTING until the next one binds. */
   unbind(generation: TrackGeneration): void {
-    if (this.#pending?.generation === generation) this.#dropPending(false);
+    if (this.#pending?.generation === generation) this.#dropPending();
     if (this.#binding?.generation !== generation) return;
     this.#binding = undefined;
     this.#emitDemand(false);
@@ -306,7 +311,7 @@ export class SupervisedTrack {
     if (this.#closed) return;
     this.#closed = true;
     this.#binding = undefined;
-    this.#dropPending(false);
+    this.#dropPending();
     this.#endDemand();
   }
 

@@ -270,6 +270,39 @@ await enqueue(lambda: ops.write_json({"kind": "clear"}))
 
 Keep any application write queue bounded (just as `createFrameWriter` / `FrameWriter` bounds waiting frames with `maxBacklog` / `max_backlog`) if producers can outpace delivery.
 
+## Ending a track
+
+Call `close()` when a track finishes normally: viewers receive status `2` (`track ended`) in `onPublisherDone` / `on_publisher_done`. If publishing fails part-way (the source disconnected, a transcode errored), call `abort(error)` instead so viewers know the track is incomplete. They receive status `0` (`internal error`), just as when a publisher drops its connection.
+
+The relay forwards only that failed status, not your error. Locally, `abort()` fails any in-flight write or open group with `error` (or a `CLOSED` `RelayError` if omitted) and resets its stream. Only the first call to `close()` or `abort()` takes effect.
+
+<!-- tabs -->
+<!-- tab: TypeScript -->
+
+```ts
+try {
+  for await (const chunk of source) await track.write(chunk);
+  track.close();
+} catch (error) {
+  track.abort(error);
+  throw error;
+}
+```
+
+<!-- tab: Python -->
+
+```python
+try:
+    async for chunk in source:
+        await track.write(chunk)
+    track.close()
+except BaseException as error:
+    track.abort(error)
+    raise
+```
+
+<!-- /tabs -->
+
 ## Location filters, properties, and delivery timeouts
 
 - **Location filters**: Without a `locationFilter`, subscriptions start at the live edge. To fetch recent cached groups from the relay, pass `parameters: { locationFilter: { type: 'relative-group', groupsBeforeNext: N } }` (TS) or `MessageParameters(location_filter=RelativeGroupLocationFilter(groups_before_next=N))` (Python), or an `absolute` start. See [late subscribers](../../spec/relay-interop.md#late-subscribers-and-location-filters).

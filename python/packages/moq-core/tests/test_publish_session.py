@@ -668,6 +668,57 @@ class TestCreateMoqtPublishSession:
         assert ended_requests == [21]
         harness.destroy()
 
+    async def test_aborts_a_track_with_publish_done_internal_error_then_fin_and_refuses_later_subscribes(
+        self,
+    ) -> None:
+        ended_requests: list[int] = []
+        bindings: list[int | None] = []
+        harness = Harness(
+            MoqtPublishSessionCallbacks(
+                on_subscribe_end=ended_requests.append,
+                on_track_binding=lambda binding: bindings.append(binding.track_alias),
+            )
+        )
+
+        await harness.session.ready
+        track = register(harness.session, "video")
+
+        subscribe = await raw_subscribe(harness.pair.server, "video", 21)
+
+        await wait_for(lambda: len(subscribe.received) == 1)
+
+        track.abort()
+        # Only the first end applies: a later end() does not turn the failure into a clean end.
+        track.end()
+        assert ended_requests == [21]
+        assert bindings[-1] is None
+        await wait_for(lambda: subscribe.ended())
+        assert subscribe.failure() is None
+        assert after_subscribe_ok(subscribe, 21) == publish_done_bytes(0x0, 0, "internal error")
+
+        errors: list[int] = []
+        harness.subscriber.subscribe(
+            MoqtSubscribeOptions(track_namespace=NAMESPACE, track_name="video"),
+            SubscriptionHandlers(on_error=lambda error: errors.append(error.error_code)),
+        )
+        await wait_for(lambda: errors == [REQUEST_ERROR_CODE.DOES_NOT_EXIST])
+        harness.destroy()
+
+    async def test_ignores_abort_after_end_because_the_track_already_ended_cleanly(self) -> None:
+        harness = Harness()
+
+        await harness.session.ready
+        track = register(harness.session, "video")
+        subscribe = await raw_subscribe(harness.pair.server, "video", 21)
+
+        await wait_for(lambda: len(subscribe.received) == 1)
+
+        track.end()
+        track.abort()
+        await wait_for(lambda: subscribe.ended())
+        assert after_subscribe_ok(subscribe, 21) == publish_done_bytes(0x2, 0, "track ended")
+        harness.destroy()
+
     async def test_hands_the_binding_to_the_newest_subscription_and_fins_the_replaced_stream(self) -> None:
         bindings: list[int | None] = []
         ended_requests: list[int] = []

@@ -13,6 +13,12 @@ is in [docs/releasing.md](../docs/releasing.md).
   `capacity`; the snapshot, `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that
   falls more than `capacity` changes behind still overflows, as in the TypeScript SDK. Nothing to change in an
   application.
+- `caprid-relay`, `caprid-moq-core`: added `RelayTrackWriter.abort(reason=None)` (and `RegisteredTrack.abort()` in
+  `caprid-moq-core`) to end a track as failed instead of complete. Viewers see status `0` (`internal error`) rather than
+  `2` (`track ended`), so a stream that stopped part-way, like a transcode whose source failed, no longer looks
+  finished. The relay forwards only the failed status, not `reason`; locally, any in-flight write or open group fails
+  with `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call
+  to `close()` or `abort()` takes effect. Nothing to change in an application.
 - `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
   judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
   TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged

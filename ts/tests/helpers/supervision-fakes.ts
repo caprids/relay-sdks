@@ -44,6 +44,8 @@ export interface FakeTrack {
   failNext?: unknown;
   setDemand(value: boolean): void;
   closed: boolean;
+  /** Set once the writer was aborted rather than closed: the reason it was given, or `null` without one. */
+  aborted?: unknown;
   /** Close every open group the way the primitive does when the relay resets demand: no wrapper method runs. */
   resetGroups(): void;
 }
@@ -206,6 +208,11 @@ export function fakePublisher(
           close() {
             track.closed = true;
             for (const listener of listeners) listener(undefined);
+          },
+          abort(reason?: unknown) {
+            if (track.closed) return;
+            track.aborted = reason ?? null;
+            track.writer.close();
           },
         },
       };

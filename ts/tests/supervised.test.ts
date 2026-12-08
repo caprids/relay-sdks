@@ -2438,6 +2438,26 @@ describe('rotation before the credential expires (#261)', () => {
       await expect(group.write(new Uint8Array([1]))).rejects.toMatchObject({ code: 'CLOSED' });
     });
 
+    it('aborts every generation the track is on when the track aborts, and closes nothing cleanly', async () => {
+      const { publisher, connections } = await publishers([]);
+      const writer = publisher.registerTrack({ track: 'video' });
+      connections[0]!.tracks.get('video')!.setDemand(true);
+      await until(() => writer.hasDemand, 'demand');
+      const group = await writer.openGroup();
+      publisher.rotate();
+      await until(() => connections[1]?.tracks.has('video') === true, 'next generation');
+      connections[1]!.tracks.get('video')!.setDemand(true);
+      await writer.write(new Uint8Array([7]));
+      const failure = new Error('source failed');
+      writer.abort(failure);
+      writer.close();
+      expect(writer.closed).toBe(true);
+      expect(connections[0]!.tracks.get('video')!.aborted).toBe(failure);
+      expect(connections[1]!.tracks.get('video')!.aborted).toBe(failure);
+      await expect(group.write(new Uint8Array([1]))).rejects.toMatchObject({ code: 'CLOSED' });
+      await expect(writer.write(new Uint8Array([2]))).rejects.toMatchObject({ code: 'CLOSED' });
+    });
+
     it('keeps the cutoff when a replacement ends before taking over', async () => {
       const { subscriber, connections } = await subscribers();
       const seen: number[] = [];
