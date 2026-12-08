@@ -219,19 +219,65 @@ async def test_ends_with_subscription_connection_closed_error_when_the_connectio
             await read
 
 
-async def test_ends_with_subscription_overflow_error_past_its_capacity_and_cancels_the_request(
-    connected: tuple[FakeTransport, RelaySubscriber],
-) -> None:
-    fake, connection = connected
+async def test_ends_with_subscription_overflow_error_past_its_capacity_and_cancels_the_request() -> None:
+    fake, connection = await _connect(server_setup=[KeyValuePair(SETUP_OPTION.ACTIVE_COUNT, 1)])
     async with connection.namespace_events(["room"], capacity=1) as events:
         request = await fake.next_request_stream()
         await request.first_message
-        await request.send(encode_request_ok())
+        # An empty snapshot: both namespaces are later changes.
+        await request.send(encode_request_ok(MessageParameters(active_count=0)))
         await request.send(encode_namespace(["a"]))
         await request.send(encode_namespace(["b"]))
         assert await asyncio.wait_for(request.client_end, 1) == "reset"
         with pytest.raises(SubscriptionOverflowError):
             await anext(events)
+    connection.close()
+
+
+async def test_yields_a_snapshot_larger_than_its_capacity_that_arrives_in_one_read_to_an_eager_reader(
+    connected: tuple[FakeTransport, RelaySubscriber],
+) -> None:
+    fake, connection = connected
+    names = [f"member-{index}" for index in range(200)]
+    async with connection.namespace_events(["room"]) as events:
+
+        async def read() -> list[NamespaceEvent]:
+            seen: list[NamespaceEvent] = []
+            async for event in events:
+                seen.append(event)
+                if event.type == "loaded":
+                    break
+            return seen
+
+        reading = asyncio.ensure_future(read())
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(encode_request_ok() + b"".join(encode_namespace([name]) for name in names))
+        assert await asyncio.wait_for(reading, 2) == [*(_announced("room", name) for name in names), LOADED]
+
+
+async def test_yields_the_withdrawals_of_a_clean_end_past_its_capacity_to_an_eager_reader() -> None:
+    fake, connection = await _connect(server_setup=[KeyValuePair(SETUP_OPTION.ACTIVE_COUNT, 1)])
+    names = [f"member-{index}" for index in range(200)]
+    async with connection.namespace_events(["room"]) as events:
+
+        async def read() -> list[NamespaceEvent]:
+            return [event async for event in events]
+
+        reading = asyncio.ensure_future(read())
+        request = await fake.next_request_stream()
+        await request.first_message
+        await request.send(
+            encode_request_ok(MessageParameters(active_count=len(names)))
+            + b"".join(encode_namespace([name]) for name in names)
+        )
+        await request.fin()
+        assert await asyncio.wait_for(reading, 2) == [
+            *(_announced("room", name) for name in names),
+            LOADED,
+            *(NamespaceEvent("unannounced", ("room", name)) for name in names),
+        ]
+    connection.close()
 
 
 async def test_cancels_the_request_on_cancellation_and_on_leaving_async_with(
@@ -505,21 +551,22 @@ class TestLoadedWithActiveCount:
             ]
         connection.close()
 
-    async def test_yields_loaded_after_a_snapshot_that_fills_the_capacity_and_still_bounds_the_namespaces(
+    async def test_yields_loaded_after_a_snapshot_past_the_capacity_and_bounds_the_changes_after_it(
         self,
     ) -> None:
         fake, connection = await _connect(server_setup=[ACTIVE_COUNT])
+        names = ["alice", "bob", "carol", "dave", "erin"]
         async with connection.namespace_events(["room"], capacity=2) as events:
             request = await fake.next_request_stream()
             await request.first_message
-            await request.send(encode_request_ok(MessageParameters(active_count=2)))
-            await request.send(encode_namespace(["alice"]))
-            await request.send(encode_namespace(["bob"]))
+            await request.send(encode_request_ok(MessageParameters(active_count=3)))
+            for name in names:
+                await request.send(encode_namespace([name]))
             await settle()
-            assert [await anext(events), await anext(events), await anext(events)] == [
-                _announced("room", "alice"),
-                _announced("room", "bob"),
+            assert [await anext(events) for _ in range(6)] == [
+                *(_announced("room", name) for name in names[:3]),
                 LOADED,
+                *(_announced("room", name) for name in names[3:]),
             ]
 
         async with connection.namespace_events(["room"], capacity=2) as events:
@@ -527,8 +574,8 @@ class TestLoadedWithActiveCount:
             await request.first_message
             await request.send(encode_request_ok(MessageParameters(active_count=2)))
             await request.send(encode_namespace(["alice"]))
-            await request.send(encode_namespace(["bob"]))
-            await request.send(encode_namespace(["carol"]))
+            for name in ["bob", "carol", "dave", "erin"]:
+                await request.send(encode_namespace([name]))
             assert await asyncio.wait_for(request.client_end, 1) == "reset"
             with pytest.raises(SubscriptionOverflowError):
                 await anext(events)
