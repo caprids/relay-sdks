@@ -70,8 +70,11 @@ export interface WriteSlotDependencies {
   noPublishGrant?: boolean;
   /** Throws the connection's closing error once the connection has ended. */
   assertOpen(): void;
-  /** Tell the core the track is done, so it FINs any live subscription stream. */
-  endTrack(): void;
+  /**
+   * Tell the core the track is done, so it FINs any live subscription stream after PUBLISH_DONE: `TRACK_ENDED`, or
+   * `INTERNAL_ERROR` when `failed`.
+   */
+  endTrack(failed: boolean): void;
   /** Deadline for waiting for demand and for each stream step. */
   writeTimeoutMs: number;
   /** The publisher's delivery timeouts from the track properties, unless a group's first object overrides them. */
@@ -187,20 +190,21 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
   const notify = (value: boolean | undefined) => {
     for (const watcher of watchers) watcher(value);
   };
-  const end = () => {
+  const end = (failed = false) => {
     if (ended) return;
     ended = true;
-    endTrack();
+    endTrack(failed);
     notify(undefined);
     watchers.clear();
   };
   const close = (
     error: unknown = new RelayError('CLOSED', 'Published track is closed', active?.phase ?? 'waiting-for-demand'),
     code: ResetCode = RESET_CODE.CANCELLED,
+    failed = false,
   ): void => {
     if (ended) return;
     active?.cancel(error, code);
-    end();
+    end(failed);
   };
   const assertWritable = () => {
     assertOpen();
@@ -485,6 +489,14 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
       return iterator;
     },
     close: () => close(),
+    abort: (reason) =>
+      close(
+        reason === undefined
+          ? new RelayError('CLOSED', 'Published track was aborted', active?.phase ?? 'waiting-for-demand')
+          : reason,
+        RESET_CODE.CANCELLED,
+        true,
+      ),
     async writeText(text, writeOptions) {
       await writer.write(encodeText(text), writeOptions);
     },

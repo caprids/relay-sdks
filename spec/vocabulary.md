@@ -51,6 +51,8 @@ without a row here is a bug.
 | Send several objects in one group | `writer.openGroup()` returns `RelayGroupWriter`; `openGroup({ payload, properties })` opens it with object 0 | `await writer.open_group()` returns `RelayGroupWriter`; `open_group(payload, properties=...)` opens it with object 0 |
 | Does the relay currently want this track | `writer.hasDemand` | `writer.has_demand` |
 | Follow every change in relay demand | `writer.demandChanges()` | `writer.demand_changes()` |
+| End a track that is complete (PUBLISH_DONE `TRACK_ENDED`) | `writer.close()` | `writer.close()` |
+| End a track because publishing it failed (PUBLISH_DONE `INTERNAL_ERROR`) | `writer.abort(reason?)` | `writer.abort(reason=None)` |
 | The track ended and cannot be written again | `writer.closed` | `writer.closed` |
 | Borrowed protocol-level track access for integrations | `subscriber.trackSource` (a `MoqTrackSource`) | `subscriber.track_source` (a `MoqTrackSource`) |
 | The connection ended, and why | `connection.closed` resolves `{ error? }` | `await connection.closed` returns `Closed(error=...)` |

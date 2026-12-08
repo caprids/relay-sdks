@@ -363,6 +363,8 @@ export function createRelayHub({
         nextRequestId += 2;
         const track = trackFor(trackName);
         let accepted = false;
+        // The publisher's PUBLISH_DONE status, when one came before the FIN.
+        let doneStatus: number | undefined;
 
         try {
           await writer.write(
@@ -393,6 +395,8 @@ export function createRelayHub({
             if (message.kind === 'subscribe-ok') {
               accepted = true;
               aliasToTrack.set(message.trackAlias, track);
+            } else if (message.kind === 'publish-done') {
+              doneStatus = message.statusCode;
             } else if (message.kind === 'request-error') {
               // DOES_NOT_EXIST usually means the demand raced the
               // publisher's registerTrack — retry while the demand stands
@@ -408,7 +412,13 @@ export function createRelayHub({
           if (accepted) {
             trackEnds.push({ kind: 'subscribe-fin', trackName });
 
-            for (const subscriber of [...track.subscribers]) subscriber.end(PUBLISH_DONE_STATUS.TRACK_ENDED);
+            // As moq-relay does, a publisher's status other than TRACK_ENDED reaches viewers as INTERNAL_ERROR.
+            const status =
+              doneStatus === undefined || doneStatus === PUBLISH_DONE_STATUS.TRACK_ENDED
+                ? PUBLISH_DONE_STATUS.TRACK_ENDED
+                : PUBLISH_DONE_STATUS.INTERNAL_ERROR;
+
+            for (const subscriber of [...track.subscribers]) subscriber.end(status);
 
             track.subscribers.clear();
           }

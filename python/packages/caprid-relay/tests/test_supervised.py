@@ -2428,6 +2428,32 @@ async def test_reconnects_at_once_when_the_replacement_connection_ends_during_th
     assert "reconnecting" in s.statuses
 
 
+async def test_aborts_every_generation_the_track_is_on_when_the_track_aborts(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    publisher, p = await start_rotating_publisher(cleanup, [])
+    writer = publisher.register_track("video")
+    p.connections[0].tracks["video"].set_demand(True)
+    await until(lambda: writer.has_demand, "demand")
+    group = await writer.open_group()
+    publisher.rotate()
+    await until(lambda: len(p.connections) == 2 and "video" in p.connections[1].tracks, "next generation")
+    p.connections[1].tracks["video"].set_demand(True)
+    await writer.write(b"\x07")
+    failure = RuntimeError("source failed")
+    writer.abort(failure)
+    writer.close()
+    assert writer.closed
+    assert p.connections[0].tracks["video"].aborted == [failure]
+    assert p.connections[1].tracks["video"].aborted == [failure]
+    with pytest.raises(RelayError) as closed:
+        await group.write(b"\x01")
+    assert closed.value.code == "CLOSED"
+    with pytest.raises(RelayError) as refused:
+        await writer.write(b"\x02")
+    assert refused.value.code == "CLOSED"
+
+
 async def test_closes_a_group_still_open_on_the_old_generation_when_the_track_closes(
     cleanup: list[Callable[[], object]],
 ) -> None:

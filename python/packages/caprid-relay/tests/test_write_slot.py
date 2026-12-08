@@ -119,6 +119,7 @@ class Harness:
         self.opened: list[FakeSubgroup] = []
         self.open_failure = ConnectionError("data stream failed")
         self.end_track_calls = 0
+        self.ended_failed: list[bool] = []
         self._stall = stall
         self._open = open
         self._acknowledge = acknowledge
@@ -166,8 +167,9 @@ class Harness:
         if self._connection_closed:
             raise self._connection_error or RelayError("Relay connection is closed", code="CLOSED", phase="connection")
 
-    def _end_track(self) -> None:
+    def _end_track(self, failed: bool) -> None:
         self.end_track_calls += 1
+        self.ended_failed.append(failed)
 
     def disconnect(self, error: BaseException | None = None) -> None:
         """The connection ends: the lifetime's open check fails, then the publisher tells the slot."""
@@ -291,6 +293,29 @@ class TestWaitingForDemand:
         h.writer._bind(1)
         await h.writer.write(b"\x02")
 
+    async def test_aborts_the_track_as_failed_cancelling_the_wait_and_telling_the_core_once(self) -> None:
+        h = Harness()
+        writing = await started(h.writer.write(b"\x01"))
+        h.writer.abort()
+        h.writer.close()
+        h.writer.abort(RuntimeError("again"))
+        with pytest.raises(RelayError) as failure:
+            await writing
+        assert (failure.value.code, failure.value.phase) == ("CLOSED", "waiting-for-demand")
+        assert h.ended_failed == [True]
+        assert h.writer.closed
+        assert not h.writer.has_demand
+        assert h.opened == []
+
+    async def test_aborts_with_the_reason_given(self) -> None:
+        h = Harness()
+        writing = await started(h.writer.write(b"\x01"))
+        reason = RuntimeError("source failed")
+        h.writer.abort(reason)
+        with pytest.raises(RuntimeError) as failure:
+            await writing
+        assert failure.value is reason
+
     async def test_ends_the_track_on_close_cancelling_the_wait_and_telling_the_core_once(self) -> None:
         h = Harness()
         writing = await started(h.writer.write(b"\x01"))
@@ -300,6 +325,7 @@ class TestWaitingForDemand:
             await writing
         assert (failure.value.code, failure.value.phase) == ("CLOSED", "waiting-for-demand")
         assert h.end_track_calls == 1
+        assert h.ended_failed == [False]
         assert h.writer.closed
         assert not h.writer.has_demand
         assert h.opened == []

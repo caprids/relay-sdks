@@ -24,6 +24,13 @@ each section says what changed and what to do about it. How to cut a release is 
   Restart. Spreading the reader into handlers picks it up; an application whose own `onSubscribed` replaces the
   reader's should call `reader.onSubscribed()` from it. What breaks is type checking: a hand-written
   `LatestValueReader`, such as a test double, needs the new `onSubscribed` method.
+- **Breaking** (types only), `@caprid/relay`, `@caprid/moq-core`: added `RelayTrackWriter.abort(reason?)` (and
+  `RegisteredTrack.abort()` in moq-core) to end a track as failed instead of complete. Viewers see status `0` (`internal
+  error`) rather than `2` (`track ended`), so a stream that stopped part-way, like a transcode whose source failed, no
+  longer looks finished. The relay forwards only the failed status, not `reason`; locally, any in-flight write or open
+  group fails with `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only
+  the first call to `close()` or `abort()` takes effect. Custom `RelayTrackWriter` or `RegisteredTrack` implementations
+  (such as test fakes) need an `abort` method.
 - `@caprid/relay`: `namespaceEvents` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
   deliver its snapshot in one stream read, and the SDK queued all of it in one turn, so at the default capacity of 64 a
   prefix with more than about 65 namespaces announced overflowed even a reader that was already waiting. A clean end's
