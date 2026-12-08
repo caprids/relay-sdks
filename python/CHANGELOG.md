@@ -19,6 +19,21 @@ is in [docs/releasing.md](../docs/releasing.md).
   finished. The relay forwards only the failed status, not `reason`; locally, any in-flight write or open group fails
   with `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call
   to `close()` or `abort()` takes effect. Nothing to change in an application.
+- `caprid-relay`: a supervised publisher, or a supervised relay's publication, can keep its root across connections
+  with `generations=False` (on `connect_supervised_publisher` and `relay.publish`), as in the TypeScript SDK. Every
+  connection, including reconnects, then announces the root itself rather than the root plus a generation field, so
+  viewers subscribed to the root directly survive publisher rotations. On a rotation, the replacement announces the
+  same namespace while the old connection still serves, and the old connection closes once every track has moved. Each
+  track's Group IDs continue across connections instead of restarting at 0. If you self-host your relay, this requires
+  moq-relay 0.17.16 or later. Generations remain the default; nothing to change if you keep them.
+- `caprid-relay`: a supervised subscriber's want without `generations=True` now resubscribes at once, with no backoff,
+  when `PUBLISH_DONE` ends a subscription that had made progress, as in the TypeScript SDK. A resubscribe that only
+  replays the finished track's cached group, or is refused, still backs off. Wants with `generations=True` are
+  unchanged.
+- `caprid-relay`: a want no longer stalls when a rotation's replacement subscription is served by a publisher that
+  numbers its groups lower than the old subscription's, as in the TypeScript SDK. If for 1 second after the cutover
+  the replacement keeps sending objects the want has already passed, the want restarts there: it calls `on_restarted`
+  with `"publisher-done"`, then `on_subscribed`, then delivers the object.
 - `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
   judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
   TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged

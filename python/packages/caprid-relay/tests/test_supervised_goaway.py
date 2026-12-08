@@ -155,12 +155,15 @@ async def publishers(
     *,
     reconnect: SupervisionBackoff = FAST,
     allow_goaway_host_change: bool | None = None,
+    generations: bool | None = None,
     **options: Any,
 ) -> tuple[SupervisedPublisher, Publishers]:
     p = Publishers(**options)
     extra: dict[str, Any] = (
         {} if allow_goaway_host_change is None else {"allow_goaway_host_change": allow_goaway_host_change}
     )
+    if generations is not None:
+        extra["generations"] = generations
     publisher = await _supervise_relay_publisher(
         p.connect,
         ["room"],
@@ -172,6 +175,35 @@ async def publishers(
     p.handle = publisher
     cleanup.append(publisher.close)
     return publisher, p
+
+
+async def test_a_kept_root_announces_the_same_namespace_on_the_replacement_then_closes_the_old_connection(
+    cleanup: Cleanup,
+) -> None:
+    publisher, p = await publishers(cleanup, generations=False)
+    writer = publisher.register_track("video")
+    old = p.connections[0]
+    assert old.namespace == ("room",)
+    old.tracks["video"].set_demand(True)
+    await until(lambda: writer.has_demand, "demand on the first connection")
+
+    p.attempts[0].goaway()
+    await until(lambda: len(p.connections) == 2 and "video" in p.connections[1].tracks, "replacement registered")
+    # draft-22 section 7.6.1: the replacement announces the same namespace; both serve during the overlap.
+    assert p.connections[1].namespace == ("room",)
+    assert p.generations == [("room",), ("room",)]
+    assert publisher.generation is not None
+    assert publisher.generation.namespace == ("room",)
+    await writer.write(b"\x01")
+    assert old.tracks["video"].writes == [b"\x01"]
+    assert old.close_calls == 0
+
+    # The relay sends new subscriptions to the newest publisher: demand there moves the track, and the old one closes.
+    p.connections[1].tracks["video"].set_demand(True)
+    await writer.write(b"\x02")
+    assert p.connections[1].tracks["video"].writes == [b"\x02"]
+    await until(lambda: old.close_calls == 1, "old connection closed once the track moved")
+    assert p.statuses == ["live"]
 
 
 async def test_rotates_make_before_break_with_no_reconnecting(cleanup: Cleanup) -> None:

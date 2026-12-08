@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from core_helpers.raw_peer import raw_subscribe, solicit_namespace
@@ -284,6 +284,51 @@ async def test_never_reports_its_own_roots_also_from_the_connection_a_rotation_i
     discovery.push("loaded")
     await until(lambda: bool(changes) and "bob" in changes[-1], "bob listed")
     assert "alice" not in [root for change in changes for root in change]
+
+
+# ------------------------------------------------------------------ a root that keeps its namespace (generations=False)
+
+
+async def test_serves_a_kept_root_as_itself_on_every_connection_beside_roots_that_change_generation(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    relay, s = await start(cleanup)
+    kept = relay.publish(["room", "alice"], generations=False)
+    host = relay.publish(["host"])
+    first = relay.generation
+    assert kept.namespace == ("room", "alice")
+    assert host.namespace == ("host", first)
+    assert namespaces(s.connections[0]) == [f"host/{first}", "room/alice"]
+
+    s.connections[0].end(lost())
+    await until(lambda: len(s.connections) == 2 and relay.status == "live", "second connection")
+    second = relay.generation
+    assert namespaces(s.connections[1]) == [f"host/{second}", "room/alice"]
+    assert kept.namespace == ("room", "alice")
+
+
+async def test_never_reports_a_kept_root_itself_as_another_publisher(cleanup: list[Callable[[], object]]) -> None:
+    relay, s = await start(cleanup)
+    relay.publish(["room", "p", "alice"], generations=False)
+    changes: list[list[str]] = []
+    relay.publishing_roots(
+        ["room", "p"],
+        PublishingRootsHandlers(on_changed=lambda change: changes.append(sorted(root.id for root in change.present))),
+    )
+    await until(lambda: len(s.connections[0].discoveries) == 1, "discovery")
+    discovery = s.connections[0].discoveries[0]
+    # What the old connection sees during a rotation: the replacement announcing the same namespace.
+    discovery.push("announced", ["room", "p", "alice"])
+    discovery.push("announced", ["room", "p", "bob"])
+    discovery.push("loaded")
+    await until(lambda: bool(changes) and "bob" in changes[-1], "bob listed")
+    assert "alice" not in [root for change in changes for root in change]
+
+
+async def test_checks_generations_on_publish_at_once(cleanup: list[Callable[[], object]]) -> None:
+    relay, _s = await start(cleanup)
+    with pytest.raises(TypeError):
+        relay.publish(["a"], generations=cast(Any, 1))
 
 
 # ------------------------------------------------------------------ the review passes on #529
