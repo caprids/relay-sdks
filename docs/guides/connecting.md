@@ -39,7 +39,39 @@ relay = await connect_supervised_relay(
 
 <!-- /tabs -->
 
-`getToken` / `get_token` is called on the initial connect, on every reconnect, and on every proactive token rotation. Return a fresh short-lived Client token each time rather than caching a single token forever.
+`getToken` / `get_token` is called on the initial connect, on every reconnect, and on every proactive token rotation (a server-initiated `GOAWAY` rotation reuses the live token when it is not near expiry and stays on the same host). Return a fresh short-lived Client token each time rather than caching a single token forever.
+
+### Reusing an initial token
+
+If your client already has a token (for example, server-rendered into the page), hand it back on the first dial and fetch a fresh one on subsequent dials. You do not need to pre-fetch a token just to build a room URL: omitting `url` derives `DEFAULT_ENDPOINT/<root>` from the token's `root` claim automatically.
+
+<!-- tabs -->
+<!-- tab: TypeScript -->
+
+```ts
+let initialToken: string | undefined = serverRenderedToken;
+const getToken = async () => {
+  const token = initialToken;
+  initialToken = undefined;
+  return token ?? fetchClientToken();
+};
+```
+
+<!-- tab: Python -->
+
+```python
+def make_token_provider(initial_token: str | None):
+    async def get_token() -> str:
+        nonlocal initial_token
+        if initial_token is not None:
+            token, initial_token = initial_token, None
+            return token
+        return await fetch_client_token()
+
+    return get_token
+```
+
+<!-- /tabs -->
 
 ## Choosing an endpoint
 

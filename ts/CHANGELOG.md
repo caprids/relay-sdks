@@ -7,6 +7,18 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other
+  transports already kept their error classes private: a transport failure is classified by its fields, not its class.
+  Replace `error instanceof WebSocketSessionError` with `error.source === 'session'` (the peer's close, when there was
+  one, is in `closeCode` and `reason`), or use `isStreamError` from `@caprid/moq-core` for stream failures. Where you
+  typed a close as `CloseInfo`, use `{ closeCode: number; reason: string }`, the type `FallbackTransport.closed` now
+  spells out. The SDK's own errors (`RelayError` and its codes) are unchanged.
+- `@caprid/relay`: `namespaceEvents` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
+  deliver its snapshot in one stream read, and the SDK queued all of it in one turn, so at the default capacity of 64 a
+  prefix with more than about 65 namespaces announced overflowed even a reader that was already waiting. A clean end's
+  `unannounced` for every namespace did the same. Now only changes after `loaded` take `capacity`; the snapshot,
+  `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that falls more than `capacity`
+  changes behind still overflows. Nothing to change in an application.
 - `@caprid/relay`, `@caprid/moq-core`: a track writer can end its track as failed. `RelayTrackWriter.abort(reason?)` ends
   the track as `close()` does, except that the relay's subscription ends with PUBLISH_DONE `INTERNAL_ERROR` instead of
   `TRACK_ENDED`, and an outstanding write or open group fails with `reason` and is reset. Viewers then see status 0

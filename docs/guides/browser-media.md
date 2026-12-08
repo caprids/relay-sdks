@@ -57,6 +57,14 @@ if (!catalogPublished || videoTrack.hasDemand) {
 
 `writer.write(frame)` resolves to an outcome (`'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, or `'ended'`) rather than rejecting on transient delivery issues, so you can call it from a WebCodecs output callback without awaiting. When more than `maxBacklog` frames wait behind the active write (default `8` for keyframe grouping; unbounded by default for `'frame'` grouping), the writer drops waiting frames and calls `onKeyframeNeeded`.
 
+### Self-paced publishers: avoid catch-up bursts after a stall
+
+Live camera and microphone capture is already wall-clock paced upstream, so a brief main-thread stall does not produce a catch-up burst. This matters for **synthetic or file-backed publishers** that drive their own pacing loop (for example, a Node server streaming recorded files or generated channels): because keyframe grouping defaults `maxBacklog` to `8`, a loop that stalls (such as during a GC pause) and then bursts more than 8 frames to catch up will overflow the backlog, drop the waiting frames and the open GOP, and wait for the next keyframe.
+
+- Advance your timer from `now` and skip missed ticks instead of looping to catch up.
+- For multi-channel server publishers that can tolerate more queuing, raise `maxBacklog`.
+- Watch event-loop lag (for example with `monitorEventLoopDelay` in Node) so stalls surface before they drop frames across every channel at once.
+
 See the complete [WebCodecs example](../../ts/examples/webcodecs/README.md) for camera, microphone, and catalog wiring.
 
 ## Subscribing and sequencing frames
