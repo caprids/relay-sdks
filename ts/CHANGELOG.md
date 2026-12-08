@@ -18,6 +18,20 @@ each section says what changed and what to do about it. How to cut a release is 
   Restart. Spreading the reader into handlers picks it up; an application whose own `onSubscribed` replaces the
   reader's should call `reader.onSubscribed()` from it. What breaks is type checking: a hand-written
   `LatestValueReader`, such as a test double, needs the new `onSubscribed` method.
+- `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
+  alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
+  relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after
+  `connectTimeoutMs`, and every reconnect did the same. Now the WebSocket dial is kept until the SETUP arrives, and if
+  it has not come within 2 seconds of WebTransport being ready, the session moves to the WebSocket (dialed then if it
+  was not already): the transport writes the session's CLIENT_SETUP again there and closes WebTransport. The connection
+  reports `framing: 'websocket'` and a `fallback` with `reason: 'failed'`; a SETUP that comes late, but before the
+  WebSocket is ready, keeps WebTransport, and the report says `slow`. A relay that closes the WebTransport session
+  before its SETUP, as a credentials refusal does, is still not retried over WebSocket. Nothing to change in an
+  application.
+- `@caprid/relay`, `@caprid/relay-websocket`: a WebSocket dial that fails while WebTransport is still dialing or waiting
+  for the relay's SETUP is no longer hidden. The fallback report (`TransportFallback`, `WebSocketFallbackReport`) has a
+  new optional `toError` with that failure, client diagnostics' `fallback` event includes it, and a connection that then
+  times out carries it as the `CONNECTION_TIMEOUT`'s `cause`.
 - `@caprid/relay-websocket`: `@moq/qmux` 0.3.5 to 0.4.0, which fixes the final size of a RESET_STREAM sent while a
   write is in flight. In 0.3.5 a STREAM frame counted as sent only once the socket had drained, so a peer STOP_SENDING
   (a subscriber cancelling mid-group) that arrived while the uplink was backed up was answered with a RESET_STREAM

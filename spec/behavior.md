@@ -65,12 +65,25 @@ against that file.
 - `withWebSocketFallback()` dials WebTransport first. If that handshake has not completed within
   `webSocketDelayMs` (default 250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it
   dials QMux over WebSocket alongside it, and a WebTransport handshake that fails sooner starts the
-  WebSocket dial at once. The first dial to be ready carries the session and the other is closed. A
-  connection that ends up on WebSocket reports why, as one value on the connection and to the
-  `onFallback` callback: `unavailable` (no usable WebTransport, or the runtime refused the dial),
-  `slow` (WebSocket was ready before the WebTransport handshake completed) or `failed` (the
-  handshake failed, including after the WebSocket dial had started as `slow`). The
-  connection fails only once both dials have failed, with the WebSocket dial's failure. Where the
+  WebSocket dial at once. A WebSocket ready before WebTransport carries the session and WebTransport
+  is closed. A WebTransport session that is ready first carries the session, but the race is decided
+  on the relay's SETUP, not on the handshake alone (#544): until the relay's first stream (its SETUP)
+  arrives on WebTransport, a WebSocket dial already under way is kept, not closed. If that SETUP has
+  not arrived within 2 seconds of WebTransport being ready, the WebSocket is dialed if it was not
+  already, and once it is ready with the same MOQT version the session moves to it: what the session
+  wrote is written again on the WebSocket (its CLIENT_SETUP), WebTransport is closed, and the
+  connection's framing is `websocket`. The session does not see the move. When the SETUP arrives in
+  time the WebSocket is closed. A relay that ends the WebTransport session before its SETUP (a
+  credentials refusal among them) is not retried over WebSocket. A connection that ends up on
+  WebSocket reports why, as one value on the connection and to the `onFallback` callback:
+  `unavailable` (no usable WebTransport, or the runtime refused the dial), `slow` (WebSocket was
+  ready before the WebTransport handshake completed) or `failed` (the handshake failed, including
+  after the WebSocket dial had started as `slow`, or the session moved because the relay's SETUP
+  did not arrive over WebTransport in time). While the late SETUP may still arrive, the report says
+  `slow` with an error naming the deadline, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
+  for its SETUP is recorded on the report as `toError`, and a connection that then times out
+  carries it as the `CONNECTION_TIMEOUT`'s cause. The connection fails only once both dials have
+  failed, with the WebSocket dial's failure. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
   afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
   then refused (for example over its credentials) is not retried over WebSocket.
@@ -86,11 +99,15 @@ against that file.
 - Every connection says which transport it runs on, as `framing`: `webtransport`, `native-quic` or
   `websocket` ([TA-1](transport-adapter.md)), typed `TransportFraming` in TypeScript and `Framing` in
   Python ([#381](https://github.com/muxinc/relay-sdks/issues/381)). It is the transport factory's
-  `framing`, read once the transport is ready, the same value the connection's CLIENT_SETUP was
-  built for. A factory that leaves `framing` out is WebTransport, as SETUP takes it. On
-  `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the connection's life. A
-  `withWebSocketFallback()` connection reports the dial that won, never `webtransport` while both are
-  dialing, because the connection reads the factory only once `ready` has resolved. Python's default
+  `framing`, read once the transport is ready, the value the connection's CLIENT_SETUP is built
+  for, and read again in TypeScript once the relay's SETUP has arrived: a factory may move the
+  session between `webtransport` and `websocket`, which take the same SETUP, in between, and the
+  connection reports the second read. A factory that leaves `framing` out is WebTransport, as SETUP
+  takes it. On `RelayPublisher`, `RelaySubscriber` and `RelaySession` it is fixed for the
+  connection's life from then on. A `withWebSocketFallback()` connection reports the dial that
+  carries the session, never `webtransport` while both are dialing, because the connection reads
+  the factory only once `ready` has resolved, and `websocket` when the session moved there because
+  the relay's SETUP was late over WebTransport. Python's default
   factory gives `native-quic`; Python has no WebSocket transport, so `websocket` appears there only
   from an application's own factory. The supervised connections' `framing` follows the connection
   that serves ([supervised connections](#supervised-connections)).
@@ -2695,7 +2712,10 @@ fallback factory.
     (`withWebSocketFallback` starting its WebSocket dial, `@caprid/relay-websocket`; TypeScript only,
     since Python has no fallback factory), a `fallback` event comes first: `attempt`, `from` and `to` (the framings), and `reason`: `unavailable` (no
     usable `WebTransport`, or the runtime refused the dial, with `error`), `slow` (its handshake had
-    not completed within the WebSocket delay, 250 ms by default) or `failed` (with `error`). It is
+    not completed within the WebSocket delay, 250 ms by default, or the relay's SETUP had not arrived
+    over it within 2 seconds, with `error`) or `failed` (the handshake failed, or the session moved
+    to the WebSocket, with `error`), and
+    `toError` when the WebSocket dial failed while WebTransport could still carry the attempt. It is
     reported whichever dial then won, and whether the attempt succeeded: a WebSocket dial stuck
     behind a proxy reads as a `fallback` then a `dial` that timed out on `websocket`. A factory
     tells the supervisor through a `fallback` field beside its `framing`, read when the attempt

@@ -155,6 +155,7 @@ export function linkDiagnostics(diagnostics: Diagnostics) {
           to: fallback.to,
           reason: fallback.reason,
           ...(fallback.error === undefined ? {} : { error: describeFailure(fallback.error) }),
+          ...(fallback.toError === undefined ? {} : { toError: describeFailure(fallback.toError) }),
         });
       }
       // On a failure after a fallback, the framing last dialed.

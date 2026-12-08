@@ -4,10 +4,11 @@
  */
 import type { AddressInfo } from 'node:net';
 import { Session } from '@moq/qmux';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { encodeSetup } from '../packages/moq-core/src/protocol/control-messages.js';
-import { type FallbackTransport, withWebSocketFallback } from '../packages/relay-websocket/src/index.js';
+import { FallbackTransport } from '../packages/relay-websocket/src/fallback.js';
+import { withWebSocketFallback } from '../packages/relay-websocket/src/index.js';
 import { connectRelaySubscriber } from '../src/connect.js';
 import type { RelayTransportFactory, TransportFraming } from '../src/connect-session.js';
 import { connectRelayPublisher } from '../src/publish.js';
@@ -131,6 +132,124 @@ describe('framing on a WebSocket fallback connection', () => {
     expect(subscriber.framing).toBe('websocket');
     expect(transport?.framing).toBe('websocket');
   });
+
+  it('says WebSocket once the session moved there because the relay sent no SETUP over WebTransport (#544)', async () => {
+    // A WebTransport whose session comes up and takes the client's SETUP, but whose relay never answers.
+    class StalledWebTransport {
+      get protocol() {
+        return 'moqt-22';
+      }
+      #resolveClosed!: (info: { closeCode: number; reason: string }) => void;
+      readonly ready = Promise.resolve();
+      readonly closed = new Promise<{ closeCode: number; reason: string }>((resolve) => {
+        this.#resolveClosed = resolve;
+      });
+      readonly incomingUnidirectionalStreams = new ReadableStream();
+      readonly incomingBidirectionalStreams = new ReadableStream();
+      close() {
+        this.#resolveClosed({ closeCode: 0, reason: '' });
+      }
+      async createUnidirectionalStream() {
+        return new WritableStream<Uint8Array>();
+      }
+      async createBidirectionalStream(): Promise<never> {
+        throw new Error('not used');
+      }
+    }
+    vi.stubGlobal('WebTransport', StalledWebTransport);
+    try {
+      let transport: FallbackTransport | undefined;
+      const subscriber = await connectRelaySubscriber({
+        url: 'https://relay.example.com/moq',
+        connectTimeoutMs: 5_000,
+        createTransport: (endpoint, protocols) => {
+          transport = new FallbackTransport(endpoint.replace('https://relay.example.com', origin), protocols, {}, 50);
+          return {
+            transport,
+            ready: transport.ready,
+            get framing() {
+              return transport?.framing ?? 'webtransport';
+            },
+            get fallback() {
+              return transport?.fallback;
+            },
+          };
+        },
+      });
+      cleanup.push(() => subscriber.close());
+
+      expect(subscriber.framing).toBe('websocket');
+      expect(transport?.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('a credentials refusal before SETUP through the WebSocket fallback (#544)', () => {
+  // A WebTransport the relay refuses after reading CLIENT_SETUP: it errors the session's streams, then settles `closed`
+  // with UNAUTHORIZED, as a runtime may in either order.
+  class RefusingWebTransport {
+    #resolveClosed!: (info: { closeCode: number; reason: string }) => void;
+    #streams: WritableStreamDefaultController[] = [];
+    #incoming!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>;
+    get protocol() {
+      return 'moqt-22';
+    }
+    readonly ready = Promise.resolve();
+    readonly closed = new Promise<{ closeCode: number; reason: string }>((resolve) => {
+      this.#resolveClosed = resolve;
+    });
+    readonly incomingUnidirectionalStreams = new ReadableStream<ReadableStream<Uint8Array>>({
+      start: (controller) => {
+        this.#incoming = controller;
+      },
+    });
+    readonly incomingBidirectionalStreams = new ReadableStream();
+    close() {
+      this.#resolveClosed({ closeCode: 0, reason: '' });
+    }
+    async createUnidirectionalStream() {
+      return new WritableStream<Uint8Array>({
+        start: (controller) => {
+          this.#streams.push(controller);
+        },
+        // The relay reads the CLIENT_SETUP and refuses the token.
+        write: () => {
+          setTimeout(() => {
+            const error = Object.assign(new Error('session closed'), { source: 'session' });
+            for (const stream of this.#streams) stream.error(error);
+            try {
+              this.#incoming.error(error);
+            } catch {}
+            this.#resolveClosed({ closeCode: 0x2, reason: 'unauthorized' });
+          }, 0);
+        },
+      });
+    }
+    async createBidirectionalStream(): Promise<never> {
+      throw new Error('not used');
+    }
+  }
+
+  const factory: RelayTransportFactory = (endpoint, protocols) => {
+    const transport = new FallbackTransport(endpoint, protocols, {}, 1_000);
+    return { transport, ready: transport.ready, framing: 'webtransport' };
+  };
+
+  for (const [name, connect] of [
+    ['a publisher', () => connectRelayPublisher({ url, namespace: ['room'], createTransport: factory })],
+    ['a subscriber', () => connectRelaySubscriber({ url, createTransport: factory })],
+  ] as const) {
+    it(`reports UNAUTHORIZED to ${name}, not a transport error`, async () => {
+      vi.stubGlobal('WebTransport', RefusingWebTransport);
+      try {
+        await expect(connect()).rejects.toMatchObject({ code: 'UNAUTHORIZED', phase: 'connecting' });
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  }
 });
 
 /** One supervised kind, driven through fake connections that each run on the framing given for them, in turn. */
