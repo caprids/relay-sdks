@@ -225,8 +225,16 @@ class HeldSendStream {
 export class FallbackTransport implements MoqtTransport {
   /** Resolves once one of the dials is ready; rejects with the WebSocket dial's failure, or when closed first. */
   readonly ready: Promise<void>;
-  /** The `closed` of the dial that carries the session; rejects with the dial's failure when neither came up (TA-9). */
-  readonly closed: Promise<CloseInfo>;
+  /**
+   * The `closed` of the dial that carries the session, with the application close code and reason from either end;
+   * rejects with the dial's failure when neither came up (TA-9).
+   */
+  readonly closed: Promise<{
+    /** The application close code. */
+    closeCode: number;
+    /** The close reason. */
+    reason: string;
+  }>;
   /** The incoming unidirectional streams of the dial that carries the session. */
   readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
   /** The incoming bidirectional streams of the dial that carries the session. */

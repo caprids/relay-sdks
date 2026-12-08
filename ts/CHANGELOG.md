@@ -9,6 +9,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## 0.9.0
 
+- **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other
+  transports already kept their error classes private: a transport failure is classified by its fields, not its class.
+  Replace `error instanceof WebSocketSessionError` with `error.source === 'session'` (the peer's close, when there was
+  one, is in `closeCode` and `reason`), or use `isStreamError` from `@caprid/moq-core` for stream failures. Where you
+  typed a close as `CloseInfo`, use `{ closeCode: number; reason: string }`, the type `FallbackTransport.closed` now
+  spells out. The SDK's own errors (`RelayError` and its codes) are unchanged.
 - **Breaking** (types only), `@caprid/relay`: a latest-value reader (`createLatestValueReader`) has an `onSubscribed`,
   which starts it over when a later subscription is accepted after it judged a value, as it already did at a want's
   Restart and Move. An application that keeps one reader across wants (unwant a track, then want another or a

@@ -1,7 +1,8 @@
 /**
  * The contract's error shapes (spec/transport-adapter.md TA-22) for what `@moq/qmux` raises. Its stream errors already
  * have the stream shape and pass through; a session failure becomes a {@link WebSocketSessionError}, which carries the
- * peer's application close when there was one (TA-24).
+ * peer's application close when there was one (TA-24). Neither is exported from the package: callers classify by
+ * `source` and the fields, as for every transport.
  */
 
 /** How `closed` resolves after an application close from either end (TA-9). */
