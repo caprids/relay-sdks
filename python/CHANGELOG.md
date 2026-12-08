@@ -6,12 +6,13 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
-- `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay
-  can deliver its snapshot in one stream read, and the SDK queued all of it before the reader ran, so at the default
+- `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
+  deliver its snapshot in one stream read, and the SDK queued all of it before the reader ran, so at the default
   capacity of 64 a prefix with more than about 65 namespaces announced overflowed even a reader that was already
   waiting. A clean end's `unannounced` for every namespace did the same. Now only changes after `loaded` take
   `capacity`; the snapshot, `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that
-  falls `capacity` changes behind still overflows, as in the TypeScript SDK. Nothing to change in an application.
+  falls more than `capacity` changes behind still overflows, as in the TypeScript SDK. Nothing to change in an
+  application.
 - `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
   judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
   TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged
