@@ -33,7 +33,10 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
   declares `framing: 'websocket'`.
 - `withWebSocketFallback({ webSocketDelayMs, onFallback })` dials the runtime's `WebTransport` first. If that
   handshake has not completed within `webSocketDelayMs` (default 250, as Happy Eyeballs), it dials WebSocket alongside
-  it; a WebTransport handshake that fails sooner starts the WebSocket at once. A WebSocket ready first carries the
+  it; a WebTransport handshake that fails sooner starts the WebSocket at once. While the WebSocket dial is in progress,
+  a failed WebTransport handshake is dialed again after 1 second, then 2, 4 and so on, one at a time, racing it, so a
+  short path blip that also stalls the WebSocket's TCP connect costs about a second, not the connection deadline. A
+  network that refuses UDP, where the WebSocket is ready within the second, sees no retry. A WebSocket ready first carries the
   session and WebTransport is closed. A WebTransport session ready first carries it once the relay's SETUP arrives on
   it: until then the WebSocket dial is kept, and if the SETUP has not come within 2 seconds the session moves to the
   WebSocket (the transport writes the session's CLIENT_SETUP again there) and WebTransport is closed. Where the runtime has no usable `WebTransport`, as in Node or a Safari without it, it dials

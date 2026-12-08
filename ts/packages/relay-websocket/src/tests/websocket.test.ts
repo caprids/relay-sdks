@@ -170,7 +170,10 @@ describe('createWebSocketTransport', () => {
  * it takes send streams, keeping what is written to them in `sent`, and the test plays the relay with `setup()` (its
  * first stream, the relay's SETUP) and `peerClose()`.
  */
-function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
+type Handshake = 'fail' | 'hang' | 'succeed' | 'manual';
+
+/** A WebTransport stand-in; given a list, each dial takes the next handshake in it, the last one from then on. */
+function fakeWebTransport(handshakes: Handshake | readonly Handshake[]) {
   const dialled: string[] = [];
   const control = {
     dialled,
@@ -206,6 +209,10 @@ function fakeWebTransport(handshake: 'fail' | 'hang' | 'succeed' | 'manual') {
     #incoming!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>;
     constructor(url: string) {
       dialled.push(url);
+      const handshake =
+        typeof handshakes === 'string'
+          ? handshakes
+          : (handshakes[Math.min(dialled.length, handshakes.length) - 1] as Handshake);
       this.incomingUnidirectionalStreams = new ReadableStream({
         start: (controller) => {
           this.#incoming = controller;
@@ -805,6 +812,177 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
       expect(transport.fallback).toMatchObject({ reason: 'slow' });
       expect(onFallback).not.toHaveBeenCalled();
       transport.close();
+    } finally {
+      await stop(silent);
+    }
+  });
+});
+
+describe('withWebSocketFallback when WebTransport fails while the WebSocket dial hangs', () => {
+  /** A silent server's next accepted connection: the WebSocket dial is in progress, and will stay so. */
+  const accepting = (silent: { server: Server }) =>
+    new Promise<void>((resolve) => silent.server.once('connection', () => resolve()));
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('dials WebTransport again after 1 second and lets it carry the session, not waiting on the WebSocket', async () => {
+    const silent = await silentServer();
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      // A path blip: the handshake fails at once, and the WebSocket's TCP connect stalls; by the retry it is back.
+      const webTransport = fakeWebTransport(['fail', 'succeed']);
+      const onFallback = vi.fn();
+      const connected = accepting(silent);
+      const transport = new FallbackTransport(`${silent.origin}/moq`, ['moqt-22'], { onFallback });
+      let ready = false;
+      transport.ready.then(() => {
+        ready = true;
+      });
+      await connected;
+      expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(webTransport.dialled).toHaveLength(1);
+      expect(ready).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(webTransport.dialled).toEqual([`${silent.origin}/moq`, `${silent.origin}/moq`]);
+      await transport.ready;
+      expect(transport.framing).toBe('webtransport');
+      // Kept until the relay's SETUP arrives over WebTransport, as for any WebTransport session ready during the race.
+      expect(silent.ended).toBe(0);
+      webTransport.setup();
+      const first = (await transport.incomingUnidirectionalStreams.getReader().read()).value;
+      expect([...((await first?.getReader().read())?.value ?? [])]).toEqual([0x2f, 0]);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(silent.ended).toBe(silent.sockets.length));
+      expect(transport.framing).toBe('webtransport');
+      expect(onFallback).not.toHaveBeenCalled();
+      // The report says why the WebSocket was dialed; the session stayed on WebTransport.
+      expect(transport.fallback).toMatchObject({ reason: 'failed' });
+      expect(String(transport.fallback?.error)).toMatch(/Opening handshake failed/);
+      await expect(transport.getStats?.()).resolves.toEqual({ smoothedRtt: 12.5, minRtt: 9 });
+      transport.close();
+    } finally {
+      await stop(silent);
+    }
+  });
+
+  it('backs off between WebTransport dials, one at a time, until one carries the session', async () => {
+    const silent = await silentServer();
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const webTransport = fakeWebTransport(['fail', 'fail', 'fail', 'manual']);
+      const connected = accepting(silent);
+      const transport = new FallbackTransport(`${silent.origin}/`, ['moqt-22'], {});
+      await connected;
+      // Dialed again at 1 s, 3 s and 7 s: 1, then 2, then 4 seconds after each failure.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(webTransport.dialled).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(webTransport.dialled).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(webTransport.dialled).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(webTransport.dialled).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(webTransport.dialled).toHaveLength(4);
+      // No further dial while that one is in progress.
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(webTransport.dialled).toHaveLength(4);
+      webTransport.complete();
+      await transport.ready;
+      expect(transport.framing).toBe('webtransport');
+      transport.close();
+    } finally {
+      await stop(silent);
+    }
+  });
+
+  it('stays on a WebSocket that is ready before the retry, with no further WebTransport dial', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // A network that refuses UDP: every WebTransport handshake fails at once, and the WebSocket connects.
+    const webTransport = fakeWebTransport('fail');
+    const onFallback = vi.fn();
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { onFallback });
+    await transport.ready;
+    expect(transport.framing).toBe('websocket');
+    expect(onFallback).toHaveBeenCalledOnce();
+    expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(webTransport.dialled).toHaveLength(1);
+    expect(transport.framing).toBe('websocket');
+    transport.close();
+  });
+
+  it('settles on a WebSocket that is ready while a WebTransport dial made again is in progress', async () => {
+    const webTransport = fakeWebTransport(['fail', 'hang']);
+    const onFallback = vi.fn();
+    // Dialed again in the next task, well before a WebSocket to this host is ready.
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { onFallback }, 2_000, 0);
+    await vi.waitFor(() => expect(webTransport.dialled).toHaveLength(2));
+    await transport.ready;
+    expect(transport.framing).toBe('websocket');
+    // Each WebTransport dial is closed: the one that failed, and the one the WebSocket beat.
+    expect(webTransport.closed).toBe(2);
+    expect(onFallback).toHaveBeenCalledOnce();
+    expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+    expect(String(transport.fallback?.error)).toMatch(/Opening handshake failed/);
+    transport.close();
+  });
+
+  it('waits for a WebTransport dial made again when the WebSocket dial fails during it', async () => {
+    const silent = await silentServer();
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const webTransport = fakeWebTransport(['fail', 'hang']);
+      const connected = accepting(silent);
+      const transport = new FallbackTransport(`${silent.origin}/`, ['moqt-22'], {});
+      await connected;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(webTransport.dialled).toHaveLength(2);
+      // The WebSocket dial that was stalled now fails: the WebTransport dial in progress still may carry the session.
+      for (const socket of silent.sockets) socket.destroy();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(transport.fallback?.toError).toBeDefined());
+      let settled = false;
+      transport.ready.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(settled).toBe(false);
+      transport.close();
+      await expect(transport.ready).rejects.toMatchObject({ source: 'session' });
+      // The first dial, closed when it failed, and the one in progress, cancelled.
+      expect(webTransport.closed).toBe(2);
+    } finally {
+      await stop(silent);
+    }
+  });
+
+  it('fails at once when the WebSocket dial fails while it waits to dial WebTransport again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const webTransport = fakeWebTransport('fail');
+    const transport = new FallbackTransport('http://127.0.0.1:1/', ['moqt-22'], {});
+    await expect(transport.ready).rejects.toMatchObject({ source: 'session' });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(webTransport.dialled).toHaveLength(1);
+  });
+
+  it('cancels a WebTransport dial it waits to make again when closed', async () => {
+    const silent = await silentServer();
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const webTransport = fakeWebTransport('fail');
+      const connected = accepting(silent);
+      const transport = new FallbackTransport(`${silent.origin}/`, ['moqt-22'], {});
+      await connected;
+      transport.close();
+      await expect(transport.ready).rejects.toMatchObject({ source: 'session' });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(webTransport.dialled).toHaveLength(1);
     } finally {
       await stop(silent);
     }

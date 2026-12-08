@@ -26,6 +26,15 @@ each section says what changed and what to do about it. How to cut a release is 
   `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call to
   `close()` or `abort()` takes effect. Custom `RelayTrackWriter` or `RegisteredTrack` implementations (such as test
   fakes) need an `abort` method.
+- `@caprid/relay-websocket`: `withWebSocketFallback()` dials WebTransport again while the WebSocket dial is in
+  progress. A WebTransport handshake that failed used to leave the connection to the WebSocket dial alone: in a short
+  path blip, which fails the handshake at once and can stall the WebSocket's TCP connect too, a supervised reconnect
+  waited out the whole `connectTimeoutMs` (10 s) on the WebSocket before it tried WebTransport again, which then
+  connected in under 200 ms. Now a failed WebTransport handshake is dialed again 1 second later, then after 2, 4 and so
+  on, one at a time, racing the WebSocket, and whichever is ready first carries the session as before. A network that
+  refuses UDP, where the WebSocket is ready within the second, sees no retry. When a WebTransport dial made again
+  carries the session, the connection's `fallback` still says `failed`, with the last WebTransport failure as its
+  `error`, and `onFallback` is not called. Nothing to change in an application.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
   alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
   relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after
