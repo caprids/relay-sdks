@@ -3,7 +3,7 @@
  * `ws://` so no certificate is involved. The conformance suite covers the contract rule by rule
  * (`conformance/websocket.conformance.js`); these cover the factories, the URL mapping and the fallback policy.
  */
-import { type AddressInfo, createServer, type Server, type Socket } from 'node:net';
+import { type AddressInfo, connect, createServer, type Server, type Socket } from 'node:net';
 import { Session, StreamError } from '@moq/qmux';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { type WebSocket, WebSocketServer } from 'ws';
@@ -170,7 +170,8 @@ describe('createWebSocketTransport', () => {
  * it takes send streams, keeping what is written to them in `sent`, and the test plays the relay with `setup()` (its
  * first stream, the relay's SETUP) and `peerClose()`.
  */
-type Handshake = 'fail' | 'hang' | 'succeed' | 'manual';
+/** `refuse`: the constructor throws, as a runtime that refuses the dial does. */
+type Handshake = 'fail' | 'hang' | 'succeed' | 'manual' | 'refuse';
 
 /** A WebTransport stand-in; given a list, each dial takes the next handshake in it, the last one from then on. */
 function fakeWebTransport(handshakes: Handshake | readonly Handshake[]) {
@@ -213,6 +214,7 @@ function fakeWebTransport(handshakes: Handshake | readonly Handshake[]) {
         typeof handshakes === 'string'
           ? handshakes
           : (handshakes[Math.min(dialled.length, handshakes.length) - 1] as Handshake);
+      if (handshake === 'refuse') throw new Error('refused by policy');
       this.incomingUnidirectionalStreams = new ReadableStream({
         start: (controller) => {
           this.#incoming = controller;
@@ -321,6 +323,38 @@ async function silentServer(): Promise<{ origin: string; sockets: Socket[]; ende
   await new Promise<void>((resolve) => silent.server.listen(0, '127.0.0.1', resolve));
   silent.origin = `http://127.0.0.1:${(silent.server.address() as AddressInfo).port}`;
   return silent;
+}
+
+/**
+ * A TCP server that holds each connection until `release()`, then joins it to the WebSocket server at `target`: a
+ * WebSocket dial to it is in progress until then, and ready soon after.
+ */
+async function heldServer(
+  target: string,
+): Promise<{ origin: string; server: Server; sockets: Socket[]; release(): void }> {
+  const held = {
+    origin: '',
+    server: createServer(),
+    sockets: [] as Socket[],
+    release() {
+      const { port } = new URL(target);
+      for (const socket of held.sockets) {
+        const upstream = connect(Number(port), '127.0.0.1');
+        upstream.on('error', () => socket.destroy());
+        socket.pipe(upstream);
+        upstream.pipe(socket);
+        socket.resume();
+      }
+    },
+  };
+  held.server.on('connection', (socket) => {
+    socket.on('error', () => {});
+    socket.pause();
+    held.sockets.push(socket);
+  });
+  await new Promise<void>((resolve) => held.server.listen(0, '127.0.0.1', resolve));
+  held.origin = `http://127.0.0.1:${(held.server.address() as AddressInfo).port}`;
+  return held;
 }
 
 async function stop({ server, sockets }: { server: Server; sockets: Socket[] }): Promise<void> {
@@ -916,19 +950,54 @@ describe('withWebSocketFallback when WebTransport fails while the WebSocket dial
   });
 
   it('settles on a WebSocket that is ready while a WebTransport dial made again is in progress', async () => {
-    const webTransport = fakeWebTransport(['fail', 'hang']);
-    const onFallback = vi.fn();
-    // Dialed again in the next task, well before a WebSocket to this host is ready.
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { onFallback }, 2_000, 0);
-    await vi.waitFor(() => expect(webTransport.dialled).toHaveLength(2));
-    await transport.ready;
-    expect(transport.framing).toBe('websocket');
-    // Each WebTransport dial is closed: the one that failed, and the one the WebSocket beat.
-    expect(webTransport.closed).toBe(2);
-    expect(onFallback).toHaveBeenCalledOnce();
-    expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
-    expect(String(transport.fallback?.error)).toMatch(/Opening handshake failed/);
-    transport.close();
+    const held = await heldServer(origin);
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const webTransport = fakeWebTransport(['fail', 'hang']);
+      const onFallback = vi.fn();
+      const connected = accepting(held);
+      const transport = new FallbackTransport(`${held.origin}/`, ['moqt-22'], { onFallback });
+      await connected;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(webTransport.dialled).toHaveLength(2);
+      held.release();
+      await transport.ready;
+      expect(transport.framing).toBe('websocket');
+      // Each WebTransport dial is closed: the one that failed, and the one the WebSocket beat.
+      expect(webTransport.closed).toBe(2);
+      expect(onFallback).toHaveBeenCalledOnce();
+      expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+      expect(String(transport.fallback?.error)).toMatch(/Opening handshake failed/);
+      transport.close();
+    } finally {
+      await stop(held);
+    }
+  });
+
+  it('reports a WebTransport dial made again that the runtime refuses, and makes no further one', async () => {
+    const held = await heldServer(origin);
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const webTransport = fakeWebTransport(['fail', 'refuse']);
+      const onFallback = vi.fn();
+      const connected = accepting(held);
+      const transport = new FallbackTransport(`${held.origin}/`, ['moqt-22'], { onFallback });
+      await connected;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(webTransport.dialled).toHaveLength(2);
+      expect(transport.fallback).toMatchObject({ reason: 'failed' });
+      expect(String(transport.fallback?.error)).toMatch(/refused by policy/);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(webTransport.dialled).toHaveLength(2);
+      held.release();
+      await transport.ready;
+      expect(transport.framing).toBe('websocket');
+      expect(onFallback).toHaveBeenCalledOnce();
+      expect(String(onFallback.mock.calls[0]?.[0]?.error)).toMatch(/refused by policy/);
+      transport.close();
+    } finally {
+      await stop(held);
+    }
   });
 
   it('waits for a WebTransport dial made again when the WebSocket dial fails during it', async () => {

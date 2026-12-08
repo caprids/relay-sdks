@@ -565,10 +565,12 @@ export class FallbackTransport implements MoqtTransport {
       try {
         dial = new Native(url, { protocols: [...protocols] }) as unknown as Dial;
       } catch (error) {
-        // A runtime that refuses the dial outright (a policy, a URL it will not take) falls back too.
+        // A runtime that refuses the dial outright (a policy, a URL it will not take) falls back too. Refusing one
+        // made again, it is the last WebTransport failure, and no further one is made.
         webTransportFailure = error;
         webTransportFailed = true;
         webTransportRefused = true;
+        if (this.#cancel && this.#fallback) this.#fallback = { ...this.#fallback, error };
         return false;
       }
       dial.closed.catch(() => {});
