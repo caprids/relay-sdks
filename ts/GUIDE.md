@@ -565,12 +565,19 @@ The endpoint URL stays the `https://` one. The adapter dials `wss://` to the sam
 the path and token in the upgrade request. `withWebSocketFallback({ webSocketDelayMs, onFallback })`
 sets WebTransport's head start, and tells you when a connection ended up on WebSocket. If the
 WebTransport handshake has not completed within `webSocketDelayMs` (default 250 ms, as Happy
-Eyeballs), the WebSocket dial starts alongside it, and whichever is ready first carries the
-connection; the other is closed. A WebTransport handshake that fails sooner starts the WebSocket at
-once, and where the runtime has no usable WebTransport the fallback dials WebSocket straight away.
-`onFallback(report)` gets a `WebSocketFallbackReport`, the same one the connection's `fallback`
-holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket was ready first) or `'failed'`, and
-`error` holds what the WebTransport dial failed with.
+Eyeballs), the WebSocket dial starts alongside it. A WebSocket ready first carries the connection
+and WebTransport is closed. A WebTransport session ready first carries it only once the relay's
+SETUP arrives on it: until then the WebSocket dial is kept, and if that SETUP has not come within
+2 seconds the connection moves to the WebSocket without the session noticing. A WebTransport handshake
+that fails sooner starts the WebSocket at once, and where the runtime has no usable WebTransport the
+fallback dials WebSocket straight away. `onFallback(report)` gets a `WebSocketFallbackReport`, the
+same one the connection's `fallback` holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket
+was ready first) or `'failed'` (the WebTransport handshake failed, or the connection moved because
+the relay's SETUP was late), and `error` holds what went wrong on WebTransport. The connection's
+`fallback` (and client diagnostics) also covers dials that stayed on WebTransport, which
+`onFallback` does not hear about: there `'slow'` with an `error` means the SETUP was late but came
+before the WebSocket was ready. When the WebSocket dial itself failed, `toError` holds why, and a
+connection that then times out carries it as its cause.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the

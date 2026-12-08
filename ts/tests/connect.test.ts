@@ -709,6 +709,25 @@ describe('connectRelaySubscriber', () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("gives a timeout the fallback dial's failure as its cause (#544)", async () => {
+    vi.useFakeTimers();
+    const fake = createFakeTransport();
+    const toError = new Error('WebSocket refused');
+    const connecting = connectRelaySubscriber({
+      url: endpoint,
+      connectTimeoutMs: 20,
+      createTransport: () => ({
+        transport: fake.transport,
+        ready: new Promise(() => {}),
+        fallback: { from: 'webtransport', to: 'websocket', reason: 'slow', toError },
+      }),
+    });
+    const rejected = expect(connecting).rejects.toMatchObject({ code: 'CONNECTION_TIMEOUT', cause: toError });
+
+    await vi.advanceTimersByTimeAsync(20);
+    await rejected;
+  });
+
   // draft-22 §12.2 UNAUTHORIZED; moq-relay closes with it, reason "unauthorized", after reading SETUP (#14, TA-9).
   it('reports a peer close with UNAUTHORIZED before server SETUP as a credentials refusal', async () => {
     const fake = createFakeTransport();

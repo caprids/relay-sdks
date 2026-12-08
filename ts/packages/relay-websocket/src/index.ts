@@ -80,8 +80,9 @@ export interface FallbackConnection {
   ready: Promise<void>;
   /**
    * Which transport the connection runs on, `@caprid/relay`'s `TransportFraming` narrowed to the two this factory
-   * dials. It is meaningful only once `ready` has resolved: `'webtransport'` if WebTransport won, `'websocket'` if the
-   * WebSocket won. While the dials are in progress it reads `'webtransport'`, which the SDK never reads; the transport's
+   * dials. It is meaningful only once `ready` has resolved: `'webtransport'` if WebTransport was ready first,
+   * `'websocket'` if the WebSocket was, or once the session moved to it because the relay's SETUP did not arrive over
+   * WebTransport in time. While the dials are in progress it reads `'webtransport'`, which the SDK never reads; the transport's
    * {@link FallbackTransport.framing} is `undefined` then instead. Both carry the path and token in the URL, so the
    * SDK's SETUP is the same either way.
    */
@@ -99,8 +100,10 @@ export type FallbackTransportFactory = (url: string, protocols: string[]) => Fal
 /**
  * A transport factory for the SDK's `createTransport` option that dials the runtime's `WebTransport` first and, unless
  * that handshake completes within `webSocketDelayMs` (default 250 ms, as Happy Eyeballs, RFC 8305), dials QMux over
- * WebSocket alongside it. The first ready carries the session and the other dial is closed; a WebTransport handshake
- * that fails sooner starts the WebSocket at once. Where the runtime has no usable `WebTransport` (Safari before
+ * WebSocket alongside it. A WebSocket ready first carries the session and WebTransport is closed. A WebTransport session
+ * ready first carries it once the relay's SETUP arrives on it: until then the WebSocket dial is kept, and if that SETUP
+ * has not come within 2 seconds the session moves to the WebSocket. A WebTransport handshake that fails sooner starts
+ * the WebSocket at once. Where the runtime has no usable `WebTransport` (Safari before
  * WebTransport, Node), it dials WebSocket at once. Each connection decides afresh.
  *
  * ```ts
