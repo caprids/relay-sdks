@@ -708,7 +708,12 @@ application that must detect loss carries its own sequence numbers in payloads.
 
 The reset code does not carry the publisher's reason. moq-relay re-codes every subgroup reset it
 forwards as 1, whatever code the publisher sent, and a PUBLISH_DONE status other than 2
-`track ended` reaches viewers as 0 `internal error`. Over native QUIC (the Python SDK,
+`track ended` reaches viewers as 0 `internal error`. The publisher's reason phrase is dropped as
+well: the relay ends its own subscriptions with a phrase of its own, `track ended` or
+`internal error`. Read in moq-net's IETF publisher at `moq-relay-v0.17.0` through `v0.17.9`, and
+measured on ord.relay.mux.global on 2026-12-08: a track writer's `abort()` sending status 0 with the
+phrase `publisher said: internal error` reached the viewer as status 0 `internal error`, and a
+`close()` beside it as status 2 `track ended`. Over native QUIC (the Python SDK,
 and the TypeScript SDK in Node) the code also arrives in its WebTransport (HTTP/3) encoding, because
 the relay's raw-QUIC sessions still map codes as for WebTransport: code 1 arrives as
 `0x52E4A40FA8DC` (91141958510812) in `stream_error_code` / `streamErrorCode`. Measured on production 0.17.0 on

@@ -35,7 +35,8 @@ class BoundedEventSink(Generic[E]):
     def event(self, event: E, *, counted: bool = True) -> None:
         """One event; past the capacity the iterator ends with ``SubscriptionOverflowError``.
 
-        ``counted=False`` queues an event the producer yields at most once, which takes no capacity.
+        ``counted=False`` queues an event that takes no capacity: one the producer bounds itself and the reader
+        cannot pace.
         """
         self._events._push(event, counted)
 

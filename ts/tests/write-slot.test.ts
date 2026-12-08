@@ -315,6 +315,30 @@ describe('write slot: waiting for demand', () => {
     await rejected;
   });
 
+  it('aborts the track as failed, cancelling the wait and telling the core once', async () => {
+    const { writer, endTrack, opened } = harness();
+    const rejected = expect(writer.write(bytes(1))).rejects.toMatchObject({
+      code: 'CLOSED',
+      phase: 'waiting-for-demand',
+    });
+    writer.abort();
+    writer.close();
+    writer.abort(new Error('again'));
+    await rejected;
+    expect(endTrack.mock.calls).toEqual([[true]]);
+    expect(writer.closed).toBe(true);
+    expect(writer.hasDemand).toBe(false);
+    expect(opened).toHaveLength(0);
+  });
+
+  it('aborts with the reason given', async () => {
+    const { writer } = harness();
+    const reason = new Error('source failed');
+    const writing = writer.write(bytes(1));
+    writer.abort(reason);
+    await expect(writing).rejects.toBe(reason);
+  });
+
   it('ends the track on close, cancelling the wait and telling the core once', async () => {
     const { writer, endTrack, opened } = harness();
     const rejected = expect(writer.write(bytes(1))).rejects.toMatchObject({
@@ -324,7 +348,7 @@ describe('write slot: waiting for demand', () => {
     writer.close();
     writer.close();
     await rejected;
-    expect(endTrack).toHaveBeenCalledOnce();
+    expect(endTrack.mock.calls).toEqual([[false]]);
     expect(writer.closed).toBe(true);
     expect(writer.hasDemand).toBe(false);
     expect(opened).toHaveLength(0);

@@ -421,6 +421,21 @@ do not prevent it, so open a replacement before then. The
 [supervised connections](#stay-connected-supervised-connections) do it for you, make-before-break,
 a minute before expiry by default (`rotateBeforeMs`).
 
+If you already have a token (for example, server-rendered into the page), hand it back on the first
+dial and fetch a fresh one on subsequent dials (a `GOAWAY` rotation reuses the live token when it is
+not near expiry and stays on the same host). Omitting
+`url` takes the room endpoint from the token's `root` claim automatically, so you do not need to
+pre-fetch a token just to build a URL:
+
+```ts
+let initialToken: string | undefined = serverRenderedToken;
+const getToken = async () => {
+  const token = initialToken;
+  initialToken = undefined;
+  return token ?? fetchRelayToken();
+};
+```
+
 Both roles take the same connection options, `ConnectRelayOptions`: `url` (optional), `getToken`,
 `signal`, `connectTimeoutMs`, and `createTransport`. `ConnectRelaySubscriberOptions` adds `requestTimeoutMs`,
 the deadline for a subscription's initial response. `ConnectRelayPublisherOptions` adds `namespace`
@@ -679,8 +694,11 @@ subscription, so later assignments do not change that subscription.
 
 `namespaceEvents` tells a subscriber which namespaces under a prefix are announced. It is the raw
 discovery stream, and the same bounded iterator as `subscribeEvents`, with the same capacity,
-signal, overflow, and error classes. It owns one request, never the connection. To keep a list of
-live publishers, such as a call roster or a set of cameras, use
+signal, overflow, and error classes. The snapshot takes no capacity, so a large room does not
+overflow the queue, however fast it arrives; a reader that falls more than `capacity` changes behind
+after `loaded` does. Without MoQ Active Count `loaded` is an estimate, and any part of the snapshot
+that lands after it counts. It owns one request, never the connection. To keep a list of live
+publishers, such as a call roster or a set of cameras, use
 [`publishingRoots()`](#discover-who-is-publishing-with-no-server) on a supervised subscriber
 instead. It reads these events for you and stays correct across reconnects and rotations.
 
@@ -1403,7 +1421,11 @@ and with `CLOSED` after your own `close()`. You may call it from a
 WebCodecs output callback without awaiting it. The writer serves frames in call order. When more
 than `maxBacklog` frames wait behind the one being written, it drops frames rather than queueing
 them. `maxBacklog` defaults to 8 under keyframe grouping; under frame grouping there is no default
-bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked. `writer.keyframeNeeded` and
+bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked.
+For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced
+upstream—a pacing loop that stalls (for example during a GC pause) and bursts more than `maxBacklog`
+frames to catch up will drop the backlog and open GOP; skip missed ticks instead of bursting, raise
+`maxBacklog` for multi-channel server publishers, and monitor event-loop lag. `writer.keyframeNeeded` and
 `onKeyframeNeeded` say when the next frame must be a keyframe, so an encoder can force one. That happens after a demand change, a failure, a stale frame, or a drop.
 `@caprid/moq-media`'s `LocFrame` is a frame in the shape the writer takes.
 

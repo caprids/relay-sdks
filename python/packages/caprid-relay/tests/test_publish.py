@@ -217,6 +217,58 @@ class TestConnectRelayPublisher:
         assert failure.value.code == "CLOSED"
         assert failure.value.phase == "waiting-for-demand"
 
+    async def test_aborts_one_track_as_failed_failing_its_open_group_while_another_track_keeps_working(
+        self, cleanup: Cleanup
+    ) -> None:
+        hub, publisher, subscriber = await connect_hub(cleanup)
+        one = publisher.register_track("one")
+        two = publisher.register_track("two")
+        received_one = Received(subscriber, "one")
+        received_two = Received(subscriber, "two")
+
+        await one.write(bytes([1]))
+        await two.write(bytes([2]))
+        await wait_for(lambda: len(received_one.objects) == 1)
+        group = await one.open_group()
+        failure = RuntimeError("source failed mid-range")
+        one.abort(failure)
+        one.abort()
+        # A close after the abort does not turn the failure into a clean end.
+        one.close()
+        assert one.closed
+        assert not one.has_demand
+        assert group.closed
+
+        with pytest.raises(RuntimeError) as raised:
+            await group.write(bytes([9]))
+        assert raised.value is failure
+
+        await wait_for(lambda: len(received_one.done) == 1)
+        assert received_one.done[0].status_code == 0x0
+        assert ObservedSubscribeFin("one") in hub.track_ends
+
+        with pytest.raises(RelayError) as closed:
+            await one.write(bytes([4]))
+        assert closed.value.code == "CLOSED"
+        assert closed.value.phase == "waiting-for-demand"
+
+        await two.write(bytes([3]))
+        await wait_for(lambda: len(received_two.objects) == 2)
+        two.close()
+        await wait_for(lambda: len(received_two.done) == 1)
+        assert received_two.done[0].status_code == 0x2
+
+    async def test_ignores_abort_after_close_because_the_track_already_ended_cleanly(self, cleanup: Cleanup) -> None:
+        _, publisher, subscriber = await connect_hub(cleanup)
+        track = publisher.register_track("one")
+        received = Received(subscriber, "one")
+
+        await track.write(bytes([1]))
+        track.close()
+        track.abort(RuntimeError("too late"))
+        await wait_for(lambda: len(received.done) == 1)
+        assert received.done[0].status_code == 0x2
+
     async def test_bounds_a_write_waiting_for_demand_and_can_publish_a_later_write_after_the_timeout(
         self, cleanup: Cleanup
     ) -> None:
