@@ -42,6 +42,14 @@ export interface LatestValueStats {
  * against the old one.
  */
 export interface LatestValueReader {
+  /**
+   * A subscription was accepted. A later one, after the reader judged a value since the start or the last restart (a
+   * new want handed the same reader), starts the reader over, as a Restart does: its group IDs are its own track's, and
+   * judged against the old track's newest group every value would be dropped as superseded until it passed it. That
+   * relies on a subscription's objects following its `onSubscribed`, as a subscription and a want deliver them.
+   * Handlers of your own that replace it must call it.
+   */
+  onSubscribed(): void;
   /** Judges the object against the newest location so far, and delivers it if it is newer and not late. */
   onObject(object: MoqtObject): void;
   /** A want's Restart: the new subscription numbers its groups afresh, so the reader starts over. */
@@ -54,7 +62,8 @@ export interface LatestValueReader {
 
 /**
  * Read a latest-wins track: drop each object whose location (group, then object) is not after every one judged since
- * the start or the last restart, and each one the `late` predicate rejects.
+ * the start or the last restart (a want's Restart or Move, or a later accepted subscription), and each one the `late`
+ * predicate rejects.
  * See spec/behavior.md, "Latest-value reading".
  *
  * ```ts
@@ -87,6 +96,9 @@ export function createLatestValueReader(options: LatestValueReaderOptions): Late
   };
 
   const reader: Omit<LatestValueReader, 'stats'> = {
+    // Nothing judged since the start or the last restart leaves nothing to forget, so the first subscription and one
+    // right after a Restart (a want's retry) change nothing; a later one starts the reader over.
+    onSubscribed: restart,
     onObject(object) {
       // A status object (an end of group or track) carries no value.
       if (object.status !== 'normal') return;

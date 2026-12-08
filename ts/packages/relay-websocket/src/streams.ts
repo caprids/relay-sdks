@@ -31,7 +31,7 @@ export function sendWritable(inner: WritableStream<Uint8Array>, mapFailure: MapF
   const abortOnce = (reason: unknown): void => {
     if (aborted) return;
     aborted = true;
-    // The reset goes out once `@moq/qmux` has finished a write it already started (Known deviations).
+    // `@moq/qmux` ends a write parked on credit at once, so the RESET_STREAM goes out without waiting for the peer.
     writer.abort(resetReason(reason)).catch(() => {});
   };
   const pending = <T>(step: Promise<T>): Promise<T> =>

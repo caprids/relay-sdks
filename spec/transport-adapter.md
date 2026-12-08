@@ -293,7 +293,7 @@ congested uplink the publisher's own transport sends audio before video, and bot
 and request streams.
 **Evidence:** a browser's `WebTransport` takes `sendOrder` itself (W3C WebTransport,
 `WebTransportSendOptions`): Firefox 155 schedules by it, and Chromium 153 ignores it (see
-[Known deviations](#known-deviations)). `@moq/qmux` 0.3.5 schedules stream data
+[Known deviations](#known-deviations)). `@moq/qmux` 0.4.0 schedules stream data
 highest `sendOrder` first, round-robin among equals (`scheduler.d.ts`). quinn 0.11's
 `SendStream::set_priority` takes an `i32`, higher sent first and 0 by default; `@caprid/relay-quic`
 clamps the send order to that range.
@@ -435,7 +435,7 @@ adapters MUST NOT copy them.
 
 ### QMux over WebSocket (`@caprid/relay-websocket`)
 
-The adapter wraps `@moq/qmux` 0.3.5 (ADR 0005). It meets every other rule. The conformance suite
+The adapter wraps `@moq/qmux` 0.4.0 (ADR 0005). It meets every other rule. The conformance suite
 runs it in Node, Chromium, Firefox and WebKit (`conformance/targets/websocket.js`).
 
 - **No acknowledgement (TA-15, and TA-16 while close waits).** QMux runs over TCP and acknowledges
@@ -443,9 +443,6 @@ runs it in Node, Chromium, Firefox and WebKit (`conformance/targets/websocket.js
   WebSocket, not once the peer has it. A settling group's wait therefore ends at hand-over, and
   `publisher.close()` drains nothing a closing socket can still lose. This is the binding, not the
   library: no QMux-over-WebSocket adapter can meet TA-15.
-- **A reset behind a blocked write (TA-16).** The pending write and `writer.closed` reject at once,
-  so the write slot is free at once, but the RESET_STREAM goes out only once `@moq/qmux` has finished
-  the write it already started, when the peer next grants credit.
 - **A peer reset behind an unread chunk (TA-19).** `@moq/qmux` reports a peer RESET_STREAM only to a
   read. The adapter keeps one read outstanding, so a reset lands without a read pending unless a chunk
   the application has not read is already waiting. In that case the next read delivers that chunk and the

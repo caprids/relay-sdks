@@ -10,8 +10,9 @@ from dataclasses import dataclass
 
 from moq_core import MoqtObject, PublishDone, RequestError, SubscribeOk
 
+from ._subscription import synchronous_callback
 from .connect import RelaySubscriptionHandlers
-from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo
+from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo, _with_track
 
 _log = logging.getLogger("caprid_relay")
 
@@ -32,7 +33,8 @@ class LatestValueStats:
 
 class LatestValueReader:
     """Read a latest-wins track: drop each object whose location (group, then object) is not after every one judged
-    since the start or the last restart, and each one the ``late`` predicate rejects.
+    since the start or the last restart (a want's Restart or Move, or a later accepted subscription), and each one the
+    ``late`` predicate rejects.
 
     ``on_value`` receives each value newer than every one judged before it. ``late`` is the application's test that a
     newer value still arrived too late to act on, such as a capture time in the payload against the viewer's clock; a
@@ -44,6 +46,12 @@ class LatestValueReader:
     Pass :meth:`subscription_handlers` to ``RelaySubscriber.subscribe`` or :meth:`want_handlers` to
     ``SupervisedSubscriber.want``. A want read through a reader keeps ``drain`` at 0, the default: a drained old
     subscription's groups would arrive after the Move, numbered against the old one.
+
+    A later accepted subscription, after the reader judged a value since the start or the last restart (one reader
+    handed to a new want or subscription), starts the reader over as a Restart does: its group IDs are its own
+    track's, and judged against the old track's newest group every value would be dropped as superseded until it
+    passed it. That relies on a subscription's objects following its ``on_subscribed``, as a subscription and a want
+    deliver them.
     """
 
     def __init__(
@@ -84,6 +92,7 @@ class LatestValueReader:
     ) -> RelaySubscriptionHandlers:
         """Handlers for one subscription, with the application's own error and completion callbacks."""
         return RelaySubscriptionHandlers(
+            on_subscribed=self._subscribed,
             on_error=on_error,
             on_object=self._object,
             on_publisher_done=on_publisher_done,
@@ -92,27 +101,45 @@ class LatestValueReader:
     def want_handlers(
         self,
         *,
-        on_subscribed: Callable[[SubscribeOk, tuple[str, ...]], None] | None = None,
+        on_subscribed: (
+            Callable[[SubscribeOk, tuple[str, ...]], None] | Callable[[SubscribeOk, tuple[str, ...], str], None] | None
+        ) = None,
         on_publisher_done: Callable[[PublishDone], None] | None = None,
         on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None,
         on_switched: Callable[[WantSwitchedInfo], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> WantHandlers:
         """Handlers for a want. A Restart and a Move start the reader over, since the new subscription numbers its
-        groups afresh; the application's callbacks run after."""
+        groups afresh; so does a later accepted subscription after the reader judged a value (a new want handed the
+        same reader). The application's callbacks run after. ``on_subscribed`` gets the track as its third argument
+        when it takes one, as a want's own does."""
+        # Guarded here, since the want's own guard sees only the wrappers: an async callback is refused, a returned
+        # awaitable observed.
+        application_subscribed = (
+            None
+            if on_subscribed is None
+            else _with_track(on_subscribed, synchronous_callback("on_subscribed", on_subscribed))
+        )
+        application_restarted = None if on_restarted is None else synchronous_callback("on_restarted", on_restarted)
+        application_switched = None if on_switched is None else synchronous_callback("on_switched", on_switched)
+
+        def subscribed(info: SubscribeOk, namespace: tuple[str, ...], track: str | None = None) -> None:
+            self._subscribed(info)
+            if application_subscribed is not None:
+                application_subscribed(info, namespace, "" if track is None else track)
 
         def restarted(reason: RestartReason, namespace: tuple[str, ...]) -> None:
             self._restart()
-            if on_restarted is not None:
-                on_restarted(reason, namespace)
+            if application_restarted is not None:
+                application_restarted(reason, namespace)
 
         def switched(info: WantSwitchedInfo) -> None:
             self._restart()
-            if on_switched is not None:
-                on_switched(info)
+            if application_switched is not None:
+                application_switched(info)
 
         return WantHandlers(
-            on_subscribed=on_subscribed,
+            on_subscribed=subscribed,
             on_object=self._object,
             on_publisher_done=on_publisher_done,
             on_restarted=restarted,
@@ -126,6 +153,11 @@ class LatestValueReader:
         # A restart does not re-arm the catch-up: a replacement late from its first value is still behind the old
         # subscription's bytes on the viewer's link, and catching up again would only repeat the gap.
         self._newest = None
+
+    def _subscribed(self, _info: SubscribeOk) -> None:
+        # Nothing judged since the start or the last restart leaves nothing to forget, so the first subscription and
+        # one right after a Restart (a want's retry) change nothing; a later one starts the reader over.
+        self._restart()
 
     def _object(self, obj: MoqtObject) -> None:
         # A status object (an end of group or track) carries no value.

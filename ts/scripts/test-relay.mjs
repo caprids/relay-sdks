@@ -153,7 +153,7 @@ async function runInBrowser(name, transport, { namespace, reportPhase }) {
     '/examples/shared/': resolve(root, 'examples/shared'),
     '/websocket/': resolve(root, 'packages/relay-websocket/dist'),
     '/qmux/': qmux,
-    '/web-socket-stream/': packageDirectory('@moq/web-socket-stream', resolve(qmux, 'package.json')),
+    '/clock/': packageDirectory('@moq/clock', resolve(qmux, 'package.json')),
   };
   const server = await startModuleServer({
     modules,
@@ -162,7 +162,7 @@ async function runInBrowser(name, transport, { namespace, reportPhase }) {
       '@caprid/moq-core': '/core/index.js',
       '@caprid/relay-websocket': '/websocket/index.js',
       '@moq/qmux': '/qmux/index.js',
-      '@moq/web-socket-stream': '/web-socket-stream/index.js',
+      '@moq/clock': '/clock/index.js',
     },
   });
   let browser;
