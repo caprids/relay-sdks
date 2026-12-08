@@ -212,6 +212,50 @@ describe('connectRelayPublisher', () => {
     await expect(one.write(new Uint8Array([4]))).rejects.toMatchObject({ code: 'CLOSED', phase: 'waiting-for-demand' });
   });
 
+  it('aborts one track as failed, failing its open group, while another published track keeps working', async () => {
+    const { publisher, subscriber, hub } = await connectHub();
+    const one = publisher.registerTrack({ track: 'one' });
+    const two = publisher.registerTrack({ track: 'two' });
+    const receivedOne = receive(subscriber, 'one');
+    const receivedTwo = receive(subscriber, 'two');
+
+    await one.write(new Uint8Array([1]));
+    await two.write(new Uint8Array([2]));
+    await vi.waitFor(() => expect(receivedOne.objects).toHaveLength(1));
+    const group = await one.openGroup();
+    const failure = new Error('source failed mid-range');
+    one.abort(failure);
+    one.abort();
+    // A close after the abort does not turn the failure into a clean end.
+    one.close();
+    expect(one.closed).toBe(true);
+    expect(one.hasDemand).toBe(false);
+    expect(group.closed).toBe(true);
+    await expect(group.write(new Uint8Array([9]))).rejects.toBe(failure);
+    await vi.waitFor(() => expect(receivedOne.onPublisherDone).toHaveBeenCalled());
+    expect(receivedOne.onPublisherDone.mock.calls[0]?.[0]).toMatchObject({ statusCode: 0x0 });
+    expect(hub.trackEnds).toContainEqual({ kind: 'subscribe-fin', trackName: 'one' });
+    await expect(one.write(new Uint8Array([4]))).rejects.toMatchObject({ code: 'CLOSED', phase: 'waiting-for-demand' });
+
+    await two.write(new Uint8Array([3]));
+    await vi.waitFor(() => expect(receivedTwo.objects).toHaveLength(2));
+    two.close();
+    await vi.waitFor(() => expect(receivedTwo.onPublisherDone).toHaveBeenCalled());
+    expect(receivedTwo.onPublisherDone.mock.calls[0]?.[0]).toMatchObject({ statusCode: 0x2 });
+  });
+
+  it('ignores abort() after close(): the track already ended cleanly', async () => {
+    const { publisher, subscriber } = await connectHub();
+    const track = publisher.registerTrack({ track: 'one' });
+    const received = receive(subscriber, 'one');
+
+    await track.write(new Uint8Array([1]));
+    track.close();
+    track.abort(new Error('too late'));
+    await vi.waitFor(() => expect(received.onPublisherDone).toHaveBeenCalled());
+    expect(received.onPublisherDone.mock.calls[0]?.[0]).toMatchObject({ statusCode: 0x2 });
+  });
+
   it('bounds a write waiting for demand and can publish a later write after the timeout', async () => {
     const { publisher, subscriber } = await connectHub();
     const events = publisher.registerTrack({ track: 'events', writeTimeoutMs: 50 });

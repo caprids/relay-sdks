@@ -196,8 +196,19 @@ export interface RelayTrackWriter {
     payload: ArrayBufferView,
     options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal },
   ): Promise<void>;
-  /** End the track and cancel an outstanding write. The publisher connection stays open. */
+  /**
+   * End the track and cancel an outstanding write or open group. The relay's subscription ends with PUBLISH_DONE
+   * `TRACK_ENDED`: the track is complete. The publisher connection stays open. Idempotent.
+   */
   close(): void;
+  /**
+   * End the track because publishing it failed, so its subscribers can tell a partial track from a complete one. As
+   * `close()`, except that the relay's subscription ends with PUBLISH_DONE `INTERNAL_ERROR` instead of `TRACK_ENDED`,
+   * and an outstanding write or open group fails with `reason` (a `CLOSED` RelayError when none is given) and is reset.
+   * Viewers see PUBLISH_DONE status 0 `internal error`: the relay forwards that a track failed, not why. Only the first
+   * end applies: `abort()` after `close()` changes nothing, nor does `close()` after `abort()`.
+   */
+  abort(reason?: unknown): void;
   /** Encode UTF-8 text and write one object with the same options and semantics as write(). */
   writeText(text: string, options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal }): Promise<void>;
   /** Serialize with JSON.stringify and write one object. Serialization errors leave the writer usable. */
@@ -630,7 +641,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
             namespaceSolicited: () => session.isSolicited(namespace),
             noPublishGrant,
             assertOpen: assertPublished,
-            endTrack: () => registered.end(),
+            endTrack: (failed) => (failed ? registered.abort() : registered.end()),
             writeTimeoutMs,
             trackTimeouts: publisherTimeouts(properties),
             subscriberTimeouts: (trackAlias) => subscriptionTimeouts.get(trackAlias) ?? NO_DELIVERY_TIMEOUTS,

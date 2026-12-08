@@ -1504,6 +1504,15 @@ and every publishing-roots view.
   A track's subscription ends with PUBLISH_DONE (`TRACK_ENDED`) after its data streams close, then
   a FIN, which needs moq-relay 0.15.4 or later. Neither connection sends GOAWAY
   ([relay interop deviations](#relay-interop-deviations)).
+- Aborting a track writer (`abort(reason)`) ends the track because publishing it failed, so a
+  subscriber can tell a partial track from a complete one. It is `close()` except that the
+  subscription ends with PUBLISH_DONE `INTERNAL_ERROR` instead of `TRACK_ENDED`, and an outstanding
+  write or open group fails with `reason` (a `CLOSED` error without one) and is reset. Only the first
+  end counts: `abort()` after `close()`, or `close()` after `abort()`, changes nothing. There is no
+  other status and no reason the viewer receives: moq-relay passes on only whether the track ended
+  cleanly, so viewers get status 0 `internal error` with the relay's own reason phrase, as for a
+  publisher whose connection dropped ([subgroup resets](relay-interop.md#subgroup-resets)). A
+  supervised track's `abort()` aborts its writer on every generation it is registered on.
 - Track names cannot be reused within a publisher connection, including after their writer closes.
 - A track writer may open a multi-object group: objects are appended with object IDs 0, 1, 2, ...
   on one stream, and closing the group FINs the stream. Object 0 is the group's random-access point,

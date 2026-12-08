@@ -7,6 +7,14 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`, `@caprid/moq-core`: a track writer can end its track as failed. `RelayTrackWriter.abort(reason?)` ends
+  the track as `close()` does, except that the relay's subscription ends with PUBLISH_DONE `INTERNAL_ERROR` instead of
+  `TRACK_ENDED`, and an outstanding write or open group fails with `reason` and is reset. Viewers then see status 0
+  `internal error` where `close()` gives them 2 `track ended`, so a track that stopped part-way, such as an operator's
+  output after its source failed, no longer looks complete. The relay passes on only that status, not a reason. A
+  supervised track's `abort()` aborts its writer on every generation. The core's `RegisteredTrack` has the matching
+  `abort()`. Only the first end counts: `abort()` after `close()` changes nothing. An application that implements
+  `RelayTrackWriter` itself, such as a test fake, needs an `abort` method.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
   alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
   relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after

@@ -183,8 +183,11 @@ class WriteSlotDependencies:
     """Whether a current relay solicitation covers the namespace; ``None`` before any arrived."""
     assert_open: Callable[[], None]
     """Raise the connection's closing error once the connection has ended."""
-    end_track: Callable[[], None]
-    """Tell the core the track is done, so it FINs any live subscription stream."""
+    end_track: Callable[[bool], None]
+    """Tell the core the track is done, so it FINs any live subscription stream after PUBLISH_DONE.
+
+    The argument is ``failed``: the status is ``INTERNAL_ERROR`` when it is true, ``TRACK_ENDED`` otherwise.
+    """
     write_timeout: float
     """Deadline in seconds for waiting for demand and for each stream step."""
     track_properties: Sequence[KeyValuePair] = ()
@@ -746,10 +749,37 @@ class RelayTrackWriter:
     # ------------------------------------------------------------------ public API
 
     def close(self) -> None:
-        """End the track and cancel an outstanding write or group. The publisher connection stays open."""
+        """End the track and cancel an outstanding write or open group. The publisher connection stays open.
+
+        The relay's subscription ends with PUBLISH_DONE ``TRACK_ENDED``: the track is complete. Idempotent.
+        """
         self._close(None, STREAM_RESET_CODE.CANCELLED)
 
-    def _close(self, error: BaseException | None, code: int) -> None:
+    def abort(self, reason: BaseException | None = None) -> None:
+        """End the track because publishing it failed, so its subscribers can tell a partial track from a complete one.
+
+        As :meth:`close`, except that the relay's subscription ends with PUBLISH_DONE ``INTERNAL_ERROR``
+        instead of ``TRACK_ENDED``, and an outstanding write or open group fails with ``reason`` (a
+        ``CLOSED`` :class:`RelayError` when none is given) and is reset. Viewers see PUBLISH_DONE status
+        0 ``internal error``: the relay forwards that a track failed, not why. Only the first end
+        applies: ``abort()`` after ``close()`` changes nothing, nor does ``close()`` after ``abort()``.
+        """
+        if self._ended:
+            return
+
+        self._close(
+            reason
+            if reason is not None
+            else RelayError(
+                "Published track was aborted",
+                code="CLOSED",
+                phase=self._active.phase if self._active is not None else "waiting-for-demand",
+            ),
+            STREAM_RESET_CODE.CANCELLED,
+            failed=True,
+        )
+
+    def _close(self, error: BaseException | None, code: int, *, failed: bool = False) -> None:
         if self._ended:
             return
 
@@ -761,9 +791,9 @@ class RelayTrackWriter:
                 code,
             )
 
-        self._end_track()
+        self._end_track(failed=failed)
 
-    def _end_track(self) -> None:
+    def _end_track(self, *, failed: bool = False) -> None:
         """Retire the track once: refuse later writes, end the registration, and tell the watchers.
 
         Every path that ends a track goes through here, so a ``demand_changes()`` consumer always learns
@@ -773,7 +803,7 @@ class RelayTrackWriter:
             return
 
         self._ended = True
-        self._deps.end_track()
+        self._deps.end_track(failed)
         self._notify_watchers(None)
 
     def _assert_writable(self) -> None:

@@ -232,7 +232,8 @@ export interface RegisteredTrack {
   /**
    * End the track: refuse future SUBSCRIBEs and TRACK_STATUS requests with DOES_NOT_EXIST at once, and end every live
    * subscription (its data streams closed, then PUBLISH_DONE `TRACK_ENDED` and a FIN on its request stream).
-   * Idempotent; only the first call's options apply.
+   * Idempotent, and only the first end applies: its options here, and `end()` after {@link RegisteredTrack.abort} or
+   * `abort()` after `end()` changes nothing.
    *
    * With `options.after`, the subscriptions end once `after` settles (fulfilled or rejected) instead of now, so a last
    * group still being written, such as the MSF end-of-broadcast catalog, reaches them first. Until then they keep their
@@ -241,6 +242,13 @@ export interface RegisteredTrack {
    * its `CLOSE_FLUSH_TIMEOUT_MS` drain window and then ends the subscriptions anyway.
    */
   end(options?: { after?: PromiseLike<unknown> }): void;
+  /**
+   * End the track because its publisher failed: as `end()` without `after`, except that every live subscription ends
+   * with PUBLISH_DONE `INTERNAL_ERROR` instead of `TRACK_ENDED`, so a peer can tell a track that failed from one that
+   * completed. Later SUBSCRIBEs and TRACK_STATUS requests are refused with DOES_NOT_EXIST, as after `end()`. Only the
+   * first end applies: `abort()` after `end()` changes nothing, nor does `end()` after `abort()`.
+   */
+  abort(): void;
   /**
    * Record that the object at `location` was handed to the transport. The session keeps the largest location recorded
    * (group first, then object) and answers TRACK_STATUS with it as LARGEST_OBJECT (draft-22 §9.20.17) when the track
@@ -1311,7 +1319,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     if (this.#destroyed || this.#closing) {
       // A closed session must not repopulate `#tracks` — hand back an
       // inert handle so late callers still get the RegisteredTrack shape.
-      return { trackName: options.trackName, end: () => {}, objectPublished: () => {} };
+      return { trackName: options.trackName, end: () => {}, abort: () => {}, objectPublished: () => {} };
     }
 
     const track = createTrackRecord(options, false);
@@ -1333,6 +1341,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     return {
       trackName: options.trackName,
       end: (options) => this.#endTrack(track, options?.after),
+      abort: () => this.#endTrack(track, undefined, true),
       objectPublished: (location) => {
         if (track.largestObject === undefined || compareLocations(location, track.largestObject) > 0) {
           track.largestObject = { group: location.group, object: location.object };
@@ -1640,11 +1649,11 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   }
 
   /**
-   * Refuse future SUBSCRIBEs, and end every live subscription with PUBLISH_DONE `TRACK_ENDED`, now or once `after`
-   * settles. The aggregated write completion lands on `track.doneFlushed` so `close()` can hold the transport open
+   * Refuse future SUBSCRIBEs, and end every live subscription with PUBLISH_DONE `TRACK_ENDED` (`INTERNAL_ERROR` when
+   * `failed`), now or once `after` settles. The aggregated write completion lands on `track.doneFlushed` so `close()` can hold the transport open
    * until the PUBLISH_DONEs and FINs reach the wire.
    */
-  #endTrack(track: TrackRecord, after?: PromiseLike<unknown>): void {
+  #endTrack(track: TrackRecord, after?: PromiseLike<unknown>, failed = false): void {
     if (track.done) return;
 
     track.done = true;
@@ -1653,7 +1662,7 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
     for (const cancel of [...track.fetches]) cancel();
 
     if (after === undefined) {
-      track.doneFlushed = this.#endSubscriptions(track);
+      track.doneFlushed = this.#endSubscriptions(track, failed);
       return;
     }
 
@@ -1669,12 +1678,15 @@ class MoqtPublishSessionImpl implements MoqtPublishSession {
   }
 
   /** The ending half of `#endTrack`: every live subscription's end, reported at once. Settles when the ends land. */
-  #endSubscriptions(track: TrackRecord): Promise<void> {
+  #endSubscriptions(track: TrackRecord, failed = false): Promise<void> {
     let hadReported = false;
+    // The relay keeps only the status: it ends its own subscriptions with a reason of its own (relay-interop.md).
+    const [status, reason] = failed
+      ? [PUBLISH_DONE_STATUS.INTERNAL_ERROR, 'internal error']
+      : [PUBLISH_DONE_STATUS.TRACK_ENDED, 'track ended'];
 
     for (const subscriber of track.subscribers) {
-      if (!subscriber.finished)
-        this.#endSubscription(track, subscriber, PUBLISH_DONE_STATUS.TRACK_ENDED, 'track ended');
+      if (!subscriber.finished) this.#endSubscription(track, subscriber, status, reason);
 
       // The local end is authoritative: report each live subscription
       // ended NOW rather than when the peer eventually closes its

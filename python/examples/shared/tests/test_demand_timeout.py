@@ -141,7 +141,7 @@ async def test_a_write_on_an_ended_track_is_raised_without_retrying_or_uncertain
             settling_groups=SettlingGroups(),
             namespace_solicited=lambda: None,
             assert_open=lambda: None,
-            end_track=lambda: None,
+            end_track=lambda _failed: None,
             write_timeout=1.0,
         ),
     )

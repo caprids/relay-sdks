@@ -94,6 +94,7 @@ describe('public vocabulary', () => {
       writeText: true,
       writeJSON: true,
       close: true,
+      abort: true,
     } satisfies Record<keyof RelayTrackWriter, true>;
     expect(subscriber).not.toHaveProperty('tracks');
     expect(publisher).not.toHaveProperty('publish');

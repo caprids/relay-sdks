@@ -268,24 +268,40 @@ class RegisteredTrack:
 
     ``end()`` ends every live subscription (its data streams closed, then PUBLISH_DONE
     ``TRACK_ENDED`` and a FIN on its request stream) and refuses future SUBSCRIBEs and TRACK_STATUS
-    requests with DOES_NOT_EXIST. Idempotent.
+    requests with DOES_NOT_EXIST. ``abort()`` does the same with PUBLISH_DONE ``INTERNAL_ERROR``.
+    Only the first of them applies.
     """
 
-    __slots__ = ("_end", "_object_published", "track_name")
+    __slots__ = ("_abort", "_end", "_object_published", "track_name")
 
     def __init__(
         self,
         track_name: str,
         end: Callable[[], None],
         object_published: Callable[[Location], None] | None = None,
+        abort: Callable[[], None] | None = None,
     ) -> None:
         self.track_name = track_name
         self._end = end
+        self._abort = abort if abort is not None else end
         self._object_published = object_published
 
     def end(self) -> None:
-        """End every live subscription on the track and refuse later SUBSCRIBEs. Idempotent."""
+        """End every live subscription on the track and refuse later SUBSCRIBEs. Idempotent.
+
+        Only the first end applies: ``end()`` after :meth:`abort` changes nothing.
+        """
         self._end()
+
+    def abort(self) -> None:
+        """End the track because its publisher failed: as :meth:`end`, with PUBLISH_DONE ``INTERNAL_ERROR``.
+
+        Every live subscription ends with ``INTERNAL_ERROR`` instead of ``TRACK_ENDED``, so a peer can
+        tell a track that failed from one that completed. Later SUBSCRIBEs and TRACK_STATUS requests
+        are refused with DOES_NOT_EXIST, as after ``end()``. Only the first end applies: ``abort()``
+        after ``end()`` changes nothing.
+        """
+        self._abort()
 
     def object_published(self, location: Location) -> None:
         """Record that the object at ``location`` was handed to the transport.
@@ -970,10 +986,18 @@ class MoqtPublishSession:
             if track.largest_object is None or compare_locations(location, track.largest_object) > 0:
                 track.largest_object = Location(group=location.group, object=location.object)
 
-        return RegisteredTrack(options.track_name, lambda: self._end_track(track), object_published)
+        return RegisteredTrack(
+            options.track_name,
+            lambda: self._end_track(track),
+            object_published,
+            lambda: self._end_track(track, failed=True),
+        )
 
-    def _end_track(self, track: _TrackRecord) -> None:
+    def _end_track(self, track: _TrackRecord, *, failed: bool = False) -> None:
         """End every live subscription with PUBLISH_DONE ``TRACK_ENDED`` and refuse future SUBSCRIBEs.
+
+        A ``failed`` track ends them with ``INTERNAL_ERROR`` instead. The relay keeps only the status:
+        it ends its own subscriptions with a reason of its own (``spec/relay-interop.md``).
 
         The aggregated write completion lands on ``track.done_flushed`` so ``close()`` can hold the
         transport open until the PUBLISH_DONEs and FINs reach the wire.
@@ -983,10 +1007,15 @@ class MoqtPublishSession:
 
         track.done = True
         had_reported = False
+        status, reason = (
+            (PUBLISH_DONE_STATUS.INTERNAL_ERROR, "internal error")
+            if failed
+            else (PUBLISH_DONE_STATUS.TRACK_ENDED, "track ended")
+        )
 
         for subscriber in track.subscribers:
             if not subscriber.finished:
-                self._end_subscription(track, subscriber, PUBLISH_DONE_STATUS.TRACK_ENDED, "track ended")
+                self._end_subscription(track, subscriber, status, reason)
 
             # The local end is authoritative: report each live subscription ended NOW rather than
             # when the peer eventually closes its request direction. Otherwise the subscriber count

@@ -214,6 +214,37 @@ except BaseException:
 
 For encoded video and audio, prefer the higher-level `createFrameWriter` / `FrameWriter`, which handles demand skipping, backlog dropping, and keyframe recovery automatically. See [Browser audio & video](browser-media.md) or [Python media & bots](python-media.md).
 
+## Ending a track
+
+`close()` ends a track that is complete: viewers get PUBLISH_DONE status 2 `track ended`. When publishing fails part-way (the source went away, a transcode failed), end the track with `abort(error)` instead, so viewers can tell a partial track from a complete one: they get status 0 `internal error`, as for a publisher whose connection dropped. The relay passes on only that status, not your error. `abort()` also fails an outstanding write or open group with the error you give.
+
+<!-- tabs -->
+<!-- tab: TypeScript -->
+
+```ts
+try {
+  for await (const chunk of source) await track.write(chunk);
+  track.close();
+} catch (error) {
+  track.abort(error);
+  throw error;
+}
+```
+
+<!-- tab: Python -->
+
+```python
+try:
+    async for chunk in source:
+        await track.write(chunk)
+    track.close()
+except BaseException as error:
+    track.abort(error)
+    raise
+```
+
+<!-- /tabs -->
+
 ## Location filters, properties, and delivery timeouts
 
 - **Location filters**: Without a `locationFilter`, subscriptions start at the live edge. To fetch recent cached groups from the relay, pass `parameters: { locationFilter: { type: 'relative-group', groupsBeforeNext: N } }` (TS) or `MessageParameters(location_filter=RelativeGroupLocationFilter(groups_before_next=N))` (Python), or an `absolute` start. See [late subscribers](../../spec/relay-interop.md#late-subscribers-and-location-filters).

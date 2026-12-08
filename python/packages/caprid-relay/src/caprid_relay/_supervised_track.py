@@ -258,20 +258,33 @@ class SupervisedTrackWriter(RelayTrackWriter):
 
     def close(self) -> None:
         """End the track on every generation. Its name stays taken on this supervised publisher."""
+        self._end_writers(lambda writer: writer.close())
+
+    def abort(self, reason: BaseException | None = None) -> None:
+        """End the track as failed on every generation: :meth:`RelayTrackWriter.abort` on each of its writers.
+
+        Its name stays taken on this supervised publisher. Only the first end applies.
+        """
+        self._end_writers(lambda writer: writer.abort(reason))
+
+    def _end_writers(self, end: Callable[[RelayTrackWriter], None]) -> None:
+        """The application ended the track: end every generation's writer with ``end``, then the track."""
         if self._retired:
             return
         self._retired = True
         self._release()
         binding, self._binding = self._binding, None
         if binding is not None:
-            binding.writer.close()
+            end(binding.writer)
         retired, self._retired_writers = list(self._retired_writers.values()), {}
         for writer in retired:
-            writer.close()
-        # Closing the writers ended their groups: none holds a rotating generation open any more.
+            end(writer)
+        # Ending the writers ended their groups: none holds a rotating generation open any more.
         for release in list(self._group_holds):
             release()
-        self._drop_pending(close=True)
+        if self._pending is not None:
+            end(self._pending.writer)
+        self._drop_pending()
         self._end_demand()
 
     # ------------------------------------------------------------------ the supervisor's side
@@ -351,7 +364,7 @@ class SupervisedTrackWriter(RelayTrackWriter):
         if pending is None:
             return
         if pending.generation.ended:
-            self._drop_pending(close=False)
+            self._drop_pending()
             return
         binding = self._binding
         stay = (
@@ -376,20 +389,18 @@ class SupervisedTrackWriter(RelayTrackWriter):
         if not pending.moved.done():
             pending.moved.set_result(None)
 
-    def _drop_pending(self, *, close: bool) -> None:
-        """Give up the pending generation, closing its writer when the track itself closed."""
+    def _drop_pending(self) -> None:
+        """Give up the pending generation; a writer the track itself ended was ended by then."""
         pending, self._pending = self._pending, None
         if pending is None:
             return
-        if close:
-            pending.writer.close()
         if not pending.moved.done():
             pending.moved.set_result(None)
 
     def _unbind_generation(self, generation: TrackGeneration) -> None:
         """The generation ended: writes fail with RECONNECTING until the next one binds."""
         if self._pending is not None and self._pending.generation is generation:
-            self._drop_pending(close=False)
+            self._drop_pending()
         if self._binding is None or self._binding.generation is not generation:
             return
         self._binding = None
@@ -403,7 +414,7 @@ class SupervisedTrackWriter(RelayTrackWriter):
             return
         self._retired = True
         self._binding = None
-        self._drop_pending(close=False)
+        self._drop_pending()
         self._end_demand()
 
     async def _follow(self, generation: TrackGeneration, writer: RelayTrackWriter) -> None:
