@@ -13,12 +13,43 @@ each section says what changed and what to do about it. How to cut a release is 
   filled. The empty prefix overlaps every other prefix, so `namespaceEvents` refuses another discovery on the same
   connection with `PREFIX_OVERLAP` while it is open. A prefix that is not an array of non-empty strings now throws a
   `TypeError` that names the prefix. Nothing to change in an application.
+- `@caprid/relay`: a supervised publisher, or a supervised relay's publication, can keep its root across connections
+  with `generations: false` (`ConnectSupervisedPublisherOptions.generations`, `SupervisedPublishOptions.generations` on
+  `relay.publish`). Every connection, including reconnects, then announces the root itself rather than the root plus a
+  generation field, so viewers subscribed to the root directly (such as Rust or `@moq/watch` viewers, or a want without
+  `generations: true`) survive publisher rotations. On a rotation, the replacement announces the same namespace while
+  the old connection still serves, and the old connection closes once every track has moved. Each track's Group IDs
+  continue across connections instead of restarting at 0. If you self-host your relay, this requires moq-relay 0.17.16
+  or later. Generations remain the default; nothing to change if you keep them.
+- `@caprid/relay`: a supervised subscriber's want without `generations: true` now resubscribes at once, with no
+  backoff, when `PUBLISH_DONE` ends a subscription that had made progress. Previously, a publisher replaced on the same
+  namespace or a relay retiring its route cost the want its first retry delay (about 250 ms). A resubscribe that only
+  replays the finished track's cached group, or is refused, still backs off, so a broken upstream cannot make it spin.
+  Wants with `generations: true` are unchanged.
+- `@caprid/relay`: a want no longer stalls when a rotation's replacement subscription is served by a publisher that
+  numbers its groups lower than the old subscription's (such as a publisher restarted on the same namespace). Previously,
+  every object from the replacement was dropped as a repeat until its Group IDs passed the old ones. Now, if for 1
+  second after the cutover the replacement keeps sending objects the want has already passed, the want restarts there:
+  it calls `onRestarted` with `'publisher-done'`, then `onSubscribed`, then delivers the object.
 - **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other
   transports already kept their error classes private: a transport failure is classified by its fields, not its class.
   Replace `error instanceof WebSocketSessionError` with `error.source === 'session'` (the peer's close, when there was
   one, is in `closeCode` and `reason`), or use `isStreamError` from `@caprid/moq-core` for stream failures. Where you
   typed a close as `CloseInfo`, use `{ closeCode: number; reason: string }`, the type `FallbackTransport.closed` now
   spells out. The SDK's own errors (`RelayError` and its codes) are unchanged.
+- `@caprid/relay`: `namespaceEvents` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
+  deliver its snapshot in one stream read, and the SDK queued all of it in one turn, so at the default capacity of 64 a
+  prefix with more than about 65 namespaces announced overflowed even a reader that was already waiting. A clean end's
+  `unannounced` for every namespace did the same. Now only changes after `loaded` take `capacity`; the snapshot,
+  `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that falls more than `capacity`
+  changes behind still overflows. Nothing to change in an application.
+- `@caprid/relay`, `@caprid/moq-core`: added `RelayTrackWriter.abort(reason?)` (and `RegisteredTrack.abort()` in
+  moq-core) to end a track as failed instead of complete. Viewers see status `0` (`internal error`) rather than `2`
+  (`track ended`), so a stream that stopped part-way, like a transcode whose source failed, no longer looks finished.
+  The relay forwards only the failed status, not `reason`; locally, any in-flight write or open group fails with
+  `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call to
+  `close()` or `abort()` takes effect. Custom `RelayTrackWriter` or `RegisteredTrack` implementations (such as test
+  fakes) need an `abort` method.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
   alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
   relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after

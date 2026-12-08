@@ -199,7 +199,9 @@ function openNamespaceRequest(
     if (type === 'announced') announced.add(key);
     const event: NamespaceEvent = { type, namespace: [...prefix, ...suffix] };
     if (byEnd) withdrawnByEnd.add(event);
-    sink.event(event);
+    // The snapshot and the withdrawals of a clean end can arrive in one turn, faster than any reader: the relay
+    // bounds both, so only later changes take capacity.
+    sink.event(event, snapshot.kind === 'loaded' && !byEnd);
   };
 
   removeClosed = deps.observeClosed((error) => finish(new SubscriptionConnectionClosedError(error)));

@@ -10,7 +10,7 @@ import { type DeliveryTimeouts, NO_DELIVERY_TIMEOUTS } from '../src/delivery-tim
 import { RelayError } from '../src/errors.js';
 import type { RelayGroupWriter } from '../src/publish.js';
 import { createSettlingGroups, SETTLING_GROUP_LIMIT, type SettlingGroups } from '../src/settling-groups.js';
-import { createWriteSlot, RESET_CODE } from '../src/write-slot.js';
+import { continueGroups, createWriteSlot, type GroupSequence, RESET_CODE } from '../src/write-slot.js';
 
 type ObjectInput = Parameters<SubgroupWriter['writeObject']>[0];
 type Stall = 'none' | 'header' | 'write' | 'second-write' | 'fin';
@@ -315,6 +315,30 @@ describe('write slot: waiting for demand', () => {
     await rejected;
   });
 
+  it('aborts the track as failed, cancelling the wait and telling the core once', async () => {
+    const { writer, endTrack, opened } = harness();
+    const rejected = expect(writer.write(bytes(1))).rejects.toMatchObject({
+      code: 'CLOSED',
+      phase: 'waiting-for-demand',
+    });
+    writer.abort();
+    writer.close();
+    writer.abort(new Error('again'));
+    await rejected;
+    expect(endTrack.mock.calls).toEqual([[true]]);
+    expect(writer.closed).toBe(true);
+    expect(writer.hasDemand).toBe(false);
+    expect(opened).toHaveLength(0);
+  });
+
+  it('aborts with the reason given', async () => {
+    const { writer } = harness();
+    const reason = new Error('source failed');
+    const writing = writer.write(bytes(1));
+    writer.abort(reason);
+    await expect(writing).rejects.toBe(reason);
+  });
+
   it('ends the track on close, cancelling the wait and telling the core once', async () => {
     const { writer, endTrack, opened } = harness();
     const rejected = expect(writer.write(bytes(1))).rejects.toMatchObject({
@@ -324,7 +348,7 @@ describe('write slot: waiting for demand', () => {
     writer.close();
     writer.close();
     await rejected;
-    expect(endTrack).toHaveBeenCalledOnce();
+    expect(endTrack.mock.calls).toEqual([[false]]);
     expect(writer.closed).toBe(true);
     expect(writer.hasDemand).toBe(false);
     expect(opened).toHaveLength(0);
@@ -1363,6 +1387,67 @@ describe('write slot: demand observers', () => {
     slot.bind(1);
     expect(writer.hasDemand).toBe(false);
     expect(await demand.next()).toEqual({ done: true, value: undefined });
+  });
+});
+
+describe('write slot: group numbering across connections', () => {
+  it('numbers from 0 on its own, and resets nothing when the relay rebinds', async () => {
+    const { slot, writer, opened } = harness();
+    slot.bind(1);
+    await writer.write(bytes(1));
+    slot.bind(undefined);
+    slot.bind(2);
+    await writer.write(bytes(2));
+    expect(opened.map((subgroup) => subgroup.groupId)).toEqual([0, 1]);
+  });
+
+  it("continues a shared sequence on the next connection's writer instead of starting again at 0", async () => {
+    // The trap: a publisher that keeps one namespace across connections and numbers each connection from 0 makes a
+    // subscriber skip every group until the new IDs pass the old ones.
+    const sequence: GroupSequence = { next: 0 };
+    const first = harness();
+    continueGroups(first.writer, sequence);
+    first.slot.bind(1);
+    await first.writer.write(bytes(1));
+    await first.writer.write(bytes(2));
+    first.disconnect();
+
+    const second = harness();
+    continueGroups(second.writer, sequence);
+    second.slot.bind(1);
+    await second.writer.write(bytes(3));
+    const group = await second.writer.openGroup();
+    await group.close();
+    expect(first.opened.map((subgroup) => subgroup.groupId)).toEqual([0, 1]);
+    expect(second.opened.map((subgroup) => subgroup.groupId)).toEqual([2, 3]);
+    expect(sequence.next).toBe(4);
+  });
+
+  it('numbers both writers from the one sequence while two connections overlap', async () => {
+    const sequence: GroupSequence = { next: 0 };
+    const old = harness();
+    const next = harness();
+    continueGroups(old.writer, sequence);
+    continueGroups(next.writer, sequence);
+    old.slot.bind(1);
+    next.slot.bind(1);
+    await old.writer.write(bytes(1));
+    await next.writer.write(bytes(2));
+    await old.writer.write(bytes(3));
+    expect(old.opened.map((subgroup) => subgroup.groupId)).toEqual([0, 2]);
+    expect(next.opened.map((subgroup) => subgroup.groupId)).toEqual([1]);
+  });
+
+  it('keeps the larger count when a writer that numbered further joins a sequence', async () => {
+    const { slot, writer, opened } = harness();
+    slot.bind(1);
+    await writer.write(bytes(1));
+    await writer.write(bytes(2));
+    const sequence: GroupSequence = { next: 1 };
+    continueGroups(writer, sequence);
+    await writer.write(bytes(3));
+    expect(opened.map((subgroup) => subgroup.groupId)).toEqual([0, 1, 2]);
+    expect(sequence.next).toBe(3);
   });
 });
 

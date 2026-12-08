@@ -181,7 +181,7 @@ class RelayPublication:
                 settling_groups=self._groups,
                 namespace_solicited=lambda: session.is_solicited(namespace),
                 assert_open=self._assert_published,
-                end_track=registered.end,
+                end_track=lambda failed: registered.abort() if failed else registered.end(),
                 write_timeout=write_timeout,
                 track_properties=properties,
                 no_publish_grant=self._lifetime.no_publish_grant,

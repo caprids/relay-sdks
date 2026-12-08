@@ -443,6 +443,23 @@ do not prevent it, so open a replacement before then. The
 [supervised connections](#stay-connected-supervised-connections) do this for you. They open the
 replacement before closing the old connection, a minute before expiry by default (`rotate_before`).
 
+If you already have a token, hand it back on the first dial and fetch a fresh one on subsequent
+dials (a `GOAWAY` rotation reuses the live token when it is not near expiry and stays on the same
+host). Omitting `url` takes the room endpoint from the
+token's `root` claim automatically, so you do not need to pre-fetch a token just to build a URL:
+
+```python
+def make_token_provider(initial_token: str | None):
+    async def get_token() -> str:
+        nonlocal initial_token
+        if initial_token is not None:
+            token, initial_token = initial_token, None
+            return token
+        return await fetch_relay_token()
+
+    return get_token
+```
+
 ### Switching tracks
 
 REQUEST_UPDATE names no track, so moving a viewer between layers (`video-hi`, `video-mid`,
@@ -575,17 +592,28 @@ The supervised publisher reconnects with backoff, from 0.5 s up to 10 s, wheneve
 ends. Each connection is a new **generation** with its own namespace: the root plus a field that sorts
 by start time. Each generation gets a fresh namespace because moq-relay 0.17.0 never hands existing
 subscriptions to a reconnected publisher, and can keep serving a dead one's cached objects
-([publisher recovery](../spec/publisher-recovery.md)). The publisher registers every track again on
-each generation. It never replays writes. While no generation is up, a write raises `RECONNECTING` at
-once, and so does an operation that the connection's end interrupted. Write the next object, or the
-next keyframe, when the publisher is live again. A `caprid_relay.media.FrameWriter` on a supervised
-track treats `RECONNECTING` as an interruption and resumes at the next keyframe.
+([publisher recovery](../spec/publisher-recovery.md)). Only the SDKs' wants follow generations,
+though. For viewers that subscribe to one namespace directly, such as a Rust or `@moq/watch` player,
+pass `generations=False`. Every connection then announces the root itself, and each track's group
+IDs continue across connections instead of restarting at 0. On a rotation, the replacement announces
+the root while the old connection still serves; once tracks move, the old connection closes, viewers
+get `PUBLISH_DONE`, and they resubscribe (a `want` without `generations=True` does that at once).
+If you self-host your relay, this requires moq-relay 0.17.16 or later. The trade-off is that viewers
+no longer get a make-before-break cutover (expect a brief gap and `on_restarted` instead of
+`on_switched`), and SDK wants must leave `generations` off (the default). The publisher registers
+every track again on each generation. It never replays writes. While no generation is up, a write
+raises `RECONNECTING` at once, and so does an operation that the connection's end interrupted. Write
+the next object, or the next keyframe, when the publisher is live again. A
+`caprid_relay.media.FrameWriter` on a supervised track treats `RECONNECTING` as an interruption and
+resumes at the next keyframe.
 
 `want(key, namespace, track, handlers, ...)` keeps one track subscribed until `unwant(key)`. It
-retries the announce race, and resubscribes after `PUBLISH_DONE` or after a rejection that waiting may
-fix, with backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again (after
-`TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up within about
-a round trip of its announcement. It also moves to the replacement connection. With
+retries the announce race. Without `generations=True`, it resubscribes at once when `PUBLISH_DONE`
+ends a subscription that was making progress, which is what a publisher replaced on the same
+namespace looks like. It resubscribes after any other `PUBLISH_DONE` or after a rejection that
+waiting may fix, with backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again
+(after `TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up
+within about a round trip of its announcement. It also moves to the replacement connection. With
 `stale_after` in seconds, it resubscribes a track that went silent. Set that only for tracks that are
 never silent while live. With `generations=True`, it discovers the publisher's root and stays on the
 newest generation, moving as soon as a newer one is announced, with no application channel. A
@@ -1110,6 +1138,10 @@ the publisher's own properties take effect. Because `0x06` is now a timeout, do 
 LOC Timestamp ID `0x06`. Use `0x10`.
 
 `track.close()` cancels an outstanding write and ends that track. Other tracks keep running.
+`track.abort(error)` (or `track.abort()`) ends the track as failed instead: viewers receive status
+0 (`internal error`) in `on_publisher_done` rather than 2 (`track ended`). The relay forwards only
+that status, not `error`; locally, any in-flight write or open group fails with `error` (or a
+`CLOSED` `RelayError`) and is reset.
 `await publisher.close()` ends all tracks, retracts the namespace, and waits for transport shutdown.
 That includes QUIC's closing period after CONNECTION_CLOSE (RFC 9000 §10.2), about three probe
 timeouts, roughly 0.3 s against a relay 50 ms away. Because `close()` waits for it, a process that
@@ -1153,9 +1185,10 @@ must grant every namespace the connection publishes and every one it subscribes 
   `RelayPublisher.close()` does. A `RelaySession` has every `RelaySubscriber` method and property, but
   it is not a `RelaySubscriber` instance.
 
-`connect_supervised_relay` does the same and reconnects. Each connection is one generation. The
-supervisor serves every root you publish as the root followed by that generation's field, so all of
-a client's namespaces move to a new connection together:
+`connect_supervised_relay` does the same and reconnects. Each connection is one generation. By
+default the supervisor serves every root you publish as the root followed by that generation's
+field, so all of a client's namespaces move to a new connection together (pass `generations=False`
+to `relay.publish` to keep a root's namespace across connections instead):
 
 ```python
 from caprid_relay import PublishingRootsHandlers, WantHandlers, connect_supervised_relay
@@ -1269,6 +1302,10 @@ drops frames instead of queueing them. Under keyframe grouping it drops the wait
 group in progress. Under `grouping="frame"` it drops the oldest waiting frame. `max_backlog` defaults
 to 8 under keyframe grouping; under frame grouping there is no default bound, so no frame is dropped
 for the backlog, and memory is unbounded while delivery is blocked.
+For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced
+upstream—a pacing loop that stalls and bursts more than `max_backlog` frames to catch up will drop
+the backlog and open GOP; skip missed ticks instead of bursting, raise `max_backlog` for
+multi-channel server publishers, and monitor event-loop lag.
 `writer.keyframe_needed` and `on_keyframe_needed=` say when the next frame must be a keyframe: after a
 demand change, a failure, a stale frame, or a drop. An encoder can then force one. A frame is any
 object with `payload`, `key`, `properties`, and `discontinuity` attributes, so your own encoded-sample
@@ -1747,7 +1784,7 @@ The observable behavior is the same. The spelling follows Python conventions:
 | `connectRelaySubscriber({ url, getToken, signal, connectTimeoutMs })` | `connect_relay_subscriber(url, get_token=..., cancellation=CancellationToken(), connect_timeout=seconds)` |
 | `connectRelay(options)` returns a `RelaySession` that extends `RelaySubscriber`; `session.close()` returns a promise | `connect_relay(url, ...)` returns a `RelaySession` that has every `RelaySubscriber` method but is not a subclass; `await session.close()` |
 | `subscriber.subscribeEvents(options, { capacity, signal })` | `subscriber.subscribe_events(namespace, track, capacity=..., cancellation=...)` |
-| `subscriber.namespaceEvents({ prefix, capacity, signal })` | `subscriber.namespace_events(prefix, capacity=..., cancellation=...)`. `NamespaceEvent.namespace` is `tuple[str, ...] \| None`. It is `None` only on a `loaded` event, which marks the end of the relay's initial snapshot, so check `type` before you read it. A prefix that overlaps one the connection already discovers raises `RelayError` with code `PREFIX_OVERLAP`. |
+| `subscriber.namespaceEvents({ prefix, capacity, signal })` | `subscriber.namespace_events(prefix, capacity=..., cancellation=...)`. `NamespaceEvent.namespace` is `tuple[str, ...] \| None`. It is `None` only on a `loaded` event, which marks the end of the relay's initial snapshot, so check `type` before you read it. The snapshot takes no `capacity`, so a large room does not overflow the queue (without MoQ Active Count `loaded` is an estimate, and any part of the snapshot that lands after it counts). A prefix that overlaps one the connection already discovers raises `RelayError` with code `PREFIX_OVERLAP`. |
 | `subscriber.subscribe({ namespace, track, parameters }, handlers)` | `subscriber.subscribe(namespace, track, RelaySubscriptionHandlers(...), parameters=...)` |
 | `onSubscribed`, `onPublisherDone` | `on_subscribed`, `on_publisher_done` |
 | `publisher.registerTrack({ track, trackProperties, writeTimeoutMs })` | `publisher.register_track(track, track_properties=..., write_timeout=seconds)` |

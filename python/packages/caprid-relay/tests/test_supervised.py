@@ -11,18 +11,20 @@ import contextlib
 import sys
 import time
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
+from relay_helpers.relay_hub import create_relay_hub
 from relay_helpers.supervision_fakes import FakeDiscovery, FakePublisher, FakeSubscriber, FakeSubscription, until
 
 from caprid_relay import (
     CancellationToken,
     PublishingRootsHandlers,
     RelayError,
+    RelaySubscriptionHandlers,
     RequestError,
     SubscriptionConnectionClosedError,
     SubscriptionRequestError,
@@ -32,8 +34,12 @@ from caprid_relay import (
     WantHandlers,
     WantSwitchedInfo,
     _supervised_track,
+    connect_relay_subscriber,
+    connect_supervised_publisher,
+    supervised_subscriber,
 )
 from caprid_relay._supervision import RESUBSCRIBE_BACKOFF, _Backoff, backoff_delay, new_generation, wait_any
+from caprid_relay.connect_session import ConnectingTransport
 from caprid_relay.media import FrameWriter
 from caprid_relay.supervised_publisher import _supervise_relay_publisher
 from caprid_relay.supervised_subscriber import _supervise_relay_subscriber
@@ -2428,6 +2434,32 @@ async def test_reconnects_at_once_when_the_replacement_connection_ends_during_th
     assert "reconnecting" in s.statuses
 
 
+async def test_aborts_every_generation_the_track_is_on_when_the_track_aborts(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    publisher, p = await start_rotating_publisher(cleanup, [])
+    writer = publisher.register_track("video")
+    p.connections[0].tracks["video"].set_demand(True)
+    await until(lambda: writer.has_demand, "demand")
+    group = await writer.open_group()
+    publisher.rotate()
+    await until(lambda: len(p.connections) == 2 and "video" in p.connections[1].tracks, "next generation")
+    p.connections[1].tracks["video"].set_demand(True)
+    await writer.write(b"\x07")
+    failure = RuntimeError("source failed")
+    writer.abort(failure)
+    writer.close()
+    assert writer.closed
+    assert p.connections[0].tracks["video"].aborted == [failure]
+    assert p.connections[1].tracks["video"].aborted == [failure]
+    with pytest.raises(RelayError) as closed:
+        await group.write(b"\x01")
+    assert closed.value.code == "CLOSED"
+    with pytest.raises(RelayError) as refused:
+        await writer.write(b"\x02")
+    assert refused.value.code == "CLOSED"
+
+
 async def test_closes_a_group_still_open_on_the_old_generation_when_the_track_closes(
     cleanup: list[Callable[[], object]],
 ) -> None:
@@ -3553,3 +3585,289 @@ async def test_catch_up_during_a_move_ends_both_subscriptions(cleanup: list[Call
     assert pending.cancelled
     assert s.first.latest.track == "b"
     assert r.seen == ["subscribed room", "object 1", "object 2", "restarted catch-up"]
+
+
+# ------------------------------------------------------------------ a publisher that keeps its root (generations=False)
+
+
+async def start_kept_root_publisher(cleanup: list[Callable[[], object]]) -> tuple[SupervisedPublisher, Publishers]:
+    publishers = Publishers()
+    publisher = await _supervise_relay_publisher(
+        publishers.connect,
+        ["room", "alice"],
+        generations=False,
+        reconnect=FAST,
+        on_generation=lambda info: publishers.generations.append(info.namespace),
+    )
+    cleanup.append(publisher.close)
+    return publisher, publishers
+
+
+async def test_a_kept_root_is_served_itself_on_every_connection_a_reconnect_included(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    publisher, p = await start_kept_root_publisher(cleanup)
+    assert p.connections[0].namespace == ("room", "alice")
+    assert publisher.generation is not None
+    assert publisher.generation.namespace == ("room", "alice")
+    writer = publisher.register_track("video")
+    await writer.write(b"\x01")
+
+    p.connections[0].end(RelayError("gone", code="TRANSPORT_ERROR", phase="connection"))
+    await until(lambda: len(p.connections) == 2 and publisher.status == "live", "second connection")
+    assert p.connections[1].namespace == ("room", "alice")
+    assert p.generations == [("room", "alice"), ("room", "alice")]
+    await writer.write(b"\x02")
+    assert p.connections[1].tracks["video"].writes == [b"\x02"]
+
+
+async def test_a_kept_root_is_announced_on_the_replacement_beside_the_old_connection_until_it_moved(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    publisher, p = await start_kept_root_publisher(cleanup)
+    writer = publisher.register_track("video")
+    p.connections[0].tracks["video"].set_demand(True)
+    await until(lambda: writer.has_demand, "demand")
+
+    publisher.rotate()
+    await until(lambda: len(p.connections) == 2 and "video" in p.connections[1].tracks, "replacement registered")
+    assert p.connections[1].namespace == ("room", "alice")
+    # Both serve: the old connection keeps its viewers until the track has demand on the replacement.
+    await writer.write(b"\x01")
+    assert p.connections[0].tracks["video"].writes == [b"\x01"]
+    assert p.connections[0].close_calls == 0
+    p.connections[1].tracks["video"].set_demand(True)
+    await writer.write(b"\x02")
+    assert p.connections[1].tracks["video"].writes == [b"\x02"]
+    await until(lambda: p.connections[0].close_calls == 1, "old connection closed")
+
+
+async def test_a_publisher_checks_generations_at_once() -> None:
+    with pytest.raises(TypeError):
+        await _supervise_relay_publisher(Publishers().connect, ["room"], generations=cast(Any, "no"))
+
+
+async def test_a_kept_root_numbers_on_across_a_reconnect_through_the_in_memory_relay(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    hub = create_relay_hub()
+    cleanup.append(hub.destroy)
+    transports: list[Any] = []
+
+    def create_transport(url: str, protocols: Sequence[str]) -> ConnectingTransport:
+        connecting = hub.connect_publisher(url, protocols)
+        transports.append(connecting.transport)
+        return connecting
+
+    publisher = await connect_supervised_publisher(
+        "https://relay.example.com/moq",
+        namespace=["room", "alice"],
+        generations=False,
+        create_transport=create_transport,
+        reconnect=FAST,
+    )
+    cleanup.append(publisher.close)
+    events = publisher.register_track("events")
+    viewer = await connect_relay_subscriber("https://relay.example.com/moq", create_transport=hub.connect_subscriber)
+    cleanup.append(viewer.close)
+    groups: list[int] = []
+    subscription = viewer.subscribe(
+        ["room", "alice"], "events", RelaySubscriptionHandlers(on_object=lambda obj: groups.append(obj.group_id))
+    )
+    await subscription.subscribed
+    await until(lambda: events.has_demand, "demand")
+    await events.write(b"\x01")
+    await events.write(b"\x02")
+    await until(lambda: groups == [0, 1], "the first connection's groups")
+
+    for transport in transports:
+        transport.close()
+    await until(lambda: hub.publisher_connections() == 2, "reconnected")
+    await until(lambda: events.has_demand, "demand on the second connection")
+    await events.write(b"\x03")
+    await until(lambda: groups == [0, 1, 2], "numbered on from the first connection's", timeout=2.0)
+
+
+# ------------------------------------------------------------------ a fixed-namespace want after PUBLISH_DONE
+
+
+async def test_resubscribes_at_once_after_a_done_on_a_subscription_that_made_progress(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    # The trap: a handover's old publisher ending its subscriptions with TRACK_ENDED, while the namespace stays
+    # announced by the new one, used to wait out the retry backoff before the new one was asked.
+    subscriber, s = await start_subscriber(cleanup)
+    r = Recorder()
+    subscriber.want("v", ["room"], "v", r.handlers, retry=WAKE_SLOW)
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribed")
+    first = s.first.subscriptions[0]
+    first.accept()
+    first.send_object(7)
+    first.send_object(8)
+    first.done()  # TRACK_ENDED, as a publisher's clean close sends it
+    await until(lambda: len(s.first.subscriptions) == 2, "resubscribed at once", timeout=0.2)
+    s.first.latest.accept()
+    s.first.latest.send_object(9)
+    assert r.seen == [
+        "subscribed room",
+        "object 7",
+        "object 8",
+        "done",
+        "restarted publisher-done",
+        "subscribed room",
+        "object 9",
+    ]
+
+
+async def test_backs_off_after_a_resubscribe_that_only_replays_the_cached_group_and_another_done(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    subscriber.want("v", ["room"], "v", retry=WAKE_SLOW)
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribed")
+    s.first.subscriptions[0].accept()
+    s.first.subscriptions[0].send_object(1)
+    s.first.subscriptions[0].send_object(2)
+    s.first.subscriptions[0].done()
+    await until(lambda: len(s.first.subscriptions) == 2, "resubscribed at once", timeout=0.2)
+    # A finished track still announced: the relay replays its last group, then another done.
+    s.first.subscriptions[1].accept()
+    s.first.subscriptions[1].send_object(2)
+    s.first.subscriptions[1].done()
+    await asyncio.sleep(0.1)
+    assert len(s.first.subscriptions) == 2
+
+
+async def test_backs_off_after_a_done_on_a_subscription_that_made_no_progress(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    subscriber.want("v", ["room"], "v", retry=WAKE_SLOW)
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribed")
+    s.first.subscriptions[0].accept()
+    s.first.subscriptions[0].send_object(4)
+    s.first.subscriptions[0].done()
+    await asyncio.sleep(0.1)
+    assert len(s.first.subscriptions) == 1
+
+
+async def test_resubscribes_at_once_when_the_namespace_returns_after_the_immediate_attempt_is_refused(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    subscriber.want("v", ["room"], "v", retry=WAKE_SLOW)
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribed")
+    s.first.subscriptions[0].accept()
+    s.first.subscriptions[0].send_object(1)
+    s.first.subscriptions[0].send_object(2)
+    s.first.subscriptions[0].done()
+    await until(lambda: len(s.first.subscriptions) == 2, "resubscribed at once", timeout=0.2)
+    # The route is being retired: withdrawn for a moment.
+    s.first.subscriptions[1].reject(0x10, "unroutable")
+    await until(lambda: len(s.first.discoveries) == 1, "watching the namespace")
+    await asyncio.sleep(0.02)
+    assert len(s.first.subscriptions) == 2
+    s.first.discoveries[0].push("announced", ["room"])
+    await until(lambda: len(s.first.subscriptions) == 3, "resubscribed on the announcement", timeout=0.2)
+
+
+async def test_keeps_the_backoff_after_a_done_for_a_want_following_generations(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, s = await start_subscriber(cleanup)
+    subscriber.want("v", ["room"], "v", generations=True, retry=WAKE_SLOW)
+    await until(lambda: len(s.first.discoveries) == 1, "discovering")
+    s.first.discoveries[0].push("announced", ["room", "g1"])
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribed")
+    s.first.subscriptions[0].accept()
+    s.first.subscriptions[0].send_object(1)
+    s.first.subscriptions[0].send_object(2)
+    s.first.subscriptions[0].done()
+    await asyncio.sleep(0.1)
+    assert len(s.first.subscriptions) == 1
+
+
+# ------------------------------------------------------------------ a rotation whose replacement numbers lower
+
+
+async def _renumbered_rotation(
+    cleanup: list[Callable[[], object]],
+) -> tuple[list[str], FakeSubscription, FakeSubscription]:
+    subscriber, s = await start_rotating_subscriber(cleanup)
+    seen: list[str] = []
+    subscriber.want(
+        "video",
+        ["room"],
+        "video",
+        WantHandlers(
+            on_subscribed=lambda _info, _namespace: seen.append("subscribed"),
+            on_object=lambda obj: seen.append(f"object {obj.group_id}:{obj.object_id}"),
+            on_restarted=lambda reason, _namespace: seen.append(f"restarted {reason}"),
+            on_switched=lambda _info: seen.append("switched"),
+        ),
+        retry=FAST,
+    )
+    await until(lambda: len(s.first.subscriptions) == 1, "subscribe")
+    old = s.first.subscriptions[0]
+    old.accept()
+    old.send_object(100)
+    old.send_object(101)
+    subscriber.rotate()
+    await until(lambda: len(s.connections) == 2 and len(s.connections[1].subscriptions) == 1, "resubscribe")
+    replacement = s.connections[1].subscriptions[0]
+    replacement.accept()
+    return seen, old, replacement
+
+
+async def test_restarts_on_a_replacement_whose_lower_groups_keep_moving_on_past_the_window(
+    cleanup: list[Callable[[], object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The trap: the replacement's objects are all at or before what the old subscription delivered, so they were
+    # skipped as repeats until its Group IDs passed 101: an hour-old stream stalled for an hour.
+    monkeypatch.setattr(supervised_subscriber, "_RENUMBERED_AFTER", 0.05)
+    seen, old, replacement = await _renumbered_rotation(cleanup)
+    replacement.send_object(0)
+    assert old.cancelled
+    replacement.send_object(1)
+    assert seen == ["subscribed", "object 100:0", "object 101:0"]
+    await asyncio.sleep(0.06)
+    replacement.send_object(2)
+    replacement.send_object(2, 1)
+    replacement.send_object(3)
+    assert seen == [
+        "subscribed",
+        "object 100:0",
+        "object 101:0",
+        "restarted publisher-done",
+        "subscribed",
+        "object 2:0",
+        "object 2:1",
+        "object 3:0",
+    ]
+
+
+async def test_skips_a_late_earlier_object_past_the_window(
+    cleanup: list[Callable[[], object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supervised_subscriber, "_RENUMBERED_AFTER", 0.05)
+    seen, _old, replacement = await _renumbered_rotation(cleanup)
+    replacement.send_object(101)
+    await asyncio.sleep(0.06)
+    replacement.send_object(100)
+    replacement.send_object(102)
+    assert seen == ["subscribed", "object 100:0", "object 101:0", "object 102:0"]
+
+
+async def test_skips_repeats_from_a_relay_a_group_behind_and_goes_on_with_no_restart(
+    cleanup: list[Callable[[], object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supervised_subscriber, "_RENUMBERED_AFTER", 0.05)
+    seen, _old, replacement = await _renumbered_rotation(cleanup)
+    replacement.send_object(100)
+    replacement.send_object(101)
+    replacement.send_object(102)
+    await asyncio.sleep(0.06)
+    # Past the window, but something new was delivered already: an earlier object now is a late one.
+    replacement.send_object(100, 1)
+    replacement.send_object(103)
+    assert seen == ["subscribed", "object 100:0", "object 101:0", "object 102:0", "object 103:0"]

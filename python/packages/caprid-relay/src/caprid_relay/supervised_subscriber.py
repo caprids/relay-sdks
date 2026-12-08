@@ -2,8 +2,9 @@
 ends, and one supervisor per wanted track that keeps a subscription to it open across connections,
 publisher restarts and generations.
 
-Each want retries the announce race, backs off after a publisher's done or a rejection (cut short
-when its namespace is announced again), resubscribes a subscription that went stale, and follows a
+Each want retries the announce race, resubscribes at once after a publisher's done on a fixed
+namespace that had made progress, backs off after any other done or a rejection (cut short when its
+namespace is announced again), resubscribes a subscription that went stale, and follows a
 supervised publisher's newest generation through namespace discovery. Objects are never fetched to
 fill a gap: a replacement subscription starts live, and ``on_restarted`` tells the application to
 drop state that assumed continuity. A move to a newer generation, or to another track or parameters
@@ -143,7 +144,9 @@ class WantHandlers:
     on_publisher_done: Callable[[PublishDone], None] | None = None
     """The relay sent PUBLISH_DONE on the current subscription.
 
-    The want resubscribes after its backoff, or as soon as its namespace is announced again (after
+    Without ``generations=True``, a want whose subscription had made progress resubscribes at once,
+    picking up a publisher replaced on the same namespace with no backoff. Otherwise the want
+    resubscribes after its backoff, or as soon as its namespace is announced again (after
     TRACK_ENDED, announced again after a withdrawal).
     """
     on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None
@@ -771,6 +774,13 @@ async def _supervise_want(
             # Cached objects followed by a done are not progress: only a later group resets the backoff.
             if outcome.progressed:
                 failures = 0
+            # A publisher that ended a subscription which was making progress, on a fixed namespace, is most often
+            # one replaced by another on the same namespace (a handover, or a relay retiring its route), which
+            # serves a new subscription at once: resubscribe now. Once per progress: a replay of the cached last
+            # group and another done is no progress, so it waits out the backoff, and so does a refusal (the
+            # namespace withdrawn), which the namespace being announced again wakes early.
+            if outcome.reason == "publisher-done" and outcome.progressed and not want.options.generations:
+                continue
             delay = backoff_delay(failures, want.retry)
             failures += 1
             # After TRACK_ENDED the namespace may still be announced for the publisher that ended the track: only its
@@ -942,6 +952,13 @@ def _any_cancelled(tokens: Sequence[CancellationToken]) -> CancellationToken:
 _REMEMBERED_ENDS = 256
 """How many subgroup ends a slot remembers reporting: far more than a replacement repeats from the latest group."""
 
+_RENUMBERED_AFTER = 1.0
+"""How long after a cutover, in seconds, a replacement's objects at or before what the old subscription delivered
+may still be repeats. A replacement repeats the relay's latest group at once, and a relay further behind only by its
+lag on the mesh: objects that still come in order below that line after this long are a publisher that numbers its
+groups lower than the one before, restarted on the same namespace, and skipping them would stall the want until its
+Group IDs caught up with the old ones."""
+
 
 @dataclass(slots=True, eq=False)
 class _Slot:
@@ -964,6 +981,12 @@ class _Slot:
     """After a rotation's silent cutover, the latest object its predecessors delivered: the replacement repeats
     the latest group from its start, and an earlier object arriving late on another stream was delivered
     already. Both are skipped."""
+    repeats_since: float | None = None
+    """After a cutover on an object its predecessors had delivered, while it has delivered nothing new: when the
+    cutover was, on the loop's clock. Repeats that keep moving on past ``_RENUMBERED_AFTER`` are not repeats but a
+    publisher that numbers lower than the one before it, restarted on the same namespace."""
+    repeats_latest: tuple[int, int] | None = None
+    """The latest of the repeats it skipped since ``repeats_since``."""
     ends: dict[tuple[int, int], None] = field(default_factory=dict)
     """The subgroup ends it reported, as (group, subgroup), newest last. A rotation's replacement takes them
     over and does not report them again."""
@@ -1261,6 +1284,12 @@ async def _follow(
             # A replacement that starts behind the old subscription still drains through what that one delivered.
             slot.largest_group = max(obj.group_id, slot.skip_through[0] if slot.skip_through else obj.group_id)
         last_object_at = loop.time()
+        # Cut over on a repeat: watch the repeats for a publisher that numbers lower than the old one.
+        if obj is not None and repeated and slot.skip_through is not None:
+            slot.repeats_since = last_object_at
+            slot.repeats_latest = (obj.group_id, obj.object_id)
+        else:
+            slot.repeats_since = slot.repeats_latest = None
         if not silent:
             want.switch_ms = js_round(monotonic_ms() - slot.opened_at)
             # A subscription that delivered an object was accepted.
@@ -1307,8 +1336,16 @@ async def _follow(
         if over():
             return
         if slot is active:
-            if slot.ended is not None or _at_or_before(obj, slot.skip_through):
+            if slot.ended is not None:
                 return
+            if _at_or_before(obj, slot.skip_through):
+                if not renumbered(slot, obj):
+                    return
+                restart_numbering(slot, obj)
+                if over() or active is not slot:
+                    return
+            # Something new: what is skipped from here on is an earlier object arriving late.
+            slot.repeats_since = slot.repeats_latest = None
             last_object_at = loop.time()
             if slot.first_group is None:
                 slot.first_group = obj.group_id
@@ -1357,6 +1394,39 @@ async def _follow(
             _hold(slot.held, ObjectEvent(obj))
         elif not over() and pending is slot:
             cutover(slot, obj)
+
+    def renumbered(slot: _Slot, obj: MoqtObject) -> bool:
+        """Whether ``obj``, at or before what ``slot``'s predecessors delivered, shows a publisher numbering lower
+        than the one before it: past ``_RENUMBERED_AFTER`` since the cutover, the repeats still move on, in order.
+        An object from before the latest repeat is one arriving late, as a repeat may."""
+        if slot.repeats_since is None or _at_or_before(obj, slot.repeats_latest):
+            return False
+        slot.repeats_latest = (obj.group_id, obj.object_id)
+        return loop.time() - slot.repeats_since >= _RENUMBERED_AFTER
+
+    def restart_numbering(slot: _Slot, obj: MoqtObject) -> None:
+        """The active subscription's publisher numbers lower than the one before it: a publisher restarted on the
+        same namespace, with no PUBLISH_DONE seen. Nothing is skipped any more, and the want restarts there, as
+        after any restart: ``on_restarted`` with ``publisher-done``, then ``on_subscribed``, then ``obj`` and what
+        follows it."""
+        slot.skip_through = None
+        slot.repeats_since = slot.repeats_latest = None
+        slot.latest = None
+        slot.ends = {}
+        slot.first_group = obj.group_id
+        slot.largest_group = obj.group_id
+        slot.progressed = False
+        try:
+            want.call("on_restarted", "publisher-done", slot.namespace)
+        except Exception:
+            _log.exception("on_restarted raised; the want delivers regardless")
+        if over() or active is not slot:
+            return
+        assert slot.accepted is not None
+        try:
+            want.call("on_subscribed", slot.accepted, slot.namespace, slot.track)
+        except Exception:
+            _log.exception("on_subscribed raised; the want delivers regardless")
 
     def on_subscribed(slot: _Slot, info: SubscribeOk) -> None:
         nonlocal last_object_at

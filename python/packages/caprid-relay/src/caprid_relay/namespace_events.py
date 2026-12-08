@@ -280,7 +280,9 @@ class _NamespaceRequest:
         event = NamespaceEvent(kind, (*self._prefix, *key))
         if by_end:
             self._marks.withdrawn_by_end[id(event)] = event
-        self._sink.event(event)
+        # The snapshot and the withdrawals of a clean end can arrive in one turn, faster than any reader: the
+        # relay bounds both, so only later changes take capacity.
+        self._sink.event(event, counted=self._snapshot == "loaded" and not by_end)
 
     def _fail(self, error: RequestError) -> None:
         """The same rule a subscription follows.
@@ -319,10 +321,10 @@ class NamespaceEvents(BoundedEvents[NamespaceEvent]):
     """Single-consumer iterator owning one namespace request, never the shared connection.
 
     Create one with :meth:`caprid_relay.RelaySubscriber.namespace_events` and use ``async with`` around
-    ``async for``. At most ``capacity`` events are retained, not counting the one ``loaded``; overflow
-    discards the queue, cancels the request and raises :class:`SubscriptionOverflowError` on reads. A
-    relay rejection raises :class:`SubscriptionRequestError`, the connection ending
-    :class:`SubscriptionConnectionClosedError`; a relay that finishes the request, ``close()``, or
+    ``async for``. At most ``capacity`` changes after ``loaded`` are retained; the snapshot, ``loaded`` and a
+    clean end's withdrawals take no capacity. Overflow discards the queue, cancels the request and raises
+    :class:`SubscriptionOverflowError` on reads. A relay rejection raises :class:`SubscriptionRequestError`, the
+    connection ending :class:`SubscriptionConnectionClosedError`; a relay that finishes the request, ``close()``, or
     ``break`` ends iteration cleanly.
     """
 

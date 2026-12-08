@@ -197,11 +197,12 @@ it('ends with SubscriptionConnectionClosedError when the connection drops', asyn
 });
 
 it('ends with SubscriptionOverflowError past its capacity and cancels the request', async () => {
-  const { fake, connection } = await setup();
+  const { fake, connection } = await setup({ serverSetup: [{ type: SETUP_OPTION.ACTIVE_COUNT, value: 1 }] });
   const events = connection.namespaceEvents({ prefix: ['room'], capacity: 1 });
   const request = await fake.nextRequestStream();
   await request.firstMessage;
-  await request.send(encodeRequestOk());
+  // An empty snapshot: both namespaces are later changes.
+  await request.send(encodeRequestOk({ activeCount: 0 }));
   await request.send(encodeNamespace(['a']));
   await request.send(encodeNamespace(['b']));
   await expect
@@ -212,6 +213,58 @@ it('ends with SubscriptionOverflowError past its capacity and cancels the reques
       ),
     )
     .toBeInstanceOf(SubscriptionOverflowError);
+});
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+it('yields a snapshot larger than its capacity that arrives in one read to an eager reader', async () => {
+  const { fake, connection } = await setup();
+  const events = connection.namespaceEvents({ prefix: ['room'] });
+  const reading = (async () => {
+    const seen: NamespaceEvent[] = [];
+    for await (const event of events) {
+      seen.push(event);
+      if (event.type === 'loaded') break;
+    }
+    return seen;
+  })();
+  const request = await fake.nextRequestStream();
+  await request.firstMessage;
+  const names = Array.from({ length: 200 }, (_, index) => `member-${index}`);
+  await request.send(concat(encodeRequestOk(), ...names.map((name) => encodeNamespace([name]))));
+  const seen = await reading;
+  expect(seen).toEqual([
+    ...names.map((name) => ({ type: 'announced', namespace: ['room', name] })),
+    { type: 'loaded' },
+  ]);
+});
+
+it('yields the withdrawals of a clean end past its capacity to an eager reader', async () => {
+  const { fake, connection } = await setup({ serverSetup: [{ type: SETUP_OPTION.ACTIVE_COUNT, value: 1 }] });
+  const events = connection.namespaceEvents({ prefix: ['room'] });
+  const reading = (async () => {
+    const seen: NamespaceEvent[] = [];
+    for await (const event of events) seen.push(event);
+    return seen;
+  })();
+  const request = await fake.nextRequestStream();
+  await request.firstMessage;
+  const names = Array.from({ length: 200 }, (_, index) => `member-${index}`);
+  await request.send(concat(encodeRequestOk({ activeCount: 200 }), ...names.map((name) => encodeNamespace([name]))));
+  await request.fin();
+  expect(await reading).toEqual([
+    ...names.map((name) => ({ type: 'announced', namespace: ['room', name] })),
+    { type: 'loaded' },
+    ...names.map((name) => ({ type: 'unannounced', namespace: ['room', name] })),
+  ]);
 });
 
 it('cancels the request when the signal aborts, and break cancels it too', async () => {
@@ -414,7 +467,7 @@ describe("'loaded' with MoQ Active Count", () => {
     expect(seen).toEqual([announced('room', 'alice'), announced('room', 'bob'), LOADED, announced('room', 'carol')]);
   });
 
-  it("yields 'loaded' after a snapshot that fills the capacity, and still bounds the namespaces", async () => {
+  it("yields 'loaded' after a snapshot past the capacity, and bounds the changes after it", async () => {
     const outcome = (events: NamespaceEvents) =>
       events.next().then(
         (result) => result.value,
@@ -424,14 +477,20 @@ describe("'loaded' with MoQ Active Count", () => {
     const full = connection.namespaceEvents({ prefix: ['room'], capacity: 2 });
     const request = await fake.nextRequestStream();
     await request.firstMessage;
-    await request.send(encodeRequestOk({ activeCount: 2 }));
+    await request.send(encodeRequestOk({ activeCount: 3 }));
     await request.send(encodeNamespace(['alice']));
     await request.send(encodeNamespace(['bob']));
+    await request.send(encodeNamespace(['carol']));
+    await request.send(encodeNamespace(['dave']));
+    await request.send(encodeNamespace(['erin']));
     await delivered();
-    expect([await outcome(full), await outcome(full), await outcome(full)]).toEqual([
+    expect(await Promise.all(Array.from({ length: 6 }, () => outcome(full)))).toEqual([
       announced('room', 'alice'),
       announced('room', 'bob'),
+      announced('room', 'carol'),
       LOADED,
+      announced('room', 'dave'),
+      announced('room', 'erin'),
     ]);
     full.close();
 
@@ -442,6 +501,8 @@ describe("'loaded' with MoQ Active Count", () => {
     await next.send(encodeNamespace(['alice']));
     await next.send(encodeNamespace(['bob']));
     await next.send(encodeNamespace(['carol']));
+    await next.send(encodeNamespace(['dave']));
+    await next.send(encodeNamespace(['erin']));
     await delivered();
     expect(await outcome(over)).toBeInstanceOf(SubscriptionOverflowError);
   });

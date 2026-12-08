@@ -46,7 +46,9 @@ On a network that blocks UDP, the TypeScript SDK can carry MOQT on QMux over a W
 you opt in with the `@caprid/relay-websocket` package
 ([networks without UDP](guides/connecting.md#networks-without-udp-typescript)). The Python SDK has
 no equivalent. A WebSocket runs over TCP, which also resends, but every track shares one ordered byte
-stream, so one lost packet holds up all of them until TCP resends it. The publisher also cannot see
+stream, so one lost packet holds up all of them until TCP resends it, and a make-before-break track
+switch queues the new track behind the old one
+([switching under congestion](guides/switching-tracks.md#switching-under-congestion)). The publisher also cannot see
 the relay's acknowledgements over WebSocket, so its delivery timeouts cannot stop TCP from resending
 data already handed to the socket.
 

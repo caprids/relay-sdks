@@ -96,6 +96,16 @@ application, because only the application knows which tracks may be silent.
 
 ## When predictable handoff matters
 
+The supervised publisher offers two handovers ([supervised publisher](behavior.md#supervised-publisher)).
+Generations, the default, are described first. A publication that keeps its root
+(`generations: false` / `generations=False`) instead announces the same namespace on its next
+connection while the old one still serves, and closes the old one once its tracks moved, as
+draft-22 §7.6.1 describes. It relies on a relay that prefers the newest publisher (moq-relay 0.17.16
+and later), and serves viewers that subscribe to the namespace directly, whatever their stack. Its
+viewers get `PUBLISH_DONE` as the old connection closes and must subscribe again: a supervised
+subscriber does so at once after a subscription that made progress. Each track's Group IDs carry
+on across connections, so continuity by Group ID holds within one publisher process.
+
 Assign each publisher generation a fresh namespace under the authorized root, and let viewers find
 it with [discovery](behavior.md#discovery): `namespaceEvents` / `namespace_events` on the root
 reports each generation `announced` when it announces, and `unannounced` when it closes (within
@@ -116,4 +126,9 @@ so which generation is newest needs no application channel either.
 For a fixed namespace, keep the recovery policy above and budget for relay convergence. SDK-side
 retry can mitigate a stall, but cannot rebind an existing subscription at the relay or guarantee a
 handoff latency. Prompt upstream-death notification, replacement-source routing, and stale state
-after retract depend on the relay.
+after retract depend on the relay. A `PUBLISH_DONE` that ends a subscription which was making
+progress, while the namespace is still announced, is most often a replacement on the same namespace,
+so resubscribing at once, without the backoff, is safe once per progress: a resubscribe that only
+replays the finished track's cached group makes none, and backs off. A replacement that restarted
+numbering its groups from 0 makes Group IDs go back: do not drop objects as repeats for longer than
+a replacement's repeats can last.

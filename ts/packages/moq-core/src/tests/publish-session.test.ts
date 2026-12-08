@@ -707,6 +707,67 @@ describe('createMoqtPublishSession', () => {
     subscriber.destroy();
   });
 
+  it('aborts a track with PUBLISH_DONE INTERNAL_ERROR, then FIN, and refuses later SUBSCRIBEs', async () => {
+    const endedRequests: number[] = [];
+    const bindings: (number | undefined)[] = [];
+    const { pair, session, subscriber } = makePublishHarness({
+      onSubscribeEnd: ({ requestId }) => endedRequests.push(requestId),
+      onTrackBinding: ({ trackAlias }) => bindings.push(trackAlias),
+    });
+
+    await session.ready;
+    const track = session.registerTrack({ trackNamespace: NAMESPACE, trackName: 'video' });
+
+    const subscribe = await rawSubscribe(pair.server, 'video', 21);
+
+    await vi.waitFor(() => {
+      expect(subscribe.received).toHaveLength(1);
+    });
+
+    track.abort();
+    // Only the first end applies: a later end() does not turn the failure into a clean end.
+    track.end();
+    expect(endedRequests).toEqual([21]);
+    expect(bindings.at(-1)).toBeUndefined();
+    await vi.waitFor(() => {
+      expect(subscribe.ended()).toBe(true);
+    });
+    expect(subscribe.failure()).toBeUndefined();
+    expect(afterSubscribeOk(subscribe, 21)).toEqual(publishDoneBytes(0x0, 0, 'internal error'));
+
+    const errors: number[] = [];
+    subscriber.subscribe(
+      { trackNamespace: NAMESPACE, trackName: 'video' },
+      { onError: (error) => errors.push(error.errorCode) }
+    );
+    await vi.waitFor(() => {
+      expect(errors).toEqual([REQUEST_ERROR_CODE.DOES_NOT_EXIST]);
+    });
+    session.destroy();
+    subscriber.destroy();
+  });
+
+  it('ignores abort() after end(): the track already ended cleanly', async () => {
+    const { pair, session, subscriber } = makePublishHarness();
+
+    await session.ready;
+    const track = session.registerTrack({ trackNamespace: NAMESPACE, trackName: 'video' });
+    const subscribe = await rawSubscribe(pair.server, 'video', 21);
+
+    await vi.waitFor(() => {
+      expect(subscribe.received).toHaveLength(1);
+    });
+
+    track.end();
+    track.abort();
+    await vi.waitFor(() => {
+      expect(subscribe.ended()).toBe(true);
+    });
+    expect(afterSubscribeOk(subscribe, 21)).toEqual(publishDoneBytes(0x2, 0, 'track ended'));
+    session.destroy();
+    subscriber.destroy();
+  });
+
   it('hands the binding to the newest subscription and FINs the replaced stream', async () => {
     const bindings: (number | undefined)[] = [];
     const endedRequests: number[] = [];

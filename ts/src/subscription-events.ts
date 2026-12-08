@@ -58,7 +58,7 @@ export function createSubscriptionEvents(
 export interface BoundedEventSink<E> {
   /**
    * One event; past the capacity the iterator ends with `SubscriptionOverflowError`. `counted: false` queues an event
-   * the producer yields at most once, which takes no capacity.
+   * that takes no capacity: one the producer bounds itself and the reader cannot pace.
    */
   event(event: E, counted?: boolean): void;
   /**

@@ -72,12 +72,15 @@ async function publishers(
     before?: (attempt: number) => Promise<void> | void;
     /** Each connection's framing, by attempt; WebTransport past the end. */
     framings?: TransportFraming[];
+    /** `generations` as the supervised publisher takes it. */
+    generations?: boolean;
   } = {},
 ) {
   const connections: FakePublisher[] = [];
   const attempts: Attempt[] = [];
   const statuses: string[] = [];
   const generations: string[] = [];
+  const namespaces: string[][] = [];
   const framings: (TransportFraming | undefined)[] = [];
   // Assigned once the connect call returns: the first generation is reported before that.
   let handle: SupervisedPublisher | undefined;
@@ -96,17 +99,47 @@ async function publishers(
       reconnect: options.reconnect ?? fast,
       ...(options.getToken ? { getToken: options.getToken } : {}),
       ...(options.allowGoawayHostChange === undefined ? {} : { allowGoawayHostChange: options.allowGoawayHostChange }),
+      ...(options.generations === undefined ? {} : { generations: options.generations }),
       onStatus: (status) => statuses.push(status),
-      onGeneration: ({ generation }) => {
+      onGeneration: ({ generation, namespace }) => {
         generations.push(generation);
+        namespaces.push(namespace);
         framings.push(handle?.framing);
       },
     },
   );
   handle = publisher;
   cleanup.push(() => publisher.close());
-  return { publisher, connections, attempts, statuses, generations, framings };
+  return { publisher, connections, attempts, statuses, generations, namespaces, framings };
 }
+
+describe('a supervised publisher that keeps its root (generations: false) on GOAWAY', () => {
+  it('announces the same namespace on the replacement while the old connection serves, then closes the old one', async () => {
+    const { publisher, connections, attempts, statuses, namespaces } = await publishers({ generations: false });
+    const writer = publisher.registerTrack({ track: 'video' });
+    const old = connections[0]!;
+    expect(old.namespace).toEqual(['room']);
+    old.tracks.get('video')!.setDemand(true);
+    await until(() => writer.hasDemand, 'demand on the first connection');
+
+    attempts[0]!.goaway();
+    await until(() => connections[1]?.tracks.has('video') === true, 'replacement registered the track');
+    // draft-22 §7.6.1: the replacement announces the same namespace; both serve during the overlap.
+    expect(connections[1]!.namespace).toEqual(['room']);
+    expect(namespaces).toEqual([['room'], ['room']]);
+    expect(publisher.generation?.namespace).toEqual(['room']);
+    await writer.write(Uint8Array.of(1));
+    expect(old.tracks.get('video')!.writes).toEqual([Uint8Array.of(1)]);
+    expect(old.closeCalls).toBe(0);
+
+    // The relay sends new subscriptions to the newest publisher: demand there moves the track, and the old one closes.
+    connections[1]!.tracks.get('video')!.setDemand(true);
+    await writer.write(Uint8Array.of(2));
+    expect(connections[1]!.tracks.get('video')!.writes).toEqual([Uint8Array.of(2)]);
+    await until(() => old.closeCalls === 1, 'old connection closed once the track moved');
+    expect(statuses).toEqual(['live']);
+  });
+});
 
 describe('a supervised publisher on GOAWAY', () => {
   it('rotates make-before-break: the next generation comes up while the old one serves, with no reconnecting', async () => {

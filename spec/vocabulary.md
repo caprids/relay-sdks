@@ -51,6 +51,8 @@ without a row here is a bug.
 | Send several objects in one group | `writer.openGroup()` returns `RelayGroupWriter`; `openGroup({ payload, properties })` opens it with object 0 | `await writer.open_group()` returns `RelayGroupWriter`; `open_group(payload, properties=...)` opens it with object 0 |
 | Does the relay currently want this track | `writer.hasDemand` | `writer.has_demand` |
 | Follow every change in relay demand | `writer.demandChanges()` | `writer.demand_changes()` |
+| End a track that is complete (PUBLISH_DONE `TRACK_ENDED`) | `writer.close()` | `writer.close()` |
+| End a track because publishing it failed (PUBLISH_DONE `INTERNAL_ERROR`) | `writer.abort(reason?)` | `writer.abort(reason=None)` |
 | The track ended and cannot be written again | `writer.closed` | `writer.closed` |
 | Borrowed protocol-level track access for integrations | `subscriber.trackSource` (a `MoqTrackSource`) | `subscriber.track_source` (a `MoqTrackSource`) |
 | The connection ended, and why | `connection.closed` resolves `{ error? }` | `await connection.closed` returns `Closed(error=...)` |
@@ -78,7 +80,8 @@ without a row here is a bug.
 | Open a publisher that reconnects, one generation per connection | `connectSupervisedPublisher(options)` (`ConnectSupervisedPublisherOptions`) returns `SupervisedPublisher` | `connect_supervised_publisher(url, namespace=...)` returns `SupervisedPublisher` |
 | Open a subscriber that reconnects and keeps tracks subscribed | `connectSupervisedSubscriber(options)` (`ConnectSupervisedSubscriberOptions`) returns `SupervisedSubscriber` | `connect_supervised_subscriber(url, ...)` returns `SupervisedSubscriber` |
 | Open one connection that publishes, subscribes and reconnects, one generation per connection | `connectSupervisedRelay(options)` (`ConnectSupervisedRelayOptions`) returns `SupervisedRelay`: the supervised subscriber's wants and views, `publish()`, `generation`, `onGeneration({ generation })` | `connect_supervised_relay(url, ...)` returns `SupervisedRelay`, with the supervised subscriber's wants and views, `publish()`, `generation` and an awaitable `close()`. `on_generation(generation)` receives the field itself |
-| Publish a root on every connection of a supervised relay | `relay.publish(root)` returns `SupervisedPublication` (`root`, `namespace`, `registerTrack()`, `close()`) | `relay.publish(root)` returns `SupervisedPublication` (`root`, `namespace`, `register_track()`, `close()`) |
+| Publish a root on every connection of a supervised relay | `relay.publish(root, SupervisedPublishOptions?)` returns `SupervisedPublication` (`root`, `namespace`, `registerTrack()`, `close()`) | `relay.publish(root, generations=...)` returns `SupervisedPublication` (`root`, `namespace`, `register_track()`, `close()`) |
+| Keep a supervised publication's root across connections instead of a generation per connection | `generations: false` on `ConnectSupervisedPublisherOptions` and `SupervisedPublishOptions` | `generations=False` on `connect_supervised_publisher` and `relay.publish` |
 | One supervised publisher connection and the namespace it serves | `publisher.generation` is a `PublisherGeneration` (`generation`, `namespace`); `onGeneration(info)` | `publisher.generation` is a `PublisherGeneration` (`generation`, `namespace`); `on_generation(info)` |
 | Where a supervisor stands | `SupervisedStatus`: `'connecting' \| 'live' \| 'reconnecting' \| 'closed'`, reported to `onStatus(status, error)` | `SupervisedStatus`, the same strings, to `on_status(status, error)` |
 | Keep a track subscribed until told otherwise | `subscriber.want(key, WantOptions, WantHandlers)`, `subscriber.unwant(key)` | `subscriber.want(key, namespace, track, WantHandlers, ...)`, `subscriber.unwant(key)` |
@@ -488,7 +491,11 @@ They live in `@caprid/relay` and `caprid_relay` themselves, not in a separate pa
 **Generation** names one supervised publisher connection and the namespace field it serves. Each
 reconnect is a new publisher to the relay, and the word says so: it is not a session, an epoch, or a
 reconnect count. On a supervised relay a generation is still one connection, and every root it
-publishes carries the same field.
+publishes carries the same field. A publication that keeps its root has no generation field, and
+the option that asks for it is `generations: false`, the publisher's side of a want's
+`generations: true`: one names the mechanism the other follows. Not adopted: `handover` (both
+mechanisms hand over), `fixedNamespace` and `sameNamespace` (they say what is kept, not what is
+given up, and read as the want's fixed namespace), `mode` (a string where a flag does).
 
 `connectSupervisedRelay` is `connectRelay` supervised, as the other two are their primitives
 supervised; its result is a `SupervisedRelay`, not a `SupervisedSession`, because "session" is the

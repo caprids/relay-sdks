@@ -421,6 +421,21 @@ do not prevent it, so open a replacement before then. The
 [supervised connections](#stay-connected-supervised-connections) do it for you, make-before-break,
 a minute before expiry by default (`rotateBeforeMs`).
 
+If you already have a token (for example, server-rendered into the page), hand it back on the first
+dial and fetch a fresh one on subsequent dials (a `GOAWAY` rotation reuses the live token when it is
+not near expiry and stays on the same host). Omitting
+`url` takes the room endpoint from the token's `root` claim automatically, so you do not need to
+pre-fetch a token just to build a URL:
+
+```ts
+let initialToken: string | undefined = serverRenderedToken;
+const getToken = async () => {
+  const token = initialToken;
+  initialToken = undefined;
+  return token ?? fetchRelayToken();
+};
+```
+
 Both roles take the same connection options, `ConnectRelayOptions`: `url` (optional), `getToken`,
 `signal`, `connectTimeoutMs`, and `createTransport`. `ConnectRelaySubscriberOptions` adds `requestTimeoutMs`,
 the deadline for a subscription's initial response. `ConnectRelayPublisherOptions` adds `namespace`
@@ -679,8 +694,11 @@ subscription, so later assignments do not change that subscription.
 
 `namespaceEvents` tells a subscriber which namespaces under a prefix are announced. It is the raw
 discovery stream, and the same bounded iterator as `subscribeEvents`, with the same capacity,
-signal, overflow, and error classes. It owns one request, never the connection. To keep a list of
-live publishers, such as a call roster or a set of cameras, use
+signal, overflow, and error classes. The snapshot takes no capacity, so a large room does not
+overflow the queue, however fast it arrives; a reader that falls more than `capacity` changes behind
+after `loaded` does. Without MoQ Active Count `loaded` is an estimate, and any part of the snapshot
+that lands after it counts. It owns one request, never the connection. To keep a list of live
+publishers, such as a call roster or a set of cameras, use
 [`publishingRoots()`](#discover-who-is-publishing-with-no-server) on a supervised subscriber
 instead. It reads these events for you and stays correct across reconnects and rotations.
 
@@ -766,16 +784,26 @@ The supervised publisher reconnects with backoff, from 500 ms up to 10 s, whenev
 ends. Each connection is a new **generation** with its own namespace: the root plus a field that
 sorts by start time. Each one gets a fresh namespace because moq-relay 0.17.0 never hands existing
 subscriptions to a reconnected publisher, and can keep serving a dead one's cached objects
-([publisher recovery](../spec/publisher-recovery.md)). The publisher registers every track again on
-each generation. It never replays writes. While no generation is up, a write fails at once with
-`RECONNECTING`. An operation that the connection's end interrupted fails the same way. Write the
-next object, or the next keyframe, when the publisher is live again.
+([publisher recovery](../spec/publisher-recovery.md)). Only the SDKs' wants follow generations,
+though. For viewers that subscribe to one namespace directly, such as a Rust or `@moq/watch` player,
+pass `generations: false`. Every connection then announces the root itself, and each track's group
+IDs continue across connections instead of restarting at 0. On a rotation, the replacement announces
+the root while the old connection still serves; once tracks move, the old connection closes, viewers
+get `PUBLISH_DONE`, and they resubscribe (a `want` without `generations: true` does that at once).
+If you self-host your relay, this requires moq-relay 0.17.16 or later. The trade-off is that viewers
+no longer get a make-before-break cutover (expect a brief gap and `onRestarted` instead of
+`onSwitched`), and SDK wants must leave `generations` off (the default). The publisher registers
+every track again on each generation. It never replays writes. While no generation is up, a write
+fails at once with `RECONNECTING`. An operation that the connection's end interrupted fails the same
+way. Write the next object, or the next keyframe, when the publisher is live again.
 
-`want(key, ...)` keeps one track subscribed until `unwant(key)`. It retries the announce race. It
-resubscribes after `PUBLISH_DONE`, or after a rejection that waiting may fix, with backoff from
-250 ms up to 8 s, or as soon as its namespace is announced again (after `TRACK_ENDED`, announced
-again after a withdrawal), so a restarted publisher is picked up within about a round trip of its
-announcement. It moves to the replacement connection. With `staleAfterMs`, it also resubscribes
+`want(key, ...)` keeps one track subscribed until `unwant(key)`. It retries the announce race.
+Without `generations: true`, it resubscribes at once when `PUBLISH_DONE` ends a subscription that
+was making progress, which is what a publisher replaced on the same namespace looks like. It
+resubscribes after any other `PUBLISH_DONE`, or after a rejection that waiting may fix, with
+backoff from 250 ms up to 8 s, or as soon as its namespace is announced again (after `TRACK_ENDED`,
+announced again after a withdrawal), so a restarted publisher is picked up within about a round trip
+of its announcement. It moves to the replacement connection. With `staleAfterMs`, it also resubscribes
 a track that went silent. Set that only for tracks that are never silent while live. With
 `generations: true`, it discovers the publisher's root and stays on the newest generation, moving as
 soon as a newer one is announced, with no application channel. A rejection that no wait fixes, such
@@ -1250,9 +1278,10 @@ must grant every namespace the connection publishes and every one it subscribes 
   out, and subscribing to one of its own tracks is refused with request error 16.
 - `session.close()` closes every publication, then the connection.
 
-`connectSupervisedRelay` does the same and reconnects. Each connection is one generation, and every
-root you publish is served as the root followed by that generation's field, so all of a client's
-namespaces move to a new connection together:
+`connectSupervisedRelay` does the same and reconnects. Each connection is one generation, and by
+default every root you publish is served as the root followed by that generation's field, so all of
+a client's namespaces move to a new connection together (pass `{ generations: false }` to
+`relay.publish` to keep a root's namespace across connections instead):
 
 ```ts
 import { connectSupervisedRelay } from '@caprid/relay';
@@ -1406,7 +1435,11 @@ and with `CLOSED` after your own `close()`. You may call it from a
 WebCodecs output callback without awaiting it. The writer serves frames in call order. When more
 than `maxBacklog` frames wait behind the one being written, it drops frames rather than queueing
 them. `maxBacklog` defaults to 8 under keyframe grouping; under frame grouping there is no default
-bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked. `writer.keyframeNeeded` and
+bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked.
+For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced
+upstream—a pacing loop that stalls (for example during a GC pause) and bursts more than `maxBacklog`
+frames to catch up will drop the backlog and open GOP; skip missed ticks instead of bursting, raise
+`maxBacklog` for multi-channel server publishers, and monitor event-loop lag. `writer.keyframeNeeded` and
 `onKeyframeNeeded` say when the next frame must be a keyframe, so an encoder can force one. That happens after a demand change, a failure, a stale frame, or a drop.
 `@caprid/moq-media`'s `LocFrame` is a frame in the shape the writer takes.
 

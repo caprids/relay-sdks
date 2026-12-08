@@ -55,6 +55,7 @@ from moq_core.control_messages import (
     NamespaceDone,
     NextObjectFilter,
     Publish,
+    PublishDone,
     RelativeGroupFilter,
     RequestError,
     RequestOk,
@@ -413,6 +414,8 @@ class RelayHub:
                 next_request_id[0] += 2
                 track = self._track_for(track_name)
                 accepted = False
+                # The publisher's PUBLISH_DONE status, when one came before the FIN.
+                done_status: int | None = None
 
                 try:
                     await stream.writable.write(
@@ -449,6 +452,8 @@ class RelayHub:
                             alias_to_track[message.track_alias] = track
                         elif isinstance(message, RequestOk):
                             self.updates_acknowledged.append(track_name)
+                        elif isinstance(message, PublishDone):
+                            done_status = message.status_code
                         elif isinstance(message, RequestError):
                             # DOES_NOT_EXIST usually means the demand raced the publisher's
                             # register_track: retry while the demand stands.
@@ -462,8 +467,16 @@ class RelayHub:
                     if accepted:
                         self.track_ends.append(ObservedSubscribeFin(track_name))
 
+                        # As moq-relay does, a publisher's status other than TRACK_ENDED reaches viewers as
+                        # INTERNAL_ERROR.
+                        status = (
+                            PUBLISH_DONE_STATUS.TRACK_ENDED
+                            if done_status in (None, PUBLISH_DONE_STATUS.TRACK_ENDED)
+                            else PUBLISH_DONE_STATUS.INTERNAL_ERROR
+                        )
+
                         for subscription in list(track.subscriptions.values()):
-                            subscription.end(PUBLISH_DONE_STATUS.TRACK_ENDED)
+                            subscription.end(status)
 
                         track.subscriptions.clear()
                 except Exception:

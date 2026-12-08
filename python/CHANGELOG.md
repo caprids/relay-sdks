@@ -11,6 +11,34 @@ is in [docs/releasing.md](../docs/releasing.md).
   used to raise `TypeError`. The empty prefix overlaps every other prefix, so `namespace_events` refuses another
   discovery on the same connection with `PREFIX_OVERLAP` while it is open. A prefix that is not a sequence of non-empty
   strings now raises a `TypeError` that names the prefix. Nothing to change in an application.
+- `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
+  deliver its snapshot in one stream read, and the SDK queued all of it before the reader ran, so at the default
+  capacity of 64 a prefix with more than about 65 namespaces announced overflowed even a reader that was already
+  waiting. A clean end's `unannounced` for every namespace did the same. Now only changes after `loaded` take
+  `capacity`; the snapshot, `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that
+  falls more than `capacity` changes behind still overflows, as in the TypeScript SDK. Nothing to change in an
+  application.
+- `caprid-relay`, `caprid-moq-core`: added `RelayTrackWriter.abort(reason=None)` (and `RegisteredTrack.abort()` in
+  `caprid-moq-core`) to end a track as failed instead of complete. Viewers see status `0` (`internal error`) rather than
+  `2` (`track ended`), so a stream that stopped part-way, like a transcode whose source failed, no longer looks
+  finished. The relay forwards only the failed status, not `reason`; locally, any in-flight write or open group fails
+  with `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call
+  to `close()` or `abort()` takes effect. Nothing to change in an application.
+- `caprid-relay`: a supervised publisher, or a supervised relay's publication, can keep its root across connections
+  with `generations=False` (on `connect_supervised_publisher` and `relay.publish`), as in the TypeScript SDK. Every
+  connection, including reconnects, then announces the root itself rather than the root plus a generation field, so
+  viewers subscribed to the root directly survive publisher rotations. On a rotation, the replacement announces the
+  same namespace while the old connection still serves, and the old connection closes once every track has moved. Each
+  track's Group IDs continue across connections instead of restarting at 0. If you self-host your relay, this requires
+  moq-relay 0.17.16 or later. Generations remain the default; nothing to change if you keep them.
+- `caprid-relay`: a supervised subscriber's want without `generations=True` now resubscribes at once, with no backoff,
+  when `PUBLISH_DONE` ends a subscription that had made progress, as in the TypeScript SDK. A resubscribe that only
+  replays the finished track's cached group, or is refused, still backs off. Wants with `generations=True` are
+  unchanged.
+- `caprid-relay`: a want no longer stalls when a rotation's replacement subscription is served by a publisher that
+  numbers its groups lower than the old subscription's, as in the TypeScript SDK. If for 1 second after the cutover
+  the replacement keeps sending objects the want has already passed, the want restarts there: it calls `on_restarted`
+  with `"publisher-done"`, then `on_subscribed`, then delivers the object.
 - `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
   judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
   TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged

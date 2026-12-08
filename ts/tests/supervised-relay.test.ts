@@ -217,6 +217,49 @@ describe('connectSupervisedRelay publishing roots', () => {
   });
 });
 
+describe('connectSupervisedRelay publishing a root that keeps its namespace (generations: false)', () => {
+  it('serves that root as itself on every connection, beside roots that change generation', async () => {
+    const { relay, connections } = await start();
+    const fixed = relay.publish(['room', 'alice'], { generations: false });
+    const host = relay.publish(['host']);
+    const first = relay.generation!;
+    expect(fixed.namespace).toEqual(['room', 'alice']);
+    expect(host.namespace).toEqual(['host', first]);
+    expect(namespaces(connections[0]!)).toEqual([`host/${first}`, 'room/alice']);
+
+    connections[0]!.end(new RelayError('TRANSPORT_ERROR', 'gone', 'connection'));
+    await until(() => connections.length === 2 && relay.status === 'live', 'second connection');
+    const second = relay.generation!;
+    expect(namespaces(connections[1]!)).toEqual([`host/${second}`, 'room/alice']);
+    expect(fixed.namespace).toEqual(['room', 'alice']);
+  });
+
+  it('never reports the root itself as another publisher', async () => {
+    const { relay, connections } = await start();
+    relay.publish(['room', 'p', 'alice'], { generations: false });
+    const changes: string[][] = [];
+    relay.publishingRoots(
+      { prefix: ['room', 'p'] },
+      { onChanged: ({ present }) => changes.push([...present.keys()].sort()) },
+    );
+    await until(() => connections[0]!.discoveries.length === 1, 'discovery');
+    const discovery = connections[0]!.discoveries[0]!;
+    // What the old connection sees during a rotation: the replacement announcing the same namespace.
+    discovery.push({ type: 'announced', namespace: ['room', 'p', 'alice'] });
+    discovery.push({ type: 'announced', namespace: ['room', 'p', 'bob'] });
+    discovery.push({ type: 'loaded' });
+    await until(() => changes.length > 0 && changes.at(-1)!.includes('bob'), 'bob listed');
+    expect(changes.flat()).not.toContain('alice');
+  });
+
+  it('checks its options at once', async () => {
+    const { relay } = await start();
+    expect(() => relay.publish(['a'], { generations: 1 as never })).toThrow(TypeError);
+    expect(() => relay.publish(['c'], { generations: null as never })).toThrow(TypeError);
+    expect(() => relay.publish(['b'], 'x' as never)).toThrow(TypeError);
+  });
+});
+
 describe('Codex pass 1 on #529', () => {
   const options = { url: 'https://relay.example.com/moq', reconnect: fast };
 

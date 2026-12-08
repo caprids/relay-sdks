@@ -157,7 +157,7 @@ export interface RelayTrackWriter {
    * and ended when the relay chooses: it is neither a viewer count nor a liveness signal. Always false once the track is closed.
    */
   readonly hasDemand: boolean;
-  /** True once the application closed the track, or its publication or connection ended. */
+  /** True once the application closed or aborted the track, or its publication or connection ended. */
   readonly closed: boolean;
   /**
    * The current demand state first, then one value per relay subscription change: `true` when the
@@ -196,8 +196,20 @@ export interface RelayTrackWriter {
     payload: ArrayBufferView,
     options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal },
   ): Promise<void>;
-  /** End the track and cancel an outstanding write. The publisher connection stays open. */
+  /**
+   * End the track and cancel an outstanding write or open group. The relay's subscription ends with PUBLISH_DONE
+   * `TRACK_ENDED`: the track is complete. The publisher connection stays open. Idempotent.
+   */
   close(): void;
+  /**
+   * End the track as failed so subscribers can tell a partial track from a complete one.
+   *
+   * Like `close()`, except the subscription ends with PUBLISH_DONE `INTERNAL_ERROR` (status 0, `internal error`)
+   * instead of `TRACK_ENDED`, and any in-flight write or open group fails with `reason` (or a `CLOSED` RelayError if
+   * omitted) and is reset. The relay forwards only the failed status, not `reason`. Only the first call to `close()` or
+   * `abort()` takes effect.
+   */
+  abort(reason?: unknown): void;
   /** Encode UTF-8 text and write one object with the same options and semantics as write(). */
   writeText(text: string, options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal }): Promise<void>;
   /** Serialize with JSON.stringify and write one object. Serialization errors leave the writer usable. */
@@ -630,7 +642,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
             namespaceSolicited: () => session.isSolicited(namespace),
             noPublishGrant,
             assertOpen: assertPublished,
-            endTrack: () => registered.end(),
+            endTrack: (failed) => (failed ? registered.abort() : registered.end()),
             writeTimeoutMs,
             trackTimeouts: publisherTimeouts(properties),
             subscriberTimeouts: (trackAlias) => subscriptionTimeouts.get(trackAlias) ?? NO_DELIVERY_TIMEOUTS,

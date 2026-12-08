@@ -403,7 +403,9 @@ class _Subscribing:
         ``announced`` for each namespace already announced, then ``loaded`` once, then one event per
         announce and withdrawal. A relay that negotiated MoQ Active Count marks where its snapshot
         ends; against one that did not, ``loaded`` is the SDK's estimate (see :data:`SNAPSHOT_QUIET`
-        and :data:`SNAPSHOT_LIMIT`), so an announce that lands meanwhile can come before it. A relay
+        and :data:`SNAPSHOT_LIMIT`), so an announce that lands meanwhile can come before it. Only changes
+        after ``loaded`` take ``capacity``: the snapshot, ``loaded`` and a clean end's withdrawals can
+        arrive in one read, faster than any reader, so they take none. A relay
         rejection ends it with :class:`SubscriptionRequestError`, the connection ending with
         :class:`SubscriptionConnectionClosedError`, a full queue with
         :class:`SubscriptionOverflowError`, with no withdrawals; a relay that finishes the request ends
