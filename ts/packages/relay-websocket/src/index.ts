@@ -21,8 +21,6 @@ import {
 } from './fallback.js';
 import { WebSocketTransport } from './transport.js';
 
-export type { CloseInfo } from './errors.js';
-export { WebSocketSessionError } from './errors.js';
 export type {
   FallbackTransport,
   WebSocketFallbackOptions,

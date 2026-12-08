@@ -621,12 +621,16 @@ error raised on a send stream; where it surfaces makes it a stop.
 `@caprid/relay-quic`'s internal `NativeQuicSessionError` and the core's `MoqtStreamError` in one class:
 the Python core hands its own reset reasons over (`StreamReset`, with `stream_error_code`), so it
 needs no stream error class. It is private
-(`caprid_relay.quic._errors`, not in `caprid_relay.quic.__all__`), as `NativeQuicSessionError` is: the
-shape is the contract, and a caller who catches the class instead would be classifying by name. It
-replaced `WebTransportError` and its `StreamStopped` subclass without aliases, under the policy
-above: the package no longer dials WebTransport (#232), so the old name was a misnomer, and the
+(`caprid_relay.quic._errors`, not in `caprid_relay.quic.__all__`), as `NativeQuicSessionError` and
+`@caprid/relay-websocket`'s `WebSocketSessionError` are: the shape is the contract, and a caller who
+catches the class instead would be classifying by name. `QuicTransportError` replaced
+`WebTransportError` and its `StreamStopped` subclass without aliases, under the policy above: the package no longer dials WebTransport (#232), so the old name was a misnomer, and the
 subclass made a stop a type rather than a place. Not adopted: `TransportError`, which reads as the
 `TRANSPORT_ERROR` code it is wrapped in, and a `StreamStopped` subclass kept beside the shape.
+
+`@caprid/relay-websocket` used to export `WebSocketSessionError` and its `CloseInfo`, the one
+transport that did. It dropped both without aliases, under the same policy: a caller checks `source`
+and the fields, or `isStreamError`.
 
 ## The default transport factory: `webTransport()`
 
