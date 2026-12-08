@@ -1121,9 +1121,10 @@ the publisher's own properties take effect. Because `0x06` is now a timeout, do 
 LOC Timestamp ID `0x06`. Use `0x10`.
 
 `track.close()` cancels an outstanding write and ends that track. Other tracks keep running.
-`track.abort(error)` ends it as failed instead: viewers get PUBLISH_DONE status 0 `internal error`
-rather than 2 `track ended`, so they can tell a partial track from a complete one, and an outstanding
-write or open group fails with `error`.
+`track.abort(error)` (or `track.abort()`) ends the track as failed instead: viewers receive status
+0 (`internal error`) in `on_publisher_done` rather than 2 (`track ended`). The relay forwards only
+that status, not `error`; locally, any in-flight write or open group fails with `error` (or a
+`CLOSED` `RelayError`) and is reset.
 `await publisher.close()` ends all tracks, retracts the namespace, and waits for transport shutdown.
 That includes QUIC's closing period after CONNECTION_CLOSE (RFC 9000 §10.2), about three probe
 timeouts, roughly 0.3 s against a relay 50 ms away. Because `close()` waits for it, a process that

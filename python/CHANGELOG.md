@@ -13,13 +13,12 @@ is in [docs/releasing.md](../docs/releasing.md).
   `capacity`; the snapshot, `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that
   falls more than `capacity` changes behind still overflows, as in the TypeScript SDK. Nothing to change in an
   application.
-- `caprid-relay`, `caprid-moq-core`: a track writer can end its track as failed. `RelayTrackWriter.abort(reason=None)`
-  ends the track as `close()` does, except that the relay's subscription ends with PUBLISH_DONE `INTERNAL_ERROR` instead
-  of `TRACK_ENDED`, and an outstanding write or open group fails with `reason` and is reset. Viewers then see status 0
-  `internal error` where `close()` gives them 2 `track ended`, so a track that stopped part-way, such as an operator's
-  output after its source failed, no longer looks complete. The relay passes on only that status, not a reason. A
-  supervised track's `abort()` aborts its writer on every generation. The core's `RegisteredTrack` has the matching
-  `abort()`. Only the first end counts: `abort()` after `close()` changes nothing. Nothing to change in an application.
+- `caprid-relay`, `caprid-moq-core`: added `RelayTrackWriter.abort(reason=None)` (and `RegisteredTrack.abort()` in
+  `caprid-moq-core`) to end a track as failed instead of complete. Viewers see status `0` (`internal error`) rather than
+  `2` (`track ended`), so a stream that stopped part-way, like a transcode whose source failed, no longer looks
+  finished. The relay forwards only the failed status, not `reason`; locally, any in-flight write or open group fails
+  with `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call
+  to `close()` or `abort()` takes effect. Nothing to change in an application.
 - `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
   judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
   TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged

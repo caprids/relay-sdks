@@ -272,7 +272,9 @@ Keep any application write queue bounded (just as `createFrameWriter` / `FrameWr
 
 ## Ending a track
 
-`close()` ends a track that is complete: viewers get PUBLISH_DONE status 2 `track ended`. When publishing fails part-way (the source went away, a transcode failed), end the track with `abort(error)` instead, so viewers can tell a partial track from a complete one: they get status 0 `internal error`, as for a publisher whose connection dropped. The relay passes on only that status, not your error. `abort()` also fails an outstanding write or open group with the error you give.
+Call `close()` when a track finishes normally: viewers receive status `2` (`track ended`) in `onPublisherDone` / `on_publisher_done`. If publishing fails part-way (the source disconnected, a transcode errored), call `abort(error)` instead so viewers know the track is incomplete. They receive status `0` (`internal error`), just as when a publisher drops its connection.
+
+The relay forwards only that failed status, not your error. Locally, `abort()` fails any in-flight write or open group with `error` (or a `CLOSED` `RelayError` if omitted) and resets its stream. Only the first call to `close()` or `abort()` takes effect.
 
 <!-- tabs -->
 <!-- tab: TypeScript -->

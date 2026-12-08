@@ -664,7 +664,7 @@ class RelayTrackWriter:
 
     @property
     def closed(self) -> bool:
-        """True once the application closed the track or the publisher connection ended.
+        """True once the application closed or aborted the track, or the publisher connection ended.
 
         Individual write failures reset their stream and leave the track open.
         """
@@ -756,13 +756,12 @@ class RelayTrackWriter:
         self._close(None, STREAM_RESET_CODE.CANCELLED)
 
     def abort(self, reason: BaseException | None = None) -> None:
-        """End the track because publishing it failed, so its subscribers can tell a partial track from a complete one.
+        """End the track as failed so subscribers can tell a partial track from a complete one.
 
-        As :meth:`close`, except that the relay's subscription ends with PUBLISH_DONE ``INTERNAL_ERROR``
-        instead of ``TRACK_ENDED``, and an outstanding write or open group fails with ``reason`` (a
-        ``CLOSED`` :class:`RelayError` when none is given) and is reset. Viewers see PUBLISH_DONE status
-        0 ``internal error``: the relay forwards that a track failed, not why. Only the first end
-        applies: ``abort()`` after ``close()`` changes nothing, nor does ``close()`` after ``abort()``.
+        Like :meth:`close`, except the subscription ends with PUBLISH_DONE ``INTERNAL_ERROR`` (status 0,
+        ``internal error``) instead of ``TRACK_ENDED``, and any in-flight write or open group fails with
+        ``reason`` (or a ``CLOSED`` :class:`RelayError` if omitted) and is reset. The relay forwards only
+        the failed status, not ``reason``. Only the first call to ``close()`` or ``abort()`` takes effect.
         """
         if self._ended:
             return

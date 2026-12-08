@@ -1510,7 +1510,7 @@ and every publishing-roots view.
   A track's subscription ends with PUBLISH_DONE (`TRACK_ENDED`) after its data streams close, then
   a FIN, which needs moq-relay 0.15.4 or later. Neither connection sends GOAWAY
   ([relay interop deviations](#relay-interop-deviations)).
-- Aborting a track writer (`abort(reason)`) ends the track because publishing it failed, so a
+- Aborting a track writer (`abort(reason?)`) ends the track because publishing it failed, so a
   subscriber can tell a partial track from a complete one. It is `close()` except that the
   subscription ends with PUBLISH_DONE `INTERNAL_ERROR` instead of `TRACK_ENDED`, and an outstanding
   write or open group fails with `reason` (a `CLOSED` error without one) and is reset. Only the first

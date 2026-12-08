@@ -243,10 +243,10 @@ export interface RegisteredTrack {
    */
   end(options?: { after?: PromiseLike<unknown> }): void;
   /**
-   * End the track because its publisher failed: as `end()` without `after`, except that every live subscription ends
-   * with PUBLISH_DONE `INTERNAL_ERROR` instead of `TRACK_ENDED`, so a peer can tell a track that failed from one that
-   * completed. Later SUBSCRIBEs and TRACK_STATUS requests are refused with DOES_NOT_EXIST, as after `end()`. Only the
-   * first end applies: `abort()` after `end()` changes nothing, nor does `end()` after `abort()`.
+   * End the track as failed: like `end()` without `after`, except every live subscription ends with PUBLISH_DONE
+   * `INTERNAL_ERROR` instead of `TRACK_ENDED`, so a peer can tell a failed track from a completed one. Later
+   * SUBSCRIBEs and TRACK_STATUS requests are refused with DOES_NOT_EXIST, as after `end()`. Only the first call to
+   * `end()` or `abort()` takes effect.
    */
   abort(): void;
   /**

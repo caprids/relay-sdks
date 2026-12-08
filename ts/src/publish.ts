@@ -157,7 +157,7 @@ export interface RelayTrackWriter {
    * and ended when the relay chooses: it is neither a viewer count nor a liveness signal. Always false once the track is closed.
    */
   readonly hasDemand: boolean;
-  /** True once the application closed the track, or its publication or connection ended. */
+  /** True once the application closed or aborted the track, or its publication or connection ended. */
   readonly closed: boolean;
   /**
    * The current demand state first, then one value per relay subscription change: `true` when the
@@ -202,11 +202,12 @@ export interface RelayTrackWriter {
    */
   close(): void;
   /**
-   * End the track because publishing it failed, so its subscribers can tell a partial track from a complete one. As
-   * `close()`, except that the relay's subscription ends with PUBLISH_DONE `INTERNAL_ERROR` instead of `TRACK_ENDED`,
-   * and an outstanding write or open group fails with `reason` (a `CLOSED` RelayError when none is given) and is reset.
-   * Viewers see PUBLISH_DONE status 0 `internal error`: the relay forwards that a track failed, not why. Only the first
-   * end applies: `abort()` after `close()` changes nothing, nor does `close()` after `abort()`.
+   * End the track as failed so subscribers can tell a partial track from a complete one.
+   *
+   * Like `close()`, except the subscription ends with PUBLISH_DONE `INTERNAL_ERROR` (status 0, `internal error`)
+   * instead of `TRACK_ENDED`, and any in-flight write or open group fails with `reason` (or a `CLOSED` RelayError if
+   * omitted) and is reset. The relay forwards only the failed status, not `reason`. Only the first call to `close()` or
+   * `abort()` takes effect.
    */
   abort(reason?: unknown): void;
   /** Encode UTF-8 text and write one object with the same options and semantics as write(). */

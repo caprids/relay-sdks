@@ -294,12 +294,12 @@ class RegisteredTrack:
         self._end()
 
     def abort(self) -> None:
-        """End the track because its publisher failed: as :meth:`end`, with PUBLISH_DONE ``INTERNAL_ERROR``.
+        """End the track as failed: like :meth:`end`, with PUBLISH_DONE ``INTERNAL_ERROR``.
 
         Every live subscription ends with ``INTERNAL_ERROR`` instead of ``TRACK_ENDED``, so a peer can
-        tell a track that failed from one that completed. Later SUBSCRIBEs and TRACK_STATUS requests
-        are refused with DOES_NOT_EXIST, as after ``end()``. Only the first end applies: ``abort()``
-        after ``end()`` changes nothing.
+        tell a failed track from a completed one. Later SUBSCRIBEs and TRACK_STATUS requests are
+        refused with DOES_NOT_EXIST, as after ``end()``. Only the first call to ``end()`` or
+        ``abort()`` takes effect.
         """
         self._abort()
 

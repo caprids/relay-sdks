@@ -177,7 +177,7 @@ class SupervisedTrackWriter(RelayTrackWriter):
 
     @property
     def closed(self) -> bool:
-        """True only once the application closed the track or the supervisor stopped."""
+        """True only once the application closed or aborted the track, or the supervisor stopped."""
         return self._retired
 
     def demand_changes(self) -> AsyncIterator[bool]:
