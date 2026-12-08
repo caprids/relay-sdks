@@ -443,6 +443,23 @@ do not prevent it, so open a replacement before then. The
 [supervised connections](#stay-connected-supervised-connections) do this for you. They open the
 replacement before closing the old connection, a minute before expiry by default (`rotate_before`).
 
+If you already have a token, hand it back on the first dial and fetch a fresh one on subsequent
+dials (a `GOAWAY` rotation reuses the live token when it is not near expiry and stays on the same
+host). Omitting `url` takes the room endpoint from the
+token's `root` claim automatically, so you do not need to pre-fetch a token just to build a URL:
+
+```python
+def make_token_provider(initial_token: str | None):
+    async def get_token() -> str:
+        nonlocal initial_token
+        if initial_token is not None:
+            token, initial_token = initial_token, None
+            return token
+        return await fetch_relay_token()
+
+    return get_token
+```
+
 ### Switching tracks
 
 REQUEST_UPDATE names no track, so moving a viewer between layers (`video-hi`, `video-mid`,
@@ -1263,6 +1280,10 @@ drops frames instead of queueing them. Under keyframe grouping it drops the wait
 group in progress. Under `grouping="frame"` it drops the oldest waiting frame. `max_backlog` defaults
 to 8 under keyframe grouping; under frame grouping there is no default bound, so no frame is dropped
 for the backlog, and memory is unbounded while delivery is blocked.
+For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced
+upstream—a pacing loop that stalls and bursts more than `max_backlog` frames to catch up will drop
+the backlog and open GOP; skip missed ticks instead of bursting, raise `max_backlog` for
+multi-channel server publishers, and monitor event-loop lag.
 `writer.keyframe_needed` and `on_keyframe_needed=` say when the next frame must be a keyframe: after a
 demand change, a failure, a stale frame, or a drop. An encoder can then force one. A frame is any
 object with `payload`, `key`, `properties`, and `discontinuity` attributes, so your own encoded-sample
