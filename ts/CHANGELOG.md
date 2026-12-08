@@ -7,13 +7,17 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
-- `@caprid/relay`: a latest-value reader (`createLatestValueReader`) has an `onSubscribed`, which starts it over when a
-  later subscription is accepted after it judged a value, as it already did at a want's Restart and Move. An application
-  that keeps one reader across wants (unwant a track, then want another or a republished one) had the new track's values
-  judged against the old track's newest group: group IDs count per track, so every value of a track numbered below the
-  old one was dropped as superseded until it passed it. The first subscription on a reader, and one right after a
-  Restart, are unchanged, and the catch-up is not re-armed, as at a Restart. Spreading the reader into handlers picks it
-  up; an application whose own `onSubscribed` replaces the reader's should call `reader.onSubscribed()` from it.
+## 0.9.0
+
+- **Breaking** (types only), `@caprid/relay`: a latest-value reader (`createLatestValueReader`) has an `onSubscribed`,
+  which starts it over when a later subscription is accepted after it judged a value, as it already did at a want's
+  Restart and Move. An application that keeps one reader across wants (unwant a track, then want another or a
+  republished one) had the new track's values judged against the old track's newest group: group IDs count per track,
+  so every value of a track numbered below the old one was dropped as superseded until it passed it. The first
+  subscription on a reader, and one right after a Restart, are unchanged, and the catch-up is not re-armed, as at a
+  Restart. Spreading the reader into handlers picks it up; an application whose own `onSubscribed` replaces the
+  reader's should call `reader.onSubscribed()` from it. What breaks is type checking: a hand-written
+  `LatestValueReader`, such as a test double, needs the new `onSubscribed` method.
 - `@caprid/relay-websocket`: `@moq/qmux` 0.3.5 to 0.4.0, which fixes the final size of a RESET_STREAM sent while a
   write is in flight. In 0.3.5 a STREAM frame counted as sent only once the socket had drained, so a peer STOP_SENDING
   (a subscriber cancelling mid-group) that arrived while the uplink was backed up was answered with a RESET_STREAM
