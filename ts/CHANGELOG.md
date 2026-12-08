@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other
+  transports already kept their error classes private: a transport failure is classified by its fields, not its class.
+  Replace `error instanceof WebSocketSessionError` with `error.source === 'session'` (the peer's close, when there was
+  one, is in `closeCode` and `reason`), or use `isStreamError` from `@caprid/moq-core` for stream failures. Where you
+  typed a close as `CloseInfo`, use `{ closeCode: number; reason: string }`, the type `FallbackTransport.closed` now
+  spells out. The SDK's own errors (`RelayError` and its codes) are unchanged.
 - `@caprid/moq-media`: `createAudioProcessor(context, { engines, mode })` runs microphone audio through a pluggable
   engine in an `AudioWorklet` before it is encoded, the same in every browser. Its node takes the microphone on input
   0 and, for an echo canceller, the far-end playback on input 1 (`AUDIO_PROCESSOR_REFERENCE_INPUT`). `setMode('off' |
