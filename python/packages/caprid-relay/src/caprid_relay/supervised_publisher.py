@@ -162,14 +162,17 @@ async def connect_supervised_publisher(
     Returns once the first generation is up. A first attempt that fails on its arguments, or because
     the relay refused the credentials (``UNAUTHORIZED``), raises that failure; any other failure is
     retried with backoff (``reconnect``, from 0.5 s doubling up to 10 s), bounded only by
-    ``cancellation``, whose reason is raised. The token must grant ``namespace``, the root, since every
-    generation publishes one field below it. With ``generations=False`` every connection serves the root
-    itself instead, so a viewer that subscribes to the root directly, as any MOQT client can, survives the
-    publisher's rotations: a rotation's replacement announces the same namespace while the old connection
-    still serves, the relay prefers the newest publisher (moq-relay 0.17.16 and later), and the old
-    connection closes once every track has moved. Each track's Group IDs carry on across connections rather
-    than starting again at 0. Its subscribers see ``PUBLISH_DONE`` when the old connection closes, and
-    resubscribe. Generations are the default, and what a want with ``generations=True`` follows.
+    ``cancellation``, whose reason is raised. The token must grant ``namespace``, the root. By default
+    (``generations=True``), every connection serves the root followed by its generation field: SDK wants
+    with ``generations=True`` cut over make-before-break on rotations, and a reconnect never serves a
+    dead connection's cached objects. Pass ``generations=False`` for viewers that subscribe to the root
+    directly (such as Rust or ``@moq/watch`` clients, or SDK wants with ``generations=False``): every
+    connection then announces the root itself, and each track's Group IDs continue across connections
+    instead of restarting at 0. On a rotation, the replacement announces the root while the old
+    connection still serves, and the old connection closes once every track has moved. If you self-host
+    your relay, this requires moq-relay 0.17.16 or later. Viewers on the old connection get
+    ``PUBLISH_DONE`` when it closes and must resubscribe, so they see a brief gap instead of a
+    make-before-break cutover.
     ``on_generation`` runs once each generation is up and every track is bound to it; ``on_status`` on
     every status change, with what ended the previous
     connection or failed the last attempt. ``rotate_before`` (seconds, default 60) is how long before

@@ -8,24 +8,23 @@ each section says what changed and what to do about it. How to cut a release is 
 ## Unreleased
 
 - `@caprid/relay`: a supervised publisher, or a supervised relay's publication, can keep its root across connections
-  with `generations: false` (`ConnectSupervisedPublisherOptions.generations`, `relay.publish(root, { generations })`).
-  Every connection, a reconnect included, then announces the root itself rather than the root plus a generation field,
-  so a viewer that subscribes to the root directly (a Rust or `@moq/watch` viewer, or a want on a fixed namespace)
-  survives the publisher's rotations: a rotation's replacement announces the same namespace while the old connection
-  still serves, and the old one closes once every track has moved (draft-22 §7.6.1). It needs a relay that prefers the
-  newest of two publishers on one namespace, moq-relay 0.17.16 or later. Each track's Group IDs carry on across
-  connections instead of starting again at 0. Generations stay the default and are unchanged. Nothing to change in an
-  application that keeps them.
-- `@caprid/relay`: a supervised subscriber's want on a fixed namespace resubscribes at once, with no backoff, when
-  `PUBLISH_DONE` ends a subscription that had made progress: a publisher replaced on the same namespace, or a relay
-  retiring its route, used to cost the want its first retry delay (about 250 ms) before it asked the replacement. A
-  resubscribe that then only replays the finished track's cached group, or is refused, backs off as before, so a broken
-  upstream cannot make it spin. Wants that follow generations are unchanged.
+  with `generations: false` (`ConnectSupervisedPublisherOptions.generations`, `SupervisedPublishOptions.generations` on
+  `relay.publish`). Every connection, including reconnects, then announces the root itself rather than the root plus a
+  generation field, so viewers subscribed to the root directly (such as Rust or `@moq/watch` viewers, or a want without
+  `generations: true`) survive publisher rotations. On a rotation, the replacement announces the same namespace while
+  the old connection still serves, and the old connection closes once every track has moved. Each track's Group IDs
+  continue across connections instead of restarting at 0. If you self-host your relay, this requires moq-relay 0.17.16
+  or later. Generations remain the default; nothing to change if you keep them.
+- `@caprid/relay`: a supervised subscriber's want without `generations: true` now resubscribes at once, with no
+  backoff, when `PUBLISH_DONE` ends a subscription that had made progress. Previously, a publisher replaced on the same
+  namespace or a relay retiring its route cost the want its first retry delay (about 250 ms). A resubscribe that only
+  replays the finished track's cached group, or is refused, still backs off, so a broken upstream cannot make it spin.
+  Wants with `generations: true` are unchanged.
 - `@caprid/relay`: a want no longer stalls when a rotation's replacement subscription is served by a publisher that
-  numbers its groups lower than the old subscription's, as one restarted on the same namespace does: every object of
-  the replacement was dropped as a repeat until its Group IDs passed the old ones. Once its repeats keep moving on a
-  second after the cutover, with nothing new delivered, the want restarts there with `onRestarted` reporting
-  `publisher-done`, then `onSubscribed`, then the object.
+  numbers its groups lower than the old subscription's (such as a publisher restarted on the same namespace). Previously,
+  every object from the replacement was dropped as a repeat until its Group IDs passed the old ones. Now, if for 1
+  second after the cutover the replacement keeps sending objects the want has already passed, the want restarts there:
+  it calls `onRestarted` with `'publisher-done'`, then `onSubscribed`, then delivers the object.
 - **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other
   transports already kept their error classes private: a transport failure is classified by its fields, not its class.
   Replace `error instanceof WebSocketSessionError` with `error.source === 'session'` (the peer's close, when there was

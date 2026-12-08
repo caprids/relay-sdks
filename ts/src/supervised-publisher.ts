@@ -37,14 +37,17 @@ export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
    */
   namespace: readonly string[];
   /**
-   * Whether each connection serves its own namespace, the root followed by its generation field (the default), or
-   * every connection the root itself. Generations are what a want with `generations: true` follows, and a reconnect is
-   * a new namespace no subscription of the old one is held on. With `false`, a viewer that subscribes to the root
-   * directly, as any MOQT client can, survives the publisher's rotations: a rotation's replacement announces the same
-   * namespace while the old connection still serves, the relay prefers the newest publisher (moq-relay 0.17.16 and
-   * later), and the old connection closes once every track has moved. Each track's Group IDs carry on across
-   * connections rather than starting again at 0. Its subscribers see `PUBLISH_DONE` when the old connection closes,
-   * and resubscribe. See spec/behavior.md, "Supervised publisher". Default true.
+   * Whether each connection serves the root followed by its generation field (`true`, the default), or every
+   * connection serves the root itself (`false`).
+   *
+   * Keep the default when viewers are SDK wants with `generations: true`: rotations cut over make-before-break, and a
+   * reconnect never serves a dead connection's cached objects. Set `false` for viewers that subscribe to the root
+   * directly (such as Rust or `@moq/watch` clients, or SDK wants with `generations` off). On a rotation, the
+   * replacement announces the root while the old connection still serves, and the old connection closes once every track
+   * has moved. Each track's Group IDs continue across connections instead of restarting at 0. If you self-host your
+   * relay, this requires moq-relay 0.17.16 or later. Viewers on the old connection get `PUBLISH_DONE` when it closes
+   * and must resubscribe, so they see a brief gap instead of a make-before-break cutover. See spec/behavior.md,
+   * "Supervised publisher". Default `true`.
    */
   generations?: boolean;
   /** Backoff between connection attempts. Default from 500 ms, doubling up to 10 s, with jitter. */

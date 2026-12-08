@@ -182,10 +182,10 @@ export interface WantHandlers {
   /** A subgroup stream was reset. */
   onSubgroupReset?(info: { groupId: number; error: unknown }): void;
   /**
-   * The relay sent PUBLISH_DONE on the current subscription. A want on a fixed namespace whose subscription had made
-   * progress resubscribes at once, as a publisher replaced on the same namespace needs. Otherwise the want resubscribes
-   * after its backoff, or as soon as its namespace is announced again (after TRACK_ENDED, announced again after a
-   * withdrawal).
+   * The relay sent PUBLISH_DONE on the current subscription. Without `generations: true`, a want whose subscription
+   * had made progress resubscribes at once, picking up a publisher replaced on the same namespace with no backoff.
+   * Otherwise the want resubscribes after its backoff, or as soon as its namespace is announced again (after
+   * TRACK_ENDED, announced again after a withdrawal).
    */
   onPublisherDone?(info: PublishDone): void;
   /**

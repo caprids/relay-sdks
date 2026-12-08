@@ -594,22 +594,26 @@ by start time. Each generation gets a fresh namespace because moq-relay 0.17.0 n
 subscriptions to a reconnected publisher, and can keep serving a dead one's cached objects
 ([publisher recovery](../spec/publisher-recovery.md)). Only the SDKs' wants follow generations,
 though. For viewers that subscribe to one namespace directly, such as a Rust or `@moq/watch` player,
-pass `generations=False`: every connection then announces the root itself, the next one while the
-old one still serves, and each track's group IDs carry on across connections. It needs moq-relay
-0.17.16 or later, which sends new subscriptions to the newest publisher. Viewers of the old
-connection get `PUBLISH_DONE` when it closes and subscribe again; a want does that at once. The
-publisher registers every track again on each generation. It never replays writes. While no generation is up, a write raises `RECONNECTING` at
-once, and so does an operation that the connection's end interrupted. Write the next object, or the
-next keyframe, when the publisher is live again. A `caprid_relay.media.FrameWriter` on a supervised
-track treats `RECONNECTING` as an interruption and resumes at the next keyframe.
+pass `generations=False`. Every connection then announces the root itself, and each track's group
+IDs continue across connections instead of restarting at 0. On a rotation, the replacement announces
+the root while the old connection still serves; once tracks move, the old connection closes, viewers
+get `PUBLISH_DONE`, and they resubscribe (a `want` without `generations=True` does that at once).
+If you self-host your relay, this requires moq-relay 0.17.16 or later. The trade-off is that viewers
+no longer get a make-before-break cutover (expect a brief gap and `on_restarted` instead of
+`on_switched`), and SDK wants must leave `generations` off (the default). The publisher registers
+every track again on each generation. It never replays writes. While no generation is up, a write
+raises `RECONNECTING` at once, and so does an operation that the connection's end interrupted. Write
+the next object, or the next keyframe, when the publisher is live again. A
+`caprid_relay.media.FrameWriter` on a supervised track treats `RECONNECTING` as an interruption and
+resumes at the next keyframe.
 
 `want(key, namespace, track, handlers, ...)` keeps one track subscribed until `unwant(key)`. It
-retries the announce race. On a fixed namespace it resubscribes at once after `PUBLISH_DONE` ends a
-subscription that was making progress, which is what a publisher replaced on the same namespace looks
-like. It resubscribes after any other `PUBLISH_DONE` or after a rejection that waiting may fix, with
-backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again (after
-`TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up within about
-a round trip of its announcement. It also moves to the replacement connection. With
+retries the announce race. Without `generations=True`, it resubscribes at once when `PUBLISH_DONE`
+ends a subscription that was making progress, which is what a publisher replaced on the same
+namespace looks like. It resubscribes after any other `PUBLISH_DONE` or after a rejection that
+waiting may fix, with backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again
+(after `TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up
+within about a round trip of its announcement. It also moves to the replacement connection. With
 `stale_after` in seconds, it resubscribes a track that went silent. Set that only for tracks that are
 never silent while live. With `generations=True`, it discovers the publisher's root and stays on the
 newest generation, moving as soon as a newer one is announced, with no application channel. A
@@ -1175,9 +1179,10 @@ must grant every namespace the connection publishes and every one it subscribes 
   `RelayPublisher.close()` does. A `RelaySession` has every `RelaySubscriber` method and property, but
   it is not a `RelaySubscriber` instance.
 
-`connect_supervised_relay` does the same and reconnects. Each connection is one generation. The
-supervisor serves every root you publish as the root followed by that generation's field, so all of
-a client's namespaces move to a new connection together:
+`connect_supervised_relay` does the same and reconnects. Each connection is one generation. By
+default the supervisor serves every root you publish as the root followed by that generation's
+field, so all of a client's namespaces move to a new connection together (pass `generations=False`
+to `relay.publish` to keep a root's namespace across connections instead):
 
 ```python
 from caprid_relay import PublishingRootsHandlers, WantHandlers, connect_supervised_relay

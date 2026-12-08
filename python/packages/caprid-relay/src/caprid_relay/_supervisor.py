@@ -1172,7 +1172,7 @@ def _host(netloc: str) -> str:
 
 class SupervisedPublication:
     """One root a supervisor publishes on every connection, as the root followed by the connection's
-    generation field, or with ``generations`` false as the root itself. The track writers
+    generation field, or with ``generations=False`` as the root itself. The track writers
     :meth:`register_track` returns outlive the connections."""
 
     __slots__ = ("_closing", "_publication", "_supervisor")
@@ -1190,7 +1190,7 @@ class SupervisedPublication:
     @property
     def namespace(self) -> tuple[str, ...] | None:
         """The namespace the live connection serves, which is the root followed by its generation, or with
-        ``generations`` false the root. ``None`` between connections."""
+        ``generations=False`` the root. ``None`` between connections."""
         current = self._supervisor.current
         state = None if current is None else current.publications.get(self._publication)
         return None if state is None else state.namespace
