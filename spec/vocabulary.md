@@ -935,6 +935,7 @@ core only. The sonora echo canceller's WebAssembly is embedded, behind a dynamic
 | Where it stands | `processor.stats`: `AudioProcessorStats { mode, state, latencyUs, renderedUs, processedUs, blocks, referenceUs, processingMsP95, processingMsMax, load, timing, overruns, error, reports }`; `AudioProcessorState` (`off`, `loading`, `active`, `failed`) | — |
 | An algorithm it can run | `AudioProcessingEngine { id, kind, usesReference, kernelSource, load() }` → `AudioEngineAssets { wasm?, options? }` | — |
 | What runs in the worklet | `AudioKernelFactory(init: AudioKernelInit { sampleRate, module, options })` → `AudioKernel { frameSize, latencyFrames, process(input, reference, output), destroy?() }` | — |
+| An engine by what it does, running today's recommended algorithm | `noiseSuppressionEngine({ wasm, id? })` (mode `noise-suppression`, `NoiseSuppressionEngineOptions`); `echoCancellationEngine({ id? })` (mode `echo-cancellation`, `EchoCancellationEngineOptions`) | — |
 | AEC3 echo cancellation (sonora) | `sonoraEngine({ id?, noiseSuppression?, gainControl? })` (`SonoraEngineOptions`) | — |
 | GTCRN noise suppression | `gtcrnEngine({ wasm, id? })` (`GtcrnEngineOptions`, `GtcrnWasmSource`); `GTCRN_WASM_VERSION` (`'0.0.3'`, the `@sapphi-red/gtcrn-wasm` release it adapts) | — |
 
@@ -944,7 +945,10 @@ one instance of it in the worklet, as a WebAssembly module and its instance. "Mo
 for what `setMode` takes, because `off` is a mode and no engine. `latencyUs` is the delay the
 processor adds, which the application adds to the source timeline's `captureLatencyUs`. `load` is
 a share of a core (0.02 is 2 %), not milliseconds. "Reference" is AEC3's and the WebRTC audio
-processing module's word for the far-end signal.
+processing module's word for the far-end signal. `noiseSuppressionEngine` and `echoCancellationEngine`
+name the job, for an application that does not know GTCRN or AEC3; `gtcrnEngine` and `sonoraEngine` name
+the algorithm, for one that needs that algorithm, and the job-named ones can move to a better algorithm
+without a rename.
 
 ## Video playout: `createVideoPlayer`
 

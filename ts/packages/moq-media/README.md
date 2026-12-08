@@ -185,6 +185,9 @@ Connect the microphone's source node to `processor.node`, and the node to the ca
 `setMode(engine.id)` switches while audio flows. A failing engine leaves audio passing through, with `stats.state`
 `failed` and `stats.error` saying why.
 
+- `noiseSuppressionEngine({ wasm })` (mode `noise-suppression`) and `echoCancellationEngine()` (mode
+  `echo-cancellation`) name the engines by what they do. Each runs today's recommended algorithm, described below. Use
+  them unless you need a particular algorithm.
 - `gtcrnEngine({ wasm })` is GTCRN noise suppression, a small streaming network that removes steady and non-steady
   noise such as typing and fans, but not other voices. It is about 2% of an Apple Silicon core, and it adds 31.9 ms at
   48 kHz. Install `@sapphi-red/gtcrn-wasm` at `GTCRN_WASM_VERSION` and pass its `gtcrn.wasm` as bytes or a URL. This
@@ -211,11 +214,11 @@ import gtcrnWasmUrl from '@sapphi-red/gtcrn-wasm/gtcrn.wasm?url'; // Vite; any b
 
 const stream = await navigator.mediaDevices.getUserMedia({ audio: { noiseSuppression: false } });
 const processor = await createAudioProcessor<AudioWorkletNode>(context, {
-  engines: [gtcrnEngine({ wasm: gtcrnWasmUrl })],
+  engines: [noiseSuppressionEngine({ wasm: gtcrnWasmUrl })],
 });
 context.createMediaStreamSource(stream).connect(processor.node);
 processor.node.connect(captureNode);
-await processor.setMode('gtcrn'); // rejects, passing audio through, if GTCRN cannot run
+await processor.setMode('noise-suppression'); // rejects, passing audio through, if it cannot run
 timeline.captureLatencyUs = microphoneLatencyUs + processor.latencyUs; // again after each setMode
 ```
 

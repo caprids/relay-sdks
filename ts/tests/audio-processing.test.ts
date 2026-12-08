@@ -11,8 +11,10 @@ import {
   type AudioProcessor,
   type AudioProcessorStats,
   createAudioProcessor,
+  echoCancellationEngine,
   GTCRN_WASM_VERSION,
   gtcrnEngine,
+  noiseSuppressionEngine,
   sonoraEngine,
 } from '@caprid/moq-media';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -572,5 +574,27 @@ describe('sonoraEngine', () => {
     context = new FakeContext(44_100);
     const other = await create({ engines: [sonoraEngine()] });
     await expect(other.setMode('sonora')).rejects.toThrow('not 44100 Hz');
+  });
+});
+
+describe('engines by purpose', () => {
+  const require = createRequire(import.meta.url);
+  const wasmPath = require.resolve('@sapphi-red/gtcrn-wasm/gtcrn.wasm');
+
+  it('names noise suppression and echo cancellation by what they do, run by today’s engines', async () => {
+    const wasm = new Uint8Array(await readFile(wasmPath));
+    const suppression = noiseSuppressionEngine({ wasm });
+    const echo = echoCancellationEngine();
+    expect(suppression).toMatchObject({ id: 'noise-suppression', kind: 'noise-suppression', usesReference: false });
+    expect(echo).toMatchObject({ id: 'echo-cancellation', kind: 'echo-cancellation', usesReference: true });
+    const processor = await create({ engines: [suppression, echo] });
+    expect(processor.modes).toEqual(['off', 'noise-suppression', 'echo-cancellation']);
+    await processor.setMode('noise-suppression');
+    expect(processor.stats).toMatchObject({ state: 'active', latencyUs: Math.round(((640 + 890) * 1e6) / RATE) });
+    await processor.setMode('echo-cancellation');
+    expect(processor.stats).toMatchObject({ state: 'active', latencyUs: Math.round(((448 + 238) * 1e6) / RATE) });
+    expect(noiseSuppressionEngine({ wasm, id: 'ns' }).id).toBe('ns');
+    expect(echoCancellationEngine({ id: 'aec' }).id).toBe('aec');
+    processor.close();
   });
 });

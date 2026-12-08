@@ -549,6 +549,9 @@ the same processing runs in every engine with Web Audio worklets:
   stays close, and a quantum counts as an overrun only when its time is more than a millisecond
   over, so some are missed.
 
+Applications pick engines by job: `noiseSuppressionEngine` and `echoCancellationEngine` run today's
+recommended algorithm for each, which follow.
+
 GTCRN ships as the first engine (`gtcrnEngine`): a small streaming speech-enhancement network (MIT)
 compiled to WebAssembly with SIMD by `@sapphi-red/gtcrn-wasm` (197 KB, 116 KB gzipped), which the
 application installs and passes in. At 48 kHz it takes 768-sample (16 ms) frames and runs the

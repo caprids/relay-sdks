@@ -12,7 +12,8 @@ each section says what changed and what to do about it. How to cut a release is 
   0 and, for an echo canceller, the far-end playback on input 1 (`AUDIO_PROCESSOR_REFERENCE_INPUT`). `setMode('off' |
   id)` switches while audio flows. A failing engine passes audio through (`stats.state: 'failed'`). `stats` reports the
   processing time per frame, the share of a core, overruns, and `latencyUs`, the delay to add to the source timeline's
-  `captureLatencyUs`. The first engine is `gtcrnEngine({ wasm })`, GTCRN neural noise suppression on
+  `captureLatencyUs`. `noiseSuppressionEngine({ wasm })` and `echoCancellationEngine()` name the engines by what they
+  do, and run the two below. The first is `gtcrnEngine({ wasm })`, GTCRN neural noise suppression on
   `@sapphi-red/gtcrn-wasm` 0.0.3's WebAssembly, which the application installs and serves: 31.9 ms added at 48 kHz,
   31 dB less noise in the pauses of a test signal in headless Chromium and Firefox. `sonoraEngine()` is echo
   cancellation in every browser: WebRTC's AEC3, ported to Rust by sonora, embedded as WebAssembly (181 KB gzipped)

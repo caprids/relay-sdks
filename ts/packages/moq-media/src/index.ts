@@ -34,6 +34,12 @@ export {
   createAudioProcessor,
 } from './audio-processing.js';
 export {
+  type EchoCancellationEngineOptions,
+  echoCancellationEngine,
+  type NoiseSuppressionEngineOptions,
+  noiseSuppressionEngine,
+} from './audio-processing-engines.js';
+export {
   type AudioTrackInfo,
   buildMsfCatalog,
   buildMsfEndCatalog,
