@@ -44,7 +44,9 @@ export type RelayTransportFactory = (
    * CONNECT request carries the URL. `'native-quic'` is MOQT directly on a QUIC connection: the
    * adapter dials only the URL's host and port, and the core sends the path, query and authority
    * in SETUP. `'websocket'` is QMux over a WebSocket (`@caprid/relay-websocket`), whose upgrade
-   * request carries the URL as a CONNECT does. Read once `ready` has resolved.
+   * request carries the URL as a CONNECT does. Read once `ready` has resolved, for the SETUP, and again once the relay's
+   * SETUP has arrived, for what the connection reports: a fallback factory may move the session from one transport to
+   * another between the two, as long as both take the same SETUP.
    */
   framing?: TransportFraming;
   /**
@@ -62,15 +64,24 @@ export type TransportFraming = 'webtransport' | 'native-quic' | 'websocket';
 export interface TransportFallback {
   /** The framing it fell back from. */
   readonly from: TransportFraming;
-  /** The framing it dialed instead. Whichever was ready first carries the connection. */
+  /** The framing it dialed instead. Whichever the factory settled on carries the connection: see its `framing`. */
   readonly to: TransportFraming;
   /**
    * `unavailable`: the runtime has no usable `from` transport. `slow`: its handshake had not completed within the
-   * factory's head start. `failed`: it failed, with `error`.
+   * factory's head start, or (with `error`) the relay's SETUP was late on it; `from` may still carry the connection.
+   * `failed`: it failed, or the connection moved off it, with `error`.
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
-  /** What the `from` dial failed with, or what refused it: with `failed`, and with `unavailable` when the runtime refused the dial outright. */
+  /**
+   * What the `from` dial failed with, or what refused it: with `failed`, with `unavailable` when the runtime refused the
+   * dial outright, and with `slow` when the relay's SETUP was late on it.
+   */
   readonly error?: unknown;
+  /**
+   * What the `to` dial failed with, when it failed while the `from` dial could still carry the connection: why the
+   * fallback did not help a connection that then failed or timed out. A `CONNECTION_TIMEOUT` carries it as its `cause`.
+   */
+  readonly toError?: unknown;
 }
 
 /**
@@ -407,10 +418,18 @@ export async function openRelaySession<T extends Session>(
   };
 
   const onAbort = (): void => finish({ error: options.signal?.reason });
-  const timer = setTimeout(
-    () => finish({ error: new RelayError('CONNECTION_TIMEOUT', 'Relay connection timed out', 'connecting') }),
-    timeoutMs,
-  );
+  const timer = setTimeout(() => {
+    // A fallback dial that failed while the first transport hung is why the fallback did not help.
+    const cause = readQuietly(() => dial.created?.fallback?.toError);
+    finish({
+      error: new RelayError(
+        'CONNECTION_TIMEOUT',
+        'Relay connection timed out',
+        'connecting',
+        cause === undefined ? undefined : { cause },
+      ),
+    });
+  }, timeoutMs);
 
   options.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -528,8 +547,14 @@ export async function openRelaySession<T extends Session>(
 
     await session.ready;
     assertOpen();
-    // endpointSetupOptions admitted it: one of the three, or absent, which is WebTransport.
-    return { session, transport, endpoint, framing: (framing ?? 'webtransport') as TransportFraming };
+    // A fallback factory may have moved the session to another transport that takes the same SETUP before the relay's
+    // arrived; endpointSetupOptions admitted the first read, one of the three or absent, which is WebTransport.
+    const carried = readQuietly(() => created.framing);
+    const final =
+      framing !== 'native-quic' && (carried === 'webtransport' || carried === 'websocket')
+        ? carried
+        : ((framing ?? 'webtransport') as TransportFraming);
+    return { session, transport, endpoint, framing: final };
   };
 
   let connected: Awaited<ReturnType<typeof establish>>;
@@ -546,8 +571,10 @@ export async function openRelaySession<T extends Session>(
 
   clearTimeout(timer);
   established = true;
-  // Only once the session is up, so the setup exchange is the first thing on the wire.
-  if (keepAliveMs !== undefined) keepAlive?.start(keepAliveMs);
+  // Only once the session is up, so the setup exchange is the first thing on the wire, and only while WebTransport
+  // still carries it.
+  if (keepAliveMs !== undefined && connected.framing === 'webtransport') keepAlive?.start(keepAliveMs);
+  else keepAlive?.stop();
   reportAttempt(options, dial, connected.framing, connected.transport);
   options[reportEndpoint]?.(connected.endpoint, connected.framing);
 
@@ -573,6 +600,15 @@ export async function openRelaySession<T extends Session>(
     assertOpen,
     close: () => finish(),
   };
+}
+
+/** What `get` returns, or `undefined` when it throws: a factory's fields may be getters. */
+function readQuietly<T>(get: () => T): T | undefined {
+  try {
+    return get();
+  } catch {
+    return undefined;
+  }
 }
 
 /**

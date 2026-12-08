@@ -313,7 +313,12 @@ describe('dial attempts', () => {
 
   it('reports each attempt: its number, framing, relay host, time and outcome, and a fallback first', async () => {
     const endpoint = 'https://relay.example.com:4443/moq/room?jwt=abc.def.ghi';
-    const slow: TransportFallback = { from: 'webtransport', to: 'websocket', reason: 'slow' };
+    const slow: TransportFallback = {
+      from: 'webtransport',
+      to: 'websocket',
+      reason: 'slow',
+      toError: new Error('WebSocket refused'),
+    };
     const { diagnostics, connections } = await supervise([
       { report: { endpoint, framing: 'webtransport' } },
       {
@@ -365,7 +370,12 @@ describe('dial attempts', () => {
       ['subscriber', 'dial', 5, 'websocket', 'relay.example.com:4443', 'ok', undefined, undefined],
     ]);
     for (const dial of dials.filter((event) => event.kind === 'dial')) expect(dial['ms']).toBeGreaterThanOrEqual(0);
-    expect(dials.find((event) => event.kind === 'fallback')).toMatchObject({ from: 'webtransport', to: 'websocket' });
+    // The WebSocket's own failure, while WebTransport hung (#544).
+    expect(dials.find((event) => event.kind === 'fallback')).toMatchObject({
+      from: 'webtransport',
+      to: 'websocket',
+      toError: 'Error: WebSocket refused',
+    });
   });
 
   it('hears from a real connection what it dialed, whether it times out or comes up', async () => {
