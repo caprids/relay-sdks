@@ -45,7 +45,7 @@ outcome = await writer.write(encoded_frame)
 
 Serve the catalog before gating encoding on `video_track.has_demand`: viewers subscribe to the catalog first, and only then subscribe to `video`. For manual GOP management without `FrameWriter`, see [Multi-object groups](pub-sub.md#multi-object-groups).
 
-Under keyframe grouping, `max_backlog` defaults to `8`: if a publisher loop stalls and then bursts more than 8 frames to catch up, the writer drops the backlog and the open GOP and waits for the next keyframe. Pace by wall clock and skip missed ticks instead of bursting, raise `max_backlog` for multi-channel server publishers if needed, and monitor event-loop lag.
+For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced upstream—note that `max_backlog` defaults to `8` under keyframe grouping: if your pacing loop stalls and then bursts more than 8 frames to catch up, the writer drops the backlog and the open GOP and waits for the next keyframe. Advance your timer from `now` and skip missed ticks instead of bursting, raise `max_backlog` for multi-channel server publishers if needed, and monitor event-loop lag.
 
 ## Subscribing to media
 

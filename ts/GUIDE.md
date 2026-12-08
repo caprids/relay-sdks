@@ -1412,10 +1412,10 @@ WebCodecs output callback without awaiting it. The writer serves frames in call 
 than `maxBacklog` frames wait behind the one being written, it drops frames rather than queueing
 them. `maxBacklog` defaults to 8 under keyframe grouping; under frame grouping there is no default
 bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked.
-If a publisher loop stalls (for example during a GC pause) and bursts more than `maxBacklog` frames
-to catch up, the writer drops the backlog and open GOP; pace by wall clock and skip missed ticks
-instead of bursting, raise `maxBacklog` for multi-channel server publishers, and monitor event-loop
-lag. `writer.keyframeNeeded` and
+For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced
+upstream—a pacing loop that stalls (for example during a GC pause) and bursts more than `maxBacklog`
+frames to catch up will drop the backlog and open GOP; skip missed ticks instead of bursting, raise
+`maxBacklog` for multi-channel server publishers, and monitor event-loop lag. `writer.keyframeNeeded` and
 `onKeyframeNeeded` say when the next frame must be a keyframe, so an encoder can force one. That happens after a demand change, a failure, a stale frame, or a drop.
 `@caprid/moq-media`'s `LocFrame` is a frame in the shape the writer takes.
 
