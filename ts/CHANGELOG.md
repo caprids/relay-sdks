@@ -13,6 +13,12 @@ each section says what changed and what to do about it. How to cut a release is 
   one, is in `closeCode` and `reason`), or use `isStreamError` from `@caprid/moq-core` for stream failures. Where you
   typed a close as `CloseInfo`, use `{ closeCode: number; reason: string }`, the type `FallbackTransport.closed` now
   spells out. The SDK's own errors (`RelayError` and its codes) are unchanged.
+- `@caprid/relay`: `namespaceEvents` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
+  deliver its snapshot in one stream read, and the SDK queued all of it in one turn, so at the default capacity of 64 a
+  prefix with more than about 65 namespaces announced overflowed even a reader that was already waiting. A clean end's
+  `unannounced` for every namespace did the same. Now only changes after `loaded` take `capacity`; the snapshot,
+  `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that falls more than `capacity`
+  changes behind still overflows. Nothing to change in an application.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
   alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
   relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after

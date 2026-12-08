@@ -694,8 +694,11 @@ subscription, so later assignments do not change that subscription.
 
 `namespaceEvents` tells a subscriber which namespaces under a prefix are announced. It is the raw
 discovery stream, and the same bounded iterator as `subscribeEvents`, with the same capacity,
-signal, overflow, and error classes. It owns one request, never the connection. To keep a list of
-live publishers, such as a call roster or a set of cameras, use
+signal, overflow, and error classes. The snapshot takes no capacity, so a large room does not
+overflow the queue, however fast it arrives; a reader that falls more than `capacity` changes behind
+after `loaded` does. Without MoQ Active Count `loaded` is an estimate, and any part of the snapshot
+that lands after it counts. It owns one request, never the connection. To keep a list of live
+publishers, such as a call roster or a set of cameras, use
 [`publishingRoots()`](#discover-who-is-publishing-with-no-server) on a supervised subscriber
 instead. It reads these events for you and stays correct across reconnects and rotations.
 
