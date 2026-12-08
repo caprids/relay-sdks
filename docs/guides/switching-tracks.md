@@ -100,6 +100,12 @@ By default, the old subscription is cancelled immediately at cutover (`drainMs: 
 
 Keep `drainMs` / `drain` at `0` when using `createFrameReader` / `FrameReader` or `createLatestValueReader` / `LatestValueReader`—those readers reset group tracking on `onSwitched` and expect no trailing objects from the old subscription.
 
+## Switching under congestion
+
+Make-before-break keeps the old track delivering while waiting for the new track's first keyframe. On a congested link—and especially over the opt-in, TypeScript-only WebSocket fallback (`@caprid/relay-websocket`), where every track shares one ordered TCP stream—the new track's first keyframe queues behind the active track's bytes regardless of subscriber priority, making congestion worse.
+
+When down-switching under heavy congestion or on WebSocket, switch **break-before-make** instead: call `unwant()` on the old key and then `want()` on the new target, accepting a brief playback gap in exchange for stopping the old track before subscribing to the new one.
+
 ## Low-level switching
 
 If you are using an unsupervised `connectRelaySubscriber`, use `subscribeSwitchable()` / `subscribe_switchable()` and `switchTo()` / `switch_to()` for the same make-before-break mechanism without automatic reconnection. See [Low-level connections](low-level.md#switchable-subscriptions).

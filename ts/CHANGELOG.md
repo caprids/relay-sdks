@@ -24,6 +24,12 @@ each section says what changed and what to do about it. How to cut a release is 
   Restart. Spreading the reader into handlers picks it up; an application whose own `onSubscribed` replaces the
   reader's should call `reader.onSubscribed()` from it. What breaks is type checking: a hand-written
   `LatestValueReader`, such as a test double, needs the new `onSubscribed` method.
+- `@caprid/relay`: `namespaceEvents` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
+  deliver its snapshot in one stream read, and the SDK queued all of it in one turn, so at the default capacity of 64 a
+  prefix with more than about 65 namespaces announced overflowed even a reader that was already waiting. A clean end's
+  `unannounced` for every namespace did the same. Now only changes after `loaded` take `capacity`; the snapshot,
+  `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that falls more than `capacity`
+  changes behind still overflows. Nothing to change in an application.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` decides the race on the relay's SETUP, not on the handshake
   alone (#544). A WebTransport session that was ready first used to win outright, closing the WebSocket dial; when the
   relay's SETUP then never came over it (Safari with iCloud Private Relay, #543), the connection timed out after
