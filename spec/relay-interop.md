@@ -83,9 +83,9 @@ namespace about 1 s after the first one ended.
 
 In every case the existing subscriptions are never moved to the replacement: they end with the old
 publisher, and only a new subscribe reaches the new one. Until the idle timeout the relay still
-holds the crashed publisher's announcement next to the replacement's, and from 0.17.0 it does not
-prefer the newer of two (see [duplicate announce](#duplicate-announce) below), so a new subscribe
-can land on the dead one. A crashed peer is noticed only at the QUIC idle timeout, 10 s from 0.17.0
+holds the crashed publisher's announcement next to the replacement's, and 0.17.0 does not prefer
+the newer of two (see [duplicate announce](#duplicate-announce) below; 0.17.16 and later do), so a
+new subscribe can land on the dead one. A crashed peer is noticed only at the QUIC idle timeout, 10 s from 0.17.0
 (`DEFAULT_IDLE_TIMEOUT` in `rs/moq-tokio/src/quic.rs:90` at tag `moq-relay-v0.17.0`, upstream
 `a834dfdea`; 30 s at 0.15.8).
 
@@ -228,6 +228,18 @@ When the serving publisher closed, its viewers got done(2) and did not move, and
 went to the other one at once. When it crashed, new subscribes kept getting its cached last object
 until the idle timeout, and its viewers then got done(0). A local moq-relay 0.15.8 gave every new
 subscribe to the newest announcer (6 of 6).
+
+From moq-relay 0.17.16 the relay prefers the newest announcer again. Measured on 0.17.16
+(2026-11-12, 24 runs) and rechecked on 0.17.18 (2026-11-25, 24 runs): new subscriptions went to the
+newest publisher; when the old publisher went first, existing subscriptions moved to the new one in
+0-8 ms; when the two overlapped, existing subscriptions got `PUBLISH_DONE` as the old one closed, and
+viewers on moq-transport-22 resubscribed in 142-280 ms with nothing lost, almost all of it the retry
+backoff, against 22-46 ms for a generations move. A supervised publisher that keeps its root relies
+on this ([behavior.md](behavior.md#supervised-publisher)), and a supervised subscriber now
+resubscribes at once after such a done. With the replacement numbering its groups from 0, a
+supervised viewer that rotated its own connection in the same moment stalled 13-14 s until the new
+Group IDs passed the old ones; with the numbering continued it lost about 1 s, most of it the
+publisher's own reconnect.
 
 ## Announce propagation
 
