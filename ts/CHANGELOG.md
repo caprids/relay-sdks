@@ -32,6 +32,13 @@ each section says what changed and what to do about it. How to cut a release is 
   and adds no polyfill; in other runtimes, behavior is unchanged. Writers and publications are not disposable.
   Hand-written implementations of these interfaces, such as test doubles, must add the new member. Projects that
   check library types (`skipLibCheck: false`) need TypeScript 5.2 or later.
+- `@caprid/moq-media`: with a `reorderWindowUs` above 0, the frame sequencer keeps a frame of a multi-frame group that
+  arrives after the next group's first, instead of dropping it as behind. The next group now waits, up to the window,
+  while the group before it is still open (its end or reset not yet received), and the late frame goes out in order
+  before it. In a customer's AAC test with 47-frame groups over WebSocket on iOS Safari, such frames arrived 21 to
+  43 ms out of order and were all dropped, even with a 300 ms window. A group's end normally comes with its last
+  frame, so audio in order is not held. The default window of 0, keyframe grouping (video), and the Python sequencer
+  are unchanged.
 
 ## 0.9.0
 

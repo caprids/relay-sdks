@@ -98,8 +98,10 @@ export interface FrameGroupingSequencerOptions extends FrameSequencerBaseOptions
   /**
    * How long, in microseconds of the clock's local time, a frame waits for an earlier group that
    * has not arrived, counted from when the frame arrived. Default 0: frames go out at once and an earlier group that
-   * arrives after a later one is dropped as behind (`stats.behind`). A frame that turns late while it waits is dropped
-   * as late (`stats.late`). For a
+   * arrives after a later one is dropped as behind (`stats.behind`). A newer group also waits while the group taken
+   * before it is still open (its end or reset not yet received), so a later frame of that group that arrives after
+   * the newer group's first goes out in order rather than behind; the group's end, which normally comes with its last
+   * frame, ends the wait. A frame that turns late while it waits is dropped as late (`stats.late`). For a
    * reader that wants every frame of a talker, set it to at least the publisher's delivery timeout: a group the
    * publisher's transport is still resending can arrive that long after the group that follows it. Finite, not
    * negative.
@@ -316,6 +318,9 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   // Under a reorder window, the highest group an end or reset with nothing in it said was over. It moves no floor: a
   // multi-frame group taken before it may still bring later objects.
   let emptyThrough: number | undefined;
+  // Under frame grouping, the stream of the group being taken (`cursor`) ended or was reset: none of its later objects
+  // will come. Kept apart from the group, which is dropped once its frames are taken.
+  let cursorOver = false;
   // Under a reorder window, the highest group taken, dropped or known to be over: the next one is due, and any further
   // one waits for the groups between. Frame grouping keeps the group being taken in `cursor` and `floor` one below it.
   const settledThrough = (): number | undefined => {
@@ -601,6 +606,13 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
           const waitUs = group.arrivedUs + reorderWindowUs - clock.localNow();
           if (waitUs > 0) return waitUs;
         }
+        // The group being taken is still open, so a later object of it may still come: one sent before this group's
+        // first but arriving after it, on a stream of its own. This group, and every newer one, waits for that group's
+        // end in the same way, so a straggler goes out in order rather than behind.
+        if (cursor !== undefined && id > cursor.groupId && !cursorOver && group.arrivedUs !== undefined) {
+          const waitUs = group.arrivedUs + reorderWindowUs - clock.localNow();
+          if (waitUs > 0) return waitUs;
+        }
       }
       for (const objectId of [...group.frames.keys()].sort((a, b) => a - b)) {
         if (out.length >= limit) return 0;
@@ -635,6 +647,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
         }
         group.frames.delete(objectId);
         floor = id - 1;
+        cursorOver = (cursor?.groupId === id && cursorOver) || group.ended || group.reset;
         cursor = { groupId: id, nextObjectId: objectId + 1 };
         if (positionUs !== undefined && frame.timestampUs < lateBefore) {
           stats.late++;
@@ -728,6 +741,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   // A group's stream is over. One with nothing in it is kept only when it is the next group, where it says a gap;
   // anything else would only accumulate.
   const groupOver = (groupId: number, how: 'ended' | 'reset') => {
+    if (!keyframeGrouping && cursor?.groupId === groupId) cursorOver = true;
     if (newestLate?.groupId === groupId) {
       newestLate.group[how] = true;
       return;

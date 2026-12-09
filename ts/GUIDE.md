@@ -1796,7 +1796,9 @@ resent too late to use: each costs the whole window, the player underruns, and i
 keeps the delay. Set a window only when `stats.behind` makes up most of the sequencer's discards
 (against `stats.late`) on a path with little loss, and size it just over the gap between a swapped
 frame and the one that overtook it, not to a resend. Audio that arrives in order is never held; a
-frame after a real loss waits up to the window, then plays with `gap`.
+frame after a real loss waits up to the window, then plays with `gap`. With groups of several
+frames, a window also keeps the last frame of a group that arrives after the next group's first: the
+next group waits for the earlier group's end, which normally comes with its last frame.
 
 On a path with little loss a window pays. In a 20-minute call between two browsers through one
 relay, on one machine (measured), the sequencer dropped 1.9% of audio frames as behind, nearly all

@@ -325,8 +325,8 @@ timeout it still clears what that relay sends late.
 _Avoid_: resync (that keeps the delay), skip, flush, fast-forward
 
 **Reorder window**:
-How long a frame reader holds newer audio for an earlier group that has not arrived, before going on
-with a gap. For a reader that wants every word it is at least the publisher's delivery timeout.
+How long a frame reader holds newer audio for an earlier group that has not arrived, or that has not
+ended and may still bring a frame, before going on. For a reader that wants every word it is at least the publisher's delivery timeout.
 _Avoid_: jitter buffer (the audio path's smoothing), deadline (one frame's), reorder buffer
 
 ### Subscribing internals
