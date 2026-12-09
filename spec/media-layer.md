@@ -115,14 +115,19 @@ did; the last column names the module each helper came from.
 The catalog builder is where most of the value is, because it refuses to build what a player cannot
 play. Its rules come from what the example and the Video.js publisher learned:
 
-- An `avc1` or `avc3` entry with no init data is not emitted. WebCodecs never puts parameter sets in
-  band for `avc` format, and the relay drops the per-keyframe Video Config property, so a track
-  advertised without `initRef` is one a player configures from once and never recovers from.
+- An `avc1` or `avc3` entry with no init data is refused: the whole call fails rather than build a
+  catalog without the track, because a silently missing video track fails far from its cause. A
+  publisher builds the catalog once the encoder or demuxer has produced the avcC. WebCodecs never
+  puts parameter sets in band for `avc` format, and the relay drops the per-keyframe Video Config
+  property, so a track advertised without `initRef` is one a player configures from once and never
+  recovers from.
 - The H.264 codec string is derived from the avcC when one is supplied, not copied from the
   requested profile: an encoder may honor the profile and still choose its own constraint flags and
   level, and the string is the only place the player learns the bitstream contract.
 - Opus declares `samplerate: 48000` whatever the encoder was fed, because that is the rate an Opus
-  stream decodes at (RFC 7845 §5.1), and `channelConfig` is a string.
+  stream decodes at (RFC 7845 §5.1), and `channelConfig` is a string. Audio defaults to Opus, and
+  only Opus has defaults (48 kHz, `"2"`): an entry in any other codec, such as AAC, without its
+  sample rate and channel configuration is refused, since Opus's would misconfigure its decoder.
 - Members of one alternate group share a role and a render group (see
   [several media tracks](#several-media-tracks)).
 - Data tracks are emitted with name and role only, and a media role on one is refused: an entry
