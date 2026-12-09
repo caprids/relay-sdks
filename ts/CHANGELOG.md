@@ -8,7 +8,7 @@ each section says what changed and what to do about it. How to cut a release is 
 ## Unreleased
 
 - `@caprid/relay`: connections, supervisors and event views support `await using`
-  ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
+  (#621), as Python's `async with` already does:
   `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
   throws. Each disposer is exactly `close()`: `[Symbol.asyncDispose]` on `RelaySession`, `RelayPublisher`,
   `SupervisedPublisher` and `SupervisedRelay`, `[Symbol.dispose]` on `RelaySubscriber`, `SupervisedSubscriber`,
