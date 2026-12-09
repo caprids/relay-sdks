@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import {
   createMoqtSession,
   type Goaway,
@@ -19,6 +20,7 @@ import {
   openRelaySession,
   type TransportFraming,
 } from './connect-session.js';
+import { disposable } from './disposal.js';
 import { createNamespaceEvents, type NamespaceEventOptions, type NamespaceEvents } from './namespace-events.js';
 import {
   createSubscription,
@@ -204,6 +206,11 @@ export interface RelaySubscriber {
   readonly maxAgeSupported: boolean;
   /** Close this connection and all requests on it. Idempotent. */
   close(): void;
+  /**
+   * `close()`, so `using` and `await using` release this connection at the end of the block, also when it throws. Defined
+   * only where the runtime has `Symbol.dispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.dispose](): void;
 }
 
 /**
@@ -303,7 +310,7 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
       consumers,
     );
 
-  return {
+  return disposable<RelaySubscriber>({
     closed,
     expiresAt: expiresAt === undefined ? undefined : new Date(expiresAt.getTime()),
     framing,
@@ -355,7 +362,7 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
       );
     },
     close,
-  };
+  });
 }
 
 /** Which product handler each product event reaches. */

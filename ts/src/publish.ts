@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import {
   createMoqtPublishSession,
   createSubgroupWriter,
@@ -25,6 +26,7 @@ import {
   publisherTimeouts,
   subscriberTimeouts,
 } from './delivery-timeouts.js';
+import { asyncDisposable } from './disposal.js';
 import { RelayError } from './errors.js';
 import { trackSendOptions } from './send-order.js';
 import { createSettlingGroups, type SettlingGroups } from './settling-groups.js';
@@ -423,6 +425,11 @@ export interface RelayPublisher {
    * acknowledged; any still unacknowledged after that may be lost. Idempotent.
    */
   close(): Promise<void>;
+  /**
+   * `close()`, so `await using` releases this connection at the end of the block, also when it throws. Defined only where
+   * the runtime has `Symbol.asyncDispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -837,7 +844,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
     () => lifetime.closed,
   );
 
-  return {
+  return asyncDisposable<RelayPublisher>({
     announced: publication.announced,
     closed,
     expiresAt: lifetime.expiresAt === undefined ? undefined : new Date(lifetime.expiresAt.getTime()),
@@ -853,7 +860,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       })();
       return shutdown;
     },
-  };
+  });
 }
 
 /**

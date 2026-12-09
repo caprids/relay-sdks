@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * The supervised subscriber: one subscriber connection at a time, replaced with backoff whenever it ends, and one
  * supervisor per wanted track that keeps a subscription to it open across connections, publisher restarts and
@@ -27,6 +28,7 @@ import { type ConnectRelaySubscriberOptions, connectRelaySubscriber, type RelayS
 import { assertTimeoutMs, type RelaySessionHooks, type TransportFraming } from './connect-session.js';
 import { diagnosticsOption, wantDiagnostics } from './diagnostics-report.js';
 import { DISCOVERY_LINGER_MS, type DiscoveryIndex, discoveryEnding, refusedForGood } from './discovery.js';
+import { disposable } from './disposal.js';
 import { RelayError } from './errors.js';
 import { type FillOptions, type FillRange, fillRequest, type RelayFill } from './fill.js';
 import {
@@ -282,6 +284,11 @@ export interface SupervisedSubscriber {
   publishingRoots(options: PublishingRootsOptions, handlers?: PublishingRootsHandlers): PublishingRoots;
   /** Stop reconnecting, cancel every want, close every publishing-roots view and close the connection. Idempotent. */
   close(): void;
+  /**
+   * `close()`, so `using` and `await using` release this supervisor at the end of the block, also when it throws. Defined
+   * only where the runtime has `Symbol.dispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.dispose](): void;
 }
 
 /**
@@ -433,7 +440,7 @@ export async function superviseRelaySubscriber(
   const wants = createWantSurface(supervisor, reporting);
   await supervisor.start();
 
-  return {
+  return disposable<SupervisedSubscriber>({
     get status() {
       return supervisor.status;
     },
@@ -448,7 +455,7 @@ export async function superviseRelaySubscriber(
     close() {
       void supervisor.stop({});
     },
-  };
+  });
 }
 
 /** The wants, their catch-ups and fills, and the publishing-roots views a supervisor's connections carry. */

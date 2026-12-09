@@ -163,6 +163,7 @@ function recordingPublisher(
     framing: 'webtransport',
     closed,
     close: vi.fn(async () => {}),
+    [Symbol.asyncDispose]: () => publisher.close(),
     registerStoredTrack() {
       throw new Error('the example fakes serve no stored tracks');
     },

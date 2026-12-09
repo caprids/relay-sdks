@@ -168,6 +168,20 @@ node hello.mjs
 It prints `received: hello, relay`. That line is what proves the round trip. A completed
 `writeText()` only means the transport accepted the object.
 
+On Node and in current Chromium and Firefox you can let a block close the connections instead, also when it throws.
+`await using` releases them in reverse order at the end of the enclosing block, here the module:
+
+```js
+await using subscriber = await connectSupervisedSubscriber({ getToken });
+// ... want, as above ...
+await using publisher = await connectRelayPublisher({ namespace, getToken });
+```
+
+Each disposer is exactly `close()`, so drop the two `close()` calls at the end. The connection and supervisor
+types, and `subscribeEvents` / `namespaceEvents` iterators, all support it; writers do not. Not every Safari defines
+`Symbol.asyncDispose`, and there the objects have no disposer, so a page that must run there keeps
+`try { ... } finally { await x.close() }`.
+
 With no `url`, both connections dial the hosted Relay with the token's root as the path, so the
 namespace is relative to the root. To use another endpoint, pass `url` to both calls. The
 publisher announces that namespace, and its `writeText()` waits for relay demand before it sends
@@ -668,6 +682,8 @@ try {
   events.close(); // also safe before iteration or while the loop body is awaiting other work
 }
 ```
+
+Where the runtime has `Symbol.dispose`, `using events = subscriber.subscribeEvents(...)` replaces the `try`/`finally`.
 
 The default capacity is **64 events**, lifecycle events included. It is a count limit, not a byte
 budget, and an object may be up to 16 MiB plus properties. Overflow discards the queued events,

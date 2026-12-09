@@ -22,6 +22,8 @@ players ([browser audio & video](https://www.caprid.com/docs/media/browser/)).
   WebSocket on TCP 443 ([networks without UDP](https://www.caprid.com/docs/relay/connecting/#networks-without-udp-typescript)).
 - **Credentials**: a short-lived Relay JWT authorized for the namespace you use (and an explicit
   `url` only for a relay other than the hosted one). The SDK consumes tokens; it does not issue them.
+- **TypeScript 5.2+** for the type declarations, which reference `lib="esnext.disposable"` for `await using`. Your own
+  `lib` setting does not need to include it. Older compilers work only with `skipLibCheck`.
 
 ## Install
 
@@ -62,6 +64,14 @@ await ticker.writeText('hello from @caprid/relay');
 console.log(await arrived);
 subscriber.close();
 await publisher.close();
+```
+
+Where the runtime supports explicit resource management (current Chromium, Firefox and Node, not every Safari),
+`await using` closes each connection when the block ends, also when it throws, in place of the two `close()` calls:
+
+```ts
+await using publisher = await connectSupervisedPublisher({ namespace, getToken });
+await using subscriber = await connectSupervisedSubscriber({ getToken });
 ```
 
 With no `url`, each connection dials the hosted Relay (`https://relay.mux.global`) rooted at the

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * The supervised relay: one connection that publishes and subscribes (`connectRelay`), replaced with backoff whenever
  * it ends and make-before-break before its credential expires. Each connection is a generation. Every published root
@@ -9,6 +10,7 @@
 import type { Diagnostics } from './client-diagnostics.js';
 import type { RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { diagnosticsOption } from './diagnostics-report.js';
+import { asyncDisposable } from './disposal.js';
 import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
 import { type ConnectRelaySessionOptions, connectRelay, type RelaySession } from './relay-session.js';
 import { createWantSurface, type WantSurface } from './supervised-subscriber.js';
@@ -141,6 +143,11 @@ export interface SupervisedRelay extends WantSurface {
    * `RelaySession.close()` does. Idempotent.
    */
   close(): Promise<void>;
+  /**
+   * `close()`, so `await using` releases this supervisor at the end of the block, also when it throws. Defined only where
+   * the runtime has `Symbol.asyncDispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -213,7 +220,7 @@ export async function superviseRelay(
   const wants = createWantSurface(supervisor, reporting);
   await supervisor.start();
 
-  return {
+  return asyncDisposable<SupervisedRelay>({
     get generation() {
       return supervisor.generation;
     },
@@ -249,5 +256,5 @@ export async function superviseRelay(
     },
     // A throwing onStatus reporting `closed` rejects the promise rather than throwing from the call.
     close: async () => supervisor.stop({}),
-  };
+  });
 }

@@ -1,9 +1,12 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * The bounded events iterator: a single consumer that queues events with a capacity and owns one
  * request, never the connection. `subscribeEvents` binds it to a subscription (see
  * `subscription.ts`) and turns the subscription's ending into the three subscription error classes;
  * `namespaceEvents` binds it to a namespace request (see `namespace-events.ts`).
  */
+
+import { disposable } from './disposal.js';
 import {
   type ProductSubscription,
   SubscriptionConnectionClosedError,
@@ -32,6 +35,11 @@ export interface SubscriptionEventOptions {
 export interface SubscriptionEvents extends AsyncIterableIterator<SubscriptionEvent> {
   /** Discard queued events and settle pending reads as EOF. Idempotent. */
   close(): void;
+  /**
+   * `close()`, so `using` and `await using` release this iterator and its subscription at the end of the block, also when it throws. Defined
+   * only where the runtime has `Symbol.dispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.dispose](): void;
   /** Called by `for await` on `break` or a throw: discards queued events, cancels the subscription, resolves done. */
   return(): Promise<IteratorResult<SubscriptionEvent>>;
 }
@@ -74,6 +82,11 @@ export interface BoundedEventSink<E> {
 export interface BoundedEvents<E> extends AsyncIterableIterator<E> {
   /** Discard queued events and settle pending reads as EOF. Idempotent. */
   close(): void;
+  /**
+   * `close()`, so `using` and `await using` release this iterator and its request at the end of the block, also when it throws. Defined
+   * only where the runtime has `Symbol.dispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.dispose](): void;
   /** Called by `for await` on `break` or a throw: discards queued events, cancels the request, resolves done. */
   return(): Promise<IteratorResult<E>>;
 }
@@ -151,7 +164,7 @@ export function createBoundedEvents<E>(
     // request to cancel, so cancel it now; the echo of that cancel is ignored above.
     if (ended) request.cancel(failure);
   }
-  return {
+  return disposable<BoundedEvents<E>>({
     [Symbol.asyncIterator]() {
       return this;
     },
@@ -180,5 +193,5 @@ export function createBoundedEvents<E>(
       counted = 0;
       return { done: true, value: undefined };
     },
-  };
+  });
 }
