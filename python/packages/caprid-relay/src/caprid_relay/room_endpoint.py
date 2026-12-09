@@ -5,11 +5,10 @@ Pure: it builds strings and connects nothing.
 """
 
 import re
-from collections.abc import Sequence
 from typing import overload
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
-from ._validation import namespace_fields
+from ._validation import Namespace, namespace_fields
 
 # The characters a room field may hold: what a URL path carries unchanged in every parser and
 # moq-relay reads back as the same field. The relay does not percent-decode the path, so a field that
@@ -68,9 +67,9 @@ def _parse_endpoint(url: object) -> tuple[str, bool]:
 
 
 @overload
-def room_endpoint(room: Sequence[str], /) -> str: ...
+def room_endpoint(room: Namespace, /) -> str: ...
 @overload
-def room_endpoint(endpoint: str, room: Sequence[str], /) -> str: ...
+def room_endpoint(endpoint: str, room: Namespace, /) -> str: ...
 def room_endpoint(*args: object) -> str:
     """Root an endpoint at a room.
 

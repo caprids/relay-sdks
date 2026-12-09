@@ -44,6 +44,7 @@ PUBLIC_NAMES = [
     "MoqTrackSource",
     "MoqtObject",
     "MoqtTransport",
+    "Namespace",
     "NamespaceEvent",
     "NamespaceEvents",
     "ObjectEvent",

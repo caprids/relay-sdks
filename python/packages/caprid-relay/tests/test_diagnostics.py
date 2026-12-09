@@ -602,7 +602,7 @@ def test_checks_its_arguments_when_following() -> None:
     with pytest.raises(TypeError):
         follow_diagnostics(FakeSubscriber(), ["p1"], {})  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError):
-        follow_diagnostics(FakeSubscriber(), "p1", FollowDiagnosticsHandlers())
+        follow_diagnostics(FakeSubscriber(), "p1", FollowDiagnosticsHandlers())  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError):
         follow_diagnostics(FakeSubscriber(), ["p1"], FollowDiagnosticsHandlers(), key=7)  # ty: ignore[invalid-argument-type]
 

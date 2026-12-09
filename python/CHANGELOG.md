@@ -6,6 +6,12 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking** (types only), `caprid-relay`: every namespace, root and prefix parameter is now typed `Namespace`
+  (`tuple[str, ...] | list[str]`, exported from `caprid_relay`) instead of `Sequence[str]`. A `str` is itself a
+  `Sequence[str]`, so a slash path such as `subscribe("acme/room", "video")` or `room_endpoint("acme")` passed the type
+  checker and raised `TypeError` at run time; now the type checker refuses it. Run-time checks are unchanged: another
+  sequence of strings, such as a `deque`, still works, but wrap it in `tuple(...)` to satisfy the type checker.
+
 ## 0.7.2
 
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can

@@ -30,6 +30,7 @@ from ._awaitable import RelayAwaitable
 from ._subscription import RelaySubscription, SubscriptionEnd, SubscriptionEndKind
 from ._supervision import SupervisedStatus, SupervisionBackoff
 from ._supervisor import SupervisedPublication
+from ._validation import Namespace
 from .cancellation import CancellationToken, Cancelled
 from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
 from .connect_session import ConnectingTransport, Framing, RelayCredential, RelayTransportFactory
@@ -83,6 +84,7 @@ __all__ = [
     "MoqTrackSource",
     "MoqtObject",
     "MoqtTransport",
+    "Namespace",
     "NamespaceEvent",
     "NamespaceEvents",
     "ObjectEvent",
