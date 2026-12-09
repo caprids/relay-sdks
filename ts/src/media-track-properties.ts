@@ -7,11 +7,8 @@ import { DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY } from './va
 /** What a media track carries, which decides its default delivery timeout and priorities. */
 export type MediaKind = 'audio' | 'video';
 
-/**
- * Options for {@link mediaTrackProperties} on an audio track, and the options either kind takes. Audio takes neither a
- * keyframe interval nor a target latency.
- */
-export interface AudioTrackPropertiesOptions {
+/** The options {@link mediaTrackProperties} takes for either kind. */
+export interface MediaTrackPropertiesBaseOptions {
   /** The subgroup timeout in microseconds, a positive integer, replacing the default for either kind. */
   subgroupTimeoutUs?: number;
   /**
@@ -21,8 +18,16 @@ export interface AudioTrackPropertiesOptions {
   publisherPriority?: number;
 }
 
+/** Options for {@link mediaTrackProperties} on an audio track. */
+export interface AudioTrackPropertiesOptions extends MediaTrackPropertiesBaseOptions {
+  /** Video only: audio takes no keyframe interval. */
+  keyframeIntervalUs?: never;
+  /** Video only: audio takes no target latency. */
+  targetLatencyUs?: never;
+}
+
 /** Options for {@link mediaTrackProperties} on a video track. Every duration is a positive integer number of microseconds. */
-export interface VideoTrackPropertiesOptions extends AudioTrackPropertiesOptions {
+export interface VideoTrackPropertiesOptions extends MediaTrackPropertiesBaseOptions {
   /**
    * The encoder's keyframe interval. If it is not known up front, as with live WebRTC ingest, pass the longest interval
    * the source is expected to use, or 2,000,000 (2 s), the interval live platforms usually ask encoders for. It sizes

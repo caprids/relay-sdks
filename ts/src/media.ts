@@ -57,6 +57,7 @@ export {
 export {
   type AudioTrackPropertiesOptions,
   type MediaKind,
+  type MediaTrackPropertiesBaseOptions,
   type MediaTrackPropertiesOptions,
   mediaSubscribeParameters,
   mediaTrackProperties,
