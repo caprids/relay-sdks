@@ -6,6 +6,22 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking** (types only), `caprid-relay`, `caprid-moq-media`: calls the type hints allowed but the code refused at
+  runtime are now type errors under a type checker (#466). Only calls that already raised are refused, plus the two
+  noted below (audio's ignored arguments, and a computed transcript `final`); nothing changes at runtime.
+  - `media_track_properties` is overloaded on its kind: `"video"` requires `keyframe_interval_us`, and `"audio"` takes
+    neither `keyframe_interval_us` nor `target_latency_us`, which it always ignored: such a call never raised but is now
+    refused; drop them. If the keyframe interval is not known up front, as with live WebRTC ingest, pass the longest
+    interval the source is expected to use, or `2_000_000` (2 s).
+  - `build_transcript_segment` requires `until_us` when `final` may be `True`. A call that passes `final=until_us is not
+    None` with an optional `until_us` is now refused, though it never raised; branch on `until_us` instead, as the voice
+    bot example now does.
+- **Breaking** (types only), `caprid-relay`: every namespace, root and prefix parameter is now typed `Namespace`
+  (`tuple[str, ...] | list[str]`, exported from `caprid_relay`) instead of `Sequence[str]`. A `str` is itself a
+  `Sequence[str]`, so a slash path such as `subscribe("acme/room", "video")` or `room_endpoint("acme")` passed the type
+  checker and raised `TypeError` at run time; now the type checker refuses it. Run-time checks are unchanged: another
+  sequence of strings, such as a `deque`, still works, but wrap it in `tuple(...)` to satisfy the type checker.
+
 ## 0.7.2
 
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can

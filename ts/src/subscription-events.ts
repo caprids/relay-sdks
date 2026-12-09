@@ -36,8 +36,8 @@ export interface SubscriptionEvents extends AsyncIterableIterator<SubscriptionEv
   /** Discard queued events and settle pending reads as EOF. Idempotent. */
   close(): void;
   /**
-   * `close()`, so `using` and `await using` release this iterator and its subscription at the end of the block, also when it throws. Defined
-   * only where the runtime has `Symbol.dispose`; see spec/behavior.md, "Scoped release".
+   * Calls `close()` to release this iterator and its subscription when a `using` or `await using` block exits,
+   * including when the block throws. Installed only where the runtime defines `Symbol.dispose`.
    */
   [Symbol.dispose](): void;
   /** Called by `for await` on `break` or a throw: discards queued events, cancels the subscription, resolves done. */
@@ -83,8 +83,8 @@ export interface BoundedEvents<E> extends AsyncIterableIterator<E> {
   /** Discard queued events and settle pending reads as EOF. Idempotent. */
   close(): void;
   /**
-   * `close()`, so `using` and `await using` release this iterator and its request at the end of the block, also when it throws. Defined
-   * only where the runtime has `Symbol.dispose`; see spec/behavior.md, "Scoped release".
+   * Calls `close()` to release this iterator and its request when a `using` or `await using` block exits, including
+   * when the block throws. Installed only where the runtime defines `Symbol.dispose`.
    */
   [Symbol.dispose](): void;
   /** Called by `for await` on `break` or a throw: discards queued events, cancels the request, resolves done. */

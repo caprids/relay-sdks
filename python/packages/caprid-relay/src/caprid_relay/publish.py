@@ -39,7 +39,7 @@ from moq_core import (
 
 from ._awaitable import RelayAwaitable
 from ._settling_groups import SettlingGroups
-from ._validation import namespace_fields, track_name, track_property_pairs
+from ._validation import Namespace, namespace_fields, track_name, track_property_pairs
 from ._write_slot import RelayGroupWriter, RelayTrackWriter, WriteSlotDependencies, _observe, no_publish_grant_error
 from .cancellation import CancellationToken
 from .connect_session import (
@@ -582,7 +582,7 @@ def _namespace_ended(cause: BaseException | None) -> RelayError:
 async def connect_relay_publisher(
     url: str | None = None,
     *,
-    namespace: Sequence[str],
+    namespace: Namespace,
     get_token: TokenProvider | None = None,
     cancellation: CancellationToken | None = None,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,

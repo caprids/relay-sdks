@@ -1,11 +1,11 @@
 /// <reference lib="esnext.disposable" preserve="true" />
 /**
- * Scoped release (`using` / `await using`) for the connection, supervisor and event-view types: each disposer is
- * exactly `close()`, as Python's `__aexit__` is. See spec/behavior.md, "Scoped release".
+ * Scoped release (`using` and `await using`) for connections, supervisors, and event views. Each disposer calls
+ * `close()`, matching Python's `__aexit__`. See spec/behavior.md, "Scoped release".
  *
- * A disposer is installed only where the runtime defines the symbol, and never as a polyfill: the package has no side
- * effects, so it does not patch `Symbol` in host apps. It is non-enumerable, so spreading an object (as `connectRelay`
- * spreads its subscriber) does not copy it.
+ * These helpers install a disposer only where the runtime defines the symbol and never polyfill it. The package has
+ * no side effects and does not patch `Symbol` in host apps. The property is non-enumerable, so spreading an object
+ * (as `connectRelay` spreads its subscriber) does not copy it.
  */
 
 /** The well-known symbols this runtime defines, as `Symbol` itself carries them; injectable so tests can omit them. */

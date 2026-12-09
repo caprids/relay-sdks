@@ -20,16 +20,31 @@ each section says what changed and what to do about it. How to cut a release is 
   was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did. A relay that ends the
   WebTransport session before its SETUP still keeps the session on WebTransport when that is seen before a WebSocket
   is ready; a WebSocket that is ready first has taken the session by then, and the relay's answer comes from it.
-- `@caprid/relay`: connections, supervisors and event views support `await using`
-  ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
-  `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
-  throws. Each disposer is exactly `close()`: `[Symbol.asyncDispose]` on `RelaySession`, `RelayPublisher`,
-  `SupervisedPublisher` and `SupervisedRelay`, `[Symbol.dispose]` on `RelaySubscriber`, `SupervisedSubscriber`,
-  `SubscriptionEvents` and `NamespaceEvents`. It is installed only where the runtime defines the symbol (current
-  Chromium, Firefox and Node, not every Safari), with no polyfill; elsewhere nothing changes. Writers and publications
-  are not disposable. Two type-checking notes: a hand-written implementation of one of these interfaces, such as a test
-  double, needs the new member, and a consumer that checks library types (`skipLibCheck: false`) needs TypeScript 5.2
-  or later.
+- **Breaking** (types only), `@caprid/relay`, `@caprid/moq-media`: options the types allowed but the code refused at
+  runtime are now type errors (#466). Only calls that already threw stop compiling, plus the two noted below (audio's
+  ignored options, and a computed transcript `final`); the runtime checks are unchanged for JavaScript callers.
+  - `mediaTrackProperties` is overloaded on its kind: `'video'` requires `keyframeIntervalUs`
+    (`VideoTrackPropertiesOptions`), and `'audio'` takes neither `keyframeIntervalUs` nor `targetLatencyUs`
+    (`AudioTrackPropertiesOptions`), which it always ignored: such a call never threw but no longer compiles; drop them.
+    `MediaTrackPropertiesOptions` is now the union of the two, which share `MediaTrackPropertiesBaseOptions`. If the
+    keyframe interval is not known up front, as with live WebRTC ingest, pass the longest interval the source is
+    expected to use, or `2_000_000` (2 s).
+  - `FrameSequencerOptions` is a union on `grouping`: `lateDropUs`, a `reorderWindowUs` above zero and
+    `timestampPlayout` type-check only with `grouping: 'frame'` (`FrameGroupingSequencerOptions`), not under the default
+    keyframe grouping (`KeyframeGroupingSequencerOptions`). Both share `FrameSequencerBaseOptions`.
+  - `buildTranscriptSegment` requires `untilUs` when `final` may be `true`: `TranscriptSegmentInput` is now
+    `InterimTranscriptSegmentInput` (`final` absent or `false`, `untilUs` optional) or `EndedTranscriptSegmentInput`
+    (`untilUs` and any `final`), both extending `TranscriptSegmentInputBase`. A call that sets `final: untilUs !==
+    undefined` with an optional `untilUs` no longer compiles, though it never threw; branch on `untilUs` instead.
+- `@caprid/relay`: connections, supervisors, and event views support `await using` (#621), matching Python's
+  `async with`. Writing `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` when the
+  block exits, including when it throws. Each disposer is `close()`. `RelaySession`, `RelayPublisher`,
+  `SupervisedPublisher`, and `SupervisedRelay` implement `[Symbol.asyncDispose]`; `RelaySubscriber`,
+  `SupervisedSubscriber`, `SubscriptionEvents`, and `NamespaceEvents` implement `[Symbol.dispose]`. The SDK installs
+  each disposer only where the runtime defines the symbol (current Chromium, Firefox, and Node, not every Safari)
+  and adds no polyfill; in other runtimes, behavior is unchanged. Writers and publications are not disposable.
+  Hand-written implementations of these interfaces, such as test doubles, must add the new member. Projects that
+  check library types (`skipLibCheck: false`) need TypeScript 5.2 or later.
 
 ## 0.9.0
 

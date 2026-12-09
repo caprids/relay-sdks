@@ -168,8 +168,8 @@ node hello.mjs
 It prints `received: hello, relay`. That line is what proves the round trip. A completed
 `writeText()` only means the transport accepted the object.
 
-On Node and in current Chromium and Firefox you can let a block close the connections instead, also when it throws.
-`await using` releases them in reverse order at the end of the enclosing block, here the module:
+In Node and current Chromium and Firefox, `await using` closes the connections in reverse order when the enclosing
+block exits, including when it throws. In this script, the enclosing block is the module:
 
 ```js
 await using subscriber = await connectSupervisedSubscriber({ getToken });
@@ -177,10 +177,10 @@ await using subscriber = await connectSupervisedSubscriber({ getToken });
 await using publisher = await connectRelayPublisher({ namespace, getToken });
 ```
 
-Each disposer is exactly `close()`, so drop the two `close()` calls at the end. The connection and supervisor
-types, and `subscribeEvents` / `namespaceEvents` iterators, all support it; writers do not. Not every Safari defines
-`Symbol.asyncDispose`, and there the objects have no disposer, so a page that must run there keeps
-`try { ... } finally { await x.close() }`.
+Each disposer is `close()`, so you can remove the two `close()` calls at the end. Connections, supervisors, and
+the `subscribeEvents` and `namespaceEvents` iterators all support `await using`; writers do not. Not every
+Safari version defines `Symbol.asyncDispose`, and the SDK installs no disposer where the symbol is absent, so
+pages targeting those Safari versions should keep `try { ... } finally { await x.close() }`.
 
 With no `url`, both connections dial the hosted Relay with the token's root as the path, so the
 namespace is relative to the root. To use another endpoint, pass `url` to both calls. The
@@ -686,7 +686,8 @@ try {
 }
 ```
 
-Where the runtime has `Symbol.dispose`, `using events = subscriber.subscribeEvents(...)` replaces the `try`/`finally`.
+Where the runtime defines `Symbol.dispose`, `using events = subscriber.subscribeEvents(...)` replaces the
+`try`/`finally` block.
 
 The default capacity is **64 events**, lifecycle events included. It is a count limit, not a byte
 budget, and an object may be up to 16 MiB plus properties. Overflow discards the queued events,
@@ -2000,7 +2001,7 @@ The publisher and the viewer set different things, under similar names:
 | `catchUpAfterUs` with `catchUp(key)` | viewer | Replaces the subscription at the live edge once frames keep arriving late. The want restarts with reason `'catch-up'` ([voice](#voice-delivery-per-direction)). |
 | `late` with `onCatchUp` on `createLatestValueReader` | viewer | Drops values your predicate calls late, and on the first one calls `onCatchUp`, where `catchUp(key)` replaces the subscription ([latest-wins values](#latest-wins-values)). |
 | `staleAfterMs` on `want` | viewer | Resubscribes a track that has been silent that long. The want restarts with reason `'stale'`. Use it only for tracks that are never silent while live. |
-| `mediaTrackProperties(kind, { targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
+| `mediaTrackProperties('video', { keyframeIntervalUs, targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. Video requires the keyframe interval; if you don't know it up front, as with live WebRTC ingest, pass the longest your source is expected to use, or `2_000_000` (2 s). |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
 
 ## Client diagnostics

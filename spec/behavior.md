@@ -223,20 +223,22 @@ against that file.
 
 ### Scoped release
 
-Connections, supervisors and event views can be released by scope: `async with` in Python,
-`await using` (or `using`) in TypeScript. Leaving the scope is a clean `close()`, on a normal exit
-and when the block raises; `close()` does not see the exception, which propagates unchanged
-unless `close()` itself fails (a supervisor whose status callback throws on `closed`). Then
-Python raises the `close()` failure with the block's exception as its context, and TypeScript a
-`SuppressedError` holding both. Releasing after
-`close()`, or twice, does nothing more, since every `close()` here is idempotent. Both SDKs offer
-it on the subscriber, the publisher, the connection that does both, the three supervisors, and the
-bounded event iterators (`subscribeEvents` / `subscribe_events`, `namespaceEvents` /
-`namespace_events`). TypeScript's disposer is `[Symbol.asyncDispose]` where `close()` returns a
-promise and `[Symbol.dispose]` where it returns nothing; `await using` takes either. It is installed
-only where the runtime defines the symbol, without a polyfill, so elsewhere the objects are
-unchanged and the application closes them itself. Writers, publications and players are not
-scoped: releasing a writer on an exception would end a truncated group as if it were complete.
+Connections, supervisors, and event views support scoped release through `async with` in Python and
+`await using` (or `using`) in TypeScript. Exiting the scope calls `close()`, whether the block
+finishes normally or raises. `close()` does not receive the exception, and the exception propagates
+unchanged unless `close()` itself fails (for example, when a supervisor's status callback throws on
+`closed`). When `close()` fails while an exception is active, Python raises the `close()` error with
+the block's exception as its context, and TypeScript throws a `SuppressedError` holding both.
+Because every `close()` on these types is idempotent, releasing after `close()` or releasing twice
+is a no-op. Both SDKs support scoped release on the subscriber, the publisher, the connection that
+does both, the three supervisors, and the bounded event iterators (`subscribeEvents` /
+`subscribe_events`, `namespaceEvents` / `namespace_events`). In TypeScript, types whose `close()`
+returns a promise implement `[Symbol.asyncDispose]`, and types whose `close()` returns `void`
+implement `[Symbol.dispose]`; `await using` accepts either. The TypeScript SDK installs each
+disposer only where the runtime defines the symbol and adds no polyfill. Elsewhere, the objects are
+unchanged and the application calls `close()` directly. Writers, publications, and players do not
+support scoped release. Closing a writer on an exception would end a truncated group as if it were
+complete.
 
 ## Error identities and operation phases
 
@@ -332,7 +334,7 @@ connection state, because it depends on the connection's registry.
 
 | Argument | Rule | `TypeError` in both languages | `RangeError` (TypeScript) / `ValueError` (Python) | Checked at |
 | --- | --- | --- | --- | --- |
-| Namespace | 1 to 32 non-empty string fields in an array (TypeScript) or a list or tuple (Python); sent verbatim, never split or joined on `/`. The 32-field limit is `limits.maxNamespaceFields` in `protocol.json`. A discovery prefix follows the same rule. | any other container, including a single string; no fields; a field that is not a non-empty string | more than 32 fields | `connectRelayPublisher` / `connect_relay_publisher`; `publish` on a connection that publishes and subscribes; `subscribe`, `subscribeEvents` / `subscribe_events`, `trackSource.subscribe` / `track_source.subscribe`; the prefix of `namespaceEvents` / `namespace_events` |
+| Namespace | 1 to 32 non-empty string fields in an array (TypeScript) or a list or tuple (Python, typed `Namespace`, so a type checker refuses a string too); sent verbatim, never split or joined on `/`. The 32-field limit is `limits.maxNamespaceFields` in `protocol.json`. A discovery prefix follows the same rule. | any other container, including a single string; no fields; a field that is not a non-empty string | more than 32 fields | `connectRelayPublisher` / `connect_relay_publisher`; `publish` on a connection that publishes and subscribes; `subscribe`, `subscribeEvents` / `subscribe_events`, `trackSource.subscribe` / `track_source.subscribe`; the prefix of `namespaceEvents` / `namespace_events` |
 | Track name | A non-empty string, in both roles. | anything else | | `registerTrack` / `register_track`; the three subscriber entry points |
 | Properties | A list of `{type, value}` pairs. `type` is a non-negative integer; an even type carries a non-negative integer, an odd type carries bytes, which are copied. Integers are bounded by what the language's core varint carries: 2^53-1 in TypeScript, 2^64-1 in Python. Each byte value is at most `limits.maxPropertyValueBytes` (its 16-bit wire length). A track's properties encode to at most `limits.maxTrackPropertiesBytes` (65,525 bytes, the room SUBSCRIBE_OK leaves them), hold at most `relay.limits.maxTrackProperties` (64) pairs, and keep Default Publisher Priority (`0x0E`) at most 255 and Default Publisher Group Order (`0x22`) at 1 or 2 (`trackProperties`, draft-22 §10.4 and §10.5), because otherwise the track registers but every subscribe to it fails while the publisher's writes time out. An object's properties on `write` encode to at most `relay.limits.maxObjectPropertiesBytes` (64 KiB), because the relay drops a larger object without an error to either side. The SDK measures the encoding with the core's own encoder before any slot or stream is taken. | not a list; a pair without the shape; a type or integer value that is not a non-negative integer the varint carries; bytes where an integer belongs or an integer where bytes belong | a byte value longer than its wire length; a list whose encoding exceeds its bound; track properties with more than 64 pairs, or a `0x0E` or `0x22` value draft-22 rules out | `registerTrack` / `register_track`; `write` on a track or group writer |
 | Endpoint | A string holding an absolute `https` URL with a host and no fragment or userinfo. A `jwt` query parameter, when present, is not empty; this holds for every `jwt` parameter when there are several. Or no endpoint at all (`undefined` in TypeScript, `None` in Python), when the token roots it (Token root). | not a string, including `null` in TypeScript; a string that does not parse as an absolute URL, including an `https` URL with no host | another scheme; a fragment or userinfo; an empty `jwt` parameter | `connectRelaySubscriber` / `connect_relay_subscriber`, `connectRelayPublisher` / `connect_relay_publisher` |
@@ -2374,7 +2376,11 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   SUBGROUP_DELIVERY_TIMEOUT, in whole milliseconds rounded up from microseconds. Audio's is 500 ms.
   Video's is the [target latency](../CONTEXT.md) less the keyframe interval, and never less than the
   interval. The target latency defaults to twice the interval, so video's default is one interval.
-  An explicit subgroup timeout replaces either default. It is a track property because moq-relay
+  An explicit subgroup timeout replaces either default. Both SDKs' types require the keyframe
+  interval for video, and audio takes neither it nor a target latency; the runtime still refuses
+  video without one for callers the types do not reach. A publisher that does not know the interval
+  up front, such as a live WebRTC ingest, passes the longest the source is expected to use, or 2 s,
+  the interval live platforms usually ask encoders for. It is a track property because moq-relay
   reads an object's `0x06` as a Timestamp, and because the relay ignores both sides' values only the
   publisher's own enforcement applies.
   - No object timeout is set. The frame writer opens each group with its first frame, so an object
