@@ -689,7 +689,7 @@ language-specific names of the original examples, and the table maps them.
 | Concept | TypeScript | Python |
 | --- | --- | --- |
 | Video description | `VideoTrackInfo` | `VideoTrackInfo` |
-| Audio description | `AudioTrackInfo` | `AudioTrackInfo` |
+| Audio description | `AudioTrackInfo`: `OpusAudioTrackInfo` (every field defaults) or `OtherAudioTrackInfo` (`codec`, `samplerate` and `channelConfig` required) | `AudioTrackInfo` (raises unless Opus or given `samplerate` and `channel_config`) |
 | Data description | `DataTrackInfo` | `DataTrackInfo` |
 | Video or audio entry of the catalog's media list | `MediaTrackInfo` (`{ role: 'video' \| 'audio', ... }`), `MsfCatalogInput.media` | `VideoTrackInfo \| AudioTrackInfo`, `build_msf_catalog(media=...)` |
 | Render group / alternate group of a media track (msf-01 §5.2.11, §5.2.12) | `renderGroup`, `altGroup` | `render_group`, `alt_group` |

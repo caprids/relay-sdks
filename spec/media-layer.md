@@ -53,7 +53,7 @@ TypeScript. Each row is now a helper or SDK behavior:
 | Catalog track | The document re-sent on every relay subscription, transient failures retried while demand remains | Catalog service | Video.js `parse-source.ts`; the demand semantics in behavior.md |
 | Group mapping | A video group opened on each keyframe, deltas appended; audio one group per frame; after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts` |
 | Source URL | `moqt://host/path#msf:<ns>--catalog&c4m=<token>`, with every byte outside `[A-Za-z0-9_]` in a namespace field escaped as `.xx` | `composeMoqSource` | msf-01 §11.1; Video.js `parse-source.ts` |
-| Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder withholds an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
+| Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder rejects an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
 
 ## Where the line goes
 
@@ -264,8 +264,7 @@ The builder refuses:
   they play with the same companions. A viewer picks one track per alternate group within a
   render group, which is only well defined when the alternate group sits inside one render group.
 
-Each H.264 entry is still withheld until it has init data, so an alternate group can list fewer
-members than the caller passed. The media timeline's default `depends` is the first video track
+The media timeline's default `depends` is the first video track
 then the first audio track. Name the tracks to index others. Alternates are time-aligned but their
 group IDs are not (see [switching tracks](behavior.md#switching-tracks)), so a timeline's
 locations point into its first dependency only.
@@ -1645,8 +1644,6 @@ description and lists the track after video and audio, before data tracks:
   example (§5.6.9) does. It defaults to the video and then the audio track, whichever the catalog
   has, and every name must be a media track in the same catalog. A location does not say which
   track it is in, so the entries' locations point into the first track listed.
-- While every track it depends on is withheld (an `avc1` entry waiting for its avcC), the
-  timeline entry is withheld too.
 - The default track name is `timeline` (`MEDIA_TIMELINE_TRACK`).
 
 The Video.js MoQ player (`mmcc/moq`, checked 2026-10-07) does not subscribe to a media timeline

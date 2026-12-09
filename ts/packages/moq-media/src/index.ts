@@ -28,6 +28,8 @@ export {
   MSF_CATALOG_VERSION,
   type MsfCatalogInput,
   type MsfEndCatalogInput,
+  type OpusAudioTrackInfo,
+  type OtherAudioTrackInfo,
   type VideoTrackInfo,
 } from './catalog.js';
 export {

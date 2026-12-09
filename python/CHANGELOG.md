@@ -6,6 +6,19 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking**, `caprid-moq-media`: `build_msf_catalog` no longer publishes a wrong catalog without saying so
+  ([#618](https://github.com/muxinc/relay-sdks/issues/618)). Both cases used to succeed and break playback far from
+  the call.
+  - An H.264 (`avc1`/`avc3`) `VideoTrackInfo` without non-empty `init_data` raises `ValueError`. It used to be left
+    out of the catalog, so viewers got no video and nothing said why. Build the catalog once you have the avcC
+    (`H264Config.avcc`), as the examples already do. With every track listed, a media timeline's `depends` is now
+    always emitted as given, and an alternate group lists every member you pass.
+  - Audio defaults (48 kHz, stereo) apply only to Opus. `AudioTrackInfo(codec=...)` for any other codec, such as AAC
+    (`mp4a.40.2`), raises `ValueError` unless it gives `samplerate` and `channel_config`; the catalog used to carry
+    `samplerate: 48000, channelConfig: "2"`, which misconfigures the decoder of 44.1 kHz or mono AAC. Types:
+    `AudioTrackInfo.samplerate` is now `int | None` and `channel_config` `str | None`, both defaulting to `None`
+    (Opus still declares 48000 and `"2"` in the catalog).
+
 ## 0.7.2
 
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
