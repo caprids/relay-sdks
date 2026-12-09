@@ -32,6 +32,7 @@ import numpy as np
 
 from caprid_relay import (
     DEFAULT_ENDPOINT,
+    Namespace,
     PublisherGeneration,
     RelayError,
     RelayTrackWriter,
@@ -430,7 +431,7 @@ async def run_bot(
     publisher: SupervisedPublisher,
     subscriber: SupervisedSubscriber,
     *,
-    user_namespace: Sequence[str],
+    user_namespace: Namespace,
     respond: Respond = parrot,
     gate: EnergyGate | None = None,
     log: Log,

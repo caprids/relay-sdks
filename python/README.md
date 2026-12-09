@@ -45,7 +45,8 @@ A connect call with no `url` dials the hosted Relay, `https://relay.mux.global`,
 root as the path. A token rooted at `acme/rooms/42` connects to
 `https://relay.mux.global/acme/rooms/42`. The SDK reads the root from the token without verifying
 it, and the relay verifies the token. Name namespaces relative to the root: `["p", "a"]`, not
-`["acme", "rooms", "42", "p", "a"]`. The connection cannot reach outside that root. A token that is
+`["acme", "rooms", "42", "p", "a"]`. A namespace is a list or tuple of fields (the `Namespace` type), never a
+slash path: a type checker refuses `"p/a"`, and at run time it raises `TypeError`. The connection cannot reach outside that root. A token that is
 not a JWT, or has no `root` claim, raises `TypeError` before anything connects and tells you to pass
 `url` ([token-rooted endpoint](../spec/behavior.md#token-rooted-endpoint)).
 

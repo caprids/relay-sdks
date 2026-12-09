@@ -13,6 +13,7 @@ errors, raised before any connection state is consulted.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from typing import TypeAlias
 
 from moq_core import MAX_NAMESPACE_FIELDS, MAX_OBJECT_PAYLOAD_LENGTH, MAX_TRACK_PROPERTIES_LENGTH, KeyValuePair
 from moq_core.bytes import ByteWriter
@@ -42,6 +43,13 @@ DEFAULT_PUBLISHER_GROUP_ORDER = 0x22
 DEFAULT_PUBLISHER_GROUP_ORDERS = (1, 2)
 
 _NOT_A_SEQUENCE_OF_FIELDS = (str, bytes, bytearray, memoryview)
+
+Namespace: TypeAlias = tuple[str, ...] | list[str]
+"""A namespace, a root or a prefix as its fields in order: ``("acme", "room")`` or ``["acme", "room"]``.
+
+Not ``Sequence[str]``: a ``str`` is itself a sequence of strings, so ``"acme/room"`` would pass the type
+checker and raise ``TypeError`` at run time. Fields are sent verbatim, never split or joined on slashes.
+"""
 
 
 def namespace_fields(namespace: object) -> tuple[str, ...]:

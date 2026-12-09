@@ -22,8 +22,8 @@ players ([browser audio & video](https://www.caprid.com/docs/media/browser/)).
   WebSocket on TCP 443 ([networks without UDP](https://www.caprid.com/docs/relay/connecting/#networks-without-udp-typescript)).
 - **Credentials**: a short-lived Relay JWT authorized for the namespace you use (and an explicit
   `url` only for a relay other than the hosted one). The SDK consumes tokens; it does not issue them.
-- **TypeScript 5.2+** for the type declarations, which reference `lib="esnext.disposable"` for `await using`. Your own
-  `lib` setting does not need to include it. Older compilers work only with `skipLibCheck`.
+- **TypeScript 5.2+**: the type declarations reference `lib="esnext.disposable"` for `await using`. Your own `lib`
+  setting does not need to include it. Older TypeScript versions require `skipLibCheck: true`.
 
 ## Install
 
@@ -66,8 +66,8 @@ subscriber.close();
 await publisher.close();
 ```
 
-Where the runtime supports explicit resource management (current Chromium, Firefox and Node, not every Safari),
-`await using` closes each connection when the block ends, also when it throws, in place of the two `close()` calls:
+In Node and current Chromium and Firefox, `await using` replaces the two `close()` calls and closes each connection
+when the block exits, including when it throws (not every Safari version supports explicit resource management yet):
 
 ```ts
 await using publisher = await connectSupervisedPublisher({ namespace, getToken });
