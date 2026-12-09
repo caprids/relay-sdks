@@ -59,7 +59,7 @@ def test_checks_a_room_given_alone_as_it_checks_one_given_with_an_endpoint() -> 
     with pytest.raises(TypeError):
         room_endpoint([])
     with pytest.raises(TypeError):
-        room_endpoint("https://relay.example")  # a lone string is a string room, not an endpoint
+        room_endpoint("https://relay.example")  # ty: ignore[invalid-argument-type]  # a lone string is a string room, not an endpoint
 
 
 def test_refuses_more_than_two_arguments() -> None:

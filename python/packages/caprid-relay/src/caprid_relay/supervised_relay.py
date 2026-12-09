@@ -12,7 +12,7 @@ connections both publish and subscribe. See ``spec/behavior.md``, "Supervised re
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import TYPE_CHECKING, Self
 
@@ -30,7 +30,7 @@ from ._supervision import (
     rotate_before_option,
 )
 from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
-from ._validation import namespace_fields
+from ._validation import Namespace, namespace_fields
 from .cancellation import CancellationToken
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
@@ -91,7 +91,7 @@ class SupervisedRelay:
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
         return self._closed
 
-    def publish(self, root: Sequence[str], *, generations: bool = True) -> SupervisedPublication:
+    def publish(self, root: Namespace, *, generations: bool = True) -> SupervisedPublication:
         """Publish ``root`` on every connection, as the root followed by the connection's generation field,
         or with ``generations=False`` as the root itself, as :func:`connect_supervised_publisher` describes.
 
@@ -113,7 +113,7 @@ class SupervisedRelay:
     def want(
         self,
         key: str,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
         handlers: WantHandlers | None = None,
         *,
@@ -149,7 +149,7 @@ class SupervisedRelay:
         """Replace a want's accepted subscription at once, as :meth:`SupervisedSubscriber.catch_up` does."""
         self._wants.catch_up(key)
 
-    def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
+    def publishing_roots(self, prefix: Namespace, handlers: PublishingRootsHandlers) -> PublishingRoots:
         """Follow the roots publishing now under ``prefix``, as :meth:`SupervisedSubscriber.publishing_roots` does.
 
         It never reports a namespace under one of this supervised relay's own roots, also when the
