@@ -74,6 +74,7 @@ describe('public vocabulary', () => {
       framing: true,
       maxAgeSupported: true,
       close: true,
+      [Symbol.dispose]: true,
     } satisfies Record<keyof RelaySubscriber, true>;
     const publisher = {
       registerTrack: true,
@@ -84,6 +85,7 @@ describe('public vocabulary', () => {
       expiresAt: true,
       framing: true,
       close: true,
+      [Symbol.asyncDispose]: true,
     } satisfies Record<keyof RelayPublisher, true>;
     const writer = {
       hasDemand: true,

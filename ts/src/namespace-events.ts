@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * Namespace discovery: one SUBSCRIBE_NAMESPACE request from creation to its end, read through the
  * bounded events iterator `subscribeEvents` uses. The relay answers with the namespaces under the
@@ -81,6 +82,11 @@ export interface NamespaceEventOptions extends SubscriptionEventOptions {
 export interface NamespaceEvents extends AsyncIterableIterator<NamespaceEvent> {
   /** Discard queued events and settle pending reads as EOF. Idempotent. */
   close(): void;
+  /**
+   * `close()`, so `using` and `await using` release this iterator and its request at the end of the block, also when it throws. Defined
+   * only where the runtime has `Symbol.dispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.dispose](): void;
   /** Called by `for await` on `break` or a throw: discards queued events, cancels the request, resolves done. */
   return(): Promise<IteratorResult<NamespaceEvent>>;
 }

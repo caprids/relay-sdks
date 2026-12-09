@@ -93,6 +93,7 @@ export function fakePublisher(
       publisher.closeCalls += 1;
       publisher.end();
     },
+    [Symbol.asyncDispose]: () => publisher.close(),
     registerTrack(options) {
       if (isEnded) throw new RelayError('CLOSED', 'Relay publisher is closed', 'connection');
       if (tracks.has(options.track)) throw new RangeError('Track name is already registered');
@@ -277,6 +278,7 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
     close() {
       fake.end();
     },
+    [Symbol.dispose]: () => fake.close(),
     subscribe(options, handlers = {}) {
       if (isEnded) throw new RelayError('CLOSED', 'Relay connection is closed', 'connection');
       const subscribed = deferred<SubscribeOk>();
@@ -425,6 +427,7 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
           void iterator.return();
         },
         [Symbol.asyncIterator]: () => iterator,
+        [Symbol.dispose]: () => iterator.close(),
       };
       return iterator;
     },

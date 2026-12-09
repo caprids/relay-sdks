@@ -7,6 +7,17 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: connections, supervisors and event views support `await using`
+  ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
+  `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
+  throws. Each disposer is exactly `close()`: `[Symbol.asyncDispose]` on `RelaySession`, `RelayPublisher`,
+  `SupervisedPublisher` and `SupervisedRelay`, `[Symbol.dispose]` on `RelaySubscriber`, `SupervisedSubscriber`,
+  `SubscriptionEvents` and `NamespaceEvents`. It is installed only where the runtime defines the symbol (current
+  Chromium, Firefox and Node, not every Safari), with no polyfill; elsewhere nothing changes. Writers and publications
+  are not disposable. Two type-checking notes: a hand-written implementation of one of these interfaces, such as a test
+  double, needs the new member, and a consumer that checks library types (`skipLibCheck: false`) needs TypeScript 5.2
+  or later.
+
 ## 0.9.0
 
 - **Breaking**, `@caprid/relay-websocket`: `WebSocketSessionError` and `CloseInfo` are no longer exported. The other

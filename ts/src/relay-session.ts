@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * One Relay connection that publishes and subscribes: the subscriber's surface plus `publish()` for any number of
  * namespaces, over one MOQT session (`createMoqtDuplexSession`). See spec/behavior.md, "One connection that publishes and
@@ -12,6 +13,7 @@ import {
   openRelaySession,
   type RelaySessionHooks,
 } from './connect-session.js';
+import { asyncDisposable, disposable } from './disposal.js';
 import { RelayError } from './errors.js';
 import { createPublishHost, type RelayPublication } from './publish.js';
 import { namespaceFields } from './validation.js';
@@ -38,6 +40,11 @@ export interface RelaySession extends RelaySubscriber {
    * announces, close every subscription and request, and wait for the transport to close. Idempotent.
    */
   close(): Promise<void>;
+  /**
+   * `close()`, so `await using` releases this connection at the end of the block, also when it throws. Defined only where
+   * the runtime has `Symbol.asyncDispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -89,19 +96,21 @@ export async function connectRelay(options: ConnectRelaySessionOptions): Promise
   );
   let shutdown: Promise<void> | undefined;
 
-  return {
-    ...subscriber,
-    publish(namespace) {
-      // Arguments before connection state, as on the other entry points.
-      return host.publish(namespaceFields(namespace));
-    },
-    close() {
-      shutdown ??= (async () => {
-        await host.endAll();
-        lifetime.close();
-        await transportClosed;
-      })();
-      return shutdown;
-    },
-  };
+  return asyncDisposable<RelaySession>(
+    disposable<Omit<RelaySession, typeof Symbol.asyncDispose>>({
+      ...subscriber,
+      publish(namespace) {
+        // Arguments before connection state, as on the other entry points.
+        return host.publish(namespaceFields(namespace));
+      },
+      close() {
+        shutdown ??= (async () => {
+          await host.endAll();
+          lifetime.close();
+          await transportClosed;
+        })();
+        return shutdown;
+      },
+    }),
+  );
 }

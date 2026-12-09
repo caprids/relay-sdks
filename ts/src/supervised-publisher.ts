@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * The supervised publisher: one publisher connection at a time, replaced with backoff whenever it ends, each serving
  * the application's root namespace plus a fresh generation field, or with `generations: false` the root itself on
@@ -9,6 +10,7 @@
 import type { Diagnostics } from './client-diagnostics.js';
 import type { ConnectRelayOptions, RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { diagnosticsOption } from './diagnostics-report.js';
+import { asyncDisposable } from './disposal.js';
 import {
   type ConnectRelayPublisherOptions,
   connectRelayPublisher,
@@ -130,6 +132,11 @@ export interface SupervisedPublisher {
   rotate(): void;
   /** Stop reconnecting and close the live generation as `RelayPublisher.close()` does. Idempotent. */
   close(): Promise<void>;
+  /**
+   * `close()`, so `await using` releases this supervisor at the end of the block, also when it throws. Defined only where
+   * the runtime has `Symbol.asyncDispose`; see spec/behavior.md, "Scoped release".
+   */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -222,7 +229,7 @@ export async function superviseRelayPublisher(
   const publication = supervisor.publish(root, generations);
   await supervisor.start();
 
-  return {
+  return asyncDisposable<SupervisedPublisher>({
     get generation() {
       const generation = supervisor.generation;
       return generation === undefined ? undefined : { generation, namespace: served(generation) };
@@ -238,5 +245,5 @@ export async function superviseRelayPublisher(
     rotate: () => supervisor.rotate(),
     // A throwing onStatus reporting `closed` rejects the promise rather than throwing from the call.
     close: async () => supervisor.stop({}),
-  };
+  });
 }
