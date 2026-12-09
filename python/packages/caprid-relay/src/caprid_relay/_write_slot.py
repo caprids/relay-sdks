@@ -40,7 +40,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, TypeVar
 
-from moq_core import KeyValuePair, ObjectStatus
+from moq_core import KeyValuePair, ObjectStatus, int_property
 from moq_core.control_messages import STREAM_RESET_CODE
 
 from ._settling_groups import SettlingGroups
@@ -78,20 +78,10 @@ class _Timeouts:
 _NO_TIMEOUTS = _Timeouts()
 
 
-def _property_timeout(properties: Sequence[KeyValuePair], kind: int) -> int | None:
-    """The first ``kind`` property as a timeout, or ``None``: absent, or not an integer (ignored for timing)."""
-    for pair in properties:
-        if pair.type == kind:
-            value = pair.value
-            return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-    return None
-
-
 def _publisher_timeouts(properties: Sequence[KeyValuePair], fallback: _Timeouts) -> _Timeouts:
     """The publisher's values for a group: its first object's properties, else ``fallback`` (the track's)."""
-    object_timeout = _property_timeout(properties, OBJECT_DELIVERY_TIMEOUT)
-    subgroup_timeout = _property_timeout(properties, SUBGROUP_DELIVERY_TIMEOUT)
+    object_timeout = int_property(properties, OBJECT_DELIVERY_TIMEOUT)
+    subgroup_timeout = int_property(properties, SUBGROUP_DELIVERY_TIMEOUT)
     return _Timeouts(
         object=fallback.object if object_timeout is None else object_timeout,
         subgroup=fallback.subgroup if subgroup_timeout is None else subgroup_timeout,

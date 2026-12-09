@@ -27,7 +27,7 @@ the same in every language.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import ClassVar, Literal, TypeAlias
@@ -392,6 +392,28 @@ class KeyValuePair:
 
     type: int
     value: int | bytes
+
+
+def int_property(pairs: Iterable[KeyValuePair], type: int) -> int | None:
+    """The first integer value of ``type`` among ``pairs``, or ``None`` when none has one.
+
+    A byte value under an integer type, which only a hand-built pair can hold, is skipped, and so is a ``bool``.
+    """
+    for pair in pairs:
+        if pair.type == type and isinstance(pair.value, int) and not isinstance(pair.value, bool):
+            return pair.value
+    return None
+
+
+def bytes_property(pairs: Iterable[KeyValuePair], type: int) -> bytes | None:
+    """The first byte value of ``type`` among ``pairs``, or ``None`` when none has one.
+
+    An integer value under a byte type is skipped.
+    """
+    for pair in pairs:
+        if pair.type == type and isinstance(pair.value, bytes):
+            return pair.value
+    return None
 
 
 def encode_key_value_pairs(writer: ByteWriter, pairs: Sequence[KeyValuePair]) -> None:
@@ -1830,6 +1852,7 @@ __all__ = [
     "SubscribeTracks",
     "TrackNamespace",
     "TrackStatus",
+    "bytes_property",
     "compare_locations",
     "decode_control_message",
     "decode_key_value_pairs",
@@ -1858,6 +1881,7 @@ __all__ = [
     "encode_subscribe_ok",
     "encode_subscribe_tracks",
     "encode_track_status",
+    "int_property",
     "is_retryable_publish_done_status",
     "is_retryable_request_error_code",
     "resolve_moqt_protocol",

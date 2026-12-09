@@ -1093,6 +1093,18 @@ The SDK measures the encoding with the core's own encoder, so an oversized prope
 stream. The SDK adds no default timescale, timestamp, or LOC media packaging. An object's payload is
 limited to 16 MiB.
 
+`prop_int` and `prop_bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop_int` raises `TypeError` for an odd type, and `prop_bytes` for an even one.
+On the way back, `int_property`, `bytes_property` and `publisher_priority_of` return the value already
+narrowed, or `None` when there is none. `moq_media` adds `loc_timescale` and `loc_video_config`:
+
+```python
+from caprid_relay import OBJECT_DELIVERY_TIMEOUT, int_property, prop_int
+
+track_properties = [prop_int(OBJECT_DELIVERY_TIMEOUT, 500)]
+timeout_ms = int_property(track_properties, OBJECT_DELIVERY_TIMEOUT)  # int | None
+```
+
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
 earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object
 Timestamp (`0x10`, or the older `0x06`) survives, rescaled to microseconds by the declared Timescale

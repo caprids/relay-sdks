@@ -17,6 +17,15 @@ each section says what changed and what to do about it. How to cut a release is 
   are not disposable. Two type-checking notes: a hand-written implementation of one of these interfaces, such as a test
   double, needs the new member, and a consumer that checks library types (`skipLibCheck: false`) needs TypeScript 5.2
   or later.
+- `@caprid/relay`, `@caprid/moq-core`, `@caprid/moq-media`: typed constructors and readers for track and object
+  properties ([#620](https://github.com/muxinc/relay-sdks/issues/620)). `prop.int(type, value)` and
+  `prop.bytes(type, value)` build a property in the form its type requires and throw a `TypeError` on the wrong parity
+  (an even type carries an integer, an odd one bytes) as soon as the property is made. `intProperty(properties, type)`
+  and `bytesProperty(properties, type)` (in `@caprid/moq-core`, re-exported by `@caprid/relay`) and
+  `publisherPriorityOf(properties)` return the value already narrowed, so reading a received property needs no cast.
+  `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`. `@caprid/relay` now also exports
+  `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. The raw `{ type, value }`
+  shape is still accepted everywhere. Nothing to change in an application.
 
 ## 0.9.0
 

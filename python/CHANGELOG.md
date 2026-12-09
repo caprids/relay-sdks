@@ -6,6 +6,16 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`, `caprid-moq-core`, `caprid-moq-media`: typed constructors and readers for track and object
+  properties ([#620](https://github.com/muxinc/relay-sdks/issues/620)), as in the TypeScript SDK. `prop_int(type, value)`
+  and `prop_bytes(type, value)` build a `KeyValuePair` in the form its type requires and raise `TypeError` on the wrong
+  parity (an even type carries an integer, an odd one bytes) as soon as the property is made.
+  `int_property(properties, type)` and `bytes_property(properties, type)` (in `caprid-moq-core`, re-exported by
+  `caprid-relay`) and `publisher_priority_of(properties)` return `int | None` or `bytes | None`, so a type checker needs
+  no `isinstance` narrowing. `moq_media` adds `loc_timescale` and `loc_video_config`. `caprid_relay` now also exports
+  `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. A hand-built `KeyValuePair`
+  is still accepted everywhere. Nothing to change in an application.
+
 ## 0.7.2
 
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
