@@ -95,6 +95,7 @@ function recordingPublisher(
     framing: 'webtransport',
     closed: connectionClosed,
     close: async () => {},
+    [Symbol.asyncDispose]: async () => {},
     registerStoredTrack() {
       throw new Error('the example fakes serve no stored tracks');
     },

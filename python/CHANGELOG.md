@@ -6,6 +6,8 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+## 0.7.2
+
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
   deliver its snapshot in one stream read, and the SDK queued all of it before the reader ran, so at the default
   capacity of 64 a prefix with more than about 65 namespaces announced overflowed even a reader that was already
