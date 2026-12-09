@@ -55,10 +55,13 @@ export {
   type LatestValueStats,
 } from './latest-value-reader.js';
 export {
+  type AudioTrackPropertiesOptions,
   type MediaKind,
+  type MediaTrackPropertiesBaseOptions,
   type MediaTrackPropertiesOptions,
   mediaSubscribeParameters,
   mediaTrackProperties,
+  type VideoTrackPropertiesOptions,
 } from './media-track-properties.js';
 export {
   createPresenceView,
