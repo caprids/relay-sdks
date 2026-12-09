@@ -367,6 +367,19 @@ def test_transcript_segment_errors(vector: dict[str, Any]) -> None:
         transcript_input(vector["input"])
 
 
+def test_a_final_transcript_segment_without_until_us_is_a_type_error_as_at_runtime() -> None:
+    with pytest.raises(ValueError):
+        media.build_transcript_segment(seq=0, from_us=0, text="hi", final=True)  # ty: ignore[invalid-argument-type]
+
+
+def test_takes_an_interim_segment_without_until_us_and_a_computed_final_flag_with_it() -> None:
+    def build(final: bool, until_us: int) -> bytes:
+        return media.build_transcript_segment(seq=0, from_us=0, text="hi", until_us=until_us, final=final)
+
+    assert media.build_transcript_segment(seq=0, from_us=0, text="hi", final=False)
+    assert build(True, 10)
+
+
 @pytest.mark.parametrize("vector", VECTORS["transcriptSegmentReads"], ids=lambda v: v["name"])
 def test_transcript_segment_reads(vector: dict[str, Any]) -> None:
     read = media.parse_transcript_segment(vector["json"].encode("utf-8"))

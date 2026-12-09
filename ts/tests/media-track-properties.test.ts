@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { mediaTrackProperties } from '../src/media.js';
+import { mediaTrackProperties, type VideoTrackPropertiesOptions } from '../src/media.js';
 import { trackPropertyPairs } from '../src/validation.js';
 
 const SUBGROUP_DELIVERY_TIMEOUT = 0x06;
@@ -51,10 +51,14 @@ describe('mediaTrackProperties', () => {
     }
   });
 
-  it('ignores the keyframe interval and target latency for audio', () => {
+  it('ignores the keyframe interval and target latency for audio, which its type does not take', () => {
     expect(
+      // @ts-expect-error audio takes neither a keyframe interval nor a target latency.
       timeoutMs(mediaTrackProperties('audio', { keyframeIntervalUs: 2_000_000, targetLatencyUs: 8_000_000 })),
     ).toBe(500);
+    const video: VideoTrackPropertiesOptions = { keyframeIntervalUs: 2_000_000 };
+    // @ts-expect-error not even through a variable typed for video.
+    expect(timeoutMs(mediaTrackProperties('audio', video))).toBe(500);
   });
 
   it('gives video one keyframe interval by default: twice the interval, less the interval', () => {
@@ -98,8 +102,10 @@ describe('mediaTrackProperties', () => {
     expect(() => mediaTrackProperties('data' as never)).toThrow(RangeError);
   });
 
-  it('refuses video without a keyframe interval', () => {
+  it('refuses video without a keyframe interval, which its type requires', () => {
+    // @ts-expect-error video requires keyframeIntervalUs.
     expect(() => mediaTrackProperties('video')).toThrow(TypeError);
+    // @ts-expect-error video requires keyframeIntervalUs, even with a subgroup timeout.
     expect(() => mediaTrackProperties('video', { subgroupTimeoutUs: 1_000_000 })).toThrow(TypeError);
   });
 

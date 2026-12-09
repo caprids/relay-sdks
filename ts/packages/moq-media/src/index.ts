@@ -97,9 +97,12 @@ export {
 export {
   createFrameSequencer,
   type FrameDiscontinuity,
+  type FrameGroupingSequencerOptions,
   type FrameSequencer,
+  type FrameSequencerBaseOptions,
   type FrameSequencerOptions,
   type FrameSequencerStats,
+  type KeyframeGroupingSequencerOptions,
   type MissingGroups,
   type SequencedFrame,
   type SequencerPoll,
@@ -119,6 +122,8 @@ export {
 export {
   buildTranscriptSegment,
   createTranscript,
+  type EndedTranscriptSegmentInput,
+  type InterimTranscriptSegmentInput,
   parseTranscriptSegment,
   TRANSCRIPT_TRACK,
   type Transcript,
@@ -126,6 +131,7 @@ export {
   type TranscriptLine,
   type TranscriptSegment,
   type TranscriptSegmentInput,
+  type TranscriptSegmentInputBase,
 } from './transcript.js';
 export {
   canvasRenderer,

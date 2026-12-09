@@ -349,6 +349,16 @@ describe('shared media vectors', () => {
     it(`rejects transcript payload ${vector.name}`, () =>
       expect(() => media.parseTranscriptSegment(utf8(vector.json))).toThrow());
   }
+  it('refuses a final transcript segment without untilUs in its type, as at runtime', () => {
+    // @ts-expect-error a final segment needs untilUs.
+    expect(() => media.buildTranscriptSegment({ seq: 0, fromUs: 0, text: 'hi', final: true })).toThrow(RangeError);
+  });
+  it('takes an interim transcript segment without untilUs, and a computed final flag with untilUs', () => {
+    const build = (final: boolean, untilUs: number) =>
+      media.buildTranscriptSegment({ seq: 0, fromUs: 0, untilUs, text: 'hi', final });
+    expect(media.buildTranscriptSegment({ seq: 0, fromUs: 0, text: 'hi', final: false })).toBeInstanceOf(Uint8Array);
+    expect(build(true, 10)).toBeInstanceOf(Uint8Array);
+  });
   const cutRange = (raw: { fromUs?: string; untilUs: string }) => ({
     ...(raw.fromUs === undefined ? {} : { fromUs: Number(raw.fromUs) }),
     untilUs: Number(raw.untilUs),
