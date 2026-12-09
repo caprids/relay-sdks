@@ -7,16 +7,15 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
-- `@caprid/relay`: connections, supervisors and event views support `await using`
-  (#621), as Python's `async with` already does:
-  `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
-  throws. Each disposer is exactly `close()`: `[Symbol.asyncDispose]` on `RelaySession`, `RelayPublisher`,
-  `SupervisedPublisher` and `SupervisedRelay`, `[Symbol.dispose]` on `RelaySubscriber`, `SupervisedSubscriber`,
-  `SubscriptionEvents` and `NamespaceEvents`. It is installed only where the runtime defines the symbol (current
-  Chromium, Firefox and Node, not every Safari), with no polyfill; elsewhere nothing changes. Writers and publications
-  are not disposable. Two type-checking notes: a hand-written implementation of one of these interfaces, such as a test
-  double, needs the new member, and a consumer that checks library types (`skipLibCheck: false`) needs TypeScript 5.2
-  or later.
+- `@caprid/relay`: connections, supervisors, and event views support `await using` (#621), matching Python's
+  `async with`. Writing `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` when the
+  block exits, including when it throws. Each disposer is `close()`. `RelaySession`, `RelayPublisher`,
+  `SupervisedPublisher`, and `SupervisedRelay` implement `[Symbol.asyncDispose]`; `RelaySubscriber`,
+  `SupervisedSubscriber`, `SubscriptionEvents`, and `NamespaceEvents` implement `[Symbol.dispose]`. The SDK installs
+  each disposer only where the runtime defines the symbol (current Chromium, Firefox, and Node, not every Safari)
+  and adds no polyfill; in other runtimes, behavior is unchanged. Writers and publications are not disposable.
+  Hand-written implementations of these interfaces, such as test doubles, must add the new member. Projects that
+  check library types (`skipLibCheck: false`) need TypeScript 5.2 or later.
 
 ## 0.9.0
 
