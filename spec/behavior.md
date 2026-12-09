@@ -213,6 +213,20 @@ against that file.
   less often in a hidden tab, and the keep-alive with them.
 - TypeScript only: the Python SDK dials no WebTransport.
 
+### Scoped release
+
+Connections, supervisors and event views can be released by scope: `async with` in Python,
+`await using` (or `using`) in TypeScript. Leaving the scope is a clean `close()`, on a normal exit
+and when the block raises; the exception is ignored and propagates unchanged. Releasing after
+`close()`, or twice, does nothing more, since every `close()` here is idempotent. Both SDKs offer
+it on the subscriber, the publisher, the connection that does both, the three supervisors, and the
+bounded event iterators (`subscribeEvents` / `subscribe_events`, `namespaceEvents` /
+`namespace_events`). TypeScript's disposer is `[Symbol.asyncDispose]` where `close()` returns a
+promise and `[Symbol.dispose]` where it returns nothing; `await using` takes either. It is installed
+only where the runtime defines the symbol, without a polyfill, so elsewhere the objects are
+unchanged and the application closes them itself. Writers, publications and players are not
+scoped: releasing a writer on an exception would end a truncated group as if it were complete.
+
 ## Error identities and operation phases
 
 Branch on `code` and `phase`, not message wording. SDK lifecycle errors use these stable codes:
