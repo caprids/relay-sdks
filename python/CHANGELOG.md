@@ -11,6 +11,9 @@ is in [docs/releasing.md](../docs/releasing.md).
   used to raise `TypeError`. The empty prefix overlaps every other prefix, so `namespace_events` refuses another
   discovery on the same connection with `PREFIX_OVERLAP` while it is open. A prefix that is not a sequence of non-empty
   strings now raises a `TypeError` that names the prefix. Nothing to change in an application.
+
+## 0.7.2
+
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
   deliver its snapshot in one stream read, and the SDK queued all of it before the reader ran, so at the default
   capacity of 64 a prefix with more than about 65 namespaces announced overflowed even a reader that was already
