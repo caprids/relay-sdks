@@ -24,21 +24,36 @@ export interface TranscriptSegment {
   final: boolean;
 }
 
-/** What {@link buildTranscriptSegment} takes. */
-export interface TranscriptSegmentInput {
+/** The fields {@link buildTranscriptSegment} takes whether or not the segment is final. */
+export interface TranscriptSegmentInputBase {
   /** The segment's number, repeated by each of its versions. */
   seq: number;
   /** The audio track this is the text of. Default {@link AUDIO_TRACK}. */
   track?: string;
   /** Where the segment's audio starts. */
   fromUs: number;
-  /** Where it ends, if known; required when `final`. */
-  untilUs?: number;
   /** The text so far. */
   text: string;
-  /** No later version follows. Default `false`. */
-  final?: boolean;
 }
+
+/** A segment {@link buildTranscriptSegment} takes that is not final: its end may not be known yet. */
+export interface InterimTranscriptSegmentInput extends TranscriptSegmentInputBase {
+  /** Where the segment's audio ends, if known. */
+  untilUs?: number;
+  /** Absent or `false`, the default: a later version may follow. */
+  final?: false;
+}
+
+/** A segment {@link buildTranscriptSegment} takes whose end is known, which may be final. */
+export interface EndedTranscriptSegmentInput extends TranscriptSegmentInputBase {
+  /** Where the segment's audio ends. */
+  untilUs: number;
+  /** No later version follows. */
+  final: boolean;
+}
+
+/** What {@link buildTranscriptSegment} takes. A final segment needs `untilUs`. */
+export type TranscriptSegmentInput = InterimTranscriptSegmentInput | EndedTranscriptSegmentInput;
 
 /** A segment as a {@link Transcript} holds it: its latest version, and whether an interrupt cut it short. */
 export interface TranscriptLine extends TranscriptSegment {

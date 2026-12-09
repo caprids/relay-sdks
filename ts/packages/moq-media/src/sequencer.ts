@@ -51,33 +51,12 @@ export interface MissingGroups {
   lastGroupId: number;
 }
 
-/** Options for {@link createFrameSequencer}. */
-export interface FrameSequencerOptions {
+/** The options {@link createFrameSequencer} takes under either grouping. */
+export interface FrameSequencerBaseOptions {
   /** The broadcast's playout clock. It holds the target latency and is where lateness is measured. */
   clock: PlayoutClock;
-  /**
-   * `'keyframe'` (default): a keyframe opens each group and later objects depend on it, as video. `'frame'`: every
-   * group is independently decodable, as audio.
-   */
-  grouping?: 'keyframe' | 'frame';
   /** The track properties from SUBSCRIBE_OK, which may declare the Timescale. */
   trackProperties?: readonly KeyValuePair[];
-  /**
-   * Frame grouping only: how far behind the clock's position a frame may still be delivered, in microseconds. Default:
-   * the clock's `lateDropUs`, which every track on the clock shares. A listener set to drop late audio sets it near
-   * its playout target; a reader that wants every frame, such as speech-to-text, sets `Infinity`. Not negative.
-   */
-  lateDropUs?: number;
-  /**
-   * Frame grouping only: how long, in microseconds of the clock's local time, a frame waits for an earlier group that
-   * has not arrived, counted from when the frame arrived. Default 0: frames go out at once and an earlier group that
-   * arrives after a later one is dropped as behind (`stats.behind`). A frame that turns late while it waits is dropped
-   * as late (`stats.late`). For a
-   * reader that wants every frame of a talker, set it to at least the publisher's delivery timeout: a group the
-   * publisher's transport is still resending can arrive that long after the group that follows it. Finite, not
-   * negative.
-   */
-  reorderWindowUs?: number;
   /**
    * Signal a catch-up when frames keep arriving late with none delivered: from the first frame dropped as late to the
    * latest is at least this long, in microseconds of the clock's local time. Late means past the late-drop limit
@@ -88,8 +67,46 @@ export interface FrameSequencerOptions {
    * the late frames first. Default: never. Positive and finite.
    */
   catchUpAfterUs?: number;
+}
+
+/**
+ * Options for {@link createFrameSequencer} under keyframe grouping, the default: a keyframe opens each group and later
+ * objects depend on it, as video. The late-drop limit, reorder window and timestamp playout apply to frame grouping
+ * only.
+ */
+export interface KeyframeGroupingSequencerOptions extends FrameSequencerBaseOptions {
+  /** `'keyframe'`, the default. */
+  grouping?: 'keyframe';
+  /** Frame grouping only. */
+  lateDropUs?: undefined;
+  /** Frame grouping only: under keyframe grouping, absent or 0. */
+  reorderWindowUs?: 0;
+  /** Frame grouping only: under keyframe grouping, absent or `false`. */
+  timestampPlayout?: false;
+}
+
+/** Options for {@link createFrameSequencer} under frame grouping: every group is independently decodable, as audio. */
+export interface FrameGroupingSequencerOptions extends FrameSequencerBaseOptions {
+  /** `'frame'`. */
+  grouping: 'frame';
   /**
-   * Frame grouping only: hold frames that arrive early and release each at its timestamp, for a talker that sends
+   * How far behind the clock's position a frame may still be delivered, in microseconds. Default:
+   * the clock's `lateDropUs`, which every track on the clock shares. A listener set to drop late audio sets it near
+   * its playout target; a reader that wants every frame, such as speech-to-text, sets `Infinity`. Not negative.
+   */
+  lateDropUs?: number;
+  /**
+   * How long, in microseconds of the clock's local time, a frame waits for an earlier group that
+   * has not arrived, counted from when the frame arrived. Default 0: frames go out at once and an earlier group that
+   * arrives after a later one is dropped as behind (`stats.behind`). A frame that turns late while it waits is dropped
+   * as late (`stats.late`). For a
+   * reader that wants every frame of a talker, set it to at least the publisher's delivery timeout: a group the
+   * publisher's transport is still resending can arrive that long after the group that follows it. Finite, not
+   * negative.
+   */
+  reorderWindowUs?: number;
+  /**
+   * Hold frames that arrive early and release each at its timestamp, for a talker that sends
    * faster than real time, such as a text-to-speech agent handing over a reply in bursts. Without it, a frame more than
    * the clock's target latency ahead of the position makes the sequencer resync forward, as after a stall, which drops
    * what the player holds and re-anchors on the newest frame. With it, a frame is held until its timestamp is within
@@ -103,7 +120,13 @@ export interface FrameSequencerOptions {
   timestampPlayout?: boolean | TimestampPlayoutOptions;
 }
 
-/** Options for {@link FrameSequencerOptions.timestampPlayout}. Durations are microseconds. */
+/**
+ * Options for {@link createFrameSequencer}: {@link KeyframeGroupingSequencerOptions} (the default) or
+ * {@link FrameGroupingSequencerOptions}, by `grouping`.
+ */
+export type FrameSequencerOptions = KeyframeGroupingSequencerOptions | FrameGroupingSequencerOptions;
+
+/** Options for {@link FrameGroupingSequencerOptions.timestampPlayout}. Durations are microseconds. */
 export interface TimestampPlayoutOptions {
   /**
    * The furthest ahead of the position a frame is held; a frame further ahead resyncs forward, as a timeline jump.
@@ -129,7 +152,7 @@ export interface SequencerPoll {
    * resync that takes a poll of its own); `undefined` when only new objects can change it.
    */
   waitUs: number | undefined;
-  /** Present, and `true`, on the one poll that signals a catch-up: see {@link FrameSequencerOptions.catchUpAfterUs}. */
+  /** Present, and `true`, on the one poll that signals a catch-up: see {@link FrameSequencerBaseOptions.catchUpAfterUs}. */
   catchUp?: true;
 }
 
@@ -153,7 +176,7 @@ export interface FrameSequencerStats {
   resyncs: number;
   /** Objects without a LOC timestamp, which cannot be sequenced. */
   untimed: number;
-  /** Frames held because they arrived ahead of their timestamp: see {@link FrameSequencerOptions.timestampPlayout}. */
+  /** Frames held because they arrived ahead of their timestamp: see {@link FrameGroupingSequencerOptions.timestampPlayout}. */
   early: number;
 }
 

@@ -3,6 +3,7 @@ import type { MoqtObject } from '@caprid/moq-core';
 import {
   createFrameSequencer,
   createPlayoutClock,
+  type FrameSequencerOptions,
   LOC_TIMESCALE,
   LOC_TIMESTAMP,
   type SequencedFrame,
@@ -294,7 +295,9 @@ describe('createFrameSequencer: lateDropUs', () => {
 
   it('refuses it with keyframe grouping, the default or named', () => {
     const clock = createPlayoutClock({ now: () => 0 });
+    // @ts-expect-error lateDropUs is frame grouping only.
     expect(() => createFrameSequencer({ clock, lateDropUs: 10_000 })).toThrow(RangeError);
+    // @ts-expect-error lateDropUs is frame grouping only.
     expect(() => createFrameSequencer({ clock, grouping: 'keyframe', lateDropUs: Number.POSITIVE_INFINITY })).toThrow(
       RangeError,
     );
@@ -313,10 +316,19 @@ describe('createFrameSequencer: reorderWindowUs', () => {
 
   it('refuses a window above zero with keyframe grouping, and allows zero', () => {
     const clock = createPlayoutClock({ now: () => 0 });
+    // @ts-expect-error a reorder window above zero is frame grouping only.
     expect(() => createFrameSequencer({ clock, reorderWindowUs: 1 })).toThrow(RangeError);
+    // @ts-expect-error a reorder window above zero is frame grouping only.
     expect(() => createFrameSequencer({ clock, grouping: 'keyframe', reorderWindowUs: 100_000 })).toThrow(RangeError);
     expect(() => createFrameSequencer({ clock, reorderWindowUs: 0 })).not.toThrow();
     expect(() => createFrameSequencer({ clock, grouping: 'frame', reorderWindowUs: 0 })).not.toThrow();
+  });
+
+  it('takes a grouping chosen at runtime with the options both groupings share', () => {
+    const clock = createPlayoutClock({ now: () => 0 });
+    const make = (grouping: 'keyframe' | 'frame') => createFrameSequencer({ clock, grouping, catchUpAfterUs: 1_000 });
+    expect(() => make('keyframe')).not.toThrow();
+    expect(() => make('frame')).not.toThrow();
   });
 
   it('keeps today’s behaviour by default: a later group goes out at once and an earlier one that follows is behind', () => {
@@ -1110,8 +1122,12 @@ describe('createFrameSequencer: timestampPlayout', () => {
     const make =
       (timestampPlayout: unknown, grouping: 'frame' | 'keyframe' = 'frame') =>
       () =>
-        createFrameSequencer({ clock, grouping, timestampPlayout: timestampPlayout as boolean });
+        createFrameSequencer({ clock, grouping, timestampPlayout } as FrameSequencerOptions);
     expect(make(true, 'keyframe')).toThrow(RangeError);
+    // @ts-expect-error timestampPlayout is frame grouping only.
+    expect(() => createFrameSequencer({ clock, grouping: 'keyframe', timestampPlayout: true })).toThrow(RangeError);
+    // @ts-expect-error timestampPlayout is frame grouping only, and keyframe grouping is the default.
+    expect(() => createFrameSequencer({ clock, timestampPlayout: {} })).toThrow(RangeError);
     expect(make({ horizonUs: 0 })).toThrow(RangeError);
     expect(make({ horizonUs: Number.POSITIVE_INFINITY })).toThrow(RangeError);
     expect(make({ leadUs: -1 })).toThrow(RangeError);
