@@ -2366,7 +2366,11 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   SUBGROUP_DELIVERY_TIMEOUT, in whole milliseconds rounded up from microseconds. Audio's is 500 ms.
   Video's is the [target latency](../CONTEXT.md) less the keyframe interval, and never less than the
   interval. The target latency defaults to twice the interval, so video's default is one interval.
-  An explicit subgroup timeout replaces either default. It is a track property because moq-relay
+  An explicit subgroup timeout replaces either default. Both SDKs' types require the keyframe
+  interval for video, and audio takes neither it nor a target latency; the runtime still refuses
+  video without one for callers the types do not reach. A publisher that does not know the interval
+  up front, such as a live WebRTC ingest, passes the longest the source is expected to use, or 2 s,
+  the interval live platforms usually ask encoders for. It is a track property because moq-relay
   reads an object's `0x06` as a Timestamp, and because the relay ignores both sides' values only the
   publisher's own enforcement applies.
   - No object timeout is set. The frame writer opens each group with its first frame, so an object

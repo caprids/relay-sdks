@@ -6,6 +6,16 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking** (types only), `caprid-relay`, `caprid-moq-media`: calls the type hints allowed but the code refused at
+  runtime are now type errors under a type checker ([#466](https://github.com/muxinc/relay-sdks/issues/466)). Only
+  calls that already raised are refused, plus the one pattern noted below; nothing changes at runtime.
+  - `media_track_properties` is overloaded on its kind: `"video"` requires `keyframe_interval_us`, and `"audio"` takes
+    neither `keyframe_interval_us` nor `target_latency_us`, which it always ignored; drop them. If the keyframe interval
+    is not known up front, as with live WebRTC ingest, pass the longest interval the source is expected to use, or
+    `2_000_000` (2 s).
+  - `build_transcript_segment` requires `until_us` when `final` may be `True`. A call that passes
+    `final=until_us is not None` with an optional `until_us` is now refused, though it never raised; branch on
+    `until_us` instead, as the voice bot example now does.
 ## 0.7.2
 
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
