@@ -45,7 +45,7 @@ from ._subscription import (
     UpdateOkEvent,
     synchronous_callback,
 )
-from ._validation import namespace_fields, track_name
+from ._validation import Namespace, namespace_fields, track_name
 from .cancellation import CancellationToken
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
@@ -326,7 +326,7 @@ class _Subscribing:
 
     def subscribe(
         self,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
         handlers: RelaySubscriptionHandlers | None = None,
         *,
@@ -345,7 +345,7 @@ class _Subscribing:
 
     def subscribe_switchable(
         self,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
         handlers: SwitchableHandlers | None = None,
         *,
@@ -372,7 +372,7 @@ class _Subscribing:
 
     def subscribe_events(
         self,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
         *,
         parameters: MessageParameters | None = None,
@@ -391,7 +391,7 @@ class _Subscribing:
 
     def namespace_events(
         self,
-        prefix: Sequence[str],
+        prefix: Namespace,
         *,
         capacity: int = 64,
         cancellation: CancellationToken | None = None,

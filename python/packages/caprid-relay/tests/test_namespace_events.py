@@ -143,7 +143,7 @@ async def test_checks_the_prefix_before_connection_state_and_before_sending_anyt
     with pytest.raises(TypeError):
         connection.namespace_events(["ok", ""])
     with pytest.raises(TypeError):
-        connection.namespace_events("room")
+        connection.namespace_events("room")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="positive integer"):
         connection.namespace_events(["room"], capacity=0)
     with pytest.raises(TimeoutError):
