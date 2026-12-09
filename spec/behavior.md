@@ -62,31 +62,39 @@ against that file.
 - The TypeScript SDK's opt-in `@caprid/relay-websocket` package carries MOQT on QMux over a WebSocket,
   TCP to the same host and port as the endpoint (`https:` becomes `wss:`), for networks that block
   UDP and browsers without a usable WebTransport. `createWebSocketTransport()` always dials it.
-- `withWebSocketFallback()` dials WebTransport first. If that handshake has not completed within
-  `webSocketDelayMs` (default 250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it
-  dials QMux over WebSocket alongside it, and a WebTransport handshake that fails sooner starts the
-  WebSocket dial at once. A WebSocket ready before WebTransport carries the session and WebTransport
-  is closed. A WebTransport session that is ready first carries the session, but the race is decided
-  on the relay's SETUP, not on the handshake alone (#544): until the relay's first stream (its SETUP)
-  arrives on WebTransport, a WebSocket dial already under way is kept, not closed. If that SETUP has
-  not arrived within 2 seconds of WebTransport being ready, the WebSocket is dialed if it was not
-  already, and once it is ready with the same MOQT version the session moves to it: what the session
-  wrote is written again on the WebSocket (its CLIENT_SETUP), WebTransport is closed, and the
-  connection's framing is `websocket`. The session does not see the move. When the SETUP arrives in
-  time the WebSocket is closed. A relay that ends the WebTransport session before its SETUP (a
-  credentials refusal among them) is not retried over WebSocket. A connection that ends up on
+- `withWebSocketFallback()` dials WebTransport first. The race is between the relay's SETUP over
+  WebTransport and the WebSocket being ready, not between the two handshakes (#544, #543): a
+  WebTransport session can be ready and still never carry a SETUP. If the relay's first stream (its
+  SETUP) has not arrived over WebTransport within `webSocketDelayMs` of the dial starting (default
+  250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it dials QMux over WebSocket
+  alongside it, whether or not the WebTransport handshake has completed, and a WebTransport
+  handshake that fails sooner starts the WebSocket dial at once. A WebTransport session that is
+  ready carries the session from then on, and keeps it if the relay's SETUP arrives before the
+  WebSocket is ready: the WebSocket dial is then closed. A WebSocket that is ready first carries the
+  session and WebTransport is closed. If WebTransport was ready by then and the WebSocket selected
+  the same MOQT version, the session moves: what it wrote is written again on the WebSocket (its
+  CLIENT_SETUP), and the connection's framing is `websocket`. The session does not see the move, and
+  a SETUP that would have arrived later over WebTransport is not waited for. There is no separate
+  SETUP deadline. When the relay ends the WebTransport session before its SETUP (a credentials
+  refusal among them) and the client sees that before a WebSocket is ready, the session stays on
+  WebTransport and reports it, and the WebSocket dial is closed. A WebSocket that is ready first
+  has already taken the session, so the relay's answer then comes from the WebSocket: one attempt
+  more within the same connection, not a retry of the connection. A relay that refuses the
+  WebSocket upgrade as well, as it does for credentials it does not accept, gives no WebSocket to
+  move to, and the refusal is reported from WebTransport. A connection that ends up on
   WebSocket reports why, as one value on the connection and to the `onFallback` callback:
   `unavailable` (no usable WebTransport, or the runtime refused the dial), `slow` (WebSocket was
   ready before the WebTransport handshake completed) or `failed` (the handshake failed, including
-  after the WebSocket dial had started as `slow`, or the session moved because the relay's SETUP
-  did not arrive over WebTransport in time). While the late SETUP may still arrive, the report says
-  `slow` with an error naming the deadline, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
+  after the WebSocket dial had started as `slow`, or the session moved because the WebSocket was
+  ready before the relay's SETUP arrived over WebTransport). When WebTransport was ready by the end
+  of the head start but its SETUP had not arrived, the report says `slow` with an error naming the
+  head start, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
   for its SETUP is recorded on the report as `toError`, and a connection that then times out
   carries it as the `CONNECTION_TIMEOUT`'s cause. The connection fails only once both dials have
   failed, with the WebSocket dial's failure. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
-  afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
-  then refused (for example over its credentials) is not retried over WebSocket.
+  afresh. Nothing is remembered between connections. A WebTransport session that is refused after
+  the relay's SETUP (for example when its credentials expire) is not retried over WebSocket.
 - Both transports run the same session. The differences come from the relay and from TCP
   ([QMux over WebSocket](relay-interop.md#qmux-over-websocket)). Streams share one TCP connection, so
   a lost packet holds up every stream (head-of-line blocking). Datagrams are unavailable. A
@@ -107,7 +115,7 @@ against that file.
   connection's life from then on. A `withWebSocketFallback()` connection reports the dial that
   carries the session, never `webtransport` while both are dialing, because the connection reads
   the factory only once `ready` has resolved, and `websocket` when the session moved there because
-  the relay's SETUP was late over WebTransport. Python's default
+  the WebSocket was ready before the relay's SETUP arrived over WebTransport. Python's default
   factory gives `native-quic`; Python has no WebSocket transport, so `websocket` appears there only
   from an application's own factory. The supervised connections' `framing` follows the connection
   that serves ([supervised connections](#supervised-connections)).
