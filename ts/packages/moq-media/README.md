@@ -59,6 +59,12 @@ namespace tuple, name, packaging, live status, role, codec, dimensions, rates, b
 resolved from `initRef` to bytes. The parser rejects unsupported versions and delta updates, and ignores unknown fields.
 It returns a packaging other than `loc`, such as moq-rs `cmaf`, as declared.
 
+Each description has a `kind`. `'video'` and `'audio'` tracks (`MsfVideoCatalogTrack`, `MsfAudioCatalogTrack`) declare
+that role and a codec, so `track.codec` is a `string` once you check `track.kind`, and they are what
+`videoDecoderConfigFromTrack` and `audioDecoderConfigFromTrack` take. Every other track is `'other'`
+(`MsfOtherCatalogTrack`), with its declared `role`. That includes a `'video'` or `'audio'` track without a codec, which
+no decoder can be built for. Narrow on `kind`, not `role`.
+
 For simulcast layers or a second source, pass `media`, a list of `{ role: 'video', ... }` and `{ role: 'audio', ... }`
 entries. Each entry takes an optional `renderGroup` and `altGroup`:
 

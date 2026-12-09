@@ -259,9 +259,8 @@ export async function listenAudio(
     release.push(stopCatalog);
     catalogReleased = true;
     // The audio track; one that joins after a replacement finds the replacement, the catalog's audio track.
-    const track =
-      tracks.find((candidate) => candidate.name === AUDIO_TRACK) ??
-      tracks.find((candidate) => candidate.role === 'audio');
+    const named = tracks.find((candidate) => candidate.name === AUDIO_TRACK);
+    const track = named?.kind === 'audio' ? named : tracks.find((candidate) => candidate.kind === 'audio');
     if (!track) throw new Error(`The catalog at ${namespace.join('/')} lists no ${AUDIO_TRACK} track`);
     if (track.name !== AUDIO_TRACK) {
       // The track wanted by its conventional name was replaced before this listener joined: play the catalog's.
@@ -467,7 +466,8 @@ export async function listenAudio(
       const replacement = findReplacementTrack({ ...current, namespace: at }, tracks);
       const next =
         replacement ?? (audio.failed ? tracks.find((candidate) => candidate.name === current.name) : undefined);
-      if (!next) return;
+      // A replacement this listener cannot decode (another role, or no codec) is left alone.
+      if (next?.kind !== 'audio') return;
       // Wanting again a track whose want stopped reuses its key: the old reader goes first, and the supervisor has
       // forgotten that want already.
       const again = audio.key === audioKey(next.name);

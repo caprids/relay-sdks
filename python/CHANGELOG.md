@@ -6,6 +6,16 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind`
+  ([#617](https://github.com/muxinc/relay-sdks/issues/617)), so checking the kind types `codec` as present. `MsfCatalogTrack` is now
+  the union `MsfVideoCatalogTrack | MsfAudioCatalogTrack | MsfOtherCatalogTrack` of frozen dataclasses, and it is
+  no longer a class you can construct. A track has `kind == "video"` or `"audio"` only when it declares that role and a
+  non-empty codec, and then `codec` is a `str` and the other role's fields are always `None`. Every other track,
+  including a `video` or `audio` track without a codec, is an `MsfOtherCatalogTrack` with its declared `role` and
+  codec. Narrow with `track.kind == "video"` or `isinstance(track, MsfVideoCatalogTrack)`, not `track.role`. Code that
+  constructs `MsfCatalogTrack(...)` constructs one of the three classes instead. Code that only reads fields keeps
+  working.
+
 ## 0.7.2
 
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can

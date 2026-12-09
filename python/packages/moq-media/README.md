@@ -42,6 +42,12 @@ dimensions, rates, bitrate, render group, and init data resolved from `initRef` 
 on unsupported versions and delta updates, ignores unknown fields, and returns non-`loc` packagings
 (such as moq-rs `cmaf`) as declared.
 
+`MsfCatalogTrack` is a union narrowed on `kind`. A `video` or `audio` track that declares a
+codec is an `MsfVideoCatalogTrack` or `MsfAudioCatalogTrack`, so its `codec` is a `str` once
+you check `track.kind == "video"` (or use `isinstance`). Every other track is an
+`MsfOtherCatalogTrack` with its declared `role`. That includes a `video` or `audio` track
+without a codec, which no decoder can be built for. Narrow on `kind`, not `role`.
+
 For simulcast layers or a second source, pass `media`: a list of `VideoTrackInfo` and
 `AudioTrackInfo`, each with a `render_group` (default 1, tracks played together) and an optional
 `alt_group` (alternate versions of one content, of which a viewer plays one). Members of an

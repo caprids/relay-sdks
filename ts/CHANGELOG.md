@@ -7,6 +7,19 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind`
+  ([#617](https://github.com/muxinc/relay-sdks/issues/617)), so checking the kind types the codec as present.
+  `MsfCatalogTrack` is now `MsfVideoCatalogTrack | MsfAudioCatalogTrack | MsfOtherCatalogTrack`. A track has
+  `kind: 'video'` or `'audio'` only when it declares that role and a non-empty codec, and then `codec` is a `string`
+  and the other role's fields are always `undefined`. Every other track, including a `'video'` or `'audio'` track
+  without a codec, has `kind: 'other'` and keeps its declared `role` and codec. `videoDecoderConfigFromTrack` and
+  `audioDecoderConfigFromTrack` take only the matching kind and no longer throw `declares no codec`. To migrate,
+  replace `tracks.find((t) => t.role === 'video')` and the `if (!track.codec)` guard after it with
+  `tracks.find((t) => t.kind === 'video')`. Checking `role` alone no longer narrows to a decodable track. A track built by
+  hand needs a `kind`. Reading a field without narrowing first still compiles. At runtime the only differences are
+  the new `kind` field, and that a `'video'` or `'audio'` track drops the other role's fields if a catalog declares
+  them.
+
 - `@caprid/relay`: connections, supervisors and event views support `await using`
   ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
   `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it

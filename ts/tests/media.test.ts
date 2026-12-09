@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import * as media from '@caprid/moq-media';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 
 interface RawTrack {
   name?: string;
@@ -446,8 +446,55 @@ it('pins every media constant', () => {
   });
 });
 
+describe('MsfCatalogTrack', () => {
+  const catalog = new TextEncoder().encode(
+    JSON.stringify({
+      version: 'draft-01',
+      tracks: [
+        { name: 'video', role: 'video', codec: 'vp8', width: 640 },
+        { name: 'audio', role: 'audio', codec: 'opus', samplerate: 48_000 },
+        { name: 'uncoded', role: 'video' },
+      ],
+    }),
+  );
+  const { tracks } = media.parseMsfCatalog(catalog, { catalogNamespace: ['room'] });
+
+  it('narrows on kind to a track that has a codec', () => {
+    expect(tracks.map(({ kind, role }) => [kind, role])).toEqual([
+      ['video', 'video'],
+      ['audio', 'audio'],
+      ['other', 'video'],
+    ]);
+    const [track] = tracks;
+    if (track?.kind === 'video') {
+      expectTypeOf(track).toEqualTypeOf<media.MsfVideoCatalogTrack>();
+      expectTypeOf(track.codec).toEqualTypeOf<string>();
+    }
+    if (track?.kind === 'audio') expectTypeOf(track.codec).toEqualTypeOf<string>();
+    if (track?.kind === 'other') expectTypeOf(track.codec).toEqualTypeOf<string | undefined>();
+    expectTypeOf(tracks.find((candidate) => candidate.kind === 'video')).toEqualTypeOf<
+      media.MsfVideoCatalogTrack | undefined
+    >();
+  });
+
+  it('does not narrow on role, which a track without a codec may also declare', () => {
+    const [track] = tracks;
+    if (track?.role === 'video') {
+      // @ts-expect-error role 'video' includes an 'other' track without a codec.
+      expectTypeOf(track.codec).toEqualTypeOf<string>();
+    }
+  });
+
+  it("reads a field of any role's without narrowing", () => {
+    expectTypeOf<media.MsfCatalogTrack['width']>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<media.MsfCatalogTrack['samplerate']>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<media.MsfCatalogTrack['codec']>().toEqualTypeOf<string | undefined>();
+  });
+});
+
 describe('findReplacementTrack', () => {
-  const track = (name: string, extra: Partial<media.MsfCatalogTrack> = {}): media.MsfCatalogTrack => ({
+  const track = (name: string, extra: Partial<media.MsfOtherCatalogTrack> = {}): media.MsfOtherCatalogTrack => ({
+    kind: 'other',
     namespace: ['room'],
     name,
     packaging: 'loc',
@@ -456,7 +503,8 @@ describe('findReplacementTrack', () => {
     renderGroup: 1,
     ...extra,
   });
-  const ungrouped = (name: string): media.MsfCatalogTrack => ({
+  const ungrouped = (name: string): media.MsfOtherCatalogTrack => ({
+    kind: 'other',
     namespace: ['room'],
     name,
     packaging: 'loc',
@@ -520,9 +568,7 @@ describe('video orientation in the catalog', () => {
       (entry) => entry.role === 'video',
     ) as VideoEntry;
   const parsedVideo = (bytes: Uint8Array) =>
-    media.parseMsfCatalog(bytes, { catalogNamespace: namespace }).tracks.find((entry) => entry.role === 'video') as
-      | media.MsfCatalogTrack
-      | undefined;
+    media.parseMsfCatalog(bytes, { catalogNamespace: namespace }).tracks.find((entry) => entry.kind === 'video');
   const builders = { video: build, media: buildViaMedia } as const;
 
   describe.each(Object.entries(builders))('through %s', (_, builder) => {
@@ -628,7 +674,7 @@ describe('video orientation in the catalog', () => {
     const read = (fields: Record<string, unknown>) => {
       const parsed = parsedVideo(catalogWith(fields));
       expect(parsed).toBeDefined();
-      return parsed as media.MsfCatalogTrack;
+      return parsed as media.MsfVideoCatalogTrack;
     };
 
     it.each([0, 90, 180, 270])('reads rotation %i', (rotation) => {

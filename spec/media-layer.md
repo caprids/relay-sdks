@@ -1748,7 +1748,7 @@ own catalog. A consumer that ignores the fields shows the coded frame, which is 
 did before.
 
 **Rules.** `buildMsfCatalog` takes `rotation` and `flip` on `VideoTrackInfo` and refuses any other
-rotation and a non-boolean flip. `parseMsfCatalog` returns them on `MsfCatalogTrack`, reading
+rotation and a non-boolean flip. `parseMsfCatalog` returns them on `MsfVideoCatalogTrack` (and on `MsfOtherCatalogTrack`), reading
 `rotation` only when it is one of the four values and `flip` only when it is a boolean, and ignoring
 them otherwise as it ignores any field of the wrong type. `videoTrackFromDecoderConfig` keeps a
 WebCodecs decoder config's `rotation` and `flip`, and `videoDecoderConfigFromTrack` puts a catalog

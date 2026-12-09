@@ -163,10 +163,9 @@ export async function watchVideo(
     stopCatalog();
     catalogStopped = true;
     options.signal?.throwIfAborted();
-    const track =
-      tracks.find((candidate) => candidate.name === VIDEO_TRACK) ??
-      tracks.find((candidate) => candidate.role === 'video');
-    if (!track?.codec) throw new Error(`The catalog at ${namespace.join('/')} lists no ${VIDEO_TRACK} track`);
+    const named = tracks.find((candidate) => candidate.name === VIDEO_TRACK);
+    const track = named?.kind === 'video' ? named : tracks.find((candidate) => candidate.kind === 'video');
+    if (!track) throw new Error(`The catalog at ${namespace.join('/')} lists no ${VIDEO_TRACK} track`);
     if (track.name !== VIDEO_TRACK) {
       dropVideo(video);
       hold.clear();
