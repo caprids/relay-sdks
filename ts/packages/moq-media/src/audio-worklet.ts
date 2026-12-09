@@ -23,6 +23,11 @@ export interface AudioPlayerProcessorOptions {
    * twice the target plus 60 ms. False holds it instead: nothing is dropped below the ceiling. Absent is true.
    */
   trim?: boolean;
+  /**
+   * Whether the floor gives way to a lower ceiling (a default floor), rather than hold above it (one the application
+   * set). Absent is false.
+   */
+  floorYields?: boolean;
 }
 
 /** What the main thread sends. Timestamps are on the broadcast timeline, in microseconds. */
@@ -122,7 +127,10 @@ function audioPlayerWorklet(name: string): void {
     segments: Segment[] = [];
     playing = false;
     target: number;
-    readonly minTarget: number;
+    /** The floor as configured, and the floor now: under a lower ceiling when it yields. */
+    readonly floor: number;
+    readonly floorYields: boolean;
+    minTarget: number;
     maxTarget: number;
     /** Whether latency is shed by dropping held audio; false holds it under the ceiling. */
     readonly trim: boolean;
@@ -156,13 +164,16 @@ function audioPlayerWorklet(name: string): void {
 
     constructor(options: { processorOptions: AudioPlayerProcessorOptions }) {
       super();
-      const { channels, targetFrames, minTargetFrames, maxTargetFrames, playbackRate, trim } = options.processorOptions;
+      const { channels, targetFrames, minTargetFrames, maxTargetFrames, playbackRate, trim, floorYields } =
+        options.processorOptions;
       this.rate = playbackRate;
       this.trim = trim !== false;
       this.ring = Array.from({ length: channels }, () => new Float32Array(CAPACITY));
-      this.minTarget = minTargetFrames;
-      this.maxTarget = Math.max(minTargetFrames, maxTargetFrames);
-      this.target = Math.min(this.maxTarget, Math.max(minTargetFrames, targetFrames));
+      this.floor = minTargetFrames;
+      this.floorYields = floorYields === true;
+      this.minTarget = this.floorYields ? Math.min(minTargetFrames, maxTargetFrames) : minTargetFrames;
+      this.maxTarget = Math.max(this.minTarget, maxTargetFrames);
+      this.target = Math.min(this.maxTarget, Math.max(this.minTarget, targetFrames));
       this.port.onmessage = (event: MessageEvent<AudioPlayerProcessorCommand>) => this.command(event.data);
     }
 
@@ -180,6 +191,7 @@ function audioPlayerWorklet(name: string): void {
           this.reportNow = true;
         }
       } else if (command.type === 'ceiling') {
+        if (this.floorYields) this.minTarget = Math.min(this.floor, command.maxTargetFrames);
         this.maxTarget = Math.max(this.minTarget, command.maxTargetFrames);
         this.target = Math.min(this.target, this.maxTarget);
       } else if (command.type === 'rate') this.rate = command.playbackRate;

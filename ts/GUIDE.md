@@ -1713,6 +1713,7 @@ trimmed to shed latency is heard, as a click in music. `addInput` takes its defa
 `decoderConfig`. A non-Opus input holds 250 ms before it plays, and its floor is where it started, so
 it never shrinks below that. It holds latency instead of trimming it (`trimLatency: false`), and drops
 audio only past its ceiling: 400 ms, or the clock's target latency less the output delay and 40 ms.
+The default floor gives way to a lower ceiling; one you set does not.
 Opus keeps the voice defaults above. Options you pass win. `audioPlayoutDefaults(codec)` gives the
 numbers, with a reorder window for the track's frame sequencer. The sequencer does not know the
 codec, so pass it the window yourself. It keeps frames of one-frame groups that arrive swapped

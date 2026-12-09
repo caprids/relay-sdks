@@ -110,7 +110,9 @@ export interface AudioInputOptions {
   jitterTargetUs?: number;
   /**
    * The least the target shrinks to while playback is smooth. Default: 20,000 for Opus; for any other codec the start
-   * target (`jitterTargetUs`, under `maxJitterTargetUs`), so the buffer never shrinks below where it started.
+   * target (`jitterTargetUs`, under `maxJitterTargetUs`), so the buffer never shrinks below where it started. A default
+   * floor gives way to a lower ceiling from the clock (its target latency less the output delay and 40 ms); a floor the
+   * application sets holds above it.
    */
   minJitterTargetUs?: number;
   /**
@@ -649,10 +651,14 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   const toUs = (frames: number) => Math.round((frames * MICROSECONDS_PER_SECOND) / sampleRate);
   const outputLatencyUs = () =>
     ((context.baseLatency ?? 0) + (context.outputLatency ?? 0)) * MICROSECONDS_PER_SECOND + host.outputDelayUs();
+  // A floor the application set holds even over the clock's budget. A default one gives way to it, down to Opus's
+  // 20 ms, so a codec's deeper default never holds more than the clock allows.
+  const floorYields = options.minJitterTargetUs === undefined;
   // The jitter buffer may hold no more than the clock's target latency allows, less what follows it.
   const ceilingUs = () => {
     const budgetUs = clock ? clock.targetLatencyUs - outputLatencyUs() - BUDGET_MARGIN_US : maxTargetUs;
-    return Math.max(minTargetUs, Math.min(maxTargetUs, budgetUs));
+    const floorUs = floorYields ? Math.min(minTargetUs, OPUS_PLAYOUT.minJitterTargetUs) : minTargetUs;
+    return Math.max(floorUs, Math.min(maxTargetUs, budgetUs));
   };
 
   const Node = (globalThis as unknown as { AudioWorkletNode: WorkletNodeConstructor }).AudioWorkletNode;
@@ -668,6 +674,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
       maxTargetFrames: ceiling,
       playbackRate: rate,
       trim: trimLatency,
+      floorYields,
     },
   });
   const gain = context.createGain();
@@ -892,7 +899,8 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
           while ((shifts[1]?.fromUs ?? Number.POSITIVE_INFINITY) <= data.timestamp + TIMESTAMP_TOLERANCE_US)
             shifts.shift();
           const timestamp = data.timestamp + (shifts[0] as { shiftUs: number }).shiftUs;
-          pendingCuts = pendingCuts.filter((cut) => timestamp <= cut.throughUs);
+          // Mapped back across a gap, a timestamp can be a rounding past the frame's own.
+          pendingCuts = pendingCuts.filter((cut) => timestamp <= cut.throughUs + TIMESTAMP_TOLERANCE_US);
           if (pendingCuts.some((cut) => timestamp >= cut.fromUs && timestamp < cut.untilUs)) {
             cutOnArrivalUs += data.duration;
             stats.cutUs = workletCutUs + cutOnArrivalUs;

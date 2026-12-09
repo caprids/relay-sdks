@@ -930,7 +930,9 @@ Huddle's player worklet runs with (`demos/huddle`):
 other codec, such as AAC (`mp4a.40.2`), has no packet-loss concealment, so every frame dropped and
 every trim is heard. In music that is a click. An input whose `decoderConfig.codec` is not `opus`
 defaults to a 250 ms target, a floor at its start target (under its ceiling), and `trimLatency:
-false`. It holds the latency that underruns and bursts add, and only the ceiling drops audio. Each
+false`. A default floor, for any codec, gives way to a lower ceiling from the clock's budget, so a deeper
+default never holds a frame further ahead than the clock's target latency. A floor the application sets
+holds above it, as before. It holds the latency that underruns and bursts add, and only the ceiling drops audio. Each
 option the application sets wins. `audioPlayoutDefaults(codec)` returns the defaults and a 150 ms
 reorder window for the track's frame sequencer. The sequencer does not know the codec, and a quick
 join creates it before the catalog, so its own default stays 0. These numbers come from a customer's

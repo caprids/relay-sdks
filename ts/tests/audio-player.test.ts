@@ -955,7 +955,8 @@ describe('codecs without loss concealment (AAC)', () => {
   // Counted from the first sound to the last: the start and the end of the stream are not clicks.
   const clicks = (samples: number[]) => {
     const start = samples.findIndex((sample) => sample !== 0);
-    const end = samples.findLastIndex((sample) => sample !== 0);
+    let end = samples.length - 1;
+    while (end >= 0 && samples[end] === 0) end--;
     let count = 0;
     for (let index = Math.max(1, start + 1); index <= end; index++) {
       if (Math.abs((samples[index] as number) - (samples[index - 1] as number)) > CLICK) count++;
@@ -966,6 +967,9 @@ describe('codecs without loss concealment (AAC)', () => {
   /** Like Chromium's AAC decoder: 1,024 samples a frame, output timestamps counted on from the first input. */
   class FakeAacDecoder {
     static instances: FakeAacDecoder[] = [];
+    /** Hold output until `release()`, as a decoder still busy with it. */
+    static hold = false;
+    held: (() => void)[] = [];
     state = 'unconfigured';
     decoded = 0;
     firstUs: number | undefined;
@@ -982,21 +986,28 @@ describe('codecs without loss concealment (AAC)', () => {
       const index = new DataView(chunk.data.buffer, chunk.data.byteOffset).getUint32(0);
       this.firstUs ??= chunk.timestamp;
       const timestamp = this.firstUs + Math.round(this.decoded++ * AAC_FRAME_US);
-      this.init.output({
-        timestamp,
-        duration: Math.round(AAC_FRAME_US),
-        sampleRate: RATE,
-        numberOfFrames: AAC_SAMPLES,
-        numberOfChannels: 2,
-        copyTo(destination: Float32Array) {
-          for (let sample = 0; sample < AAC_SAMPLES; sample++) {
-            destination[sample] = toneAt(index * AAC_SAMPLES + sample);
-          }
-        },
-        close() {},
-      } as unknown as AudioData);
+      const output = () =>
+        this.init.output({
+          timestamp,
+          duration: Math.round(AAC_FRAME_US),
+          sampleRate: RATE,
+          numberOfFrames: AAC_SAMPLES,
+          numberOfChannels: 2,
+          copyTo(destination: Float32Array) {
+            for (let sample = 0; sample < AAC_SAMPLES; sample++) {
+              destination[sample] = toneAt(index * AAC_SAMPLES + sample);
+            }
+          },
+          close() {},
+        } as unknown as AudioData);
+      if (FakeAacDecoder.hold) this.held.push(output);
+      else output();
+    }
+    release() {
+      for (const output of this.held.splice(0)) output();
     }
     flush() {
+      this.release();
       return Promise.resolve();
     }
     close() {
@@ -1006,6 +1017,7 @@ describe('codecs without loss concealment (AAC)', () => {
 
   beforeEach(() => {
     FakeAacDecoder.instances = [];
+    FakeAacDecoder.hold = false;
     vi.stubGlobal('AudioDecoder', FakeAacDecoder);
   });
 
@@ -1032,6 +1044,42 @@ describe('codecs without loss concealment (AAC)', () => {
     expect(player.addInput({ decoderConfig: AAC, jitterTargetUs: 100_000 }).stats.jitterTargetUs).toBe(100_000);
     expect(player.addInput({ decoderConfig: AAC, maxJitterTargetUs: 200_000 }).stats.jitterTargetUs).toBe(200_000);
     expect(() => player.addInput({ decoderConfig: AAC, minJitterTargetUs: 500_000 })).toThrow(RangeError);
+  });
+
+  it('keeps its default floor under the clock’s budget, and a floor the application set over it', async () => {
+    const { context, player } = await setUp();
+    const clock = createPlayoutClock({ now: () => nowUs, targetLatencyUs: 200_000 });
+    // 200 ms less the 40 ms margin: the 250 ms default gives way to it.
+    const input = player.addInput({ clock, decoderConfig: AAC });
+    expect(input.stats.jitterTargetUs).toBe(160_000);
+    expect(player.addInput({ clock, decoderConfig: AAC, minJitterTargetUs: 250_000 }).stats.jitterTargetUs).toBe(
+      250_000,
+    );
+    // An output delay that grows lowers the ceiling, and the default floor with it.
+    const roomy = createPlayoutClock({ now: () => nowUs, targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US });
+    const later = player.addInput({ clock: roomy, decoderConfig: AAC });
+    expect(later.stats.jitterTargetUs).toBe(250_000);
+    context.outputLatency = 0.3;
+    context.render(80);
+    expect(later.stats.jitterTargetUs).toBe(160_000);
+  });
+
+  it('keeps a cut of a frame still decoding after a gap, though its mapped timestamp rounds past the frame’s own', async () => {
+    const { context, player } = await setUp();
+    const input = player.addInput({ decoderConfig: AAC, jitterTargetUs: 20_000 });
+    // Frames 0 and 1 decode, so the frame length is known; frame 2 is lost; frame 3 is still decoding at the cut.
+    input.push(aacFrame(0));
+    input.push(aacFrame(1));
+    FakeAacDecoder.hold = true;
+    input.push(aacFrame(3));
+    input.cut({ fromUs: aacUs(3), untilUs: aacUs(4) });
+    for (const decoder of FakeAacDecoder.instances) decoder.release();
+    expect(input.stats.cutUs).toBe(Math.round(AAC_FRAME_US));
+    const played = context.render(150).get(nodeOf(context)) ?? [];
+    // Frames 0 and 1 only: frame 3 never plays.
+    const sounding = played.filter((sample) => sample !== 0).length;
+    expect(sounding).toBeGreaterThan(2 * AAC_SAMPLES - 4);
+    expect(sounding).toBeLessThanOrEqual(2 * AAC_SAMPLES);
   });
 
   it('holds a backlog instead of trimming it, and never shrinks below where it started', async () => {
