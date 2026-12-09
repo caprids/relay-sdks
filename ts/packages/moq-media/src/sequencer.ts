@@ -651,7 +651,11 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
         cursor = { groupId: id, nextObjectId: objectId + 1 };
         if (positionUs !== undefined && frame.timestampUs < lateBefore) {
           stats.late++;
-          newestLate = { groupId: id, group: { frames: new Map([[objectId, frame]]), ended: true, reset: false } };
+          // The group's own end and reset, so a candidate delivered after all does not pass for a group that ended.
+          newestLate = {
+            groupId: id,
+            group: { frames: new Map([[objectId, frame]]), ended: group.ended, reset: group.reset },
+          };
           noteLate(positionUs, positionUs - frame.timestampUs);
           lateArrived();
           if (deliveredSinceRestart) pending ??= 'gap';
@@ -707,6 +711,19 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
     newestLate = undefined;
   };
 
+  // Put a resync candidate back among the groups. Under frame grouping the group's later objects may be held already:
+  // keep them beside the candidate, with the end or reset either record saw.
+  const restoreCandidate = (groupId: number, group: Group) => {
+    const held = groups.get(groupId);
+    if (!held) {
+      groups.set(groupId, group);
+      return;
+    }
+    for (const [objectId, frame] of group.frames) held.frames.set(objectId, frame);
+    held.ended ||= group.ended;
+    held.reset ||= group.reset;
+  };
+
   // Nothing within the budget for a whole target latency: deliver the newest late group or frame, and reset the
   // clock so it re-anchors there. A lasting increase in delay must not keep the player black or silent.
   const resyncWait = (out: SequencedFrame[]): number | undefined => {
@@ -725,10 +742,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
     for (const id of [...groups.keys()]) {
       if (id < groupId) groups.delete(id);
     }
-    // Under frame grouping the group's later objects may be held already: keep them beside the candidate.
-    const held = groups.get(groupId);
-    if (held) for (const [objectId, frame] of group.frames) held.frames.set(objectId, frame);
-    else groups.set(groupId, group);
+    restoreCandidate(groupId, group);
     floor = groupId - 1;
     cursor = undefined;
     pending = pending === 'restart' ? 'restart' : 'resync';
@@ -792,10 +806,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
     for (const id of [...groups.keys()]) {
       if (id < groupId) groups.delete(id);
     }
-    // Under frame grouping the group's later objects may be held already: keep them beside the candidate.
-    const held = groups.get(groupId);
-    if (held) for (const [objectId, frame] of group.frames) held.frames.set(objectId, frame);
-    else groups.set(groupId, group);
+    restoreCandidate(groupId, group);
     floor = groupId - 1;
     cursor = undefined;
   };

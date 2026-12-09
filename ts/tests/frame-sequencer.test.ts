@@ -728,6 +728,57 @@ describe('createFrameSequencer: reorderWindowUs, a straggler from the group befo
     expect(stats).toMatchObject({ delivered: 140, late: 0, behind: 1 });
   });
 
+  it('holds for a group whose late frame is delivered after all, once another track resets the clock', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    const taken = () => sequencer.poll().frames.map((frame) => [frame.groupId, frame.objectId]);
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(taken()).toEqual([]);
+    expect(sequencer.stats.late).toBe(1);
+    clock.reset();
+    expect(taken()).toEqual([[0, 0]]);
+    // Group 0 never ended: group 1 waits for its next frame.
+    put(1, 1_000_000, 0);
+    expect(taken()).toEqual([]);
+    put(0, 920_000, 1);
+    expect(taken()).toEqual([[0, 1]]);
+    sequencer.groupEnded(0);
+    expect(taken()).toEqual([[1, 0]]);
+    expect(sequencer.stats).toMatchObject({ late: 0, behind: 0 });
+  });
+
+  it('holds for a group whose late frame a resync delivers', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    const taken = () => sequencer.poll().frames.map((frame) => [frame.groupId, frame.objectId, frame.discontinuity]);
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(taken()).toEqual([]);
+    state.now = 1_000_000 + clock.targetLatencyUs;
+    expect(taken()).toEqual([[0, 0, 'resync']]);
+    put(1, 1_000_000, 0);
+    expect(taken()).toEqual([]);
+    put(0, 920_000, 1);
+    sequencer.groupEnded(0);
+    expect(taken()).toEqual([
+      [0, 1, undefined],
+      [1, 0, undefined],
+    ]);
+  });
+
+  it('keeps the end of a group that came while its late frame and a later one were held apart', () => {
+    const { state, clock, sequencer, put, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(sequencer.poll().frames).toEqual([]);
+    put(0, 920_000, 1);
+    sequencer.groupEnded(0);
+    clock.reset();
+    expect(groupIds(sequencer.poll().frames)).toEqual([0, 0]);
+    // Group 0 is over, so group 1 is not held.
+    put(1, 1_000_000, 0);
+    expect(groupIds(sequencer.poll().frames)).toEqual([1]);
+  });
+
   it('drops it as behind once the window has passed, and the next group went out', () => {
     const { taken, stats } = straggler(20_000, 45_000);
     expect(taken).toEqual(inOrder.filter(([groupId, objectId]) => !(groupId === 0 && objectId === 46)));
