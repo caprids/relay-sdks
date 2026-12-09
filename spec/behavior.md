@@ -217,7 +217,10 @@ against that file.
 
 Connections, supervisors and event views can be released by scope: `async with` in Python,
 `await using` (or `using`) in TypeScript. Leaving the scope is a clean `close()`, on a normal exit
-and when the block raises; the exception is ignored and propagates unchanged. Releasing after
+and when the block raises; `close()` does not see the exception, which propagates unchanged
+unless `close()` itself fails (a supervisor whose status callback throws on `closed`). Then
+Python raises the `close()` failure with the block's exception as its context, and TypeScript a
+`SuppressedError` holding both. Releasing after
 `close()`, or twice, does nothing more, since every `close()` here is idempotent. Both SDKs offer
 it on the subscriber, the publisher, the connection that does both, the three supervisors, and the
 bounded event iterators (`subscribeEvents` / `subscribe_events`, `namespaceEvents` /
