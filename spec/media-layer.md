@@ -589,8 +589,9 @@ The target it is built for is the broadcast guidance of ITU-R BT.1359 and EBU R3
 about ±45 ms of video, and not audibly early.
 
 A player's decoders do not carry timestamps through either. After a gap in its input, Chromium's
-Opus decoder (147) keeps counting from before the gap, so reset the audio decoder wherever the next
-timestamp is not the one expected. Chromium does not trim Opus's 6.5 ms pre-skip, so its decoded
+Opus decoder (147) keeps counting from before the gap. So either reset the audio decoder wherever the
+next timestamp is not the one expected, or do what the [audio player](#audio-player) does: give the
+decoder contiguous timestamps and map its output back. Chromium does not trim Opus's 6.5 ms pre-skip, so its decoded
 audio plays that much late.
 
 #### Measured in browsers
@@ -865,13 +866,21 @@ frames-in, clock-out seam.
 
 **Decoding.** The decoder is built from the catalog entry (`audioDecoderConfigFromTrack`), or
 defaults to Opus at 48 kHz. Decoders count output timestamps on from their first input (see
-[Playout clock](#playout-clock-player)), so the input resets its decoder wherever a frame does not
-start where the previous one ended: at a `gap`, a `resync` or a `restart`, and at any jump of more
-than 1 ms. For Opus the previous frame's length is read from its TOC byte (RFC 6716 §3.1), so the
-check does not wait for decoder output. At a `gap` or a jump the old decoder is flushed, not closed:
-a frame reader can deliver frames and the gap after them in one poll, before any of them is decoded,
-so the old decoder first outputs what it was given, and the frames after the gap wait for the new
-decoder until it has. A frame that starts before the previous one ended is behind it and is dropped
+[Playout clock](#playout-clock-player)). A gap up to 1 s, from frames lost or dropped as behind or
+late, keeps the decoder. The input gives the decoder each frame with the gaps before it taken out,
+so the decoder's input is contiguous, and maps each output back by the gap in force where that output
+starts. This works whether a decoder counts on from its first input, as Chromium's does, or keeps its
+input's timestamps. The worklet fills the gap with silence. Replacing the decoder at every gap, as the
+input once did, cost more than the gap. In a customer's AAC test, 1,029 frames dropped as behind made
+564 decoder resets, one per run of dropped frames. Each reset made the frames after it wait for the
+old decoder's flush, and started a fresh AAC decoder without the previous frame's overlap. The input
+starts a new decoder only where a frame starts a new timeline: a gap over 1 s, as for Opus with
+concealment, or a discontinuity before any frame's length is known (an AAC frame's comes with the first
+decoded output). For Opus the previous frame's length is read from its TOC byte (RFC 6716 §3.1), so the
+check does not wait for decoder output. At a jump the old decoder is flushed, not closed: a frame reader
+can deliver frames and the jump after them in one poll, before any of them is decoded, so the old
+decoder first outputs what it was given, and the frames after the jump wait for the new decoder until
+it has. A frame that starts before the previous one ended is behind it and is dropped
 as late. A `resync` or `restart` closes the decoder, drops its pending output, and flushes what the
 buffer holds, all of which belongs to the replaced timeline. A `restart` also forgets earlier cuts.
 A `resync` keeps them, because audio a talker interrupted can still arrive behind one. A context at another rate than the decoder's gets linearly resampled
@@ -913,9 +922,25 @@ Huddle's player worklet runs with (`demos/huddle`):
 | Count an underrun only when audio comes back within the ceiling, and not after a flush | | A longer dry spell is the talker going quiet, which no buffer would cover; audio after a flush starts a new timeline |
 | Shrink the target after 2 s with no underrun | −10 ms, to 20 ms | The jitter is measured where it shows, in what the buffer never used (the trim below), so the floor only has to cover a render callback and timing noise. Measured on network arrivals replayed offline, not on a busy page: a main thread that stalls delays decoded audio on its way to the worklet, and a lower floor leaves less room for that before an underrun (which then grows the target). Huddle's 40 ms floor and 8 s cadence held audio 20–60 ms longer than WebRTC's NetEQ on every stage-2 netbench path, from the same arrivals (relay-dev `moq-netbench/docs/moq-optimisation.md`) |
 | Ceiling | 400 ms, and never more than the clock's target latency less the output delay and 40 ms | Huddle's ceiling; a frame further ahead of the clock than its target latency makes the frame sequencer resync forward, which would flush the buffer |
-| Trim, each second, held audio that never dipped to the target | when ≥ 5 ms, and not while the playback rate is below 1 | A burst after a stall would otherwise stay as lasting latency, since audio arrives as fast as it plays; a rate below 1 gains that delay on purpose |
-| Hard bound | 2 × target + 60 ms, under the ceiling | Huddle's backlog bound |
+| Trim, each second, held audio that never dipped to the target | when ≥ 5 ms, and not while the playback rate is below 1 or the input holds (`trimLatency: false`) | A burst after a stall would otherwise stay as lasting latency, since audio arrives as fast as it plays; a rate below 1 gains that delay on purpose |
+| Hard bound | 2 × target + 60 ms, under the ceiling; the ceiling when the input holds | Huddle's backlog bound |
 | A frame that never came, inside held audio | silence for its length, up to 1 s | Keeps later audio on time. With loss concealment the main thread fills an Opus gap before it reaches the worklet (above), so this covers what concealment leaves and the WebCodecs path |
+
+**Codecs without loss concealment.** The table's numbers are Opus's, measured on voice. Any
+other codec, such as AAC (`mp4a.40.2`), has no packet-loss concealment, so every frame dropped and
+every trim is heard. In music that is a click. An input whose `decoderConfig.codec` is not `opus`
+defaults to a 250 ms target, a floor at its start target (under its ceiling), and `trimLatency:
+false`. It holds the latency that underruns and bursts add, and only the ceiling drops audio. Each
+option the application sets wins. `audioPlayoutDefaults(codec)` returns the defaults and a 150 ms
+reorder window for the track's frame sequencer. The sequencer does not know the codec, and a quick
+join creates it before the catalog, so its own default stays 0. These numbers come from a customer's
+AAC test (AAC-LC stereo, 48 kHz, 512 kbps, one frame per group). With the Opus defaults, Chrome on Wi-Fi
+dropped 15% of the frames as behind, with 564 decoder resets and 17 underruns. Playback was clean with
+a 150 to 300 ms reorder window and a fixed 250 ms buffer on desktop, and a fixed 400 ms buffer on an
+iPhone over Wi-Fi. Holding, not shedding latency without a click, is the simplest clean choice. A rate
+nudge shifts the pitch, and a pitch-preserving time-stretch (WSOLA) is a project of its own. Trimming
+only in silence rarely finds any in music. A fixed buffer at the ceiling also trims a little whenever a
+frame arrives earlier than any before it, and played clean in that test.
 
 **Joining sooner.** The recommended join for a listener whose time to first audio matters, such as a voice
 conversation; the WebCodecs example's `listenAudio` joins this way. The parts are optional API, and a

@@ -103,9 +103,15 @@ export interface AudioInputOptions {
   gain?: number;
   /** Held audio played per output frame, from 0.5 to 2; see {@link AudioPlayerInput.playbackRate}. Default 1. */
   playbackRate?: number;
-  /** How much audio to hold before playing, at the start and after each underrun. Default 60,000. */
+  /**
+   * How much audio to hold before playing, at the start and after each underrun. Default: by codec, from
+   * {@link audioPlayoutDefaults}: 60,000 for Opus, 250,000 for any other codec.
+   */
   jitterTargetUs?: number;
-  /** The least the target shrinks to while playback is smooth. Default 20,000. */
+  /**
+   * The least the target shrinks to while playback is smooth. Default: 20,000 for Opus; for any other codec the start
+   * target (`jitterTargetUs`, under `maxJitterTargetUs`), so the buffer never shrinks below where it started.
+   */
   minJitterTargetUs?: number;
   /**
    * The most the target grows to after underruns. Default 400,000, and never more than the clock's target latency
@@ -113,6 +119,14 @@ export interface AudioInputOptions {
    * sequencer resync.
    */
   maxJitterTargetUs?: number;
+  /**
+   * Whether the jitter buffer sheds latency by dropping held audio: each second, what it held but never needed down to
+   * the target, and at once past a hard bound of twice the target plus 60 ms. Every drop is a cut in the audio. False
+   * holds instead: nothing is dropped below the ceiling (`maxJitterTargetUs`, or the clock's bound), so delay that
+   * underruns or a burst add stays until a flush. Default: by codec, from {@link audioPlayoutDefaults}: true for Opus,
+   * false for any other codec, which has no loss concealment to cover a cut.
+   */
+  trimLatency?: boolean;
   /** A decoder error. The input decodes again from the next frame, with a new decoder. */
   onError?(error: unknown): void;
   /**
@@ -140,7 +154,10 @@ export interface AudioInputStats {
   decoded: number;
   /** Frames dropped on arrival: behind audio already decoded, or inside a cut. */
   late: number;
-  /** Times the decoder was reset or replaced: at a discontinuity, a timestamp jump, or after an error. */
+  /**
+   * Times the decoder was reset or replaced: at a resync or a restart, at a gap longer than 1 s (or any discontinuity
+   * before the frame length is known), and after an error. A shorter gap, such as frames dropped as behind, keeps it.
+   */
   decoderResets: number;
   /** Decoder errors. */
   errors: number;
@@ -161,7 +178,7 @@ export interface AudioInputStats {
   bufferedUs: number;
   /** The jitter-buffer target now. */
   jitterTargetUs: number;
-  /** Audio dropped to shed latency: held past what the target needed, or past the hard bound. */
+  /** Audio dropped to shed latency: held past what the target needed, or past the hard bound (with `trimLatency`). */
   trimmedUs: number;
   /** Silence played in place of frames that never came. */
   concealedUs: number;
@@ -272,6 +289,67 @@ export interface AudioPlayer<Output extends AudioPlayerGainNode = AudioPlayerGai
 }
 
 const DEFAULT_DECODER_CONFIG: AudioDecoderConfig = { codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 };
+
+/**
+ * The playout defaults for one audio codec: the jitter buffer's an input takes for each option the application leaves
+ * unset, and the reorder window to give the track's frame sequencer. Durations are microseconds.
+ */
+export interface AudioPlayoutDefaults {
+  /** {@link AudioInputOptions.jitterTargetUs}. */
+  jitterTargetUs: number;
+  /** {@link AudioInputOptions.minJitterTargetUs}. */
+  minJitterTargetUs: number;
+  /** {@link AudioInputOptions.maxJitterTargetUs}. */
+  maxJitterTargetUs: number;
+  /** {@link AudioInputOptions.trimLatency}. */
+  trimLatency: boolean;
+  /**
+   * The frame sequencer's `reorderWindowUs` (frame grouping) for this codec. The player does not own the sequencer, so
+   * pass it where the sequencer is created; the sequencer's own default stays 0.
+   */
+  reorderWindowUs: number;
+}
+
+/** Opus: voice, with loss concealment; the numbers the voice benchmark measured. */
+const OPUS_PLAYOUT: AudioPlayoutDefaults = {
+  jitterTargetUs: 60_000,
+  minJitterTargetUs: 20_000,
+  maxJitterTargetUs: 400_000,
+  trimLatency: true,
+  reorderWindowUs: 0,
+};
+/**
+ * Any other codec, such as AAC: no loss concealment, so every frame dropped or audio trimmed is heard. A deeper buffer
+ * that holds its delay rather than cut it, and a reorder window to keep frames that arrive swapped, which the buffer
+ * absorbs. From a customer's AAC test: clean at a 150 ms window and a fixed 250 ms buffer on desktop.
+ */
+const OTHER_PLAYOUT: AudioPlayoutDefaults = {
+  jitterTargetUs: 250_000,
+  minJitterTargetUs: 250_000,
+  maxJitterTargetUs: 400_000,
+  trimLatency: false,
+  reorderWindowUs: 150_000,
+};
+
+/**
+ * The audio player's playout defaults for a WebCodecs codec string (an `AudioDecoderConfig`'s `codec`, as
+ * `audioDecoderConfigFromTrack` gives from the catalog). Opus (`opus`) keeps the voice defaults: a 60 ms jitter
+ * buffer that shrinks to 20 ms by trimming, and no reorder window. Any other codec (AAC's `mp4a.40.2`, FLAC, ...)
+ * has no loss concealment, so it gets a 250 ms buffer that does not shrink below its start or drop audio to shed
+ * latency, and a 150 ms reorder window. `addInput` applies them for each option the application leaves unset; the
+ * reorder window is for the frame sequencer you create:
+ *
+ * ```ts
+ * const decoderConfig = audioDecoderConfigFromTrack(audioTrack);
+ * const { reorderWindowUs } = audioPlayoutDefaults(decoderConfig.codec);
+ * const sequencer = createFrameSequencer({ clock, grouping: 'frame', reorderWindowUs });
+ * ```
+ */
+export function audioPlayoutDefaults(codec: string): AudioPlayoutDefaults {
+  return { ...(isOpus(codec) ? OPUS_PLAYOUT : OTHER_PLAYOUT) };
+}
+
+const isOpus = (codec: string) => codec.trim().toLowerCase() === 'opus';
 /** Decoded timestamps closer than this to the expected one are contiguous. */
 const TIMESTAMP_TOLERANCE_US = 1_000;
 /** Bounded cuts an input keeps checking arriving frames against; older ones are forgotten. */
@@ -285,8 +363,31 @@ const OPUS_RATE = 48_000;
  * worklet's silence costs nothing more, and the next frame starts from a decoder still in step.
  */
 const MAX_SYNTHESIZED_US = 120_000;
-/** A gap longer than this is a new start, not a loss (the worklet's longest silence fill): the decoder resets. */
+/**
+ * A gap longer than this is a new start, not a loss (the worklet's longest silence fill): the decoder resets. A shorter
+ * one keeps it, with libopus and with WebCodecs alike.
+ */
 const MAX_FILLED_GAP_US = 1_000_000;
+
+/** A frame on its way to a WebCodecs decoder. */
+interface Pending {
+  timestampUs: number;
+  payload: Uint8Array;
+  /** The frame does not follow on: it starts a new decoder. */
+  jumps: boolean;
+  /** Microseconds of timeline missing before it: frames that never came, or were dropped. */
+  gapUs: number;
+}
+
+/** One WebCodecs decoder's input timeline, which leaves out the gaps; see `timeline` in the input. */
+interface DecoderTimeline {
+  /** Whether a frame was sent: a gap before the first is not the decoder's. */
+  started: boolean;
+  /** The gaps taken out so far: a frame's timestamp less this is the decoder's. */
+  shiftUs: number;
+  /** From each decoder timestamp on, the shift that maps it back, oldest first; the first applies before the second. */
+  shifts: { fromUs: number; shiftUs: number }[];
+}
 
 interface WorkletPort {
   onmessage: ((event: { data: AudioPlayerProcessorReport }) => void) | null;
@@ -533,10 +634,15 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   const { clock } = options;
   const decoderConfig = options.decoderConfig ?? DEFAULT_DECODER_CONFIG;
   const channels = Math.max(1, Math.min(2, decoderConfig.numberOfChannels));
-  const startTargetUs = duration(options.jitterTargetUs, 60_000, 'jitterTargetUs');
-  const minTargetUs = duration(options.minJitterTargetUs, 20_000, 'minJitterTargetUs');
-  const maxTargetUs = duration(options.maxJitterTargetUs, 400_000, 'maxJitterTargetUs');
+  // Each option the application leaves unset takes its codec's default.
+  const defaults = audioPlayoutDefaults(decoderConfig.codec);
+  const startTargetUs = duration(options.jitterTargetUs, defaults.jitterTargetUs, 'jitterTargetUs');
+  const maxTargetUs = duration(options.maxJitterTargetUs, defaults.maxJitterTargetUs, 'maxJitterTargetUs');
+  // Without Opus the floor is where the buffer starts, which the application's own target or ceiling may move.
+  const minDefaultUs = isOpus(decoderConfig.codec) ? defaults.minJitterTargetUs : Math.min(startTargetUs, maxTargetUs);
+  const minTargetUs = duration(options.minJitterTargetUs, minDefaultUs, 'minJitterTargetUs');
   if (minTargetUs > maxTargetUs) throw new RangeError('minJitterTargetUs must not exceed maxJitterTargetUs');
+  const trimLatency = options.trimLatency ?? defaults.trimLatency;
   let rate = playbackRate(options.playbackRate ?? 1);
   const { sampleRate } = context;
   const toFrames = (us: number) => Math.round((us * sampleRate) / MICROSECONDS_PER_SECOND);
@@ -561,6 +667,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
       minTargetFrames: toFrames(minTargetUs),
       maxTargetFrames: ceiling,
       playbackRate: rate,
+      trim: trimLatency,
     },
   });
   const gain = context.createGain();
@@ -603,7 +710,13 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   // A decoder replaced at a gap or a timestamp jump. It outputs what it was given before the next decoder starts, so
   // audio decoded but not yet output still plays, in order; frames that arrive meanwhile wait.
   let retiring: AudioDecoder | undefined;
-  let waiting: { timestampUs: number; payload: Uint8Array; jumps: boolean }[] = [];
+  let waiting: Pending[] = [];
+  // The current decoder's timeline. Decoders count output timestamps on from their first input (Chromium's do, see
+  // spec/media-layer.md), so a decoder kept through a gap would stamp the frames after it as if they followed on. Each
+  // frame goes to the decoder with the gaps before it taken out, so its input is contiguous, and each output is mapped
+  // back by the shift in force from where it starts. A decoder that keeps its input's timestamps instead sees the same
+  // contiguous ones, so either way the audio lands at its own timestamp.
+  let timeline: DecoderTimeline | undefined;
   // Bumped wherever output still in a decoder belongs to audio that was dropped.
   let epoch = 0;
   // Where the next frame should start, and the end of the newest frame decoded: anything earlier arrived late.
@@ -746,6 +859,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
     for (const each of [decoder, retiring]) if (each && each.state !== 'closed') each.close();
     decoder = undefined;
     retiring = undefined;
+    timeline = undefined;
     waiting = [];
   };
   // Drop what the decoders still hold: it belongs to audio that was dropped, or to a decoder that failed.
@@ -762,12 +876,22 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   };
   const openDecoder = () => {
     const opened = epoch;
+    const mapping: DecoderTimeline = {
+      started: false,
+      shiftUs: 0,
+      shifts: [{ fromUs: Number.NEGATIVE_INFINITY, shiftUs: 0 }],
+    };
+    timeline = mapping;
     const created = new AudioDecoder({
       output(data) {
         try {
           if (removed || opened !== epoch) return;
           if (data.duration > 0) lastDurationUs = data.duration;
-          const { timestamp } = data;
+          // Outputs come in order: the shifts before this one's are done with.
+          const { shifts } = mapping;
+          while ((shifts[1]?.fromUs ?? Number.POSITIVE_INFINITY) <= data.timestamp + TIMESTAMP_TOLERANCE_US)
+            shifts.shift();
+          const timestamp = data.timestamp + (shifts[0] as { shiftUs: number }).shiftUs;
           pendingCuts = pendingCuts.filter((cut) => timestamp <= cut.throughUs);
           if (pendingCuts.some((cut) => timestamp >= cut.fromUs && timestamp < cut.untilUs)) {
             cutOnArrivalUs += data.duration;
@@ -781,7 +905,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
             data.copyTo(plane, { planeIndex: channel, format: 'f32-planar' });
             planes.push(plane);
           }
-          deliver(data.timestamp, planes, data.sampleRate, 'arrival');
+          deliver(timestamp, planes, data.sampleRate, 'arrival');
         } finally {
           data.close();
         }
@@ -802,6 +926,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   const retireDecoder = (retired: AudioDecoder) => {
     stats.decoderResets++;
     decoder = undefined;
+    timeline = undefined;
     retiring = retired;
     const opened = epoch;
     const drained = () => {
@@ -822,7 +947,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
     }
   };
   // Decode a frame, unless a retiring decoder is still finishing: then it waits for the next decoder.
-  const send = (frame: { timestampUs: number; payload: Uint8Array; jumps: boolean }) => {
+  const send = (frame: Pending) => {
     if (removed) return;
     if (frame.jumps && decoder) retireDecoder(decoder);
     if (retiring) {
@@ -830,8 +955,15 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
       return;
     }
     try {
-      (decoder ?? openDecoder()).decode(
-        new EncodedAudioChunk({ type: 'key', timestamp: frame.timestampUs, data: frame.payload })
+      const current = decoder ?? openDecoder();
+      const mapping = timeline as DecoderTimeline;
+      if (mapping.started && frame.gapUs > TIMESTAMP_TOLERANCE_US) {
+        mapping.shiftUs += frame.gapUs;
+        mapping.shifts.push({ fromUs: frame.timestampUs - mapping.shiftUs, shiftUs: mapping.shiftUs });
+      }
+      mapping.started = true;
+      current.decode(
+        new EncodedAudioChunk({ type: 'key', timestamp: frame.timestampUs - mapping.shiftUs, data: frame.payload })
       );
       stats.decoded++;
     } catch (error) {
@@ -942,14 +1074,19 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
         sendWasm(wasm, { timestampUs, payload }, gapFromUs, fillUs);
         return;
       }
-      // Decoders count samples from their first input: a new one starts wherever this frame does not follow the last.
+      // A gap, such as frames dropped as behind, keeps the decoder: the frame goes to it on the decoder's own timeline
+      // (see `timeline`), and the worklet fills the gap with silence. A new decoder starts only where the frame starts
+      // a new timeline: a gap over 1 s, as for Opus with concealment, or a discontinuity whose size is not known yet
+      // because no frame length is (an AAC frame's comes with the first output). A resync or a restart flushed above.
+      const gapUs = expectedUs === undefined ? 0 : Math.max(0, timestampUs - expectedUs);
       const jumps =
-        discontinuity !== undefined ||
-        (expectedUs !== undefined && Math.abs(timestampUs - expectedUs) > TIMESTAMP_TOLERANCE_US);
+        discontinuity === 'resync' ||
+        discontinuity === 'restart' ||
+        (expectedUs === undefined ? discontinuity !== undefined : gapUs > MAX_FILLED_GAP_US);
       const frameUs = (decoderConfig.codec === 'opus' ? opusPacketDurationUs(payload) : undefined) ?? lastDurationUs;
       expectedUs = frameUs === undefined ? undefined : timestampUs + frameUs;
       lastSentUs = timestampUs;
-      send({ timestampUs, payload, jumps });
+      send({ timestampUs, payload, jumps, gapUs });
     },
     cut(range = {}) {
       if (removed) return;

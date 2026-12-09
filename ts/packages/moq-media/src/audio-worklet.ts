@@ -18,6 +18,11 @@ export interface AudioPlayerProcessorOptions {
   maxTargetFrames: number;
   /** Held frames read per output frame. */
   playbackRate: number;
+  /**
+   * Whether latency is shed by dropping held audio: each second's excess over the target, and past a hard bound of
+   * twice the target plus 60 ms. False holds it instead: nothing is dropped below the ceiling. Absent is true.
+   */
+  trim?: boolean;
 }
 
 /** What the main thread sends. Timestamps are on the broadcast timeline, in microseconds. */
@@ -119,6 +124,8 @@ function audioPlayerWorklet(name: string): void {
     target: number;
     readonly minTarget: number;
     maxTarget: number;
+    /** Whether latency is shed by dropping held audio; false holds it under the ceiling. */
+    readonly trim: boolean;
     /** Frames of silence output since the buffer ran dry while playing; `undefined` when it has not. */
     dry: number | undefined;
     /** Where it ran dry, until playback starts again. */
@@ -149,8 +156,9 @@ function audioPlayerWorklet(name: string): void {
 
     constructor(options: { processorOptions: AudioPlayerProcessorOptions }) {
       super();
-      const { channels, targetFrames, minTargetFrames, maxTargetFrames, playbackRate } = options.processorOptions;
+      const { channels, targetFrames, minTargetFrames, maxTargetFrames, playbackRate, trim } = options.processorOptions;
       this.rate = playbackRate;
+      this.trim = trim !== false;
       this.ring = Array.from({ length: channels }, () => new Float32Array(CAPACITY));
       this.minTarget = minTargetFrames;
       this.maxTarget = Math.max(minTargetFrames, maxTargetFrames);
@@ -343,7 +351,9 @@ function audioPlayerWorklet(name: string): void {
       }
       let timestampUs: number | null = null;
       if (this.playing) {
-        const hard = Math.max(this.target, Math.min(2 * this.target + HARD_HEADROOM, this.maxTarget));
+        // Holding, only the ceiling bounds held audio: past it a frame further ahead would make the sequencer resync.
+        const bound = this.trim ? Math.min(2 * this.target + HARD_HEADROOM, this.maxTarget) : this.maxTarget;
+        const hard = Math.max(this.target, bound);
         if (this.buffered > hard) this.dropTo(this.written - hard, true);
       }
       if (this.playing) {
@@ -393,9 +403,9 @@ function audioPlayerWorklet(name: string): void {
           this.window += frames;
           if (this.window >= TRIM_WINDOW) {
             // Held audio that never dipped to the target over a whole window is delay nobody needed.
-            // Not below rate 1, which gains that delay on purpose: only the hard bound limits it then.
+            // Not below rate 1, which gains that delay on purpose, and not when holding: only the hard bound limits it then.
             const excess = this.lowWater - this.target;
-            if (excess >= MIN_TRIM && this.rate >= 1) this.dropTo(this.read + excess, true);
+            if (excess >= MIN_TRIM && this.rate >= 1 && this.trim) this.dropTo(this.read + excess, true);
             this.window = 0;
             this.lowWater = this.buffered;
           }

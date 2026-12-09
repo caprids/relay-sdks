@@ -23,6 +23,20 @@ each section says what changed and what to do about it. How to cut a release is 
     `InterimTranscriptSegmentInput` (`final` absent or `false`, `untilUs` optional) or `EndedTranscriptSegmentInput`
     (`untilUs` and any `final`), both extending `TranscriptSegmentInputBase`. A call that sets `final: untilUs !==
     undefined` with an optional `untilUs` no longer compiles, though it never threw; branch on `untilUs` instead.
+- **Behavior change**, `@caprid/moq-media`: the audio player's defaults depend on the codec, and a gap no longer
+  replaces a WebCodecs decoder. Opus is unchanged. An input of any other codec (AAC's `mp4a.40.2`, FLAC, and so on)
+  has no loss concealment, so every frame dropped or audio trimmed is heard. Such an input now starts at a 250 ms jitter
+  buffer instead of 60 ms. Its floor defaults to that start instead of 20 ms, and it holds latency instead of trimming
+  it: the new `trimLatency` input option, true for Opus and false otherwise, turns off the once-a-second trim and keeps
+  only the ceiling as a hard bound. The new `audioPlayoutDefaults(codec)` gives these numbers, with a 150 ms
+  `reorderWindowUs` to pass to the track's frame sequencer, whose own default stays 0. Options the application sets
+  win. On the WebCodecs path, a frame after dropped or missing frames keeps the decoder: before, each such gap
+  replaced the decoder (`stats.decoderResets`), which made later frames wait for the old decoder's flush and started a
+  fresh AAC decoder without its overlap. The input now gives the decoder contiguous timestamps and maps each output
+  back to its own, so this works whether the decoder counts output timestamps from its first input, as Chromium's
+  does, or keeps the input's. A decoder is still replaced at a `resync` or `restart`, at a gap over 1 s, and after an
+  error. To keep the old behavior for a non-Opus track, pass `jitterTargetUs: 60_000, minJitterTargetUs: 20_000,
+  trimLatency: true`. See the GUIDE's [playing music or AAC](GUIDE.md#playing-music-or-aac).
 - `@caprid/relay`: connections, supervisors, and event views support `await using` (#621), matching Python's
   `async with`. Writing `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` when the
   block exits, including when it throws. Each disposer is `close()`. `RelaySession`, `RelayPublisher`,

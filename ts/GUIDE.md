@@ -1586,8 +1586,9 @@ subscriber.subscribe({ namespace, track: 'audio' }, { ...reader, onError });
 // Later: reader.close(), cancel the subscription, input.remove(); player.close() when the call ends.
 ```
 
-The buffer starts at 60 ms. It grows by 40 ms after each underrun, and shrinks by 10 ms after each
-2 s of smooth playback, never below 20 ms. It trims audio it held but never needed. Decoded audio
+For Opus, the buffer starts at 60 ms. It grows by 40 ms after each underrun, and shrinks by 10 ms after each
+2 s of smooth playback, never below 20 ms. It trims audio it held but never needed. Other codecs have
+other defaults ([playing music or AAC](#playing-music-or-aac)). Decoded audio
 reaches the worklet from the main thread, so a page whose main thread stalls for tens of
 milliseconds can underrun at that floor. Such a page can pass `minJitterTargetUs: 40_000` to
 `addInput`, the floor in earlier releases. The buffer stays under 400 ms, and under the clock's target latency less the
@@ -1612,8 +1613,9 @@ The player fills a lost Opus frame rather than playing silence. It decodes Opus 
 compiled to WebAssembly, which rebuilds the frame from the next frame's in-band FEC when the
 publisher's encoder sent one, and otherwise conceals it (`stats.recoveredUs`, `stats.synthesizedUs`).
 To get rebuilt frames, publish with in-band FEC on and an expected loss above 0.
-`createAudioPlayer({ context, lossConcealment: false })` decodes with WebCodecs instead, which resets
-its decoder at every discontinuity and timestamp jump. A `resync` or `restart` flushes the buffer.
+`createAudioPlayer({ context, lossConcealment: false })` decodes with WebCodecs instead, as every other
+codec does. A frame lost or dropped then plays as silence, and the decoder is kept through the gap. It
+is replaced only at a gap over 1 s or after an error. A `resync` or `restart` flushes the buffer.
 
 To join quickly, which is how the WebCodecs example's `listenAudio` starts, build the audio side while the
 connection and the catalog are on their way, and subscribe to the audio track before the player exists. Create the
@@ -1704,6 +1706,54 @@ sync with the audio. The [WebCodecs example](examples/webcodecs/README.md)'s `li
 plays its microphone track this way. The [voice bot page](examples/voice-bot/README.md) plays a
 Python bot through the loopback while it publishes the microphone.
 
+### Playing music or AAC
+
+AAC and every other codec but Opus have no loss concealment. Every frame dropped and every bit of audio
+trimmed to shed latency is heard, as a click in music. `addInput` takes its defaults from the codec in
+`decoderConfig`. A non-Opus input holds 250 ms before it plays, and its floor is where it started, so
+it never shrinks below that. It holds latency instead of trimming it (`trimLatency: false`), and drops
+audio only past its ceiling: 400 ms, or the clock's target latency less the output delay and 40 ms.
+Opus keeps the voice defaults above. Options you pass win. `audioPlayoutDefaults(codec)` gives the
+numbers, with a reorder window for the track's frame sequencer. The sequencer does not know the
+codec, so pass it the window yourself. It keeps frames of one-frame groups that arrive swapped
+instead of dropping them as behind, and the deeper buffer absorbs the wait:
+
+```ts
+import {
+  AUDIO_ONLY_TARGET_LATENCY_US,
+  audioDecoderConfigFromTrack,
+  audioPlayoutDefaults,
+  createFrameSequencer,
+  createPlayoutClock,
+} from '@caprid/moq-media';
+
+const decoderConfig = audioDecoderConfigFromTrack(audioTrack); // 'mp4a.40.2' for AAC-LC
+const clock = createPlayoutClock({ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US });
+const input = player.addInput({ clock, decoderConfig }); // 250 ms that holds
+const { reorderWindowUs } = audioPlayoutDefaults(decoderConfig.codec); // 150 ms
+const sequencer = createFrameSequencer({ clock, grouping: 'frame', reorderWindowUs });
+const reader = createFrameReader(sequencer, { onFrame: input.push });
+```
+
+A customer's AAC test (measured: AAC-LC stereo, 48 kHz, 512 kbps, one frame per group, through
+Caprid on 0.9.0) found the voice defaults unusable for music. Chrome on Wi-Fi dropped 15% of the
+frames as behind and underran 17 times. Every latency shift of the 60-to-20 ms buffer was a click.
+Playback was clean with a 150 to 300 ms reorder window and a fixed buffer (`jitterTargetUs`,
+`minJitterTargetUs` and `maxJitterTargetUs` all the same) of 250 ms on desktop and 400 ms on an iPhone
+over Wi-Fi. Safari over WebSocket at 150 and 250 ms had no pops. The defaults above are the desktop
+row:
+
+| Listener | `reorderWindowUs` | `jitterTargetUs` and `minJitterTargetUs` | `maxJitterTargetUs` |
+| --- | --- | --- | --- |
+| Desktop (the non-Opus defaults) | 150,000 | 250,000 | 400,000 |
+| iPhone over Wi-Fi | 150,000 to 300,000 | 400,000 | 400,000 |
+
+A held buffer keeps the delay that underruns and bursts add, up to its ceiling. Past the ceiling the
+excess is trimmed, which clicks. A listener whose `stats.trimmedUs` grows, or whose
+`stats.jitterTargetUs` keeps reaching `maxJitterTargetUs`, wants a deeper buffer. The ceiling stays
+under the clock's target latency less the output delay and 40 ms. With a 400 ms buffer and a slow
+output, such as Bluetooth, raise the clock's `targetLatencyUs` to fit.
+
 ### Playing video
 
 `createVideoPlayer({ clock, decoderConfig, render })` from `@caprid/moq-media` plays one video track, with no UI. It
@@ -1787,7 +1837,7 @@ subscriber.want(
 );
 ```
 
-Leave a listener's reorder window at its default, none. Under frame grouping each audio frame is a
+Leave a voice listener's reorder window at its default, none. Music is different ([playing music or AAC](#playing-music-or-aac)). Under frame grouping each audio frame is a
 group of its own, and the relay sends each group on a stream of its own, so two neighbouring frames
 can arrive swapped. With no window the sequencer drops the second to arrive as behind
 (`stats.behind`), and the player conceals it. A window would wait for it, but it holds every later
