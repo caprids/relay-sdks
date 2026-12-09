@@ -215,20 +215,22 @@ against that file.
 
 ### Scoped release
 
-Connections, supervisors and event views can be released by scope: `async with` in Python,
-`await using` (or `using`) in TypeScript. Leaving the scope is a clean `close()`, on a normal exit
-and when the block raises; `close()` does not see the exception, which propagates unchanged
-unless `close()` itself fails (a supervisor whose status callback throws on `closed`). Then
-Python raises the `close()` failure with the block's exception as its context, and TypeScript a
-`SuppressedError` holding both. Releasing after
-`close()`, or twice, does nothing more, since every `close()` here is idempotent. Both SDKs offer
-it on the subscriber, the publisher, the connection that does both, the three supervisors, and the
-bounded event iterators (`subscribeEvents` / `subscribe_events`, `namespaceEvents` /
-`namespace_events`). TypeScript's disposer is `[Symbol.asyncDispose]` where `close()` returns a
-promise and `[Symbol.dispose]` where it returns nothing; `await using` takes either. It is installed
-only where the runtime defines the symbol, without a polyfill, so elsewhere the objects are
-unchanged and the application closes them itself. Writers, publications and players are not
-scoped: releasing a writer on an exception would end a truncated group as if it were complete.
+Connections, supervisors, and event views support scoped release through `async with` in Python and
+`await using` (or `using`) in TypeScript. Exiting the scope calls `close()`, whether the block
+finishes normally or raises. `close()` does not receive the exception, and the exception propagates
+unchanged unless `close()` itself fails (for example, when a supervisor's status callback throws on
+`closed`). When `close()` fails while an exception is active, Python raises the `close()` error with
+the block's exception as its context, and TypeScript throws a `SuppressedError` holding both.
+Because every `close()` on these types is idempotent, releasing after `close()` or releasing twice
+is a no-op. Both SDKs support scoped release on the subscriber, the publisher, the connection that
+does both, the three supervisors, and the bounded event iterators (`subscribeEvents` /
+`subscribe_events`, `namespaceEvents` / `namespace_events`). In TypeScript, types whose `close()`
+returns a promise implement `[Symbol.asyncDispose]`, and types whose `close()` returns `void`
+implement `[Symbol.dispose]`; `await using` accepts either. The TypeScript SDK installs each
+disposer only where the runtime defines the symbol and adds no polyfill. Elsewhere, the objects are
+unchanged and the application calls `close()` directly. Writers, publications, and players do not
+support scoped release. Closing a writer on an exception would end a truncated group as if it were
+complete.
 
 ## Error identities and operation phases
 
