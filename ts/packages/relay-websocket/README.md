@@ -31,16 +31,17 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
 - `createWebSocketTransport()` dials the endpoint's `wss:` URL and offers `qmux-01.moqt-22`, then `qmux-01.moqt-20`.
   `https:` becomes `wss:` with the path and query unchanged, so the token travels in the upgrade request. The factory
   declares `framing: 'websocket'`.
-- `withWebSocketFallback({ webSocketDelayMs, onFallback })` dials the runtime's `WebTransport` first. If that
-  handshake has not completed within `webSocketDelayMs` (default 250, as Happy Eyeballs), it dials WebSocket alongside
-  it; a WebTransport handshake that fails sooner starts the WebSocket at once. A WebSocket ready first carries the
-  session and WebTransport is closed. A WebTransport session ready first carries it once the relay's SETUP arrives on
-  it: until then the WebSocket dial is kept, and if the SETUP has not come within 2 seconds the session moves to the
-  WebSocket (the transport writes the session's CLIENT_SETUP again there) and WebTransport is closed. Where the runtime has no usable `WebTransport`, as in Node or a Safari without it, it dials
+- `withWebSocketFallback({ webSocketDelayMs, onFallback })` dials the runtime's `WebTransport` first. If the relay's
+  SETUP has not arrived over it within `webSocketDelayMs` of the dial starting (default 250, as Happy Eyeballs), it
+  dials WebSocket alongside it, whether or not the WebTransport handshake has completed; a WebTransport handshake that
+  fails sooner starts the WebSocket at once. WebTransport keeps the session if its SETUP arrives before the WebSocket
+  is ready. Otherwise the WebSocket carries the session and WebTransport is closed, and a session already running on
+  WebTransport moves (the transport writes its CLIENT_SETUP again on the WebSocket). Where the runtime has no usable
+  `WebTransport`, as in Node or a Safari without it, it dials
   WebSocket at once. The adapter calls `onFallback(report)` each time a connection ends up on WebSocket, and every
   connection decides afresh. `report.reason` says why: `'unavailable'` (no usable `WebTransport`, or the runtime
   refused the dial), `'slow'` (the WebSocket was ready first) or `'failed'` (the WebTransport handshake failed, or the
-  session moved because the relay's SETUP was late), with what failed in `report.error`. It is the same
+  session moved because the WebSocket was ready before the relay's SETUP arrived), with what failed in `report.error`. It is the same
   `WebSocketFallbackReport` the connection's `fallback` holds, which also covers a connection that stayed on
   WebTransport after its WebSocket dial started (no callback then): `'slow'` with an `error` there means the SETUP was
   late but came before the WebSocket was ready. A WebSocket dial that failed while WebTransport was still in play is in

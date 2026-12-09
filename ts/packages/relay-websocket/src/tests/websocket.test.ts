@@ -593,19 +593,18 @@ describe('withWebSocketFallback', () => {
 });
 
 describe('withWebSocketFallback when the relay sends no SETUP over WebTransport (#544)', () => {
-  it('moves the session to WebSocket, replaying what it wrote, once the SETUP deadline passes', async () => {
+  it('moves the session to WebSocket, replaying what it wrote, when the SETUP has not come by the end of the head start', async () => {
     const webTransport = fakeWebTransport('succeed');
     const onFallback = vi.fn();
-    const transport = new FallbackTransport(`${origin}/moq`, ['moqt-22'], { onFallback }, 400);
+    const transport = new FallbackTransport(`${origin}/moq`, ['moqt-22'], { onFallback, webSocketDelayMs: 100 });
     await transport.ready;
     expect(transport.framing).toBe('webtransport');
     // The session's CLIENT_SETUP goes out on WebTransport, which never answers.
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     await writer.write(Uint8Array.of(0x2f, 1, 2));
-    // No WebSocket until the deadline: a WebTransport ready this fast does not need one.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The WebSocket is not dialed while the head start lasts.
     expect(accepted).toEqual([]);
-    expect(webTransport.sent).toEqual([[0x2f, 1, 2]]);
+    await vi.waitFor(() => expect(webTransport.sent).toEqual([[0x2f, 1, 2]]));
 
     const peer = await nextAccepted();
     expect(peer.path).toBe('/moq');
@@ -619,7 +618,7 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     expect(onFallback).toHaveBeenCalledOnce();
     expect(onFallback.mock.calls[0]?.[0]).toBe(transport.fallback);
     expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
-    expect(String(transport.fallback?.error)).toMatch(/no SETUP .* within 400 ms/);
+    expect(String(transport.fallback?.error)).toMatch(/no SETUP .* within 100 ms/);
 
     // The relay's streams reach the session from WebSocket.
     const sent = (await peer.session.createUnidirectionalStream()).getWriter();
@@ -630,9 +629,9 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     await expect(transport.closed).resolves.toEqual({ closeCode: 2, reason: 'done' });
   });
 
-  it('keeps a WebTransport session whose SETUP arrives in time, without dialing WebSocket', async () => {
+  it('keeps a WebTransport session whose SETUP arrives within the head start, without dialing WebSocket', async () => {
     const webTransport = fakeWebTransport('succeed');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 100);
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 100 });
     await transport.ready;
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     await writer.write(Uint8Array.of(0x2f));
@@ -648,44 +647,30 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     transport.close();
   });
 
-  it('keeps a WebSocket dial already under way until WebTransport has its SETUP, then moves to it', async () => {
+  it('moves to a WebSocket dial already under way when it is ready before the WebTransport SETUP', async () => {
     const webTransport = fakeWebTransport('manual');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 400);
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 });
     // The WebSocket dial starts as `slow`, and WebTransport is ready before it.
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(transport.fallback).toEqual({ from: 'webtransport', to: 'websocket', reason: 'slow' });
     webTransport.complete();
     await transport.ready;
-    expect(transport.framing).toBe('webtransport');
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     await writer.write(Uint8Array.of(0x2f, 7));
-    // Ready while WebTransport waits for its SETUP, the WebSocket is held, not closed.
+    // The WebSocket is ready while WebTransport still waits for its SETUP, and takes the session at once.
     const peer = await nextAccepted();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(transport.framing).toBe('webtransport');
     expect(await readBytes(peer.session, 2)).toEqual([0x2f, 7]);
+    await vi.waitFor(() => expect(transport.framing).toBe('websocket'));
     expect(accepted).toHaveLength(1);
-    expect(transport.framing).toBe('websocket');
+    expect(webTransport.closed).toBe(1);
     expect(transport.fallback).toMatchObject({ reason: 'failed' });
-    transport.close();
-  });
-
-  it('closes the held WebSocket once the WebTransport SETUP arrives', async () => {
-    const webTransport = fakeWebTransport('manual');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 1_000);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    webTransport.complete();
-    await transport.ready;
-    const peer = await nextAccepted();
-    webTransport.setup();
-    await expect(peer.session.closed).resolves.toBeDefined();
-    expect(transport.framing).toBe('webtransport');
+    expect(String(transport.fallback?.error)).toMatch(/no SETUP .* before the WebSocket was ready/);
     transport.close();
   });
 
   it('does not retry over WebSocket when the relay closes WebTransport before its SETUP', async () => {
     const webTransport = fakeWebTransport('succeed');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 100);
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 100 });
     await transport.ready;
     webTransport.peerClose({ closeCode: 0x2, reason: 'unauthorized' });
     await expect(transport.closed).resolves.toEqual({ closeCode: 0x2, reason: 'unauthorized' });
@@ -696,7 +681,7 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
 
   it('stays on WebTransport when the WebSocket dial fails, and reports why', async () => {
     fakeWebTransport('succeed');
-    const transport = new FallbackTransport('http://127.0.0.1:1/', ['moqt-22'], {}, 50);
+    const transport = new FallbackTransport('http://127.0.0.1:1/', ['moqt-22'], { webSocketDelayMs: 50 });
     await transport.ready;
     await vi.waitFor(() => expect(transport.fallback?.toError).toBeDefined());
     // WebTransport still carries the session: its SETUP was late, and it did not fail.
@@ -715,25 +700,9 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     await expect(connection.ready).rejects.toBeDefined();
   });
 
-  it('stays on WebTransport when the held WebSocket closes before the deadline', async () => {
-    const webTransport = fakeWebTransport('manual');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 0 }, 600);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    webTransport.complete();
-    await transport.ready;
-    const peer = await nextAccepted();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    peer.session.close({ closeCode: 5, reason: 'gone' });
-    await vi.waitFor(() => expect(transport.fallback?.toError).toBeDefined());
-    await new Promise((resolve) => setTimeout(resolve, 650));
-    expect(transport.framing).toBe('webtransport');
-    expect(webTransport.closed).toBe(0);
-    transport.close();
-  });
-
   it('sends what was written while held, even when the caller reuses its buffer', async () => {
     const webTransport = fakeWebTransport('succeed');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 1_000);
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 60_000 });
     await transport.ready;
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     const buffer = Uint8Array.of(1, 2, 3);
@@ -749,7 +718,7 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
 
   it('aborts a send stream at once while a write to it is blocked (TA-16)', async () => {
     const webTransport = fakeWebTransport('succeed');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 1_000);
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 60_000 });
     await transport.ready;
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     webTransport.setup();
@@ -766,7 +735,7 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
 
   it('resolves the close of a stream opened before SETUP only once the stream that carries it has closed (TA-15)', async () => {
     const webTransport = fakeWebTransport('succeed');
-    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], {}, 1_000);
+    const transport = new FallbackTransport(`${origin}/`, ['moqt-22'], { webSocketDelayMs: 60_000 });
     await transport.ready;
     const writer = (await transport.createUnidirectionalStream()).getWriter();
     await writer.write(Uint8Array.of(1));
@@ -793,9 +762,9 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     try {
       const webTransport = fakeWebTransport('succeed');
       const onFallback = vi.fn();
-      const transport = new FallbackTransport(`${silent.origin}/`, ['moqt-22'], { onFallback }, 50);
+      const transport = new FallbackTransport(`${silent.origin}/`, ['moqt-22'], { onFallback, webSocketDelayMs: 50 });
       await transport.ready;
-      // The deadline passes: the WebSocket dial starts, and cannot be ready.
+      // The head start ends: the WebSocket dial starts, and cannot be ready.
       await vi.waitFor(() => expect(silent.sockets.length).toBe(1));
       expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'slow' });
       expect(String(transport.fallback?.error)).toMatch(/no SETUP .* within 50 ms/);

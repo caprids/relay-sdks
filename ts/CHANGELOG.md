@@ -7,6 +7,17 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay-websocket`: `withWebSocketFallback()` no longer waits 2 seconds for the relay's SETUP on a
+  WebTransport session that is ready ([#543](https://github.com/muxinc/relay-sdks/issues/543)). WebTransport's head
+  start (`webSocketDelayMs`, default 250 ms) now ends when the relay's SETUP arrives, not when the handshake
+  completes: with no SETUP by then the WebSocket is dialed, and it takes the session if it is ready before the SETUP
+  arrives. Safari behind iCloud Private Relay, whose WebTransport session comes up but cannot carry a SETUP, now
+  reaches WebSocket after the head start plus the WebSocket connect on every connection, where it waited 2 seconds
+  more. Two things behave differently. A connection whose WebTransport handshake and SETUP together take longer than
+  the head start now starts a WebSocket dial, and goes to the WebSocket if that is ready first; raise
+  `webSocketDelayMs` where that happens on a healthy path. And a WebSocket that is ready while WebTransport waits for
+  its SETUP takes the session at once, so the `fallback` report's `error` names the head start, or says the WebSocket
+  was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did.
 - `@caprid/relay`: connections, supervisors and event views support `await using`
   ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
   `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
