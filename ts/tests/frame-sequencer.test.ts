@@ -589,9 +589,7 @@ describe('createFrameSequencer: reorderWindowUs', () => {
     expect(sequencer.poll()).toEqual({ frames: [], waitUs: 100_000 });
     state.now = 1_110_000;
     // Nothing was seen missing, so no gap.
-    expect(sequencer.poll().frames).toEqual([
-      expect.not.objectContaining({ discontinuity: expect.anything() }),
-    ]);
+    expect(sequencer.poll().frames).toEqual([expect.not.objectContaining({ discontinuity: expect.anything() })]);
     put(0, 1_220_000, 1);
     expect(sequencer.poll().frames).toEqual([]);
     expect(sequencer.stats).toMatchObject({ delivered: 2, behind: 1 });
@@ -682,8 +680,7 @@ const straggler = (reorderWindowUs: number, lateByUs: number) => {
   for (const groupId of [0, 1, 2]) {
     for (let objectId = 0; objectId < perGroup; objectId++) {
       const last = objectId === perGroup - 1;
-      const at =
-        groupId === 0 && last ? timestamp(1, 0) - 100_000 + lateByUs : timestamp(groupId, objectId) - 100_000;
+      const at = groupId === 0 && last ? timestamp(1, 0) - 100_000 + lateByUs : timestamp(groupId, objectId) - 100_000;
       events.push({ at, run: () => put(groupId, timestamp(groupId, objectId), objectId) });
       if (last) events.push({ at, run: () => sequencer.groupEnded(groupId) });
     }
@@ -716,11 +713,14 @@ describe('createFrameSequencer: reorderWindowUs, a straggler from the group befo
     [150_000, 45_000],
     [300_000, 21_000],
     [300_000, 43_000],
-  ])('with a %i µs window, keeps a frame of the previous group arriving %i µs after the next group’s first, in order', (windowUs, lateByUs) => {
-    const { taken, stats } = straggler(windowUs, lateByUs);
-    expect(taken).toEqual(inOrder);
-    expect(stats).toMatchObject({ delivered: 141, late: 0, behind: 0 });
-  });
+  ])(
+    'with a %i µs window, keeps a frame of the previous group arriving %i µs after the next group’s first, in order',
+    (windowUs, lateByUs) => {
+      const { taken, stats } = straggler(windowUs, lateByUs);
+      expect(taken).toEqual(inOrder);
+      expect(stats).toMatchObject({ delivered: 141, late: 0, behind: 0 });
+    },
+  );
 
   it('drops it as behind without a window, as before', () => {
     const { taken, stats } = straggler(0, 30_000);
