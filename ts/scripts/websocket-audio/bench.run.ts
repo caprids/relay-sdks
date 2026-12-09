@@ -134,8 +134,11 @@ it(`audio behind video on a WebSocket publisher (${runtime}, up ${upKbps || 'unl
   cleanups.push(() => new Promise<void>((done) => wss.close(() => done())));
   /** The raw TCP socket of the newest publisher connection, whose bytesRead is what has crossed the link. */
   let accepted: { bytesRead: number } | undefined;
+  /** What it had read when the WebSocket opened: the HTTP upgrade request, which the browser's count leaves out. */
+  let handshakeBytes = 0;
   wss.on('connection', (socket: WebSocket) => {
     accepted = (socket as unknown as { _socket: { bytesRead: number } })._socket;
+    handshakeBytes = accepted.bytesRead;
     // moq-relay's limits for a WebSocket peer: 100 000 streams each way, 64 MiB connection and 4 MiB stream windows.
     const session = Session.accept(socket as unknown as Parameters<typeof Session.accept>[0], {
       protocol: socket.protocol,
@@ -231,7 +234,7 @@ it(`audio behind video on a WebSocket publisher (${runtime}, up ${upKbps || 'unl
         started = sample.startedAt;
         startOutages();
       }
-      samples.push({ ...sample, link: link.stats(), serverRead: accepted?.bytesRead });
+      samples.push({ ...sample, link: link.stats(), serverRead: accepted && accepted.bytesRead - handshakeBytes });
     };
     if (runtime === 'node') {
       const websocket = createWebSocketTransport();

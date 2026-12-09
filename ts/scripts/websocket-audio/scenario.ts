@@ -111,8 +111,7 @@ function installSocketProbe(): SocketProbe {
                   done.then(
                     () => {
                       pending -= size;
-                      // A client's binary WebSocket frame: 2 header bytes, 2 or 8 more for a longer length, 4 mask.
-                      taken += size + 6 + (size > 125 ? (size > 65_535 ? 8 : 2) : 0);
+                      taken += framed(size);
                     },
                     () => {},
                   );
@@ -131,19 +130,45 @@ function installSocketProbe(): SocketProbe {
   }
   const Plain = scope['WebSocket'] as new (url: string, protocols?: string | string[]) => WebSocket;
   const sockets: WebSocket[] = [];
+  /** Payload bytes sent, and each message's payload size not yet known to be taken, oldest first. */
   let sent = 0;
+  const unsent: number[] = [];
+  /** Framed bytes of the messages the socket has taken whole, and payload bytes taken of the oldest one left. */
+  let taken = 0;
+  let takenPayload = 0;
   scope['WebSocket'] = class extends Plain {
     constructor(url: string, protocols?: string | string[]) {
       super(url, protocols);
       sockets.push(this);
     }
     override send(data: Parameters<WebSocket['send']>[0]): void {
-      sent += typeof data === 'string' ? data.length : 'byteLength' in data ? data.byteLength : 0;
+      const size = typeof data === 'string' ? data.length : 'byteLength' in data ? data.byteLength : 0;
+      sent += size;
+      unsent.push(size);
       super.send(data);
     }
   };
   const buffered = () => sockets.at(-1)?.bufferedAmount;
-  return { backlog: buffered, taken: () => sent - (buffered() ?? 0) };
+  return {
+    backlog: buffered,
+    // bufferedAmount counts payload bytes only, and the server counts frames: count each message framed once its
+    // payload has all left the socket, so the two compare.
+    taken: () => {
+      const left = sent - (buffered() ?? 0);
+      while (unsent.length > 0 && takenPayload + (unsent[0] as number) <= left) {
+        const size = unsent.shift() as number;
+        takenPayload += size;
+        taken += framed(size);
+      }
+      return taken;
+    },
+  };
+}
+
+/** The bytes a client's binary WebSocket message of `size` payload bytes takes on the wire: 2 header bytes, 2 or 8
+ * more for a longer length, and the 4-byte mask. */
+function framed(size: number): number {
+  return size + 6 + (size > 125 ? (size > 65_535 ? 8 : 2) : 0);
 }
 
 const AUDIO_FRAME_MS = 20;
