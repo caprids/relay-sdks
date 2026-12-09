@@ -679,6 +679,25 @@ describe('withWebSocketFallback when the relay sends no SETUP over WebTransport 
     expect(transport.framing).toBe('webtransport');
   });
 
+  it('stays on WebTransport when the relay closes it before its SETUP while the WebSocket dial is under way', async () => {
+    const silent = await silentServer();
+    try {
+      const webTransport = fakeWebTransport('succeed');
+      const transport = new FallbackTransport(`${silent.origin}/`, ['moqt-22'], { webSocketDelayMs: 0 });
+      await transport.ready;
+      // The head start is over and the WebSocket dial has reached the relay, which has not answered it.
+      await vi.waitFor(() => expect(silent.sockets.length).toBeGreaterThan(0));
+      expect(silent.ended).toBe(0);
+      webTransport.peerClose({ closeCode: 0x2, reason: 'unauthorized' });
+      await expect(transport.closed).resolves.toEqual({ closeCode: 0x2, reason: 'unauthorized' });
+      expect(transport.framing).toBe('webtransport');
+      // The refusal is WebTransport's to report: the WebSocket dial is dropped, not waited for.
+      await vi.waitFor(() => expect(silent.ended).toBe(silent.sockets.length));
+    } finally {
+      await stop(silent);
+    }
+  });
+
   it('stays on WebTransport when the WebSocket dial fails, and reports why', async () => {
     fakeWebTransport('succeed');
     const transport = new FallbackTransport('http://127.0.0.1:1/', ['moqt-22'], { webSocketDelayMs: 50 });

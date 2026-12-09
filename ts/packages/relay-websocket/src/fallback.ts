@@ -416,8 +416,9 @@ export class FallbackTransport implements MoqtTransport {
       const next = reader.read();
       next.catch(() => {});
       this.#watch = { dial, reader, next };
-      // The relay's first stream is its SETUP. One that ends the session before it, a credentials refusal among them,
-      // is the session's to report, and is not retried over WebSocket.
+      // The relay's first stream is its SETUP. A relay that ends the session before it, a credentials refusal among
+      // them, leaves the session here to report it, provided that is seen before a WebSocket is ready. A WebSocket
+      // that is ready first has already taken the session (moveTo), and the relay answers there instead.
       const keep = () => {
         if (this.#provisional === dial) settle(dial, 'webtransport');
       };

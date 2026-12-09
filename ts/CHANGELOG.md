@@ -17,7 +17,9 @@ each section says what changed and what to do about it. How to cut a release is 
   the head start now starts a WebSocket dial, and goes to the WebSocket if that is ready first; raise
   `webSocketDelayMs` where that happens on a healthy path. And a WebSocket that is ready while WebTransport waits for
   its SETUP takes the session at once, so the `fallback` report's `error` names the head start, or says the WebSocket
-  was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did.
+  was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did. A relay that ends the
+  WebTransport session before its SETUP still keeps the session on WebTransport when that is seen before a WebSocket
+  is ready; a WebSocket that is ready first has taken the session by then, and the relay's answer comes from it.
 - `@caprid/relay`: connections, supervisors and event views support `await using`
   ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
   `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it

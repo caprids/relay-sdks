@@ -75,8 +75,13 @@ against that file.
   the same MOQT version, the session moves: what it wrote is written again on the WebSocket (its
   CLIENT_SETUP), and the connection's framing is `websocket`. The session does not see the move, and
   a SETUP that would have arrived later over WebTransport is not waited for. There is no separate
-  SETUP deadline. A relay that ends the WebTransport session before its SETUP (a
-  credentials refusal among them) is not retried over WebSocket. A connection that ends up on
+  SETUP deadline. When the relay ends the WebTransport session before its SETUP (a credentials
+  refusal among them) and the client sees that before a WebSocket is ready, the session stays on
+  WebTransport and reports it, and the WebSocket dial is closed. A WebSocket that is ready first
+  has already taken the session, so the relay's answer then comes from the WebSocket: one attempt
+  more within the same connection, not a retry of the connection. A relay that refuses the
+  WebSocket upgrade as well, as it does for credentials it does not accept, gives no WebSocket to
+  move to, and the refusal is reported from WebTransport. A connection that ends up on
   WebSocket reports why, as one value on the connection and to the `onFallback` callback:
   `unavailable` (no usable WebTransport, or the runtime refused the dial), `slow` (WebSocket was
   ready before the WebTransport handshake completed) or `failed` (the handshake failed, including
@@ -88,8 +93,8 @@ against that file.
   carries it as the `CONNECTION_TIMEOUT`'s cause. The connection fails only once both dials have
   failed, with the WebSocket dial's failure. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
-  afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
-  then refused (for example over its credentials) is not retried over WebSocket.
+  afresh. Nothing is remembered between connections. A WebTransport session that is refused after
+  the relay's SETUP (for example when its credentials expire) is not retried over WebSocket.
 - Both transports run the same session. The differences come from the relay and from TCP
   ([QMux over WebSocket](relay-interop.md#qmux-over-websocket)). Streams share one TCP connection, so
   a lost packet holds up every stream (head-of-line blocking). Datagrams are unavailable. A
