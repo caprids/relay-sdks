@@ -20,7 +20,8 @@
  *   WS_AUDIO_UP_KBPS      the uplink's rate, default 0 (no limit)
  *   WS_AUDIO_QUEUE_MS     the link's queue, in ms at its rate, before it stops reading the client, default 200
  *                         (Infinity: never stops, so the client's socket always drains into the link)
- *   WS_AUDIO_DELAY_MS     one-way delay each way, default 20
+ *   WS_AUDIO_DELAY_MS     delay added each way, default 20. With WS_AUDIO_NETNS the publisher's bytes cross it twice
+ *                         (to the forwarder, then back to the server), so they reach the relay 2x it after leaving
  *   WS_AUDIO_VIDEO_KBPS   video bit rate, default 1500; WS_AUDIO_VIDEO_LOW_KBPS with WS_AUDIO_SWITCH_S alternates
  *   WS_AUDIO_KEY_FACTOR   keyframe size in deltas, default 10; WS_AUDIO_GOP_MS keyframe interval, default 2000
  *   WS_AUDIO_PEER_WINDOW  the connection receive window (MAX_DATA) the server grants, default 67108864 as moq-relay's
@@ -50,7 +51,7 @@ import { connectRelaySubscriber } from '../../src/index.js';
 import { createRelayHub, type PublisherServerTransport } from '../../tests/helpers/relay-hub.js';
 // @ts-expect-error: a JavaScript module without declarations.
 import { startModuleServer } from '../module-server.js';
-import { startLink } from './link.js';
+import { type LinkStats, startLink } from './link.js';
 import { type PublisherSample, runPublisherScenario } from './scenario.js';
 
 const env = process.env;
@@ -121,12 +122,16 @@ interface Arrival {
 }
 
 it(`audio behind video on a WebSocket publisher (${runtime}, up ${upKbps || 'unlimited'} kbit/s)`, async () => {
+  /** Run in reverse once the run ends, however it ends, so a failed run leaves no server, forwarder or tc timer. */
+  const cleanups: (() => unknown)[] = [];
   const hub = createRelayHub();
+  cleanups.push(() => hub.destroy());
   const wss = new WebSocketServer({
     host: netns ? HOST_ADDRESS : '127.0.0.1',
     port: 0,
     handleProtocols: (offered) => [...offered].find((protocol) => protocol.startsWith(QMUX)) ?? false,
   });
+  cleanups.push(() => new Promise<void>((done) => wss.close(() => done())));
   /** The raw TCP socket of the newest publisher connection, whose bytesRead is what has crossed the link. */
   let accepted: { bytesRead: number } | undefined;
   wss.on('connection', (socket: WebSocket) => {
@@ -139,116 +144,129 @@ it(`audio behind video on a WebSocket publisher (${runtime}, up ${upKbps || 'unl
     session.closed.catch(() => {});
     hub.acceptPublisher(session as unknown as PublisherServerTransport, socket.protocol.slice(QMUX.length));
   });
-  await new Promise<void>((done) => wss.once('listening', () => done()));
   const queueBytes =
     upKbps > 0 && Number.isFinite(queueMs) ? (upKbps * 125 * queueMs) / 1000 : Number.POSITIVE_INFINITY;
-  const link = await startLink({
-    targetPort: (wss.address() as AddressInfo).port,
-    upKbps,
-    queueBytes,
-    delayMs,
-  });
-  // The SDK takes only an https:// endpoint; the factory dials the link instead, on plain ws://.
-  const url = 'https://hub.invalid/bench';
-  let dial = `http://127.0.0.1:${link.port}/bench`;
-  let forwarder: ReturnType<typeof spawn> | undefined;
-  const stallTimers: ReturnType<typeof setTimeout>[] = [];
-  if (netns) {
-    shape(upKbps);
-    const user = execFileSync('id', ['-un']).toString().trim();
-    forwarder = spawn(
-      'sudo',
-      [
-        '-n',
-        'ip',
-        'netns',
-        'exec',
-        netns,
+  const samples: (PublisherSample & { link: LinkStats; serverRead: number | undefined })[] = [];
+  const arrivals: Record<'audio' | 'video', Arrival[]> = { audio: [], video: [] };
+  /** When the publisher started publishing, from its first sample: windows and outages count from it. */
+  let started: number | undefined;
+  try {
+    await new Promise<void>((done) => wss.once('listening', () => done()));
+    const link = await startLink({ targetPort: (wss.address() as AddressInfo).port, upKbps, queueBytes, delayMs });
+    cleanups.push(() => link.close());
+    // The SDK takes only an https:// endpoint; the factory dials the link instead, on plain ws://.
+    const url = 'https://hub.invalid/bench';
+    let dial = `http://127.0.0.1:${link.port}/bench`;
+    const stallTimers: ReturnType<typeof setTimeout>[] = [];
+    if (netns) {
+      shape(upKbps);
+      cleanups.push(() => shape(upKbps));
+      const user = execFileSync('id', ['-un']).toString().trim();
+      const forwarder = spawn(
         'sudo',
-        '-n',
-        '-u',
-        user,
-        process.execPath,
-        resolve(here, 'forward.mjs'),
-        `${FORWARD_PORT}`,
-        HOST_ADDRESS,
-        `${(wss.address() as AddressInfo).port}`,
-      ],
-      { stdio: ['ignore', 'pipe', 'inherit'] },
-    );
-    await new Promise<void>((done) => forwarder?.stdout?.once('data', () => done()));
-    dial = `http://${NAMESPACE_ADDRESS}:${FORWARD_PORT}/bench`;
-    if (stallEveryMs > 0 && stallMs > 0) {
+        [
+          ...['-n', 'ip', 'netns', 'exec', netns, 'sudo', '-n', '-u', user, process.execPath],
+          resolve(here, 'forward.mjs'),
+          `${FORWARD_PORT}`,
+          HOST_ADDRESS,
+          `${(wss.address() as AddressInfo).port}`,
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      // The forwarder runs as root's grandchild under sudo: end it by the pid list of the namespace, which netns.sh
+      // made for the bench alone.
+      cleanups.push(() => {
+        forwarder.kill('SIGTERM');
+        for (const pid of execFileSync('sudo', ['-n', 'ip', 'netns', 'pids', netns]).toString().split('\n')) {
+          if (pid) execFileSync('sudo', ['-n', 'kill', pid]);
+        }
+      });
+      await new Promise<void>((done, fail) => {
+        forwarder.stdout?.once('data', () => done());
+        forwarder.once('error', fail);
+        forwarder.once('exit', (code) => fail(new Error(`the forwarder exited with ${code} before it listened`)));
+      });
+      dial = `http://${NAMESPACE_ADDRESS}:${FORWARD_PORT}/bench`;
+    }
+    // Before the shape is restored, so no outage timer fires after it.
+    cleanups.push(() => {
+      for (const timer of stallTimers) clearTimeout(timer);
+    });
+    const startOutages = () => {
+      if (!netns || stallEveryMs <= 0 || stallMs <= 0) return;
       const stall = () => {
         shape(8);
         stallTimers.push(setTimeout(() => shape(upKbps), stallMs));
         stallTimers.push(setTimeout(stall, stallEveryMs));
       };
       stallTimers.push(setTimeout(stall, stallEveryMs));
-    }
-  }
-  const namespace = ['bench', 'websocket-audio'];
+    };
+    const namespace = ['bench', 'websocket-audio'];
 
-  const subscriber = await connectRelaySubscriber({
-    url: 'https://hub.invalid/',
-    createTransport: hub.connectSubscriber,
-  });
-  const arrivals: Record<'audio' | 'video', Arrival[]> = { audio: [], video: [] };
-  for (const track of ['audio', 'video'] as const) {
-    subscriber.subscribe(
-      { namespace, track },
-      {
-        onObject: (object) => {
-          if (object.payload.byteLength < 8) return;
-          const captured = new DataView(object.payload.buffer, object.payload.byteOffset, 8).getFloat64(0);
-          const at = now();
-          arrivals[track].push({ at, delay: at - captured, bytes: object.payload.byteLength });
+    const subscriber = await connectRelaySubscriber({
+      url: 'https://hub.invalid/',
+      createTransport: hub.connectSubscriber,
+    });
+    cleanups.push(() => subscriber.close());
+    for (const track of ['audio', 'video'] as const) {
+      subscriber.subscribe(
+        { namespace, track },
+        {
+          onObject: (object) => {
+            if (object.payload.byteLength < 8) return;
+            const captured = new DataView(object.payload.buffer, object.payload.byteOffset, 8).getFloat64(0);
+            const at = now();
+            arrivals[track].push({ at, delay: at - captured, bytes: object.payload.byteLength });
+          },
         },
-      },
-    );
-  }
-  if (scenario.diagnosticsStatsMs !== undefined) {
-    hub.subscribeUpstream('diag.events');
-    hub.subscribeUpstream('diag.stats');
-  }
+      );
+    }
+    if (scenario.diagnosticsStatsMs !== undefined) {
+      hub.subscribeUpstream('diag.events');
+      hub.subscribeUpstream('diag.stats');
+    }
 
-  const samples: (PublisherSample & { link: ReturnType<typeof link.stats>; serverRead: number | undefined })[] = [];
-  const report = (sample: PublisherSample) =>
-    samples.push({ ...sample, link: link.stats(), serverRead: accepted?.bytesRead });
-  const started = Date.now();
-  if (runtime === 'node') {
-    const websocket = createWebSocketTransport();
-    await runPublisherScenario({
-      url,
-      namespace,
-      createTransport: (_url, protocols) => websocket(dial, protocols),
-      runMs,
-      report,
-      ...scenario,
-    });
-  } else {
-    const modules = await startModuleServer({
-      transpile: true,
-      modules: {
-        '/sdk/': resolve(root, 'dist'),
-        '/packages/': resolve(root, 'packages'),
-        '/scripts/': resolve(root, 'scripts'),
-        '/qmux/': qmuxDirectory,
-        '/clock/': clockDirectory,
-      },
-      importMap: {
-        '@caprid/relay': '/sdk/index.js',
-        '@caprid/relay/media': '/sdk/media.js',
-        '@caprid/relay/diagnostics': '/sdk/diagnostics.js',
-        '@caprid/moq-core': '/packages/moq-core/dist/index.js',
-        '@caprid/moq-media': '/packages/moq-media/dist/index.js',
-        '@caprid/relay-websocket': '/packages/relay-websocket/dist/index.js',
-        '@moq/qmux': '/qmux/index.js',
-        '@moq/clock': '/clock/index.js',
-      },
-    });
-    const browser = await chromium.launch({ headless: true });
-    try {
+    const report = (sample: PublisherSample) => {
+      if (started === undefined && sample.startedAt !== undefined) {
+        started = sample.startedAt;
+        startOutages();
+      }
+      samples.push({ ...sample, link: link.stats(), serverRead: accepted?.bytesRead });
+    };
+    if (runtime === 'node') {
+      const websocket = createWebSocketTransport();
+      await runPublisherScenario({
+        url,
+        namespace,
+        createTransport: (_url, protocols) => websocket(dial, protocols),
+        runMs,
+        report,
+        ...scenario,
+      });
+    } else {
+      const modules = await startModuleServer({
+        transpile: true,
+        modules: {
+          '/sdk/': resolve(root, 'dist'),
+          '/packages/': resolve(root, 'packages'),
+          '/scripts/': resolve(root, 'scripts'),
+          '/qmux/': qmuxDirectory,
+          '/clock/': clockDirectory,
+        },
+        importMap: {
+          '@caprid/relay': '/sdk/index.js',
+          '@caprid/relay/media': '/sdk/media.js',
+          '@caprid/relay/diagnostics': '/sdk/diagnostics.js',
+          '@caprid/moq-core': '/packages/moq-core/dist/index.js',
+          '@caprid/moq-media': '/packages/moq-media/dist/index.js',
+          '@caprid/relay-websocket': '/packages/relay-websocket/dist/index.js',
+          '@moq/qmux': '/qmux/index.js',
+          '@moq/clock': '/clock/index.js',
+        },
+      });
+      cleanups.push(() => new Promise((done) => modules.close(done)));
+      const browser = await chromium.launch({ headless: true });
+      cleanups.push(() => browser.close());
       const page = await browser.newPage();
       page.on('pageerror', (error) => console.log(`pageerror: ${error.message}`));
       await page.exposeFunction('benchReport', report);
@@ -268,29 +286,21 @@ it(`audio behind video on a WebSocket publisher (${runtime}, up ${upKbps || 'unl
           report: (sample) => globalThis.benchReport(sample),
         });
       })()`);
-    } finally {
-      await browser.close();
-      await new Promise((done) => modules.close(done));
+    }
+    // Let what is still in the link arrive.
+    await new Promise((done) => setTimeout(done, 2000));
+  } finally {
+    for (const cleanup of cleanups.reverse()) {
+      try {
+        await cleanup();
+      } catch (error) {
+        console.log(`cleanup failed: ${error instanceof Error ? error.message : error}`);
+      }
     }
   }
-  // Let what is still in the link arrive.
-  await new Promise((done) => setTimeout(done, 2000));
-  for (const timer of stallTimers) clearTimeout(timer);
-  // The forwarder runs as root's grandchild under sudo: end it by its namespace's own pid list.
-  if (forwarder && netns) {
-    forwarder.kill('SIGTERM');
-    execFileSync('sudo', ['-n', 'ip', 'netns', 'pids', netns])
-      .toString()
-      .split('\n')
-      .filter(Boolean)
-      .forEach((pid) => {
-        execFileSync('sudo', ['-n', 'kill', pid]);
-      });
-  }
-  await subscriber.close();
-  await link.close();
-  hub.destroy();
-  await new Promise<void>((done) => wss.close(() => done()));
+  const start = started ?? (samples[0]?.t ?? Date.now()) - 1000;
+  /** A sample's time for the windows: the final one, taken after the writers closed, counts in the last. */
+  const sampleAt = (sample: PublisherSample) => (sample.final ? Math.min(sample.t, start + runMs) : sample.t);
 
   // One line per window, by publisher sample time.
   const settings = `runtime ${runtime}, link ${netns ? `netns${stallEveryMs ? `, ${stallMs / 1000} s outage every ${stallEveryMs / 1000} s` : ''}` : 'proxy'}, up ${upKbps || 'unlimited'} kbit/s, queue ${
@@ -307,8 +317,8 @@ it(`audio behind video on a WebSocket publisher (${runtime}, up ${upKbps || 'unl
     'window | audio write ms p50/p95/max >100ms | audio delay ms p50/p95/max | audio out | video kbit/s in | qmux send backlog kB max | proxy queue kB | below browser kB | timer lag ms',
   );
   const lines: string[] = [];
-  for (let from = started; from < started + runMs; from += windowMs) {
-    const inWindow = samples.filter((sample) => sample.t > from && sample.t <= from + windowMs);
+  for (let from = start; from < start + runMs; from += windowMs) {
+    const inWindow = samples.filter((sample) => sampleAt(sample) > from && sampleAt(sample) <= from + windowMs);
     const writes = inWindow.flatMap((sample) => sample.audioWriteMs);
     const audio = arrivals.audio.filter(({ at }) => at > from && at <= from + windowMs);
     const videoBytes = arrivals.video
@@ -324,7 +334,7 @@ it(`audio behind video on a WebSocket publisher (${runtime}, up ${upKbps || 'unl
       last?.socketBytes === undefined || last.serverRead === undefined ? undefined : last.socketBytes - last.serverRead;
     lines.push(
       [
-        `${Math.round((from - started) / 1000)}-${Math.round((from + windowMs - started) / 1000)}s`,
+        `${Math.round((from - start) / 1000)}-${Math.round((from + windowMs - start) / 1000)}s`,
         `${ms(quantile(writes, 0.5))}/${ms(quantile(writes, 0.95))}/${ms(max(writes))} ${
           writes.filter((w) => w > 100).length
         }`,

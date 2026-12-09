@@ -5,8 +5,10 @@
 #
 #   netns.sh up                         create namespace wsbench and veth wsb0 (10.229.0.1) / wsb1 (10.229.0.2)
 #   netns.sh shape RATE_KBPS QUEUE_MS DELAY_MS
-#                                       uplink (host to namespace): netem delay, then a token bucket at RATE with a queue
-#                                       of QUEUE_MS at that rate; downlink: the same delay, no rate limit
+#                                       host to namespace: netem delay, then a token bucket at RATE with a queue of
+#                                       QUEUE_MS at that rate; namespace to host: the same delay, no rate limit. The
+#                                       publisher's bytes cross both (to forward.mjs and back), so its TCP round trip
+#                                       and its delay to the relay are each 2 x DELAY_MS
 #   netns.sh down                       remove both
 set -euo pipefail
 NS=${WS_AUDIO_NETNS:-wsbench}

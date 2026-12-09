@@ -51,6 +51,10 @@ export interface PublisherScenarioOptions {
 export interface PublisherSample {
   /** Wall-clock time of the sample, ms. */
   t: number;
+  /** When publishing started, wall clock ms: on the first sample only. */
+  startedAt?: number;
+  /** The last sample, taken once the writers closed: what settled after publishing stopped. */
+  final?: boolean;
   /** Each audio write's duration this second, ms, from `write()` to its outcome. */
   audioWriteMs: number[];
   /** Audio and video outcomes this second, by kind. */
@@ -202,6 +206,7 @@ export async function runPublisherScenario(options: PublisherScenarioOptions): P
   let sendBacklogMaxBytes: number | undefined;
   let videoKbps = highKbps;
   const started = performance.now();
+  let startedAt: number | undefined = Date.now();
 
   const timers: ReturnType<typeof setInterval>[] = [];
   let nextAudio = started;
@@ -225,6 +230,8 @@ export async function runPublisherScenario(options: PublisherScenarioOptions): P
   let lastKeyframe = Number.NEGATIVE_INFINITY;
   timers.push(
     setInterval(() => {
+      // Video off is no backlog of frames: it resumes live.
+      if (videoKbps === 0) nextVideo = Math.max(nextVideo, performance.now());
       while (videoKbps > 0 && performance.now() >= nextVideo) {
         nextVideo += VIDEO_FRAME_MS;
         const now = performance.now();
@@ -262,32 +269,36 @@ export async function runPublisherScenario(options: PublisherScenarioOptions): P
       if (backlog !== undefined) sendBacklogMaxBytes = Math.max(sendBacklogMaxBytes ?? 0, backlog);
     }, 10),
   );
-  timers.push(
-    setInterval(() => {
-      options.report({
-        t: Date.now(),
-        audioWriteMs,
-        audioOutcomes,
-        videoOutcomes,
-        audioBacklog: audio.backlog,
-        videoBacklog: video.backlog,
-        sendBacklogBytes: probe.backlog(),
-        sendBacklogMaxBytes,
-        socketBytes: probe.taken(),
-        timerLagMaxMs,
-        videoKbps,
-      });
-      audioWriteMs = [];
-      audioOutcomes = {};
-      videoOutcomes = {};
-      timerLagMaxMs = 0;
-      sendBacklogMaxBytes = undefined;
-    }, 1000),
-  );
+  const flush = (final: boolean) => {
+    options.report({
+      t: Date.now(),
+      ...(final ? { final } : {}),
+      ...(startedAt === undefined ? {} : { startedAt }),
+      audioWriteMs,
+      audioOutcomes,
+      videoOutcomes,
+      audioBacklog: audio.backlog,
+      videoBacklog: video.backlog,
+      sendBacklogBytes: probe.backlog(),
+      sendBacklogMaxBytes,
+      socketBytes: probe.taken(),
+      timerLagMaxMs,
+      videoKbps,
+    });
+    startedAt = undefined;
+    audioWriteMs = [];
+    audioOutcomes = {};
+    videoOutcomes = {};
+    timerLagMaxMs = 0;
+    sendBacklogMaxBytes = undefined;
+  };
+  timers.push(setInterval(() => flush(false), 1000));
 
   await new Promise((resolve) => setTimeout(resolve, options.runMs));
   for (const timer of timers) clearInterval(timer);
   await diagnosticsPublication?.close();
   await Promise.all([audio.close(), video.close()]);
+  // What settled since the last sample, frames the close dropped among them, in a sample of its own.
+  flush(true);
   await publisher.close();
 }

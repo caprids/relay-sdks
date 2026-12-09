@@ -1943,7 +1943,8 @@ higher value goes first and every other stream has 0.
   seconds of video.
   Measured on 2026-12-09 with `ts/scripts/websocket-audio` (`mise run ts:bench:websocket-audio`,
   `WS_AUDIO_NETNS`): Chromium 153 published audio and 30 fps video (a 10-delta keyframe every 2 s)
-  through the SDK's frame writers over real TCP, 20 ms each way, to an in-memory relay:
+  through the SDK's frame writers over real TCP to an in-memory relay 40 ms away (a 40 ms round
+  trip, the floor of every audio figure):
 
   | uplink | video | audio p50 | p95 | max | audio writes over 100 ms |
   | --- | --- | --- | --- | --- | --- |
