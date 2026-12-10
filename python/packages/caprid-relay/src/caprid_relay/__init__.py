@@ -32,7 +32,7 @@ from ._awaitable import RelayAwaitable
 from ._subscription import RelaySubscription, SubscriptionEnd, SubscriptionEndKind
 from ._supervision import SupervisedStatus, SupervisionBackoff
 from ._supervisor import SupervisedPublication
-from ._validation import DEFAULT_PUBLISHER_PRIORITY
+from ._validation import DEFAULT_PUBLISHER_PRIORITY, Namespace
 from ._write_slot import OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT
 from .cancellation import CancellationToken, Cancelled
 from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
@@ -91,6 +91,7 @@ __all__ = [
     "MoqTrackSource",
     "MoqtObject",
     "MoqtTransport",
+    "Namespace",
     "NamespaceEvent",
     "NamespaceEvents",
     "ObjectEvent",

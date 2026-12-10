@@ -59,8 +59,8 @@ def test_refuses_a_publisher_priority_that_is_not_an_integer_from_0_to_255() -> 
             media_track_properties("audio", publisher_priority=value)
 
 
-def test_audio_ignores_the_keyframe_interval_and_target_latency() -> None:
-    properties = media_track_properties("audio", keyframe_interval_us=2_000_000, target_latency_us=8_000_000)
+def test_audio_ignores_the_keyframe_interval_and_target_latency_which_its_type_does_not_take() -> None:
+    properties = media_track_properties("audio", keyframe_interval_us=2_000_000, target_latency_us=8_000_000)  # ty: ignore[invalid-argument-type]
     assert timeout_ms(properties) == 500
 
 
@@ -105,11 +105,11 @@ def test_refuses_a_kind_that_is_not_a_string_with_type_error_and_another_string_
         media_track_properties(cast(Any, "data"))
 
 
-def test_refuses_video_without_a_keyframe_interval() -> None:
+def test_refuses_video_without_a_keyframe_interval_which_its_type_requires() -> None:
     with pytest.raises(TypeError):
-        media_track_properties("video")
+        media_track_properties("video")  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError):
-        media_track_properties("video", subgroup_timeout_us=1_000_000)
+        media_track_properties("video", subgroup_timeout_us=1_000_000)  # ty: ignore[invalid-argument-type]
 
 
 def test_refuses_a_target_latency_below_the_keyframe_interval() -> None:

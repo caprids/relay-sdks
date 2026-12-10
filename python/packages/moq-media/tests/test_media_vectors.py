@@ -118,7 +118,7 @@ def test_catalog_reads_back_its_inputs(vector: dict[str, Any]) -> None:
     video = media.VideoTrackInfo(**track_input(raw["video"])) if "video" in raw else None
     audio = media.AudioTrackInfo(**track_input(raw["audio"])) if "audio" in raw else None
     listed = [video, audio, *(media_track(track) for track in raw.get("media", []))]
-    inputs = [track for track in listed if track is not None and track.name in parsed]
+    inputs = [track for track in listed if track is not None]
     for track in inputs:
         read = parsed[track.name]
         assert read.namespace == tuple(raw["namespace"])
@@ -132,8 +132,10 @@ def test_catalog_reads_back_its_inputs(vector: dict[str, Any]) -> None:
             if not track.codec.startswith(("avc1", "avc3")):
                 assert read.codec == track.codec
         else:
-            assert (read.codec, read.channel_config) == (track.codec, track.channel_config)
-            assert read.samplerate == (48_000 if track.codec == "opus" else track.samplerate)
+            opus = track.codec == "opus"
+            assert read.codec == track.codec
+            assert read.channel_config == ("2" if opus and track.channel_config is None else track.channel_config)
+            assert read.samplerate == (48_000 if opus else track.samplerate)
     for track in raw.get("data", []):
         assert (parsed[track["name"]].role, parsed[track["name"]].codec) == (track.get("role"), None)
 
@@ -363,6 +365,19 @@ def test_transcript_segment_bytes(vector: dict[str, Any]) -> None:
 def test_transcript_segment_errors(vector: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         transcript_input(vector["input"])
+
+
+def test_a_final_transcript_segment_without_until_us_is_a_type_error_as_at_runtime() -> None:
+    with pytest.raises(ValueError):
+        media.build_transcript_segment(seq=0, from_us=0, text="hi", final=True)  # ty: ignore[invalid-argument-type]
+
+
+def test_takes_an_interim_segment_without_until_us_and_a_computed_final_flag_with_it() -> None:
+    def build(final: bool, until_us: int) -> bytes:
+        return media.build_transcript_segment(seq=0, from_us=0, text="hi", until_us=until_us, final=final)
+
+    assert media.build_transcript_segment(seq=0, from_us=0, text="hi", final=False)
+    assert build(True, 10)
 
 
 @pytest.mark.parametrize("vector", VECTORS["transcriptSegmentReads"], ids=lambda v: v["name"])
