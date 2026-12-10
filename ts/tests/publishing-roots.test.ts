@@ -98,7 +98,26 @@ describe('SupervisedSubscriber.publishingRoots', () => {
     expect(view.present).toBe(changes[0]!.present);
   });
 
-  it('loads an empty prefix once, with no root', async () => {
+  it("follows the roots directly under the connection's scope for an empty prefix", async () => {
+    const { subscriber, discovery } = await start();
+    const { changes, handlers } = recorder();
+    subscriber.publishingRoots({ prefix: [] }, handlers);
+    const d = await discovery();
+    expect(d.prefix).toEqual([]);
+    d.push({ type: 'announced', namespace: ['alice', newGeneration()] });
+    d.push({ type: 'announced', namespace: ['bob'] });
+    d.push({ type: 'loaded' });
+    await until(() => changes.length === 1, 'load');
+    expect(summary(changes[0]!)).toEqual({
+      added: ['alice', 'bob'],
+      removed: [],
+      present: ['alice', 'bob'],
+      initial: true,
+    });
+    expect(changes[0]!.added[0]!.namespace).toEqual(['alice']);
+  });
+
+  it('loads a prefix with nothing under it once, with no root', async () => {
     const { subscriber, discovery } = await start();
     const { changes, handlers } = recorder();
     const view = subscriber.publishingRoots({ prefix: PREFIX }, handlers);
@@ -375,7 +394,7 @@ describe('SupervisedSubscriber.publishingRoots', () => {
   it('checks its arguments at once', async () => {
     const { subscriber } = await start();
     expect(() => subscriber.publishingRoots(undefined as never)).toThrow(TypeError);
-    expect(() => subscriber.publishingRoots({ prefix: [] })).toThrow(TypeError);
+    expect(() => subscriber.publishingRoots({ prefix: [''] })).toThrow(TypeError);
     expect(() => subscriber.publishingRoots({ prefix: Array.from({ length: 31 }, () => 'f') })).toThrow(RangeError);
     expect(() => subscriber.publishingRoots({ prefix: PREFIX }, { onChanged: async () => {} })).toThrow(TypeError);
   });

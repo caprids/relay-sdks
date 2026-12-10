@@ -64,6 +64,21 @@ export function namespaceFields(namespace: unknown): string[] {
   return fields;
 }
 
+/**
+ * Check a discovery prefix and return a fresh copy of its fields. A prefix follows the namespace rules, except that it
+ * may be empty: `[]` is the connection's whole scope, which on a room-rooted endpoint is the room.
+ */
+export function prefixFields(prefix: unknown): string[] {
+  const fields = Array.isArray(prefix) ? Array.from(prefix as unknown[]) : undefined;
+  if (fields === undefined || !fields.every(isNonEmptyString)) {
+    throw new TypeError('A namespace prefix must be an array of non-empty string fields; [] is the whole scope');
+  }
+  if (fields.length > MAX_NAMESPACE_FIELDS) {
+    throw new RangeError(`A namespace prefix must contain at most ${MAX_NAMESPACE_FIELDS} fields`);
+  }
+  return fields;
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }

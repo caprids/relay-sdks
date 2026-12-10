@@ -35,8 +35,9 @@ export interface PublishingRootsChange {
 export interface PublishingRootsOptions {
   /**
    * The prefix whose roots to follow: each namespace one field below it is a root, and one field further is that
-   * root's generation. Same rules as a namespace, with room for the two fields under it. The subscriber's token must
-   * allow discovering it.
+   * root's generation. Same rules as a namespace, with room for the two fields under it, except that it may be empty:
+   * `[]` follows the roots directly under the connection's scope, such as every participant directly under a
+   * room-rooted endpoint. The subscriber's token must allow discovering it.
    */
   prefix: readonly string[];
 }
@@ -44,8 +45,8 @@ export interface PublishingRootsOptions {
 /** The callbacks a publishing-roots view delivers to. Like `WantHandlers`, they must be synchronous. */
 export interface PublishingRootsHandlers {
   /**
-   * The view loaded, or roots were added or removed. The first call is the load and runs once, even for an empty
-   * prefix; every later call names at least one root in `added` or `removed`. A root whose last namespace is withdrawn
+   * The view loaded, or roots were added or removed. The first call is the load and runs once, even when nothing is
+   * publishing; every later call names at least one root in `added` or `removed`. A root whose last namespace is withdrawn
    * is removed once it has had none for 100 ms, so a rotation whose withdrawal arrives just before the new generation's
    * announce calls nothing. A root's generations changing, the relay repeating an announce, and the subscriber's
    * reconnects and rotations call nothing. A reconnect, rotation or retry calls it once with the roots its new

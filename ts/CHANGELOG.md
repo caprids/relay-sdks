@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: `namespaceEvents({ prefix: [] })` and `publishingRoots({ prefix: [] })` accept the empty prefix,
+  which discovers the connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing
+  from other rooms. Both used to throw a `TypeError`, which an un-awaited roster loop could hide as a roster that never
+  filled. The empty prefix overlaps every other prefix, so `namespaceEvents` refuses another discovery on the same
+  connection with `PREFIX_OVERLAP` while it is open. A prefix that is not an array of non-empty strings now throws a
+  `TypeError` that names the prefix. Nothing to change in an application.
 - `@caprid/relay`: typed tracks (#616). `defineTrack(name, codec)` pairs a track name with a `PayloadCodec<T>`
   (`encode`, `decode`), and `jsonCodec(parse?)` is the JSON one, so a schema validator's parse function fits as it is
   (`defineTrack('chat', jsonCodec(ChatMessage.parse))`). Pass the typed track wherever a live track name goes and the

@@ -59,8 +59,8 @@ class PublishingRootsHandlers:
     """The callbacks a publishing-roots view delivers to. Like :class:`WantHandlers`, they must be synchronous."""
 
     on_changed: Callable[[PublishingRootsChange], None]
-    """The view loaded, or roots were added or removed. The first call is the load and runs once, even for
-    an empty prefix; every later call names at least one root in ``added`` or ``removed``. A root whose
+    """The view loaded, or roots were added or removed. The first call is the load and runs once, even when
+    nothing is publishing; every later call names at least one root in ``added`` or ``removed``. A root whose
     last namespace is withdrawn is removed once it has had none for 0.1 s, so a rotation whose withdrawal
     arrives just before the new generation's announce calls nothing, and neither do a root's generations
     changing or the relay repeating an announce. After a reconnect, rotation or retry, one call carries
