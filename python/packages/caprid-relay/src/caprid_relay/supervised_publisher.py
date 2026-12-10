@@ -31,7 +31,7 @@ from ._supervision import (
     rotate_before_option,
 )
 from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
-from ._validation import namespace_fields
+from ._validation import Namespace, namespace_fields
 from ._write_slot import RelayTrackWriter
 from .cancellation import CancellationToken
 from .connect_session import DEFAULT_CONNECT_TIMEOUT, Framing, RelayTransportFactory, TokenProvider
@@ -143,7 +143,7 @@ class SupervisedPublisher:
 async def connect_supervised_publisher(
     url: str | None = None,
     *,
-    namespace: Sequence[str],
+    namespace: Namespace,
     generations: bool = True,
     get_token: TokenProvider | None = None,
     cancellation: CancellationToken | None = None,
@@ -221,7 +221,7 @@ async def connect_supervised_publisher(
 
 async def _supervise_relay_publisher(
     connect: ConnectPublisher,
-    namespace: Sequence[str],
+    namespace: Namespace,
     *,
     generations: bool = True,
     cancellation: CancellationToken | None = None,

@@ -41,8 +41,8 @@ export interface RelaySession extends RelaySubscriber {
    */
   close(): Promise<void>;
   /**
-   * `close()`, so `await using` releases this connection at the end of the block, also when it throws. Defined only where
-   * the runtime has `Symbol.asyncDispose`; see spec/behavior.md, "Scoped release".
+   * Calls `close()` when an `await using` block exits, including when the block throws. Installed only where the
+   * runtime defines `Symbol.asyncDispose`.
    */
   [Symbol.asyncDispose](): Promise<void>;
 }

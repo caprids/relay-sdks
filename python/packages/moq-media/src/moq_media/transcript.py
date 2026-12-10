@@ -8,6 +8,7 @@ import json
 import math
 import sys
 from dataclasses import dataclass
+from typing import Literal, overload
 
 from .loc import AUDIO_TRACK
 
@@ -47,6 +48,30 @@ class TranscriptLine:
     final: bool
     cut: bool = False
     """An interrupt cut the segment's audio short at ``until_us``: the listener heard only the start of the text."""
+
+
+@overload
+def build_transcript_segment(
+    *,
+    seq: int,
+    from_us: int,
+    text: str,
+    until_us: int | None = None,
+    final: Literal[False] = False,
+    track: str = AUDIO_TRACK,
+) -> bytes: ...
+
+
+@overload
+def build_transcript_segment(
+    *,
+    seq: int,
+    from_us: int,
+    text: str,
+    until_us: int,
+    final: bool,
+    track: str = AUDIO_TRACK,
+) -> bytes: ...
 
 
 def build_transcript_segment(

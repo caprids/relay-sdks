@@ -45,7 +45,8 @@ A connect call with no `url` dials the hosted Relay, `https://relay.mux.global`,
 root as the path. A token rooted at `acme/rooms/42` connects to
 `https://relay.mux.global/acme/rooms/42`. The SDK reads the root from the token without verifying
 it, and the relay verifies the token. Name namespaces relative to the root: `["p", "a"]`, not
-`["acme", "rooms", "42", "p", "a"]`. The connection cannot reach outside that root. A token that is
+`["acme", "rooms", "42", "p", "a"]`. A namespace is a list or tuple of fields (the `Namespace` type), never a
+slash path: a type checker refuses `"p/a"`, and at run time it raises `TypeError`. The connection cannot reach outside that root. A token that is
 not a JWT, or has no `root` claim, raises `TypeError` before anything connects and tells you to pass
 `url` ([token-rooted endpoint](../spec/behavior.md#token-rooted-endpoint)).
 
@@ -1093,6 +1094,18 @@ The SDK measures the encoding with the core's own encoder, so an oversized prope
 stream. The SDK adds no default timescale, timestamp, or LOC media packaging. An object's payload is
 limited to 16 MiB.
 
+`prop_int` and `prop_bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop_int` raises `TypeError` for an odd type, and `prop_bytes` for an even one.
+On the way back, `int_property`, `bytes_property` and `publisher_priority_of` return the value already
+narrowed, or `None` when there is none. `moq_media` adds `loc_timescale` and `loc_video_config`:
+
+```python
+from caprid_relay import OBJECT_DELIVERY_TIMEOUT, int_property, prop_int
+
+track_properties = [prop_int(OBJECT_DELIVERY_TIMEOUT, 500)]
+timeout_ms = int_property(track_properties, OBJECT_DELIVERY_TIMEOUT)  # int | None
+```
+
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
 earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object
 Timestamp (`0x10`, or the older `0x06`) survives, rescaled to microseconds by the declared Timescale
@@ -1462,7 +1475,7 @@ The publisher and the viewer set different things, under similar names:
 | Resync | viewer, automatic | When no frame has arrived within the budget for a whole target latency and the lateness is steady (a growing stall or a draining backlog restarts the wait), or the next keyframe is more than one target latency ahead, the `FrameSequencer` re-anchors the clock and marks the frame `resync`. A lasting increase in delay then costs about one target latency, not a stall ([media subscribing](../spec/behavior.md#media-subscribing)). |
 | `late` with `on_catch_up` on `LatestValueReader` | viewer | Drops values your predicate calls late, and on the first one calls `on_catch_up`, where `catch_up(key)` replaces the subscription at the live edge. The want restarts with reason `"catch-up"` ([latest-wins values](#latest-wins-values)). |
 | `stale_after` on `want` | viewer | Resubscribes a track that has been silent that many seconds. The want restarts with reason `"stale"`. Use it only for tracks that are never silent while live. |
-| `media_track_properties(kind, target_latency_us=...)` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
+| `media_track_properties("video", keyframe_interval_us=..., target_latency_us=...)` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. Video requires the keyframe interval; if you don't know it up front, as with live WebRTC ingest, pass the longest your source is expected to use, or `2_000_000` (2 s). |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
 
 The TypeScript sequencer can also ask to catch up when frames keep arriving late

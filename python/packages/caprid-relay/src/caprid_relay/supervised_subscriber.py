@@ -76,7 +76,7 @@ from ._supervision import (
     wait_any,
 )
 from ._supervisor import SupervisedConnection, Supervisor, _Connection
-from ._validation import namespace_fields, track_name
+from ._validation import Namespace, namespace_fields, track_name
 from ._write_slot import _observe
 from .cancellation import CancellationToken
 from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
@@ -280,7 +280,7 @@ class _WantSurface:
     def want(
         self,
         key: str,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
         handlers: WantHandlers | None = None,
         *,
@@ -355,7 +355,7 @@ class _WantSurface:
         if want is not None and want.catch_up is not None:
             want.catch_up()
 
-    def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
+    def publishing_roots(self, prefix: Namespace, handlers: PublishingRootsHandlers) -> PublishingRoots:
         if not isinstance(handlers, PublishingRootsHandlers):
             raise TypeError("publishing_roots handlers must be PublishingRootsHandlers")
         guarded = _guarded(handlers)
@@ -442,7 +442,7 @@ class SupervisedSubscriber:
     def want(
         self,
         key: str,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
         handlers: WantHandlers | None = None,
         *,
@@ -515,7 +515,7 @@ class SupervisedSubscriber:
         """
         self._supervisor.rotate()
 
-    def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
+    def publishing_roots(self, prefix: Namespace, handlers: PublishingRootsHandlers) -> PublishingRoots:
         """Follow the roots that are publishing now under ``prefix``, across reconnects and rotations, with no
         roster server.
 

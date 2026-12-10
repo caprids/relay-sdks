@@ -24,7 +24,11 @@ the relay over WebTransport. Both fleets already serve MOQT on QMux over WebSock
   or one that outlasts a timeout (4 s by default), one dial after the other. Superseded in part by #392: the WebSocket
   now races WebTransport after a 250 ms head start (`webSocketDelayMs`), and the first ready wins, so a network that
   drops UDP no longer costs every connect 4 s. Refined by #544: a WebTransport session ready first must also bring
-  the relay's SETUP within 2 s, or the session moves to the WebSocket.
+  the relay's SETUP within 2 s, or the session moves to the WebSocket. Refined again by #543: the 2 s deadline is
+  gone, and the head start now ends on the relay's SETUP, not on the handshake. The WebSocket is dialed when no SETUP
+  has arrived within the head start, and takes the session if it is ready before the SETUP arrives. Safari behind
+  iCloud Private Relay brings up a WebTransport session that can never carry a SETUP, and waited out the deadline on
+  every connect.
 - **The factory declares a third framing, `'websocket'`**, which sends the same SETUP as `'webtransport'` (no PATH or
   AUTHORITY: the upgrade request carries the URL), rather than passing itself off as a WebTransport session.
 

@@ -32,7 +32,7 @@ import sys
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, overload
 
 from moq_core import KeyValuePair, MessageParameters, ObjectStatus
 
@@ -1450,6 +1450,26 @@ _MAX_TIMEOUT_US = 2_147_483_647_000
 """The largest value whose whole milliseconds the TypeScript SDK's timers hold, the bound in both SDKs."""
 
 
+@overload
+def media_track_properties(
+    kind: Literal["video"],
+    *,
+    keyframe_interval_us: int,
+    target_latency_us: int | None = None,
+    subgroup_timeout_us: int | None = None,
+    publisher_priority: int | None = None,
+) -> list[KeyValuePair]: ...
+
+
+@overload
+def media_track_properties(
+    kind: Literal["audio"],
+    *,
+    subgroup_timeout_us: int | None = None,
+    publisher_priority: int | None = None,
+) -> list[KeyValuePair]: ...
+
+
 def media_track_properties(
     kind: MediaKind,
     *,
@@ -1475,7 +1495,11 @@ def media_track_properties(
     audio, and for video the target latency less the keyframe interval, but never less than the
     interval. Every duration is a positive integer number of microseconds. ``keyframe_interval_us``
     is required for video; ``target_latency_us`` (see ``CONTEXT.md``) defaults to twice it and may
-    not be smaller; audio ignores both. ``subgroup_timeout_us`` replaces the default for either kind.
+    not be smaller; audio takes neither. If the keyframe interval is not known up front, as with
+    live WebRTC ingest, pass the longest interval the source is expected to use, or 2_000_000 (2 s),
+    the interval live platforms usually ask encoders for: it sizes only the default subgroup
+    timeout, so too short drops frames sooner in a stall and too long lets a stall cost more
+    latency. ``subgroup_timeout_us`` replaces the default for either kind.
     Then a Default Publisher Priority (0x0E) that puts audio ahead of video: 16 for audio, 96 for
     video, lower being more urgent; ``publisher_priority``, an integer from 0 to 255, replaces it.
     moq-relay 0.17 passes it on to viewers in SUBSCRIBE_OK but orders delivery by subscriber

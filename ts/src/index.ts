@@ -12,6 +12,7 @@ export type {
   Subscription,
   SubscriptionHandlers,
 } from '@caprid/moq-core';
+export { bytesProperty, intProperty } from '@caprid/moq-core';
 export type {
   ConnectRelayOptions,
   ConnectRelaySubscriberOptions,
@@ -25,6 +26,7 @@ export type {
   TransportFraming,
 } from './connect.js';
 export { connectRelaySubscriber, webTransport } from './connect.js';
+export { OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT } from './delivery-timeouts.js';
 export { RelayError, type RelayErrorCode, type RelayErrorPhase } from './errors.js';
 export type { FillEnd, FillGroupFailure, FillOptions, FillRange, FillVia, RelayFill } from './fill.js';
 export {
@@ -35,6 +37,7 @@ export {
   SNAPSHOT_QUIET_MS,
 } from './namespace-events.js';
 export { readJSON, readText } from './payload.js';
+export { prop, publisherPriorityOf } from './properties.js';
 export type {
   ConnectRelayPublisherOptions,
   PublishProperty,
@@ -101,3 +104,4 @@ export type {
   SwitchedInfo,
   SwitchOptions,
 } from './switchable.js';
+export { DEFAULT_PUBLISHER_PRIORITY } from './validation.js';

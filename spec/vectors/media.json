@@ -66,62 +66,6 @@
       }
     },
     {
-      "name": "h264-awaiting-init",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc1.42E01F",
-          "width": "640",
-          "height": "360"
-        },
-        "audio": {}
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/live\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"audio\",\"role\":\"audio\",\"renderGroup\":1,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\"}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "kind": "audio",
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "audio",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "audio",
-            "renderGroup": 1,
-            "codec": "opus",
-            "samplerate": 48000,
-            "channelConfig": "2"
-          }
-        ]
-      }
-    },
-    {
-      "name": "avc3-awaiting-init",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc3.42E01F",
-          "initData": ""
-        }
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": []
-      }
-    },
-    {
       "name": "avc3-preserves-contract",
       "input": {
         "namespace": [
@@ -675,102 +619,6 @@
       }
     },
     {
-      "name": "media-timeline-withheld-with-video",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc1.42E01F"
-        },
-        "audio": {},
-        "mediaTimeline": {
-          "depends": [
-            "video"
-          ]
-        }
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/live\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"audio\",\"role\":\"audio\",\"renderGroup\":1,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\"}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "kind": "audio",
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "audio",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "audio",
-            "codec": "opus",
-            "samplerate": 48000,
-            "channelConfig": "2",
-            "renderGroup": 1
-          }
-        ]
-      }
-    },
-    {
-      "name": "media-timeline-drops-withheld-dependency",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc1.42E01F"
-        },
-        "audio": {},
-        "mediaTimeline": {
-          "depends": [
-            "video",
-            "audio"
-          ]
-        }
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/live\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"audio\",\"role\":\"audio\",\"renderGroup\":1,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\"},{\"namespace\":\"room/live\",\"packaging\":\"mediatimeline\",\"isLive\":true,\"name\":\"timeline\",\"role\":\"mediatimeline\",\"mimetype\":\"application/json\",\"depends\":[\"audio\"]}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "kind": "audio",
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "audio",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "audio",
-            "codec": "opus",
-            "samplerate": 48000,
-            "channelConfig": "2",
-            "renderGroup": 1
-          },
-          {
-            "kind": "other",
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "timeline",
-            "packaging": "mediatimeline",
-            "isLive": true,
-            "role": "mediatimeline",
-            "mimetype": "application/json",
-            "depends": [
-              "audio"
-            ]
-          }
-        ]
-      }
-    },
-    {
       "name": "msf-01-simulcast",
       "input": {
         "namespace": [
@@ -1132,48 +980,6 @@
       }
     },
     {
-      "name": "h264-alternate-awaiting-init",
-      "input": {
-        "namespace": [
-          "room"
-        ],
-        "media": [
-          {
-            "role": "video",
-            "name": "hi",
-            "codec": "avc1.42E01F",
-            "altGroup": "0"
-          },
-          {
-            "role": "video",
-            "name": "lo",
-            "codec": "vp8",
-            "altGroup": "0"
-          }
-        ]
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"lo\",\"role\":\"video\",\"renderGroup\":1,\"altGroup\":0,\"codec\":\"vp8\"}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "kind": "video",
-            "namespace": [
-              "room"
-            ],
-            "name": "lo",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "video",
-            "codec": "vp8",
-            "renderGroup": 1,
-            "altGroup": 0
-          }
-        ]
-      }
-    },
-    {
       "name": "media-timeline-default-first-of-each-role",
       "input": {
         "namespace": [
@@ -1392,6 +1198,96 @@
           "codec": "avc1.42E01F",
           "initData": "0042c014"
         }
+      }
+    },
+    {
+      "name": "h264-without-init",
+      "input": {
+        "namespace": [
+          "room",
+          "live"
+        ],
+        "video": {
+          "codec": "avc1.42E01F",
+          "width": "640",
+          "height": "360"
+        },
+        "audio": {}
+      }
+    },
+    {
+      "name": "avc3-empty-init",
+      "input": {
+        "namespace": [
+          "room",
+          "live"
+        ],
+        "video": {
+          "codec": "avc3.42E01F",
+          "initData": ""
+        }
+      }
+    },
+    {
+      "name": "h264-alternate-without-init",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "media": [
+          {
+            "role": "video",
+            "name": "hi",
+            "codec": "avc1.42E01F",
+            "altGroup": "0"
+          },
+          {
+            "role": "video",
+            "name": "lo",
+            "codec": "vp8",
+            "altGroup": "0"
+          }
+        ]
+      }
+    },
+    {
+      "name": "aac-without-samplerate",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "audio": {
+          "codec": "mp4a.40.2",
+          "channelConfig": "2"
+        }
+      }
+    },
+    {
+      "name": "aac-without-channel-config",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "audio": {
+          "codec": "mp4a.40.2",
+          "samplerate": "44100"
+        }
+      }
+    },
+    {
+      "name": "aac-in-media-without-samplerate",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "media": [
+          {
+            "role": "audio",
+            "name": "aac",
+            "codec": "mp4a.40.2",
+            "channelConfig": "1"
+          }
+        ]
       }
     },
     {

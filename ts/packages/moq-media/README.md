@@ -36,9 +36,10 @@ Video.js provenance.
 
 `buildMsfCatalog` emits compact UTF-8 JSON bytes. It follows these rules:
 
-- It withholds `avc1` and `avc3` until non-empty init data exists. It derives the profile, constraint, and level suffix
-  from the avcC, and keeps `avc3` as `avc3`.
-- It forces Opus to 48 kHz.
+- It requires non-empty init data for `avc1` and `avc3`, and throws without it. It derives the profile, constraint, and
+  level suffix from the avcC, and keeps `avc3` as `avc3`.
+- Audio defaults to Opus, which it forces to 48 kHz and defaults to stereo. Any other codec, such as AAC, must give
+  `samplerate` and `channelConfig`.
 - It rejects empty or duplicate track names, and media roles on data tracks.
 - Catalog namespaces use the player's slash-joined dialect, so it rejects a field that is empty or contains `/`. Source
   URLs can escape a literal slash in a tuple field.

@@ -21,9 +21,10 @@ MSF_CATALOG_VERSION = "draft-01"
 class VideoTrackInfo:
     """The video track :func:`build_msf_catalog` describes.
 
-    An ``avc1`` or ``avc3`` track needs ``init_data``: without it the track is left out of the
-    catalog, and with it the codec string's profile and level come from the avcC. Fields left as
-    ``None`` are omitted from the catalog.
+    An ``avc1`` or ``avc3`` track needs non-empty ``init_data``: the codec string's profile and level
+    come from the avcC, and :func:`build_msf_catalog` raises ``ValueError`` without it. Build the
+    catalog once the encoder or demuxer has produced the decoder config. Fields left as ``None`` are
+    omitted from the catalog.
     """
 
     name: str = VIDEO_TRACK
@@ -34,7 +35,9 @@ class VideoTrackInfo:
     framerate: float | None = None
     bitrate: int | None = None
     init_data: bytes | None = None
-    """Decoder configuration (avcC for ``avc1``), emitted inline as ``initDataList``."""
+    """Decoder configuration (avcC for ``avc1``), emitted inline as ``initDataList``.
+
+    Required, and non-empty, for ``avc1`` and ``avc3``."""
     render_group: int = 1
     """Render group (msf-01 §5.2.11): tracks sharing one play together on one timeline.
 
@@ -47,13 +50,19 @@ class VideoTrackInfo:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AudioTrackInfo:
-    """The audio track :func:`build_msf_catalog` describes. Fields left as ``None`` are omitted."""
+    """The audio track :func:`build_msf_catalog` describes. Fields left as ``None`` are omitted.
+
+    Opus, the default codec, needs nothing else: it declares 48 kHz and defaults to stereo. Any other
+    codec, such as AAC (``mp4a.40.2``), must give ``samplerate`` and ``channel_config``, since Opus's
+    values would misconfigure its decoder; construction raises ``ValueError`` without them.
+    """
 
     name: str = AUDIO_TRACK
     codec: str = "opus"
-    samplerate: int = 48_000
-    """Opus always declares 48000, the rate it decodes at, whatever is given here."""
-    channel_config: str = "2"
+    samplerate: int | None = None
+    """Output sample rate (msf-01 §5.2.20) in Hz. Opus always declares 48000, whatever is given here."""
+    channel_config: str | None = None
+    """Channel config (msf-01 §5.2.21), e.g. ``"1"`` or ``"5.1"``. Default ``"2"`` for Opus."""
     bitrate: int | None = None
     init_data: bytes | None = None
     """Decoder configuration, emitted inline as ``initDataList``."""
@@ -65,6 +74,10 @@ class AudioTrackInfo:
     """Alternate group (msf-01 §5.2.12): alternate versions of the same content, such as simulcast layers.
 
     A viewer subscribes to one member. Members share a role and a render group."""
+
+    def __post_init__(self) -> None:
+        if self.codec != "opus" and (self.samplerate is None or not self.channel_config):
+            raise ValueError(f"{self.codec} audio needs samplerate and channel_config; only Opus has defaults")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -80,7 +93,7 @@ class DataTrackInfo:
 class MediaTimelineTrackInfo:
     """The Media Timeline track (msf-01 §7) :func:`build_msf_catalog` announces.
 
-    The entry is listed only while a track it depends on is listed; see ``spec/media-layer.md``.
+    See ``spec/media-layer.md``.
     """
 
     name: str = MEDIA_TIMELINE_TRACK
@@ -174,7 +187,7 @@ def build_msf_catalog(
         if isinstance(track, VideoTrackInfo):
             h264 = track.codec.split(".")[0] in {"avc1", "avc3"}
             if h264 and not track.init_data:
-                continue
+                raise ValueError(f"{track.codec} video needs init_data (its avcC): the codec string is derived from it")
             codec = track.codec
             if h264 and track.init_data is not None:
                 codec = track.codec.split(".")[0] + avc_codec_string(track.init_data)[4:]
@@ -205,14 +218,13 @@ def build_msf_catalog(
                         **groups,
                         "codec": track.codec,
                         "samplerate": 48_000 if track.codec == "opus" else track.samplerate,
-                        "channelConfig": track.channel_config,
+                        "channelConfig": "2" if track.channel_config is None else track.channel_config,
                         "bitrate": track.bitrate,
                     }
                 )
             )
 
-    listed = {track["name"] for track in tracks}
-    if media_timeline is not None and (indexed := [name for name in depends if name in listed]):
+    if media_timeline is not None:
         tracks.append(
             {
                 **shared,
@@ -220,7 +232,7 @@ def build_msf_catalog(
                 "name": media_timeline.name,
                 "role": "mediatimeline",
                 "mimetype": "application/json",
-                "depends": indexed,
+                "depends": depends,
             }
         )
 

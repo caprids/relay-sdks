@@ -168,8 +168,8 @@ node hello.mjs
 It prints `received: hello, relay`. That line is what proves the round trip. A completed
 `writeText()` only means the transport accepted the object.
 
-On Node and in current Chromium and Firefox you can let a block close the connections instead, also when it throws.
-`await using` releases them in reverse order at the end of the enclosing block, here the module:
+In Node and current Chromium and Firefox, `await using` closes the connections in reverse order when the enclosing
+block exits, including when it throws. In this script, the enclosing block is the module:
 
 ```js
 await using subscriber = await connectSupervisedSubscriber({ getToken });
@@ -177,10 +177,10 @@ await using subscriber = await connectSupervisedSubscriber({ getToken });
 await using publisher = await connectRelayPublisher({ namespace, getToken });
 ```
 
-Each disposer is exactly `close()`, so drop the two `close()` calls at the end. The connection and supervisor
-types, and `subscribeEvents` / `namespaceEvents` iterators, all support it; writers do not. Not every Safari defines
-`Symbol.asyncDispose`, and there the objects have no disposer, so a page that must run there keeps
-`try { ... } finally { await x.close() }`.
+Each disposer is `close()`, so you can remove the two `close()` calls at the end. Connections, supervisors, and
+the `subscribeEvents` and `namespaceEvents` iterators all support `await using`; writers do not. Not every
+Safari version defines `Symbol.asyncDispose`, and the SDK installs no disposer where the symbol is absent, so
+pages targeting those Safari versions should keep `try { ... } finally { await x.close() }`.
 
 With no `url`, both connections dial the hosted Relay with the token's root as the path, so the
 namespace is relative to the root. To use another endpoint, pass `url` to both calls. The
@@ -592,17 +592,18 @@ const publisher = await connectRelayPublisher({ url, getToken, namespace, create
 
 The endpoint URL stays the `https://` one. The adapter dials `wss://` to the same host and port, with
 the path and token in the upgrade request. `withWebSocketFallback({ webSocketDelayMs, onFallback })`
-sets WebTransport's head start, and tells you when a connection ended up on WebSocket. If the
-WebTransport handshake has not completed within `webSocketDelayMs` (default 250 ms, as Happy
-Eyeballs), the WebSocket dial starts alongside it. A WebSocket ready first carries the connection
-and WebTransport is closed. A WebTransport session ready first carries it only once the relay's
-SETUP arrives on it: until then the WebSocket dial is kept, and if that SETUP has not come within
-2 seconds the connection moves to the WebSocket without the session noticing. A WebTransport handshake
+sets WebTransport's head start, and tells you when a connection ended up on WebSocket. The head
+start ends when the relay's SETUP arrives over WebTransport, not when the handshake completes: if
+that SETUP has not arrived within `webSocketDelayMs` of the dial starting (default 250 ms, as Happy
+Eyeballs), the WebSocket dial starts alongside it. WebTransport keeps the connection if its SETUP
+arrives before the WebSocket is ready. Otherwise the WebSocket carries it and WebTransport is
+closed, and a session already running on WebTransport moves without noticing. A WebTransport handshake
 that fails sooner starts the WebSocket at once, and where the runtime has no usable WebTransport the
 fallback dials WebSocket straight away. `onFallback(report)` gets a `WebSocketFallbackReport`, the
 same one the connection's `fallback` holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket
 was ready first) or `'failed'` (the WebTransport handshake failed, or the connection moved because
-the relay's SETUP was late), and `error` holds what went wrong on WebTransport. The connection's
+the WebSocket was ready before the relay's SETUP arrived), and `error` holds what went wrong on
+WebTransport. The connection's
 `fallback` (and client diagnostics) also covers dials that stayed on WebTransport, which
 `onFallback` does not hear about: there `'slow'` with an `error` means the SETUP was late but came
 before the WebSocket was ready. When the WebSocket dial itself failed, `toError` holds why, and a
@@ -610,9 +611,11 @@ connection that then times out carries it as its cause.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the
-network refuses UDP, it costs a few milliseconds. On a fast network where WebTransport usually needs
-longer than the head start, raise `webSocketDelayMs` so connections are not handed to the WebSocket
-needlessly.
+network refuses UDP, it costs a few milliseconds. Safari behind iCloud Private Relay costs the same
+as dropped UDP: its WebTransport session comes up but cannot carry the relay's SETUP (#543), so the
+connection lands on WebSocket. Where WebTransport usually needs longer than the head start to bring
+the relay's SETUP, as on a long round trip, raise `webSocketDelayMs` so connections are not handed
+to the WebSocket needlessly.
 
 These things change over WebSocket:
 
@@ -683,7 +686,8 @@ try {
 }
 ```
 
-Where the runtime has `Symbol.dispose`, `using events = subscriber.subscribeEvents(...)` replaces the `try`/`finally`.
+Where the runtime defines `Symbol.dispose`, `using events = subscriber.subscribeEvents(...)` replaces the
+`try`/`finally` block.
 
 The default capacity is **64 events**, lifecycle events included. It is a count limit, not a byte
 budget, and an object may be up to 16 MiB plus properties. Overflow discards the queued events,
@@ -1231,6 +1235,18 @@ point covers:
 The three `trackProperties` cases would leave the track unsubscribable. The SDK measures the encoding
 with the core's own encoder, so an oversized property never opens a stream. The SDK adds no default
 timescale, timestamp, or LOC media packaging. An object's payload is limited to 16 MiB.
+
+`prop.int` and `prop.bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop.int` throws a `TypeError` for an odd type, and `prop.bytes` for an even
+one. On the way back, `intProperty`, `bytesProperty` and `publisherPriorityOf` return the value already
+narrowed, or `undefined` when there is none. `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`:
+
+```ts
+import { intProperty, OBJECT_DELIVERY_TIMEOUT, prop } from '@caprid/relay';
+
+const trackProperties = [prop.int(OBJECT_DELIVERY_TIMEOUT, 500)];
+const timeoutMs = intProperty(trackProperties, OBJECT_DELIVERY_TIMEOUT); // number | undefined
+```
 
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
 earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object Timestamp (`0x10`, or the
@@ -2000,7 +2016,7 @@ The publisher and the viewer set different things, under similar names:
 | `catchUpAfterUs` with `catchUp(key)` | viewer | Replaces the subscription at the live edge once frames keep arriving late. The want restarts with reason `'catch-up'` ([voice](#voice-delivery-per-direction)). |
 | `late` with `onCatchUp` on `createLatestValueReader` | viewer | Drops values your predicate calls late, and on the first one calls `onCatchUp`, where `catchUp(key)` replaces the subscription ([latest-wins values](#latest-wins-values)). |
 | `staleAfterMs` on `want` | viewer | Resubscribes a track that has been silent that long. The want restarts with reason `'stale'`. Use it only for tracks that are never silent while live. |
-| `mediaTrackProperties(kind, { targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
+| `mediaTrackProperties('video', { keyframeIntervalUs, targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. Video requires the keyframe interval; if you don't know it up front, as with live WebRTC ingest, pass the longest your source is expected to use, or `2_000_000` (2 s). |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
 
 ## Client diagnostics

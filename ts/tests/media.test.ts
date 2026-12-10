@@ -349,6 +349,16 @@ describe('shared media vectors', () => {
     it(`rejects transcript payload ${vector.name}`, () =>
       expect(() => media.parseTranscriptSegment(utf8(vector.json))).toThrow());
   }
+  it('refuses a final transcript segment without untilUs in its type, as at runtime', () => {
+    // @ts-expect-error a final segment needs untilUs.
+    expect(() => media.buildTranscriptSegment({ seq: 0, fromUs: 0, text: 'hi', final: true })).toThrow(RangeError);
+  });
+  it('takes an interim transcript segment without untilUs, and a computed final flag with untilUs', () => {
+    const build = (final: boolean, untilUs: number) =>
+      media.buildTranscriptSegment({ seq: 0, fromUs: 0, untilUs, text: 'hi', final });
+    expect(media.buildTranscriptSegment({ seq: 0, fromUs: 0, text: 'hi', final: false })).toBeInstanceOf(Uint8Array);
+    expect(build(true, 10)).toBeInstanceOf(Uint8Array);
+  });
   const cutRange = (raw: { fromUs?: string; untilUs: string }) => ({
     ...(raw.fromUs === undefined ? {} : { fromUs: Number(raw.fromUs) }),
     untilUs: Number(raw.untilUs),
@@ -714,5 +724,49 @@ describe('video orientation in the catalog', () => {
       expect('rotation' in track && track.rotation !== undefined).toBe(false);
       expect('flip' in track && track.flip !== undefined).toBe(false);
     });
+  });
+});
+
+describe('catalog inputs that would publish a wrong catalog', () => {
+  const namespace = ['test'];
+  const tracksOf = (bytes: Uint8Array) =>
+    (JSON.parse(new TextDecoder().decode(bytes)) as { tracks: Record<string, unknown>[] }).tracks;
+
+  it('throws for H.264 without initData instead of leaving the track out', () => {
+    expect(() =>
+      media.buildMsfCatalog({ namespace, video: { codec: 'avc1.42E01F', width: 640, height: 360 } }),
+    ).toThrow(TypeError);
+    expect(() =>
+      media.buildMsfCatalog({
+        namespace,
+        media: [{ role: 'video', codec: 'avc3.42E01F', initData: new Uint8Array() }],
+      }),
+    ).toThrow(TypeError);
+  });
+
+  it('gives only Opus the 48 kHz stereo defaults', () => {
+    expect(tracksOf(media.buildMsfCatalog({ namespace, audio: {} }))[0]).toMatchObject({
+      codec: 'opus',
+      samplerate: 48000,
+      channelConfig: '2',
+    });
+    expect(
+      tracksOf(
+        media.buildMsfCatalog({ namespace, audio: { codec: 'mp4a.40.2', samplerate: 44100, channelConfig: '1' } }),
+      )[0],
+    ).toMatchObject({ codec: 'mp4a.40.2', samplerate: 44100, channelConfig: '1' });
+  });
+
+  it('requires samplerate and channelConfig for any other audio codec, in the type and at run time', () => {
+    // @ts-expect-error AAC has no defaults: samplerate and channelConfig are required.
+    expect(() => media.buildMsfCatalog({ namespace, audio: { codec: 'mp4a.40.2' } })).toThrow(TypeError);
+    // @ts-expect-error channelConfig is required for a codec other than Opus.
+    expect(() => media.buildMsfCatalog({ namespace, audio: { codec: 'mp4a.40.2', samplerate: 44100 } })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      // @ts-expect-error the same holds in the media list.
+      media.buildMsfCatalog({ namespace, media: [{ role: 'audio', codec: 'mp4a.40.2', channelConfig: '2' }] }),
+    ).toThrow(TypeError);
   });
 });

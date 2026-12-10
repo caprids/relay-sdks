@@ -56,8 +56,10 @@ from .loc import (
     TRACK_TIMESCALE_PROPERTIES,
     VIDEO_TRACK,
     loc_properties,
+    loc_timescale,
     loc_timestamp_us,
     loc_track_properties,
+    loc_video_config,
 )
 from .sequencer import (
     FrameDiscontinuity,
@@ -151,8 +153,10 @@ __all__ = [
     "group_msf_tracks",
     "iter_annexb_nal_units",
     "loc_properties",
+    "loc_timescale",
     "loc_timestamp_us",
     "loc_track_properties",
+    "loc_video_config",
     "media_timeline_entry",
     "nal_unit_type",
     "opus_packet_duration_us",
