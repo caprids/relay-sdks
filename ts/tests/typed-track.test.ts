@@ -221,6 +221,13 @@ describe('typed tracks end to end', () => {
     expect(() => subscriber.subscribe({ namespace, track: Chat }, { onValue: async () => {} } as never)).toThrow(
       'synchronous',
     );
+    // Beside a value callback, an async sibling callback is still refused at the call.
+    expect(() =>
+      subscriber.subscribe({ namespace, track: Chat }, { onValue() {}, onSubscribed: async () => {} } as never),
+    ).toThrow('onSubscribed must be synchronous');
+    expect(() =>
+      subscriber.subscribeSwitchable({ namespace, track: Chat }, { onValue() {}, onError: async () => {} } as never),
+    ).toThrow('onError must be synchronous');
     const writer = publisher.registerTrack({ track: Chat });
     const events = subscriber.subscribeEvents({ namespace, track: Chat });
     await writer.writeValue({ from: 'ada', text: 'hi' });

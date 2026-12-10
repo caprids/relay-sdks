@@ -1112,7 +1112,8 @@ class TypedDocumentService(Generic[T]):
 
     @property
     def value(self) -> T | None:
-        """The latest value, or ``None`` before the first."""
+        """The latest value, or ``None`` before the first. A ``None`` value reads the same; :attr:`document` tells
+        them apart (``None`` before the first, the encoded bytes after)."""
         return self._value
 
     @property
