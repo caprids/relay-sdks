@@ -22,7 +22,7 @@ A publisher registers a track and calls `write()`, which waits for a matching su
 relay demand before it sends anything. In combined mode (`both`, the default), the demo
 starts both sides. In separate processes, the namespace fields and track must match exactly. A
 subscriber started before the namespace announcement is visible can receive request error 16
-`unroutable` (`404 Broadcast not found` on relays before 0.15.8).
+`unroutable`.
 
 The demo subscribes through a [supervised subscriber](../../GUIDE.md#stay-connected-supervised-connections)'s
 `want`. The want retries that rejection with backoff (from 250 ms, doubling up to 8 seconds),

@@ -49,7 +49,7 @@ export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
    * directly (such as Rust or `@moq/watch` clients, or SDK wants with `generations` off). On a rotation, the
    * replacement announces the root while the old connection still serves, and the old connection closes once every track
    * has moved. Each track's Group IDs continue across connections instead of restarting at 0. If you self-host your
-   * relay, this requires moq-relay 0.17.16 or later. Viewers on the old connection get `PUBLISH_DONE` when it closes
+   * relay, it must prefer the newest announcer when two publishers share a namespace. Viewers on the old connection get `PUBLISH_DONE` when it closes
    * and must resubscribe, so they see a brief gap instead of a make-before-break cutover. See spec/behavior.md,
    * "Supervised publisher". Default `true`.
    */
