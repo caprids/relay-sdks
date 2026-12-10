@@ -18,7 +18,8 @@ from .loc import loc_timestamp_us
 FrameDiscontinuity = Literal["gap", "resync", "restart"]
 """Why a frame is not the one decoded after the frame before it: ``gap`` (frames before it were skipped: missing,
 reset, or too late), ``resync`` (nothing arrived within the target latency for one target latency, or audio that ended a
-silence was late against a position another track or the wall clock set; the sequencer reset the clock), ``restart`` (the subscription was replaced: a want's Restart or Move). A decoder resets there."""
+silence was late against a position another track or the wall clock set; the sequencer reset the clock), ``restart``
+(the subscription was replaced: a want's Restart or Move). A decoder resets there."""
 
 # How many keyframe timestamps are kept to measure intervals between consecutive groups.
 _KEYFRAMES_KEPT = 8
