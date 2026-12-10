@@ -7,6 +7,15 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: audio resuming after a mute is heard at once instead of dropped as late while catch-ups loop.
+  On a clock audio shares with video, the camera could re-anchor the clock during the mute on its own
+  timeline, which leads the audio by its capture latency and framing; the resumed audio, 40–60 ms behind it, was dropped
+  before the player could report and take the clock back, and each catch-up's replacement was as late again. A
+  frame-grouped sequencer now: anchors the clock on the frame a resync delivers (not under
+  `timestampPlayout`); resyncs at once on a frame that ends a silence of at least the target latency and is late by less
+  than a quarter of the target latency, while no audio report paces the clock; and resyncs at once on a frame of the
+  live-edge replacement after its own catch-up that is late by less than that, without arming `catchUpAfterUs` again. A relay backlog after a stall is dropped
+  and caught up with as before.
 - `@caprid/relay`: `namespaceEvents({ prefix: [] })` and `publishingRoots({ prefix: [] })` accept the empty prefix,
   which discovers the connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing
   from other rooms. Both used to throw a `TypeError`, which an un-awaited roster loop could hide as a roster that never

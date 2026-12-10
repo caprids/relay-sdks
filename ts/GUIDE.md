@@ -1920,7 +1920,10 @@ keeps arriving late. `catchUpAfterUs` makes the sequencer ask for a catch-up. A 
 subscriber's `catchUp(key)` then replaces the subscription at the live edge, opening the new one
 before it cancels the late one, which drops the relay's backlog without leaving the relay without a
 subscriber. The want's `onRestarted` (reason `'catch-up'`) restarts the reader. Keep `catchUpAfterUs`
-below the clock's target latency, or a resync re-anchors on the late audio first. The subscriber's
+below the clock's target latency, or a resync re-anchors on the late audio first. Lateness a catch-up cannot fix is
+the clock's, not the relay's: a talker resuming after a mute, or the replacement after a catch-up, late against a
+position video set, resyncs on its own frame at once instead
+([media subscribing](../spec/behavior.md#media-subscribing)). The subscriber's
 own delivery timeout goes on the SUBSCRIBE as well, for a relay that honours it, alongside `maxAge`
 (the MoQ Timestamp extension's subscriber max age, in milliseconds). The SDK sends `maxAge` only to
 a relay whose SETUP declared it (`maxAgeSupported` on a `connectRelaySubscriber` connection), so it
