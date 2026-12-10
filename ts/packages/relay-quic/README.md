@@ -54,7 +54,7 @@ W3C WebTransport option of the same name, which is a hint that the browser may r
 value that is not an integer from 1 to 65535 throws a `RangeError` at once, before the addon loads.
 
 Bidirectional streams start at quinn's default of 100, because the relay opens one per request, not per object. The
-relay also keeps a stored track's subscription stream open while it caches the track (30 s on moq-relay 0.17.9), so a
+relay also keeps a stored track's subscription stream open while it caches the track, so a
 publisher needs one stream per stored track the relay holds, and at 100 it stalls once about 100 are held: new requests
 hang until one closes. A publisher that serves a namespace (`serveNamespace`) needs no option for that. The transport
 raises the credit during the session when the publisher asks (`raiseIncomingBidirectionalStreamLimit`, which quinn

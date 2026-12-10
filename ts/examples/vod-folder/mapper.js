@@ -17,8 +17,8 @@
  * - `audio`: only when `@caprid/moq-media` maps the codec (Opus and AAC); otherwise the catalog leaves audio out. Group
  *   N holds the audio frames whose presentation time falls in video group N's span, one frame per object, the decoder
  *   config (an AAC AudioSpecificConfig) on the first.
- * - `index`: maps time to groups and carries every frame's presentation timestamp (FETCH answers from moq-relay 0.17.9
- *   carry no object properties). Layout `caprid-vod-index/1`, documented in spec/media-layer.md and indexLayout below.
+ * - `index`: maps time to groups and carries every frame's presentation timestamp (FETCH answers carry
+ *   no object properties). Layout `caprid-vod-index/1`, documented in spec/media-layer.md and indexLayout below.
  *
  * Reads. Every byte comes through a Mediabunny `CustomSource` whose `read(start, end)` asks the range source for that
  * range. Opening a file reads its header (the `moov`, or for fragmented MP4 every `moof`) and builds the GOP map from

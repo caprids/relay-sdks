@@ -1953,6 +1953,28 @@ higher value goes first and every other stream has 0.
 - It orders only what the publisher still holds. A backlog already in the network, in a deep
   bottleneck queue, delays audio and video alike. What the relay sends each viewer is ordered by the
   viewer's subscriber priority.
+- Over QMux on WebSocket that is most of the backlog. `@moq/qmux` hands the socket bytes whenever
+  less than 64 KiB is waiting on it, and the browser's TCP send buffer below takes as much as the
+  kernel allows, first in, first out. A browser cannot bound that buffer, as the Rust QMux in
+  moq-dev/moq does with `TCP_NOTSENT_LOWAT`, so on an uplink that video fills, audio waits behind
+  seconds of video.
+  Measured on 2026-12-09 with `ts/scripts/websocket-audio` (`mise run ts:bench:websocket-audio`,
+  `WS_AUDIO_NETNS`): Chromium 153 published audio and 30 fps video (a 10-delta keyframe every 2 s)
+  through the SDK's frame writers over real TCP to an in-memory relay 40 ms away (a 40 ms round
+  trip, the floor of every audio figure):
+
+  | uplink | video | audio p50 | p95 | max | audio writes over 100 ms |
+  | --- | --- | --- | --- | --- | --- |
+  | no cap | 1.5 Mbit/s | 41 ms | 42 ms | 211 ms | 0 of 9,001 |
+  | 2 Mbit/s | 1.5 Mbit/s | 66 ms | 338 ms | 457 ms | 0 of 3,001 |
+  | 1 Mbit/s | 1.5 / 0.4 Mbit/s, 15 s each | 2.1 s | 4.2 s | 4.6 s | 1,056 of 4,501 |
+  | 700 kbit/s | 1.5 Mbit/s | 5.5 s | 6.6 s | 7.1 s | 1,991 of 2,958 |
+
+  At 700 kbit/s the browser's TCP stack held 250–430 kB the relay had not read, and a 16 KiB
+  `@moq/qmux` send buffer instead of 64 KiB moved audio by 0.4 s (p50 5.1 s). On the 1 Mbit/s
+  link audio was 0.6 s late a second after the step up to 1.5 Mbit/s, 4 s late nine seconds in,
+  and back to 41 ms seven seconds after the step down. A 3 s outage of a 3 Mbit/s uplink stopped
+  audio for 5 s and left it 6.6 s late.
 - Measured on 2026-10-20 with `ts/scripts/probe-send-order.mjs`: a Firefox 155 page published
   50 fps audio (160-byte frames, one group per frame) and about 1 Mbit/s of 30 fps video (a 40 kB
   keyframe each second) to sjc through an uplink capped at 800 kbit/s, and a subscriber on a clean
