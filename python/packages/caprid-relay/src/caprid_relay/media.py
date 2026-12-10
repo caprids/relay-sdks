@@ -1083,6 +1083,13 @@ class DocumentService:
                 self._sends += 1
 
 
+class _Missing:
+    """The type of an omitted initial value, which ``None`` cannot mark: a codec may encode ``None``."""
+
+
+_MISSING = _Missing()
+
+
 class TypedDocumentService(Generic[T]):
     """A :class:`DocumentService` for a typed track: the document is a value, encoded with the track's codec.
 
@@ -1094,13 +1101,14 @@ class TypedDocumentService(Generic[T]):
 
     __slots__ = ("_codec", "_service", "_value")
 
-    def __init__(self, track: TypedTrackWriter[T], value: T | None = None, *, retry_delay: float = 1.0) -> None:
+    def __init__(self, track: TypedTrackWriter[T], value: T | _Missing = _MISSING, *, retry_delay: float = 1.0) -> None:
         if not isinstance(track, TypedTrackWriter):
             raise TypeError("TypedDocumentService needs the writer register_track returns for a TypedTrack")
         self._codec = track.track.codec
-        document = None if value is None else self._codec.encode(value)
+        # A None value is a document too (JSON null); only an omitted one leaves the service without one.
+        document = None if isinstance(value, _Missing) else self._codec.encode(value)
         self._service = DocumentService(track, document, retry_delay=retry_delay)
-        self._value = value
+        self._value: T | None = None if isinstance(value, _Missing) else value
 
     @property
     def value(self) -> T | None:

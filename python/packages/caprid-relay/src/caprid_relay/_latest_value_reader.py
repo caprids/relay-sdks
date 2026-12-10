@@ -12,8 +12,8 @@ from typing import Any, TypeVar, overload
 from moq_core import MoqtObject, PublishDone, RequestError, SubscribeOk
 
 from ._subscription import synchronous_callback
-from .connect import RelaySubscriptionHandlers
-from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo, _with_track
+from .connect import TypedSubscriptionHandlers
+from .supervised_subscriber import RestartReason, TypedWantHandlers, WantSwitchedInfo, _with_track
 from .typed_track import PayloadCodec
 
 _log = logging.getLogger("caprid_relay")
@@ -111,7 +111,10 @@ class LatestValueReader:
         self._codec = codec
         self._late = late
         self._on_catch_up = on_catch_up
-        self._on_decode_error = on_decode_error
+        # Held to the synchronous callback policy, as a typed subscription's is: an async one is refused here.
+        self._on_decode_error = (
+            None if on_decode_error is None else synchronous_callback("on_decode_error", on_decode_error)
+        )
         self._newest: tuple[int, int] | None = None
         self._catch_up_signalled = False
         self._delivered = 0
@@ -132,9 +135,10 @@ class LatestValueReader:
         *,
         on_error: Callable[[RequestError], None] | None = None,
         on_publisher_done: Callable[[PublishDone], None] | None = None,
-    ) -> RelaySubscriptionHandlers:
-        """Handlers for one subscription, with the application's own error and completion callbacks."""
-        return RelaySubscriptionHandlers(
+    ) -> TypedSubscriptionHandlers[Any]:
+        """Handlers for one subscription, with the application's own error and completion callbacks. Typed handlers
+        with no value callbacks, so they go with a track name or with any typed track."""
+        return TypedSubscriptionHandlers(
             on_subscribed=self._subscribed,
             on_error=on_error,
             on_object=self._object,
@@ -151,7 +155,7 @@ class LatestValueReader:
         on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None,
         on_switched: Callable[[WantSwitchedInfo], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
-    ) -> WantHandlers:
+    ) -> TypedWantHandlers[Any]:
         """Handlers for a want. A Restart and a Move start the reader over, since the new subscription numbers its
         groups afresh; so does a later accepted subscription after the reader judged a value (a new want handed the
         same reader). The application's callbacks run after. ``on_subscribed`` gets the track as its third argument
@@ -181,7 +185,7 @@ class LatestValueReader:
             if application_switched is not None:
                 application_switched(info)
 
-        return WantHandlers(
+        return TypedWantHandlers(
             on_subscribed=subscribed,
             on_object=self._object,
             on_publisher_done=on_publisher_done,

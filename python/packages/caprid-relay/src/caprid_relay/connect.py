@@ -180,8 +180,11 @@ def _plain_handlers(
     """The handlers a subscription delivers to: typed ones folded into plain ones whose ``on_object`` also decodes."""
     if not isinstance(handlers, TypedSubscriptionHandlers):
         return handlers
+    if handlers.on_value is None and handlers.on_decode_error is None:
+        # No value callbacks: as plain handlers, with a track name too (a latest-value reader's handlers are typed).
+        return handlers
     if typed is None:
-        raise TypeError("TypedSubscriptionHandlers need a TypedTrack, not a track name")
+        raise TypeError("on_value and on_decode_error need a TypedTrack, not a track name")
     plain = {
         handler_field.name: getattr(handlers, handler_field.name) for handler_field in fields(RelaySubscriptionHandlers)
     }

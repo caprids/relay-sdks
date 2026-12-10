@@ -1394,8 +1394,9 @@ subscriber.subscribe(["room", "42"], Chat, TypedSubscriptionHandlers(on_value=sh
   plus `on_value(value, obj)` and `on_decode_error(error, obj)` (a switchable's also get the track name
   last). `on_object` still sees every object, first. Objects that only mark an end of group or track
   never reach the codec. When the codec raises, the object is skipped and the subscription carries on;
-  without `on_decode_error`, a warning goes to the `caprid_relay` logger. Typed handlers with a plain
-  track name are a `TypeError`.
+  without `on_decode_error`, a warning goes to the `caprid_relay` logger. `on_value` or
+  `on_decode_error` with a plain track name is a `TypeError`. A latest-value reader's handlers go with
+  a typed track as they are.
 - `json_codec(parse)` encodes as `write_json` does, and also writes a pydantic model as its JSON-mode
   `model_dump()` and a dataclass as its fields. It decodes as `read_json` does, then calls `parse`,
   which returns the value or raises. Without `parse`, values are the decoded JSON, typed `Any`. Any

@@ -11,8 +11,10 @@ import {
   type SupervisedPublisher,
   type SupervisedSubscriber,
   type TypedGroupWriter,
+  type TypedSubscriptionHandlers,
   type TypedTrack,
   type TypedTrackWriter,
+  type TypedWantHandlers,
 } from '../src/index.js';
 import { createDocumentService, createLatestValueReader, type DocumentService } from '../src/media.js';
 import { superviseRelaySubscriber } from '../src/supervised-subscriber.js';
@@ -252,26 +254,52 @@ describe('value handlers', () => {
     expect(refused).toEqual([]);
   });
 
-  it('still delivers the value when onObject throws, and keeps class-instance callbacks', () => {
-    class Handlers {
-      values: Chat[] = [];
-      onObject(): void {
+  it('still delivers the value when onObject throws', () => {
+    const values: Chat[] = [];
+    const handlers = valueHandlers(Chat, {
+      onObject: () => {
         throw new Error('boom');
+      },
+      onValue: (message: Chat) => values.push(message),
+    })!;
+    expect(() => (handlers.onObject as (received: MoqtObject) => void)(object(json({ from: 'a', text: 'b' })))).toThrow(
+      'boom',
+    );
+    expect(values).toEqual([{ from: 'a', text: 'b' }]);
+  });
+
+  it("calls every callback on the handlers' own receiver, private fields included", () => {
+    class Handlers {
+      #seen: string[] = [];
+      onSubscribed(): void {
+        this.#seen.push('subscribed');
       }
       onValue(message: Chat): void {
-        this.values.push(message);
+        this.#seen.push(message.text);
       }
-      onPublisherDone(): string {
-        return 'done';
+      onPublisherDone(): void {
+        this.#seen.push('done');
+      }
+      get seen() {
+        return this.#seen;
       }
     }
     const given = new Handlers();
-    const handlers = valueHandlers(Chat, given)!;
-    expect(() => (handlers.onObject as (o: MoqtObject) => void)(object(json({ from: 'a', text: 'b' })))).toThrow(
-      'boom',
-    );
-    expect(given.values).toEqual([{ from: 'a', text: 'b' }]);
-    expect(handlers.onPublisherDone()).toBe('done');
+    const handlers = valueHandlers(Chat, given as Handlers & { onObject?: (object: MoqtObject) => void })!;
+    (handlers.onSubscribed as () => void)();
+    handlers.onObject!(object(json({ from: 'a', text: 'hi' })));
+    (handlers.onPublisherDone as () => void)();
+    expect(given.seen).toEqual(['subscribed', 'hi', 'done']);
+  });
+
+  it('takes frozen handlers, and still refuses an async callback beside the value ones', () => {
+    const values: Chat[] = [];
+    const frozen = Object.freeze({ onValue: (message: Chat) => values.push(message), onError() {} });
+    const handlers = valueHandlers(Chat, frozen as typeof frozen & { onObject?: (object: MoqtObject) => void })!;
+    handlers.onObject!(object(json({ from: 'a', text: 'b' })));
+    expect(values).toHaveLength(1);
+    const composed = valueHandlers(Chat, { onValue() {}, async onSubscribed() {} })!;
+    expect(Object.prototype.toString.call(composed.onSubscribed)).toBe('[object AsyncFunction]');
   });
 });
 
@@ -361,17 +389,22 @@ describe('typed latest-value reader', () => {
     expect(logged).toHaveBeenCalledOnce();
   });
 
+  it('refuses an async onDecodeError, as a typed subscription does', () => {
+    expect(() => createLatestValueReader({ codec: Byte.codec, onValue() {}, onDecodeError: async () => {} })).toThrow(
+      'synchronous',
+    );
+  });
+
   it('types the callbacks by the codec', () => {
     createLatestValueReader({
       codec: Chat.codec,
       onValue: (message) => expectTypeOf(message).toEqualTypeOf<Chat>(),
       late: (message, received) => message.from === '' && received.groupId > 0,
     });
-    createLatestValueReader({
-      codec: Chat.codec,
-      // @ts-expect-error the codec's values are chat messages
-      onValue: (value: number) => value,
-    });
+    // @ts-expect-error the codec's values are chat messages
+    createLatestValueReader({ codec: Chat.codec, onValue: (value: number) => value });
+    // @ts-expect-error a callback cannot require a field the codec never supplies
+    createLatestValueReader({ codec: Chat.codec, onValue: (value: Chat & { extra: string }) => value.extra });
   });
 });
 
@@ -397,6 +430,14 @@ describe('typed document service', () => {
     expect(service.value).toEqual({ from: 'ada', text: 'two' });
     writer.close();
     await serving;
+  });
+
+  it('refuses bytes for a typed writer at compile time', () => {
+    const check = (writer: TypedTrackWriter<Chat>) => {
+      // @ts-expect-error a typed writer's service takes values
+      createDocumentService(writer, Uint8Array.of(1));
+    };
+    expect(check).toBeTypeOf('function');
   });
 
   it('stays a bytes service on a plain writer', () => {
@@ -455,6 +496,15 @@ describe('typed track types', () => {
       );
       // @ts-expect-error onValue needs a typed track
       supervisedSubscriber.want('chat', { namespace: ['room'], track: 'chat' }, { onValue() {} });
+      const named: TypedSubscriptionHandlers<Chat> = { onValue: (message) => message.text };
+      // @ts-expect-error typed handlers held in a variable still need a typed track
+      subscriber.subscribe({ namespace: ['room'], track: 'chat' }, named);
+      const namedWant: TypedWantHandlers<Chat> = {};
+      // @ts-expect-error typed want handlers in a variable need a typed track too
+      supervisedSubscriber.want('chat', { namespace: ['room'], track: 'chat' }, namedWant);
+      const narrow = { onValue: (value: Chat & { extra: string }) => value };
+      // @ts-expect-error a callback cannot require a field the codec never supplies
+      subscriber.subscribe({ namespace: ['room'], track: Chat }, narrow);
     };
     expect(check).toBeTypeOf('function');
   });

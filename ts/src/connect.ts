@@ -153,12 +153,12 @@ export interface TypedSubscriptionHandlers<T> extends RelaySubscriptionHandlers 
    * One object's payload, decoded with the track's codec, after `onObject` saw the object. Status-only objects (an end
    * of group or track) carry no value and are never decoded.
    */
-  onValue?(value: T, object: MoqtObject): void;
+  onValue?: (value: T, object: MoqtObject) => void;
   /**
    * The codec refused an object's payload; the object is skipped and the subscription carries on. Without this
    * callback the refusal goes to `console.error`.
    */
-  onDecodeError?(error: unknown, object: MoqtObject): void;
+  onDecodeError?: (error: unknown, object: MoqtObject) => void;
 }
 
 /**
@@ -172,7 +172,10 @@ export interface RelaySubscriber {
    * answers and whose `ended` settles once the subscription can no longer deliver;
    * `handlers.onSubscribed` and `handlers.onError` report the same answer as callbacks.
    */
-  subscribe(options: RelayTrackOptions, handlers?: RelaySubscriptionHandlers): RelaySubscription;
+  subscribe(
+    options: RelayTrackOptions,
+    handlers?: RelaySubscriptionHandlers & { onValue?: never; onDecodeError?: never },
+  ): RelaySubscription;
   /** With a typed track (see `defineTrack`), the handlers also receive its decoded values: `onValue` and `onDecodeError`. */
   subscribe<T>(options: RelayTypedTrackOptions<T>, handlers?: TypedSubscriptionHandlers<T>): RelaySubscription;
   /**
@@ -182,7 +185,10 @@ export interface RelaySubscriber {
    * to change a subscription's filter or priority, which `update()` cannot do against moq-relay.
    * Handlers see only the active subscription, with its track name.
    */
-  subscribeSwitchable(options: RelayTrackOptions, handlers?: SwitchableHandlers): SwitchableSubscription;
+  subscribeSwitchable(
+    options: RelayTrackOptions,
+    handlers?: SwitchableHandlers & { onValue?: never; onDecodeError?: never },
+  ): SwitchableSubscription;
   /** With a typed track (see `defineTrack`), the handlers also receive its decoded values. `switchTo` keeps the codec, so switch between tracks of one codec. */
   subscribeSwitchable<T>(
     options: RelayTypedTrackOptions<T>,

@@ -66,9 +66,9 @@ export interface SwitchableHandlers {
  */
 export interface TypedSwitchableHandlers<T> extends SwitchableHandlers {
   /** One object's payload decoded with the track's codec, after `onObject`; status-only objects are never decoded. */
-  onValue?(value: T, object: MoqtObject, track: string): void;
+  onValue?: (value: T, object: MoqtObject, track: string) => void;
   /** The codec refused an object's payload; it is skipped. Without this callback the refusal goes to `console.error`. */
-  onDecodeError?(error: unknown, object: MoqtObject, track: string): void;
+  onDecodeError?: (error: unknown, object: MoqtObject, track: string) => void;
 }
 
 /** What `onSwitched` receives and `switchTo` resolves with. */

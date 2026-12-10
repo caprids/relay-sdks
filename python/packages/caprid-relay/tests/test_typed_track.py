@@ -209,12 +209,30 @@ class TestPublishAndSubscribe:
 
     async def test_typed_handlers_with_a_track_name_are_refused(self, cleanup: Cleanup) -> None:
         _, subscriber = await connect_hub(cleanup)
-        with pytest.raises(TypeError, match="need a TypedTrack"):
+        with pytest.raises(TypeError, match="on_value and on_decode_error need a TypedTrack"):
             subscriber.subscribe(NAMESPACE, "chat", TypedSubscriptionHandlers(on_value=lambda _v, _o: None))
-        with pytest.raises(TypeError, match="need a TypedTrack"):
+        with pytest.raises(TypeError, match="on_value and on_decode_error need a TypedTrack"):
             subscriber.subscribe_switchable(
                 NAMESPACE, "chat", TypedSwitchableHandlers(on_value=lambda _v, _o, _t: None)
             )
+
+    async def test_typed_handlers_without_value_callbacks_go_with_a_track_name(self, cleanup: Cleanup) -> None:
+        publisher, subscriber = await connect_hub(cleanup)
+        writer = publisher.register_track(ChatTrack)
+        objects: list[MoqtObject] = []
+        subscriber.subscribe(NAMESPACE, "chat", TypedSubscriptionHandlers(on_object=objects.append))
+        await writer.write_value(Chat("hi", "ada"))
+        await wait_for(lambda: len(objects) == 1)
+
+    async def test_a_latest_value_reader_reads_a_typed_track(self, cleanup: Cleanup) -> None:
+        publisher, subscriber = await connect_hub(cleanup)
+        writer = publisher.register_track(ChatTrack)
+        values: list[Chat] = []
+        reader = LatestValueReader(lambda value, _obj: values.append(value), codec=ChatTrack.codec)
+        # The reader's handlers compose with the typed track, no type: ignore needed.
+        subscriber.subscribe(NAMESPACE, ChatTrack, reader.subscription_handlers())
+        await writer.write_value(Chat("hi", "ada"))
+        await wait_for(lambda: values == [Chat("hi", "ada")])
 
     async def test_async_and_uncallable_value_callbacks_are_refused_at_the_call(self, cleanup: Cleanup) -> None:
         _, subscriber = await connect_hub(cleanup)
@@ -365,7 +383,7 @@ class TestWant:
             assert values == [Chat("hi", "ada")]
             assert len(errors) == 1
 
-            with pytest.raises(TypeError, match="need a TypedTrack"):
+            with pytest.raises(TypeError, match="on_value and on_decode_error need a TypedTrack"):
                 subscriber.want("other", ["room"], "chat", TypedWantHandlers(on_value=lambda _v, _o: None))
             # A plain handlers object is still a want's, for a typed track too.
             subscriber.want("plain", ["room"], ChatTrack, WantHandlers())  # ty: ignore[no-matching-overload]
@@ -417,6 +435,17 @@ class TestLatestValueReader:
         assert reader.stats.undecodable == 1
         assert any("did not decode" in record.getMessage() for record in caplog.records)
 
+    def test_an_async_on_decode_error_is_refused(self) -> None:
+        async def on_decode_error(_error: Exception, _obj: MoqtObject) -> None:
+            pass
+
+        with pytest.raises(TypeError, match="on_decode_error must be synchronous"):
+            LatestValueReader(lambda _v, _o: None, codec=ChatTrack.codec, on_decode_error=on_decode_error)  # ty: ignore[invalid-argument-type]
+
+    def test_its_want_handlers_go_with_a_typed_track(self) -> None:
+        reader = LatestValueReader(lambda _v, _o: None, codec=ChatTrack.codec)
+        assert_type(reader.want_handlers(), TypedWantHandlers[Any])
+
     def test_on_decode_error_needs_a_codec(self) -> None:
         with pytest.raises(TypeError, match="needs a codec"):
             LatestValueReader(lambda _obj: None, on_decode_error=lambda _e, _o: None)  # ty: ignore[no-matching-overload]
@@ -449,6 +478,17 @@ class TestTypedDocumentService:
         with pytest.raises(ValueError):
             service.update(float("nan"))
         assert service.value == [1] and service.document == b"[1]"
+
+    async def test_an_initial_none_is_a_document(self) -> None:
+        fake = FakeTrackWriter()
+        service = TypedDocumentService(TypedTrackWriter(cast(RelayTrackWriter, fake), Raw), None)
+        assert service.document == b"null"
+        serving = asyncio.create_task(service.serve())
+        try:
+            await wait_for(lambda: fake.writes == [b"null"])
+        finally:
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
 
     def test_refuses_a_writer_that_is_not_typed(self) -> None:
         with pytest.raises(TypeError, match="TypedTrack"):

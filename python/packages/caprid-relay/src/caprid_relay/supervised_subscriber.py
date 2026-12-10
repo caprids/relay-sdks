@@ -186,8 +186,11 @@ def _plain_want_handlers(handlers: WantHandlers, typed: TypedTrack[Any] | None) 
     """Typed handlers folded into plain ones whose ``on_object`` also decodes; other handlers as they are."""
     if not isinstance(handlers, TypedWantHandlers):
         return handlers
+    if handlers.on_value is None and handlers.on_decode_error is None:
+        # No value callbacks: as plain handlers, with a track name too (a latest-value reader's handlers are typed).
+        return handlers
     if typed is None:
-        raise TypeError("TypedWantHandlers need a TypedTrack, not a track name")
+        raise TypeError("on_value and on_decode_error need a TypedTrack, not a track name")
     plain = {handler_field.name: getattr(handlers, handler_field.name) for handler_field in fields(WantHandlers)}
     plain["on_object"] = _value_delivery(typed, handlers.on_object, handlers.on_value, handlers.on_decode_error)
     return WantHandlers(**plain)

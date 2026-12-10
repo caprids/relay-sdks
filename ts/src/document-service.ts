@@ -217,7 +217,7 @@ export function createDocumentService<T>(
   options?: DocumentServiceOptions,
 ): TypedDocumentService<T>;
 export function createDocumentService(
-  track: RelayTrackWriter,
+  track: RelayTrackWriter & { track?: never },
   document?: ArrayBufferView,
   options?: DocumentServiceOptions,
 ): DocumentService;

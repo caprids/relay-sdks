@@ -221,9 +221,9 @@ export interface TypedWantHandlers<T> extends WantHandlers {
    * One object's payload decoded with the track's codec, after `onObject`, from whichever subscription is current.
    * Status-only objects are never decoded. Fill objects are not decoded: read them with the track's `read()`.
    */
-  onValue?(value: T, object: MoqtObject): void;
+  onValue?: (value: T, object: MoqtObject) => void;
   /** The codec refused an object's payload; it is skipped. Without this callback the refusal goes to `console.error`. */
-  onDecodeError?(error: unknown, object: MoqtObject): void;
+  onDecodeError?: (error: unknown, object: MoqtObject) => void;
 }
 
 /**
@@ -237,7 +237,7 @@ export interface SupervisedSubscriber {
    * and another track or parameters moves the subscription make-before-break. Another namespace or `generations`
    * replaces the want. Arguments are checked at once.
    */
-  want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  want(key: string, options: WantOptions, handlers?: WantHandlers & { onValue?: never; onDecodeError?: never }): void;
   /** With a typed track (see `defineTrack`), the handlers also receive its decoded values: `onValue` and `onDecodeError`. */
   want<T>(key: string, options: TypedWantOptions<T>, handlers?: TypedWantHandlers<T>): void;
   /** Cancel a want's subscription and forget it. Unknown keys are ignored. */

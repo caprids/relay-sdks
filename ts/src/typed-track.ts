@@ -201,8 +201,7 @@ interface ValueCallbacks {
  * with the track's codec and delivers the value. Status-only objects are never decoded. A decode throw goes to
  * `onDecodeError`, or to `console.error` without one, and the object is skipped. A track name with value callbacks
  * is a TypeError. Both callbacks are held to the synchronous callback policy here, since the subscription's own guard
- * sees only the composed `onObject`. The result inherits from `handlers` and copies its own properties, so both a
- * class instance's methods and a want's own-property guard still find every other callback.
+ * sees only the composed `onObject`.
  */
 export function valueHandlers<H extends object>(track: unknown, handlers: H | undefined): H | undefined {
   if (typeof handlers !== 'object' || handlers === null) return handlers;
@@ -234,17 +233,37 @@ export function valueHandlers<H extends object>(track: unknown, handlers: H | un
     }
     value?.(decoded, received, ...extra);
   };
-  const composed: Record<string, unknown> = Object.create(handlers);
-  Object.assign(composed, handlers, {
-    onValue: undefined,
-    onDecodeError: undefined,
-    onObject: (received: MoqtObject, ...extra: unknown[]) => {
-      try {
-        object?.(received, ...extra);
-      } finally {
-        deliver(received, extra);
-      }
-    },
-  });
+  // A plain object of the other callbacks, each bound to `handlers`: a class instance's methods keep their receiver
+  // (private fields included), a frozen object is never written to, and a want's own-property guard sees them all.
+  const composed: Record<string, unknown> = {};
+  for (const name of new Set([...HANDLER_NAMES, ...Object.keys(handlers)])) {
+    if (name === 'onValue' || name === 'onDecodeError' || name === 'onObject') continue;
+    const callback: unknown = (handlers as Record<string, unknown>)[name];
+    if (callback === undefined) continue;
+    // Bound, an async function keeps its tag, so the synchronous callback policy still refuses it.
+    composed[name] = typeof callback === 'function' ? callback.bind(handlers) : callback;
+  }
+  composed['onObject'] = (received: MoqtObject, ...extra: unknown[]) => {
+    try {
+      object?.(received, ...extra);
+    } finally {
+      deliver(received, extra);
+    }
+  };
   return composed as H;
 }
+
+/** Every callback a subscription's, a switchable subscription's or a want's handlers can hold, own or inherited. */
+const HANDLER_NAMES = [
+  'onSubscribed',
+  'onError',
+  'onFillObject',
+  'onSubgroupEnd',
+  'onSubgroupReset',
+  'onPublisherDone',
+  'onUpdateOk',
+  'onStateNotify',
+  'onGoaway',
+  'onSwitched',
+  'onRestarted',
+] as const;
