@@ -1349,6 +1349,70 @@ values, cycles, non-finite numbers, and unpaired surrogates fail locally. Readin
 and `Infinity`. Other conversions follow Python's standard JSON behavior. Text writing uses strict
 UTF-8 encoding. Raw byte `write()` and plain subscriptions remain available.
 
+### Typed tracks
+
+Define a track once, with its name and a codec for its payloads, and use the definition on both
+ends. The type checker then knows what the writer takes and what the reader gets:
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+from caprid_relay import MoqtObject, TypedSubscriptionHandlers, define_track, json_codec
+
+
+@dataclass
+class ChatMessage:
+    text: str
+    sender: str
+
+
+def parse_chat(value: Any) -> ChatMessage:
+    return ChatMessage(text=value["text"], sender=value["sender"])
+
+
+Chat = define_track("chat", json_codec(parse_chat))  # with pydantic: json_codec(ChatMessage.model_validate)
+
+writer = publisher.register_track(Chat)
+await writer.write_value(ChatMessage(text="hi", sender="ada"))
+
+
+def show(message: ChatMessage, obj: MoqtObject) -> None:
+    print(message.sender, message.text)
+
+
+subscriber.subscribe(["room", "42"], Chat, TypedSubscriptionHandlers(on_value=show, on_decode_error=log))
+```
+
+- A typed track is a track name, not a namespace: pass the namespace as before. `register_track`,
+  `subscribe`, `subscribe_switchable` and `want` accept one, on every connection kind, including the
+  supervised ones. The plain-name and bytes calls are unchanged.
+- `register_track(Chat)` returns a `TypedTrackWriter`: the usual writer plus
+  `write_value(value, properties=...)`, and its `open_group()` groups have `write_value` too. The value
+  is encoded before anything is sent, so an encoding error leaves the writer usable.
+- `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and `TypedWantHandlers` add
+  `on_value(value, obj)` and `on_decode_error(error, obj)` (a switchable's also get the track name
+  last). `on_object` still sees every object, first. Passing `on_value` or `on_decode_error` with a
+  plain track name raises `TypeError`.
+- Status-only objects (end of group or track) never reach the codec. When the codec raises, the
+  object is skipped and the subscription carries on; without `on_decode_error`, a warning goes to
+  the `caprid_relay` logger.
+- `json_codec(parse)` encodes as `write_json` does, and also writes a pydantic model as its JSON-mode
+  `model_dump()` and a dataclass as its fields. It decodes as `read_json` does, then calls `parse`,
+  which returns the value or raises. Without `parse`, values are the decoded JSON, typed `Any`. Any
+  object with `encode(value) -> bytes` and `decode(payload) -> value` methods is a codec too.
+- Where you read objects yourself, such as `subscribe_events()`, `Chat.read(obj)` decodes one
+  (check `obj.status == "normal"` first).
+- `LatestValueReader(on_value, codec=Telemetry.codec, late=...)` hands `on_value` and `late` the decoded
+  value, and its `subscription_handlers()` and `want_handlers()` work directly with a typed track. An
+  object that does not decode is still judged, so it supersedes older ones, and is counted in
+  `stats.undecodable`.
+- `caprid_relay.media.TypedDocumentService(writer, value)` is a document service for a typed writer:
+  `update(value)` takes a value and encodes it with the writer's codec.
+
+With ty, pass a named, annotated callback (as `show` above) to the handler dataclass; ty does not yet
+infer the parameter types of a `lambda` there.
+
 ## Control and telemetry
 
 Apps that send media often send small data beside it. A robot reports telemetry, and a remote

@@ -6,7 +6,7 @@ import {
   type FrameWriter,
   type FrameWriterOptions,
 } from './frame-writer.js';
-import type { PublishProperty, RelayPublisher, RelayTrackWriter } from './publish.js';
+import type { PublishProperty, RegisterTrackOptions, RelayTrackWriter } from './publish.js';
 
 /** Where a {@link ReplaceableTrack} lists its current track: the broadcast's catalog. */
 export interface ReplaceableTrackCatalog {
@@ -131,7 +131,7 @@ const dropped: FrameOutcome = { kind: 'dropped' };
  * ```
  */
 export function createReplaceableTrack<F extends Frame = Frame>(
-  publisher: Pick<RelayPublisher, 'registerTrack'>,
+  publisher: { registerTrack(options: RegisterTrackOptions): RelayTrackWriter },
   options: ReplaceableTrackOptions<F>,
 ): ReplaceableTrack<F> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');

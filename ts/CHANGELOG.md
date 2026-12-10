@@ -16,7 +16,31 @@ each section says what changed and what to do about it. How to cut a release is 
   than a quarter of the target latency, while no audio report paces the clock; and resyncs at once on a frame of the
   live-edge replacement after its own catch-up that is late by less than that, without arming `catchUpAfterUs` again. A relay backlog after a stall is dropped
   and caught up with as before.
+- `@caprid/relay`: typed tracks (#616). `defineTrack(name, codec)` pairs a track name with a `PayloadCodec<T>`
+  (`encode`, `decode`), and `jsonCodec(parse?)` is the JSON one, so a schema validator's parse function fits as it is
+  (`defineTrack('chat', jsonCodec(ChatMessage.parse))`). Pass the typed track wherever a live track name goes and the
+  value type follows it from the writer to the handlers:
+  - `registerTrack({ track: Chat })` on every publisher kind returns a `TypedTrackWriter<T>` with `writeValue(value)`,
+    and its open groups have it too.
+  - `subscribe`, `subscribeSwitchable` and `want` take `onValue(value, object)` and `onDecodeError(error, object)`
+    (`TypedSubscriptionHandlers`, `TypedSwitchableHandlers`, `TypedWantHandlers`). Status-only objects are never
+    decoded, and a refused payload is skipped. `Chat.read(object)` decodes anywhere else, such as `subscribeEvents`.
+  - `@caprid/relay/media`: `createLatestValueReader({ codec, onValue(value), late(value) })`, with
+    `stats.undecodable`; `createDocumentService(typedWriter, value)` returns a `TypedDocumentService<T>` whose
+    `update()` takes values; and `publishPresence` / `createPresenceView` take a typed track as `track`, so the
+    publisher's and the view's document types must match.
 
+  Track names and bytes work as before.
+- **Breaking** (types only), `@caprid/relay`, for code that implements the SDK's interfaces itself, such as a test
+  double: `registerTrack` on `RelayPublisher`, `RelayPublication`, `SupervisedPublisher` and `SupervisedPublication`,
+  `subscribe` and `subscribeSwitchable` on `RelaySubscriber`, and `want` on `SupervisedSubscriber` and
+  `SupervisedRelay` gained the typed overload, so an implementation must accept a typed track too (`subscribeEvents`
+  options widened the same way). Calling them is unchanged. `createReplaceableTrack`, the presence helpers and
+  `followDiagnostics` still take an object with only the track name forms.
+- **Breaking** (types only), `@caprid/relay/media`, the presence helpers: `PresencePublisher.update` and
+  `PresenceViewHandlers.onChanged` are checked strictly, so a publisher no longer widens to a document type it cannot
+  encode, and an `onChanged` can no longer require fields the documents lack. Only code that was unsound stops
+  compiling.
 - **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617),
   so checking the kind types the codec as present. `MsfCatalogTrack` is now `MsfVideoCatalogTrack | MsfAudioCatalogTrack
   | MsfOtherCatalogTrack`. A track has `kind: 'video'` or `'audio'` only when it declares that role and a non-empty
