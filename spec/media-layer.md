@@ -716,7 +716,16 @@ package, so the reader takes the sequencer as an argument.
   is a stall, and lateness that shrinks is its backlog draining. Neither resyncs, because the frames
   the clock would anchor on are about to be caught up with. The sequencer delivers the newest late keyframe group (or audio
   frame), marks it `resync`, and resets the clock so it re-anchors there, rather than leave the
-  player black or silent.
+  player black or silent. An audio resync anchors the clock on its frame at once: video, whose
+  pictures lead the audio that arrives with them, would otherwise anchor it first and leave the
+  audio late again.
+- **Audio after a silence is not a backlog.** A talker who unmutes sends fresh frames, while a relay
+  that held audio through a stall delivers it about as late as the stall was long. So a frame that
+  ends a silence of at least the target latency, late by less than half the silence, resyncs on
+  itself at once instead of being dropped, unless audio reports pace the clock. Without it, a
+  camera that re-anchored the clock during a long mute left the talker's audio 40–60 ms late against
+  it: every frame was dropped before the player could report, and each catch-up's replacement was as
+  late again (relay-dx5qiv).
 - **Resync forward.** A clock anchored on old frames, by a resync onto a delay that later
   recovered, sees fresher frames arrive more than the target latency ahead of its position. That is
   a resync too, forward, so the old delay does not become lasting latency. The player drops the

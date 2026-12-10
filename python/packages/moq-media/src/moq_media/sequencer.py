@@ -17,8 +17,8 @@ from .loc import loc_timestamp_us
 
 FrameDiscontinuity = Literal["gap", "resync", "restart"]
 """Why a frame is not the one decoded after the frame before it: ``gap`` (frames before it were skipped: missing,
-reset, or too late), ``resync`` (nothing arrived within the target latency for one target latency; the sequencer reset
-the clock), ``restart`` (the subscription was replaced: a want's Restart or Move). A decoder resets there."""
+reset, or too late), ``resync`` (nothing arrived within the target latency for one target latency, or audio that ended a
+silence was late against a position another track or the wall clock set; the sequencer reset the clock), ``restart`` (the subscription was replaced: a want's Restart or Move). A decoder resets there."""
 
 # How many keyframe timestamps are kept to measure intervals between consecutive groups.
 _KEYFRAMES_KEPT = 8
@@ -130,6 +130,13 @@ class FrameSequencer:
         self._starve: tuple[float, float, float, int] | None = None
         # The newest group (keyframe grouping) or frame (frame grouping) dropped as late: what a resync delivers.
         self._newest_late: tuple[int, _Group] | None = None
+        # Frame grouping: when the latest object of this subscription arrived, on the clock's local time.
+        self._last_arrival_us: float | None = None
+        # Frame grouping: frames that arrived after nothing had for at least the target latency, by (group, object),
+        # with how long that was.
+        self._resumed: dict[tuple[int, int], float] = {}
+        # Frame grouping: the sequencer reset the clock for a resync, and the frame it delivers next anchors it.
+        self._anchor_next = False
         self._keyframes: dict[int, int] = {}
         # The most frames one poll may return.
         self._limit: float = math.inf
@@ -159,12 +166,21 @@ class FrameSequencer:
                     self._note_late(position, position - timestamp)
                 self._bound_held()
             return
+        silence: float | None = None
+        if not self._keyframe_grouping:
+            arrived = self._clock.local_now_us()
+            last = self._last_arrival_us
+            if last is not None and arrived - last >= self._clock.target_latency_us:
+                silence = arrived - last
+            self._last_arrival_us = arrived
         if self._behind(obj.group_id, obj.object_id):
             self.stats.behind += 1
             return
         group = self._group_of(obj.group_id)
         if obj.object_id in group.frames:
             return
+        if silence is not None:
+            self._resumed[(obj.group_id, obj.object_id)] = silence
         # Only a keyframe that can still be delivered reports an interval: an old duplicate must not move the budget.
         if self._keyframe_grouping and obj.object_id == 0:
             self._note_keyframe(obj.group_id, timestamp)
@@ -211,6 +227,9 @@ class FrameSequencer:
         self._last_delivered_group = None
         self._starve = None
         self._newest_late = None
+        self._last_arrival_us = None
+        self._resumed.clear()
+        self._anchor_next = False
         # Always marked: the clock was reset, and whatever else plays on it must hear of that.
         self._pending = "restart"
         self._delivered_since_restart = False
@@ -311,6 +330,13 @@ class FrameSequencer:
             frame = replace(frame, discontinuity=self._pending)
             self._pending = None
         out.append(frame)
+        if self._anchor_next:
+            self._anchor_next = False
+            # The resync's frame anchors the clock it reset, on this track's timeline: left idle, the next frame
+            # another track shows would anchor it on that track's, which can lead this one's by more than the late-drop
+            # limit.
+            if self._clock.position_us() is None:
+                self._clock.due(frame.timestamp_us)
         self._last_delivered_us = frame.timestamp_us
         self._delivered_since_restart = True
         self._starve = None
@@ -473,7 +499,21 @@ class FrameSequencer:
                     self._resync_forward()
                     position = None
                     late_before = -math.inf
+                silence = self._resumed.get((group_id, object_id))
+                if (
+                    position is not None
+                    and frame.timestamp_us < late_before
+                    and self._not_behind_backlog(frame, position, silence)
+                ):
+                    # Late, but not behind anything the relay holds: the clock is on another timeline. Resync on it
+                    # now, in a poll of its own, rather than drop the talker's audio until a resync.
+                    if out:
+                        return 0
+                    self._resync_forward()
+                    position = None
+                    late_before = -math.inf
                 del group.frames[object_id]
+                self._resumed.pop((group_id, object_id), None)
                 self._floor = group_id - 1
                 self._cursor = [group_id, object_id + 1]
                 if position is not None and frame.timestamp_us < late_before:
@@ -519,6 +559,7 @@ class FrameSequencer:
         self.stats.late += held - candidate
         self.stats.skipped_groups += len(self._groups)
         self._groups.clear()
+        self._resumed.clear()
         self._newest_late = None
         self._starve = None
         self._cursor = None
@@ -578,6 +619,19 @@ class FrameSequencer:
         self._pending = "restart" if self._pending == "restart" else "resync"
         self._starve = None
         self._newest_late = None
+        # Under frame grouping the frame delivered next anchors the clock; under keyframe grouping the player does.
+        self._anchor_next = not self._keyframe_grouping
+
+    def _not_behind_backlog(self, frame: SequencedFrame, position: float, silence: float | None) -> bool:
+        """A late frame that no relay backlog explains, judged while no audio report paces the clock (one that does is
+        this track's own audio, or another audio track's, and audio is the master): a frame that ended a silence of at
+        least the target latency and is late by less than half that silence. Audio a relay held through a stall
+        arrives about as late as the stall was long; audio sent after a mute, judged against a position another track
+        anchored or the wall clock carried through the silence, is late only by how far that position leads this
+        track's timeline."""
+        if self._clock.mode == "audio" or silence is None:
+            return False
+        return position - frame.timestamp_us < silence / 2
 
     def _resync(self, out: list[SequencedFrame]) -> float | None:
         """Nothing within the budget for a whole target latency: deliver the newest late group or frame, and reset
@@ -609,6 +663,7 @@ class FrameSequencer:
         self._pending = "restart" if self._pending == "restart" else "resync"
         if not self._keyframe_grouping:
             self._cursor = None
+            self._anchor_next = True
             return self._poll_frames(out)
         # From the resynced keyframe on; the clock is idle, so nothing is late until it anchors again.
         self._cursor = [group_id, 0]

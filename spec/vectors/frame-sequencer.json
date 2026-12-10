@@ -504,6 +504,54 @@
         { "at": "100000", "poll": { "frames": [["3", "0", "resync"]], "waitUs": "50000" } },
         { "at": "100000", "stats": { "delivered": "2", "late": "0", "behind": "0", "skippedGroups": "2", "resyncs": "1", "untimed": "0" }, "targetLatency": "2000000" }
       ]
+    },
+    {
+      "name": "a resync on a late audio frame anchors the clock on it, so another track's next frame waits on it",
+      "grouping": "frame",
+      "steps": [
+        { "at": "0", "anchor": "0" },
+        { "at": "1000000", "object": ["10", "0", "500000"] },
+        { "at": "1000000", "poll": { "frames": [], "waitUs": "2000000" } },
+        { "at": "2000000", "object": ["11", "0", "1500000"] },
+        { "at": "2000000", "poll": { "frames": [], "waitUs": "1000000" } },
+        { "at": "3000000", "object": ["12", "0", "2500000"] },
+        { "at": "3000000", "poll": { "frames": [["12", "0", "resync"]], "waitUs": null } },
+        { "at": "3000000", "anchor": "2600000" },
+        { "at": "3020000", "object": ["13", "0", "2520000"] },
+        { "at": "3020000", "poll": { "frames": [["13", "0"]], "waitUs": null } },
+        { "at": "3020000", "stats": { "delivered": "2", "late": "2", "behind": "0", "skippedGroups": "0", "resyncs": "1", "untimed": "0" }, "targetLatency": "2000000" }
+      ]
+    },
+    {
+      "name": "audio that ends a silence late by less than half of it resyncs on its first frame at once",
+      "grouping": "frame",
+      "steps": [
+        { "at": "0", "report": "0" },
+        { "at": "0", "object": ["0", "0", "0"] },
+        { "at": "0", "poll": { "frames": [["0", "0"]], "waitUs": null } },
+        { "at": "3000000", "clockReset": true },
+        { "at": "3000000", "anchor": "3000000" },
+        { "at": "3000000", "object": ["1", "0", "2950000"] },
+        { "at": "3000000", "poll": { "frames": [["1", "0", "resync"]], "waitUs": null } },
+        { "at": "3020000", "anchor": "3020000" },
+        { "at": "3020000", "object": ["2", "0", "2970000"] },
+        { "at": "3020000", "poll": { "frames": [["2", "0"]], "waitUs": null } },
+        { "at": "3020000", "stats": { "delivered": "3", "late": "0", "behind": "0", "skippedGroups": "0", "resyncs": "1", "untimed": "0" }, "targetLatency": "2000000" }
+      ]
+    },
+    {
+      "name": "audio that ends a silence late by half of it or more is dropped, as a stall's held burst",
+      "grouping": "frame",
+      "steps": [
+        { "at": "0", "anchor": "0" },
+        { "at": "0", "object": ["0", "0", "0"] },
+        { "at": "0", "poll": { "frames": [["0", "0"]], "waitUs": null } },
+        { "at": "3000000", "object": ["1", "0", "1500000"] },
+        { "at": "3000000", "poll": { "frames": [], "waitUs": "2000000" } },
+        { "at": "3000000", "object": ["2", "0", "2960000"] },
+        { "at": "3000000", "poll": { "frames": [["2", "0", "gap"]], "waitUs": null } },
+        { "at": "3000000", "stats": { "delivered": "2", "late": "1", "behind": "0", "skippedGroups": "0", "resyncs": "0", "untimed": "0" }, "targetLatency": "2000000" }
+      ]
     }
   ]
 }

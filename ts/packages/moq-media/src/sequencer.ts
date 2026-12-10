@@ -11,7 +11,10 @@ import { locTimestampUs } from './loc.js';
 export type FrameDiscontinuity =
   /** Frames before this one were skipped: missing, reset, or too late. */
   | 'gap'
-  /** Nothing arrived within the target latency for one target latency; the sequencer reset the clock. */
+  /**
+   * Nothing arrived within the target latency for one target latency, or a frame that ended a silence (frame grouping)
+   * was late against a position another track or the wall clock set; the sequencer reset the clock.
+   */
   | 'resync'
   /** The subscription was replaced: a want's Restart or Move. */
   | 'restart';
@@ -63,8 +66,10 @@ export interface FrameSequencerBaseOptions {
    * (frame grouping) or the target latency (keyframe grouping), as when a relay holds a growing backlog for this
    * subscriber. The poll after that frame returns `catchUp: true`, once, until a frame is delivered again; whoever owns
    * the subscription then replaces it at the live edge (a supervised subscriber's `catchUp(key)`), which drops the
-   * relay's backlog, and restarts the sequencer. Set it below the clock's target latency, or a resync re-anchors on
-   * the late frames first. Default: never. Positive and finite.
+   * relay's backlog, and restarts the sequencer. The replacement starts at the live edge: under frame grouping, until a
+   * frame of it is judged against a position, a late one (while no audio report paces the clock) is the clock's
+   * offset, not a backlog, and resyncs at once without arming the catch-up again. Set it below the clock's target
+   * latency, or a resync re-anchors on the late frames first. Default: never. Positive and finite.
    */
   catchUpAfterUs?: number;
 }

@@ -7,6 +7,16 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: audio resuming after a mute is heard at once instead of dropped as late while catch-ups loop
+  (relay-dx5qiv). On a clock audio shares with video, the camera could re-anchor the clock during the mute on its own
+  timeline, which leads the audio by its capture latency and framing; the resumed audio, 40–60 ms behind it, was dropped
+  before the player could report and take the clock back, and each catch-up's replacement was as late again. A
+  frame-grouped sequencer now: anchors the clock on the frame a resync delivers (not under
+  `timestampPlayout`); resyncs at once on a frame that ends a silence of at least the target latency and is late by less
+  than half of it, while no audio report paces the clock; and resyncs at once on the first late frame of the live-edge
+  replacement after its own catch-up, without arming `catchUpAfterUs` again. A relay backlog after a stall is dropped
+  and caught up with as before.
+
 - **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617),
   so checking the kind types the codec as present. `MsfCatalogTrack` is now `MsfVideoCatalogTrack | MsfAudioCatalogTrack
   | MsfOtherCatalogTrack`. A track has `kind: 'video'` or `'audio'` only when it declares that role and a non-empty
