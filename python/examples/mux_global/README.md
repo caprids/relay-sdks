@@ -23,7 +23,7 @@ create relay demand before it sends anything. In combined mode (`both`, the defa
 both sides. In separate processes, the namespace fields and the track must match exactly.
 
 A subscriber that starts before the namespace announcement is visible can receive request error 16
-`unroutable` (`404 Broadcast not found` on relays before 0.15.8). The demo subscribes through a
+`unroutable`. The demo subscribes through a
 [supervised subscriber](../../README.md#stay-connected-supervised-connections)'s `want`. The want
 retries that rejection with backoff from 250 ms up to 8 seconds, resubscribes after a publisher
 restart, and reconnects a lost subscriber connection. The live smoke test does the same. A subscriber

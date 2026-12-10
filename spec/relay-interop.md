@@ -792,6 +792,30 @@ script's docstring lists them):
 RELAY_URL="$RELAY_URL" mise run python:probe:voice-delivery
 ```
 
+### Voice playout tuning on 0.17.9
+
+Measured on Chrome against moq-relay 0.17.9 (four rounds per setting on emulated network paths):
+
+- **Jitter buffer floor (`minJitterTargetUs`).** With no reorder window, an 80 ms floor
+  (`minJitterTargetUs: 80_000`) cut underruns from 12.5 to 5 per round on busy Wi-Fi and from 8.5 to
+  0.8 at 2% random loss, and audible drops from 4.1 to 2.9 per minute and from 5.7 to 5.1, for about
+  50 ms more mouth-to-ear delay (166 against 115 ms, 177 against 127 ms). In a two-browser call
+  through one relay on one machine (arrival delay spread 80 to 200 ms), a 20 ms floor underran 6.5
+  times a minute and trimmed 3 s in 15 minutes; `minJitterTargetUs: 80_000` underran 0.5 times a
+  minute and trimmed 0.5 s while holding about 40 ms more. Side by side on two other paths, a 60 ms
+  floor underran about 15% more often than 80 ms and held 15 to 20 ms less.
+- **Reorder window (`reorderWindowUs`).** Compared against none (the default, late drop 40 ms): at
+  2% random loss, a 60 ms window with `lateDropUs: 60_000` had 8.4 audible drops a minute at 195 ms
+  mouth-to-ear against 5.5 at 129 ms with defaults (21 underruns per round against 8, 108 ms final
+  buffer target against 38 ms, recovering only 25 of 272 discarded frames). On busy Wi-Fi, 60 ms
+  recovered swaps (12 frames discarded against 91, 4.1 drops a minute against 4.9) at 157 ms against
+  119 ms. On a clean, distant path it went from 0.1 to 1.0 drops a minute. In a separate run, 15 and
+  20 ms windows (40 ms late drop) had 4.4 and 6.4 drops a minute at 141 and 146 ms on busy Wi-Fi
+  (against 4.1 at 115 ms), and 7.1 and 7.6 at 154 and 157 ms at 2% loss (against 5.7 at 127 ms). On
+  a low-loss path (20-minute two-browser call through one relay on one machine), no window dropped
+  1.9% of audio frames as behind (nearly all within 5 ms) and synthesized 22 s of audio;
+  `reorderWindowUs: 60_000` dropped 0.01% and synthesized under 1 s.
+
 ## Stored tracks and FETCH on 0.17.9
 
 What moq-relay asks of a publisher serving a [stored track](behavior.md#stored-tracks), and what it
@@ -1077,6 +1101,17 @@ choice, make the one-line change in a scratch build of either core:
 
 A change that passes can drop its deviation from [behavior.md](behavior.md#relay-interop-deviations)
 in the same pull request that changes both cores.
+
+## Keep-alive (PADDING streams)
+
+Chrome's own QUIC keep-alive does not fire before its 9 s idle timeout, so after a network or
+address change on a receive-only WebTransport session, moq-relay 0.17.x never learns the client's
+new address. The session dies at 9 s and a supervised subscriber reconnects about 0.4 s later (gaps
+of 9.4-9.6 s in voice benchmark R-45-01; a client with data to send migrates in about 48 ms).
+
+The TypeScript SDK sends unidirectional MoQT PADDING streams (`0x132B3E28`, draft-22 §11.5.1) when
+idle. moq-relay 0.17.9 and 0.17.10 read a padding stream to its end and drop it. The SDK never sends
+PADDING datagrams because moq-relay 0.17.x ends the session on any datagram that is not an OBJECT.
 
 ## Browser QUIC limits
 

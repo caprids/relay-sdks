@@ -84,7 +84,7 @@ export interface RegisterTrackOptions {
   track: string;
   /**
    * Track metadata sent to the relay. The SDK adds no default timescale; the relay may
-   * add, drop, or rewrite properties before delivery to subscribers. With moq-relay 0.17.0 every
+   * add, drop, or rewrite properties before delivery to subscribers. Every
    * SUBSCRIBE_OK carries the relay's track properties, not these, and a Timescale (`0x08`) here is
    * what keeps supplied object Timestamps unchanged. See "Relay property handling" in
    * spec/behavior.md. The list rides in every SUBSCRIBE_OK (and TRACK_STATUS_OK), so it must encode to at most 65525
@@ -307,7 +307,7 @@ export interface StoredTrackRequest {
   /** The requested track name. */
   track: string;
   /**
-   * The relay request that asked first. moq-relay 0.17.9 SUBSCRIBEs before its first FETCH of a track, and answers a
+   * The relay request that asked first. The relay SUBSCRIBEs before its first FETCH of a track, and answers a
    * viewer's TRACK_STATUS itself, so `subscribe` is what a first request usually is.
    */
   kind: StoredTrackRequestKind;
@@ -331,7 +331,7 @@ export interface ServeNamespaceOptions {
   prefix?: readonly string[];
   /**
    * Find the stored track a relay request names, or answer `null` (or `undefined`) for none, which the publisher refuses
-   * with `DOES_NOT_EXIST` (moq-relay 0.17.9 passes it on as request error 16 `not found`). It is called only for a track
+   * with `DOES_NOT_EXIST` (the relay passes it on as request error 16 `not found`). It is called only for a track
    * no registered track answers. Requests for the same track (path and name) that arrive while it is pending share one
    * call, and a track it found is kept for the requests after it (`maxTracks`, `idleTimeoutMs`); nothing else is kept,
    * so a track it did not find is asked about again next time. A throw or rejection refuses the waiting requests with
@@ -389,8 +389,8 @@ export interface RelayPublisher {
    * of recordings announces one namespace and serves any of them by name. A SUBSCRIBE, FETCH or TRACK_STATUS that no
    * registered track answers, for a namespace that starts with the publisher's namespace and `prefix`, is passed to
    * `resolve`, and the stored track it finds is served exactly as `registerStoredTrack` would serve it. Nothing is sent
-   * at the call, and nothing per track is ever announced: moq-relay 0.17.9 routes a request for any namespace beneath
-   * an announced one to its announcer (measured). Like a first registered track, it lets the announce go out. Two served
+   * at the call, and nothing per track is ever announced: the relay routes a request for any namespace beneath
+   * an announced one to its announcer. Like a first registered track, it lets the announce go out. Two served
    * prefixes may not overlap (either containing the other): a RangeError. See spec/behavior.md, "Served namespaces".
    */
   serveNamespace(options: ServeNamespaceOptions): RelayServedNamespace;
@@ -399,7 +399,7 @@ export interface RelayPublisher {
    * which is no earlier than the first registered track. It is the strongest fact the publisher
    * has: the relay acknowledges an announce with nothing and routes subscribes for the namespace
    * about a round trip later, so a subscribe that races it is rejected (request error 16
-   * `unroutable` on moq-relay 0.15.8 and later; see spec/behavior.md). It stays pending while no
+   * `unroutable`; see spec/behavior.md). It stays pending while no
    * solicitation covers the namespace. A write waiting for demand then reports
    * `NAMESPACE_NOT_SOLICITED` at its deadline if solicitations arrived and none covers it, or
    * `WRITE_TIMEOUT` if none arrived at all. One exception: when the token grants no publishing at

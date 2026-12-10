@@ -82,10 +82,10 @@ An unrelated encoder or publishing error still fails the run even if it coincide
 | `audio` | LOC-packaged Opus at 48 kHz stereo, one 20 ms frame per group (every audio frame is a random-access point). |
 | `timeline` | msf-01 §7 media timeline, announced in the catalog with `packaging: "mediatimeline"`. Each video group that went out adds a record `[mediaTimeMs, [group, 0], wallclockMs]`, and each new group of this track carries every retained record (up to 512) as one JSON document. Every track is stamped in Unix-epoch microseconds, so a record's media time and wall-clock time are the same capture time. |
 
-The table describes what this publisher sends. Relay 0.14.17 preserved the declared track timescale
-and object timestamps in the tested media flow, but dropped the object-level Timescale and Video
-Config properties. The example retains those properties for consumers that support them. Playback
-through this relay relies on the catalog's `initDataList` for decoder configuration. See
+The table describes what this publisher sends. The relay preserves the declared track timescale
+and object timestamps, and drops the object-level Timescale and Video Config properties. The example
+retains those properties for consumers that support them. Playback relies on the catalog's
+`initDataList` for decoder configuration. See
 [Relay property handling](../../../spec/behavior.md#relay-property-handling).
 
 All four tracks declare Timescale = 1,000,000 as a track property, matching the Video.js publisher.
@@ -130,7 +130,7 @@ The shutdown path joins the producer and drains both queues so its final encoded
 
 ## Publisher replacement
 
-Starting this script again on the same namespace does not recover attached viewers: moq-relay 0.17.0
+Starting this script again on the same namespace does not recover attached viewers: the relay
 never moves an existing subscription to the replacement publisher. When the script stops and its
 connection closes, whether on `--duration` or Ctrl-C, viewers' subscriptions end within 0.1 s.
 Killing the process (SIGKILL, or a lost host) leaves them silent, with their subscriber connections
@@ -199,22 +199,15 @@ video's (`media_subscribe_parameters`), logging each resubscription as
 `verify: resubscribing`, and it waits for the publisher's `announced` and every track's acceptance
 before the media starts. The catalog line lists the tracks `parse_msf_catalog`
 reads back from the received document (name, packaging, codec, size or sample rate, init-data
-bytes). A document it rejects is reported as a problem. With relay 0.14.17, expect
-`keyframesWithConfig=0`: its output omits the Video Config object property, so players configure
-their decoder from the avcC in the catalog's `initDataList`. This counter does not indicate a missing
-publisher configuration or a decoder failure. Another relay may forward the property.
+bytes). A document it rejects is reported as a problem. Expect `keyframesWithConfig=0`: the relay
+omits the Video Config object property, so players configure their decoder from the avcC in the
+catalog's `initDataList`. This counter does not indicate a missing publisher configuration or a
+decoder failure. Another relay may forward the property.
 
 The viewer also reads the `timeline` track. Each document must hold at most 512 records in group
 order, its newest wall-clock time must be within 5 s of when it arrived, and at the end every record
 must name a received keyframe's group and that keyframe's timestamp in milliseconds. The summary
 reports `timelineObjects`, `timelineEntries` (in the newest document) and `timelineMaxSkewMs`.
-Verified against `sjc.relay.mux.global` on 2026-10-14: 15 video groups in 30 s gave 15 timeline
-documents whose records all matched, with the newest wall-clock time at most 70 ms from arrival. A
-subscriber that joined 12 s in received one document with all seven records so far.
-
-Verified against `sjc.relay.mux.global` on 2026-09-11: the catalog, one video group per GOP with a
-keyframe at object 0, and 50 Opus objects per second all arrived at the in-process subscriber for
-both the test pattern and a transcoded MP4 with AAC audio.
 
 The format details come from the Video.js v10 sources (`packages/spf/src/media/moq`: `loc.ts`,
 `build-catalog.ts`, `parse-catalog.ts`, `parse-source.ts`) at the revision pinned in

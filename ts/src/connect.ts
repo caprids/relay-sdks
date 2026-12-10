@@ -99,7 +99,7 @@ export interface RelaySubscriptionHandlers {
   /**
    * One object a `fill()` of this subscription delivered, never also reported as `onObject`. It can repeat an object
    * `onObject` delivered. Each group's objects arrive in order, but groups fetched at the same time can interleave.
-   * Fetched objects carry no timestamp on moq-relay 0.17.x, so place them by group ID.
+   * Fetched objects carry no timestamp, so place them by group ID.
    */
   onFillObject?(object: MoqtObject): void;
   /** A subgroup stream finished cleanly (FIN). */
@@ -120,10 +120,9 @@ export interface RelaySubscriptionHandlers {
    * resubscribe to a track the publisher ended. A done that follows this subscription's own
    * `update()` is different: moq-relay ends the subscription on any update, the track is still live,
    * and resubscribing is how to apply the change. After a publisher crash the done arrives only at
-   * the relay's QUIC idle timeout, as status 0 about 11 s later (10.8-13.1 s through relay.mux.global,
-   * moq-relay 0.17.9); a clean close arrives as status 2 within about 0.1 s. To follow a publisher
-   * that restarts, use the supervised subscriber's `want()`. See spec/relay-interop.md, "Publisher
-   * restarts".
+   * the relay's QUIC idle timeout, as status 0 about 11 s later; a clean close arrives as status 2
+   * within about 0.1 s. To follow a publisher that restarts, use the supervised subscriber's
+   * `want()`. See spec/relay-interop.md, "Publisher restarts".
    */
   onPublisherDone?(info: PublishDone): void;
   /**
@@ -241,8 +240,8 @@ export interface RelaySubscriber {
   /**
    * Whether the relay's SETUP declared subscriber max age (the MoQ Timestamp extension's MAX_AGE option, `0x915C4`), so
    * a `parameters.maxAge` on `subscribe`, `subscribeSwitchable`, `subscribeEvents`, `update()` or `trackSource.subscribe`
-   * reaches it. While false the SDK leaves `maxAge` off every request, as the extension requires. moq-dev main declares
-   * it; moq-relay 0.17.x does not. Fixed for the connection's life.
+   * reaches it. While false the SDK leaves `maxAge` off every request, as the extension requires. Fixed for the
+   * connection's life.
    */
   readonly maxAgeSupported: boolean;
   /** Close this connection and all requests on it. Idempotent. */

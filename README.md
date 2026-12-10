@@ -172,10 +172,8 @@ versions speak which draft:
 | `@caprid/relay` (`ts/`) | 0.1.0 to 0.9.0 | `moqt-22`, falling back to `moqt-20` |
 | `caprid-relay` (`python/`) | 0.1.0 to 0.7.2 | `moqt-22`, falling back to `moqt-20` |
 
-Publishers end a track with PUBLISH_DONE, which needs moq-relay 0.15.4 or later. On 0.15.1 to
-0.15.3, every track end reaches viewers as an aborted track. For that boundary, the 0.14.17 one, and
-a reproducible local test, see [relay interoperability](spec/relay-interop.md). SDK adoption and
-the relay upgrade must be coordinated.
+Publishers end a track with `PUBLISH_DONE`. For relay version floors, interop notes, and a
+reproducible local test, see [relay interoperability](spec/relay-interop.md).
 
 Package READMEs (`ts/README.md`, `ts/packages/*/README.md`, and `python/packages/*/README.md`) link
 to the rest of the repository with absolute URLs to `github.com/caprids/relay-sdks`. npm and PyPI

@@ -135,8 +135,8 @@ group, or any HTTP response, differs from the recording, and 0 otherwise.
 
 ## What the relay does
 
-These facts were measured against relay.mux.global (moq-relay 0.17.9, phx region, 2026-10-30). The measurements and
-the exact requests are in [the relay interop notes](../../../spec/relay-interop.md#stored-tracks-and-fetch-on-0179).
+See [the relay interop notes](../../../spec/relay-interop.md#stored-tracks-and-fetch-on-0179) for measurements and
+exact requests.
 
 - The relay SUBSCRIBEs to the publisher when a viewer first asks for the track. The SUBSCRIBE asks for the Next Object
   and a fill of the last group, which the publisher serves from the recording.
@@ -149,7 +149,7 @@ the exact requests are in [the relay interop notes](../../../spec/relay-interop.
 - After the publisher disconnects, a FETCH gets request error 16 `unroutable`, and an HTTP `/fetch` request gets a 504
   after 30 seconds. The publisher has to stay connected for as long as the recording is offered. The example does not
   reconnect: if `serve` loses its connection it logs `connection ended` and exits.
-- FETCH answers from moq-relay 0.17.9 carry no object properties, so the LOC Timestamp is lost. A player needs the
+- FETCH answers carry no object properties, so the LOC Timestamp is lost. A player needs the
   catalog and the payloads. `propertiesIdentical` in the `fetch` output shows this: it is lower than `identical` for
   any group whose recorded objects have properties, and `fetchedPropertyTypes` is empty.
 - Without End of Track (`--no-end-of-track`), the relay never finishes the last group. A FETCH for it times out, and a

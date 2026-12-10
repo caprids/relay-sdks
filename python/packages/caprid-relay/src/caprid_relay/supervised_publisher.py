@@ -193,9 +193,9 @@ async def connect_supervised_publisher(
     connection then announces the root itself, and each track's Group IDs continue across connections
     instead of restarting at 0. On a rotation, the replacement announces the root while the old
     connection still serves, and the old connection closes once every track has moved. If you self-host
-    your relay, this requires moq-relay 0.17.16 or later. Viewers on the old connection get
-    ``PUBLISH_DONE`` when it closes and must resubscribe, so they see a brief gap instead of a
-    make-before-break cutover.
+    your relay, it must prefer the newest announcer when two publishers share a namespace. Viewers on
+    the old connection get ``PUBLISH_DONE`` when it closes and must resubscribe, so they see a brief
+    gap instead of a make-before-break cutover.
     ``on_generation`` runs once each generation is up and every track is bound to it; ``on_status`` on
     every status change, with what ended the previous
     connection or failed the last attempt. ``rotate_before`` (seconds, default 60) is how long before

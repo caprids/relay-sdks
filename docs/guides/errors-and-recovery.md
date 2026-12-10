@@ -48,7 +48,7 @@ except RelayError as error:
 
 | Code | What happened and how to respond |
 | --- | --- |
-| `UNAUTHORIZED` | The relay rejected credentials (missing, malformed, expired, revoked, or path outside the token's grant). In `connecting`, the handshake was refused; in `connection`, a live session's token expired or was revoked. Fetch a fresh Client token before reconnecting. *(Browsers see `TRANSPORT_ERROR` instead against relays older than `moq-relay` 0.17.0.)* |
+| `UNAUTHORIZED` | The relay rejected credentials (missing, malformed, expired, revoked, or path outside the token's grant). In `connecting`, the handshake was refused; in `connection`, a live session's token expired or was revoked. Fetch a fresh Client token before reconnecting. |
 | `CONNECTION_TIMEOUT` | Connecting exceeded `connectTimeoutMs` / `connect_timeout`. Retry with backoff (supervised connections do this automatically). |
 | `TRANSPORT_ERROR` | Underlying QUIC/WebTransport/WebSocket failure. Inspect `error.cause` / `error.__cause__` and connection state. In browsers, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake; treat it like `CONNECTION_TIMEOUT`. |
 | `TRANSPORT_UNAVAILABLE` | No usable transport in this runtime. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed; in browsers without WebTransport protocol negotiation, use `@caprid/relay-websocket`. |
