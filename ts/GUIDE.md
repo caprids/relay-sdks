@@ -592,17 +592,18 @@ const publisher = await connectRelayPublisher({ url, getToken, namespace, create
 
 The endpoint URL stays the `https://` one. The adapter dials `wss://` to the same host and port, with
 the path and token in the upgrade request. `withWebSocketFallback({ webSocketDelayMs, onFallback })`
-sets WebTransport's head start, and tells you when a connection ended up on WebSocket. If the
-WebTransport handshake has not completed within `webSocketDelayMs` (default 250 ms, as Happy
-Eyeballs), the WebSocket dial starts alongside it. A WebSocket ready first carries the connection
-and WebTransport is closed. A WebTransport session ready first carries it only once the relay's
-SETUP arrives on it: until then the WebSocket dial is kept, and if that SETUP has not come within
-2 seconds the connection moves to the WebSocket without the session noticing. A WebTransport handshake
+sets WebTransport's head start, and tells you when a connection ended up on WebSocket. The head
+start ends when the relay's SETUP arrives over WebTransport, not when the handshake completes: if
+that SETUP has not arrived within `webSocketDelayMs` of the dial starting (default 250 ms, as Happy
+Eyeballs), the WebSocket dial starts alongside it. WebTransport keeps the connection if its SETUP
+arrives before the WebSocket is ready. Otherwise the WebSocket carries it and WebTransport is
+closed, and a session already running on WebTransport moves without noticing. A WebTransport handshake
 that fails sooner starts the WebSocket at once, and where the runtime has no usable WebTransport the
 fallback dials WebSocket straight away. `onFallback(report)` gets a `WebSocketFallbackReport`, the
 same one the connection's `fallback` holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket
 was ready first) or `'failed'` (the WebTransport handshake failed, or the connection moved because
-the relay's SETUP was late), and `error` holds what went wrong on WebTransport. The connection's
+the WebSocket was ready before the relay's SETUP arrived), and `error` holds what went wrong on
+WebTransport. The connection's
 `fallback` (and client diagnostics) also covers dials that stayed on WebTransport, which
 `onFallback` does not hear about: there `'slow'` with an `error` means the SETUP was late but came
 before the WebSocket was ready. When the WebSocket dial itself failed, `toError` holds why, and a
@@ -610,9 +611,11 @@ connection that then times out carries it as its cause.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the
-network refuses UDP, it costs a few milliseconds. On a fast network where WebTransport usually needs
-longer than the head start, raise `webSocketDelayMs` so connections are not handed to the WebSocket
-needlessly.
+network refuses UDP, it costs a few milliseconds. Safari behind iCloud Private Relay costs the same
+as dropped UDP: its WebTransport session comes up but cannot carry the relay's SETUP (#543), so the
+connection lands on WebSocket. Where WebTransport usually needs longer than the head start to bring
+the relay's SETUP, as on a long round trip, raise `webSocketDelayMs` so connections are not handed
+to the WebSocket needlessly.
 
 These things change over WebSocket:
 
@@ -1232,6 +1235,18 @@ point covers:
 The three `trackProperties` cases would leave the track unsubscribable. The SDK measures the encoding
 with the core's own encoder, so an oversized property never opens a stream. The SDK adds no default
 timescale, timestamp, or LOC media packaging. An object's payload is limited to 16 MiB.
+
+`prop.int` and `prop.bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop.int` throws a `TypeError` for an odd type, and `prop.bytes` for an even
+one. On the way back, `intProperty`, `bytesProperty` and `publisherPriorityOf` return the value already
+narrowed, or `undefined` when there is none. `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`:
+
+```ts
+import { intProperty, OBJECT_DELIVERY_TIMEOUT, prop } from '@caprid/relay';
+
+const trackProperties = [prop.int(OBJECT_DELIVERY_TIMEOUT, 500)];
+const timeoutMs = intProperty(trackProperties, OBJECT_DELIVERY_TIMEOUT); // number | undefined
+```
 
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
 earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object Timestamp (`0x10`, or the

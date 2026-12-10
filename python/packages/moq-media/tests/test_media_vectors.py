@@ -118,7 +118,7 @@ def test_catalog_reads_back_its_inputs(vector: dict[str, Any]) -> None:
     video = media.VideoTrackInfo(**track_input(raw["video"])) if "video" in raw else None
     audio = media.AudioTrackInfo(**track_input(raw["audio"])) if "audio" in raw else None
     listed = [video, audio, *(media_track(track) for track in raw.get("media", []))]
-    inputs = [track for track in listed if track is not None and track.name in parsed]
+    inputs = [track for track in listed if track is not None]
     for track in inputs:
         read = parsed[track.name]
         assert read.namespace == tuple(raw["namespace"])
@@ -132,8 +132,10 @@ def test_catalog_reads_back_its_inputs(vector: dict[str, Any]) -> None:
             if not track.codec.startswith(("avc1", "avc3")):
                 assert read.codec == track.codec
         else:
-            assert (read.codec, read.channel_config) == (track.codec, track.channel_config)
-            assert read.samplerate == (48_000 if track.codec == "opus" else track.samplerate)
+            opus = track.codec == "opus"
+            assert read.codec == track.codec
+            assert read.channel_config == ("2" if opus and track.channel_config is None else track.channel_config)
+            assert read.samplerate == (48_000 if opus else track.samplerate)
     for track in raw.get("data", []):
         assert (parsed[track["name"]].role, parsed[track["name"]].codec) == (track.get("role"), None)
 

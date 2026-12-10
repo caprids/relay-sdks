@@ -6,6 +6,17 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking**, `caprid-moq-media`: `build_msf_catalog` no longer publishes a wrong catalog without saying so
+  (#618). Both cases used to succeed and break playback far from the call.
+  - An H.264 (`avc1`/`avc3`) `VideoTrackInfo` without non-empty `init_data` raises `ValueError`. It used to be left
+    out of the catalog, so viewers got no video and nothing said why. Build the catalog once you have the avcC
+    (`H264Config.avcc`), as the examples already do. With every track listed, a media timeline's `depends` is now
+    always emitted as given, and an alternate group lists every member you pass.
+  - Audio defaults (48 kHz, stereo) apply only to Opus. `AudioTrackInfo(codec=...)` for any other codec, such as AAC
+    (`mp4a.40.2`), raises `ValueError` unless it gives `samplerate` and `channel_config`; the catalog used to carry
+    `samplerate: 48000, channelConfig: "2"`, which misconfigures the decoder of 44.1 kHz or mono AAC. Types:
+    `AudioTrackInfo.samplerate` is now `int | None` and `channel_config` `str | None`, both defaulting to `None`
+    (Opus still declares 48000 and `"2"` in the catalog).
 - **Breaking** (types only), `caprid-relay`, `caprid-moq-media`: calls the type hints allowed but the code refused at
   runtime are now type errors under a type checker (#466). Only calls that already raised are refused, plus the two
   noted below (audio's ignored arguments, and a computed transcript `final`); nothing changes at runtime.
@@ -21,6 +32,15 @@ is in [docs/releasing.md](../docs/releasing.md).
   `Sequence[str]`, so a slash path such as `subscribe("acme/room", "video")` or `room_endpoint("acme")` passed the type
   checker and raised `TypeError` at run time; now the type checker refuses it. Run-time checks are unchanged: another
   sequence of strings, such as a `deque`, still works, but wrap it in `tuple(...)` to satisfy the type checker.
+- `caprid-relay`, `caprid-moq-core`, `caprid-moq-media`: typed constructors and readers for track and object
+  properties (#620), as in the TypeScript SDK. `prop_int(type, value)`
+  and `prop_bytes(type, value)` build a `KeyValuePair` in the form its type requires and raise `TypeError` on the wrong
+  parity (an even type carries an integer, an odd one bytes) as soon as the property is made.
+  `int_property(properties, type)` and `bytes_property(properties, type)` (in `caprid-moq-core`, re-exported by
+  `caprid-relay`) and `publisher_priority_of(properties)` return `int | None` or `bytes | None`, so a type checker needs
+  no `isinstance` narrowing. `moq_media` adds `loc_timescale` and `loc_video_config`. `caprid_relay` now also exports
+  `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. A hand-built `KeyValuePair`
+  is still accepted everywhere. Nothing to change in an application.
 
 ## 0.7.2
 

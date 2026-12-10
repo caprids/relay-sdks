@@ -55,7 +55,7 @@ def test_a_forced_keyframe_is_an_idr_and_shifts_the_gop_cadence() -> None:
     assert [i for i, sample in enumerate(samples) if sample.key] == [0, 25, 85]
     forced = samples[25]
     assert forced.payload[4] & 0x1F == 5  # the first AVCC NAL unit is an IDR slice
-    assert any(p.type == stream.LOC_VIDEO_CONFIG for p in forced.properties)
+    assert stream.loc_video_config(forced.properties) is not None
 
 
 async def test_the_producer_forces_its_next_video_frame_when_requested(monkeypatch: pytest.MonkeyPatch) -> None:

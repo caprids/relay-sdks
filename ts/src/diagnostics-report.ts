@@ -2,7 +2,7 @@
  * Internal: what the SDK's own pieces report into a `diagnostics` option (spec/behavior.md, "Client diagnostics"). Kept
  * apart from the recorder and the publishing, so a supervisor importing it pulls in no frame writer.
  */
-import type { MoqtObject, SubscribeOk } from '@caprid/moq-core';
+import { intProperty, type MoqtObject, type SubscribeOk } from '@caprid/moq-core';
 import type { Diagnostics } from './client-diagnostics.js';
 import type { DialReport, TransportFraming } from './connect-session.js';
 import { RelayError } from './errors.js';
@@ -380,14 +380,6 @@ const LOC_TIMESCALE = 0x08;
 /** One property as either a publisher or a subscriber holds it. */
 type AnyProperty = { readonly type: number; readonly value: unknown };
 
-/** The first integer value of `type` among `properties`. */
-function integerProperty(properties: readonly AnyProperty[] | undefined, type: number): number | undefined {
-  for (const property of properties ?? []) {
-    if (property.type === type && typeof property.value === 'number') return property.value;
-  }
-  return undefined;
-}
-
 /**
  * An object's media time in milliseconds: its LOC Timestamp (0x10) in the Timescale (0x08) its own properties declare,
  * else the track's, else microseconds (LOC's default). `undefined` without a Timestamp.
@@ -396,9 +388,9 @@ export function mediaTimeMs(
   properties: readonly AnyProperty[] | undefined,
   trackProperties?: readonly AnyProperty[],
 ): number | undefined {
-  const timestamp = integerProperty(properties, LOC_TIMESTAMP);
+  const timestamp = intProperty(properties ?? [], LOC_TIMESTAMP);
   if (timestamp === undefined) return undefined;
-  const timescale = integerProperty(properties, LOC_TIMESCALE) ?? integerProperty(trackProperties, LOC_TIMESCALE);
+  const timescale = intProperty(properties ?? [], LOC_TIMESCALE) ?? intProperty(trackProperties ?? [], LOC_TIMESCALE);
   return (timestamp * 1000) / (timescale && timescale > 0 ? timescale : 1_000_000);
 }
 

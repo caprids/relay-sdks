@@ -62,31 +62,39 @@ against that file.
 - The TypeScript SDK's opt-in `@caprid/relay-websocket` package carries MOQT on QMux over a WebSocket,
   TCP to the same host and port as the endpoint (`https:` becomes `wss:`), for networks that block
   UDP and browsers without a usable WebTransport. `createWebSocketTransport()` always dials it.
-- `withWebSocketFallback()` dials WebTransport first. If that handshake has not completed within
-  `webSocketDelayMs` (default 250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it
-  dials QMux over WebSocket alongside it, and a WebTransport handshake that fails sooner starts the
-  WebSocket dial at once. A WebSocket ready before WebTransport carries the session and WebTransport
-  is closed. A WebTransport session that is ready first carries the session, but the race is decided
-  on the relay's SETUP, not on the handshake alone (#544): until the relay's first stream (its SETUP)
-  arrives on WebTransport, a WebSocket dial already under way is kept, not closed. If that SETUP has
-  not arrived within 2 seconds of WebTransport being ready, the WebSocket is dialed if it was not
-  already, and once it is ready with the same MOQT version the session moves to it: what the session
-  wrote is written again on the WebSocket (its CLIENT_SETUP), WebTransport is closed, and the
-  connection's framing is `websocket`. The session does not see the move. When the SETUP arrives in
-  time the WebSocket is closed. A relay that ends the WebTransport session before its SETUP (a
-  credentials refusal among them) is not retried over WebSocket. A connection that ends up on
+- `withWebSocketFallback()` dials WebTransport first. The race is between the relay's SETUP over
+  WebTransport and the WebSocket being ready, not between the two handshakes (#544, #543): a
+  WebTransport session can be ready and still never carry a SETUP. If the relay's first stream (its
+  SETUP) has not arrived over WebTransport within `webSocketDelayMs` of the dial starting (default
+  250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it dials QMux over WebSocket
+  alongside it, whether or not the WebTransport handshake has completed, and a WebTransport
+  handshake that fails sooner starts the WebSocket dial at once. A WebTransport session that is
+  ready carries the session from then on, and keeps it if the relay's SETUP arrives before the
+  WebSocket is ready: the WebSocket dial is then closed. A WebSocket that is ready first carries the
+  session and WebTransport is closed. If WebTransport was ready by then and the WebSocket selected
+  the same MOQT version, the session moves: what it wrote is written again on the WebSocket (its
+  CLIENT_SETUP), and the connection's framing is `websocket`. The session does not see the move, and
+  a SETUP that would have arrived later over WebTransport is not waited for. There is no separate
+  SETUP deadline. When the relay ends the WebTransport session before its SETUP (a credentials
+  refusal among them) and the client sees that before a WebSocket is ready, the session stays on
+  WebTransport and reports it, and the WebSocket dial is closed. A WebSocket that is ready first
+  has already taken the session, so the relay's answer then comes from the WebSocket: one attempt
+  more within the same connection, not a retry of the connection. A relay that refuses the
+  WebSocket upgrade as well, as it does for credentials it does not accept, gives no WebSocket to
+  move to, and the refusal is reported from WebTransport. A connection that ends up on
   WebSocket reports why, as one value on the connection and to the `onFallback` callback:
   `unavailable` (no usable WebTransport, or the runtime refused the dial), `slow` (WebSocket was
   ready before the WebTransport handshake completed) or `failed` (the handshake failed, including
-  after the WebSocket dial had started as `slow`, or the session moved because the relay's SETUP
-  did not arrive over WebTransport in time). While the late SETUP may still arrive, the report says
-  `slow` with an error naming the deadline, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
+  after the WebSocket dial had started as `slow`, or the session moved because the WebSocket was
+  ready before the relay's SETUP arrived over WebTransport). When WebTransport was ready by the end
+  of the head start but its SETUP had not arrived, the report says `slow` with an error naming the
+  head start, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
   for its SETUP is recorded on the report as `toError`, and a connection that then times out
   carries it as the `CONNECTION_TIMEOUT`'s cause. The connection fails only once both dials have
   failed, with the WebSocket dial's failure. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
-  afresh. Nothing is remembered between connections. A WebTransport session that comes up and is
-  then refused (for example over its credentials) is not retried over WebSocket.
+  afresh. Nothing is remembered between connections. A WebTransport session that is refused after
+  the relay's SETUP (for example when its credentials expire) is not retried over WebSocket.
 - Both transports run the same session. The differences come from the relay and from TCP
   ([QMux over WebSocket](relay-interop.md#qmux-over-websocket)). Streams share one TCP connection, so
   a lost packet holds up every stream (head-of-line blocking). Datagrams are unavailable. A
@@ -107,7 +115,7 @@ against that file.
   connection's life from then on. A `withWebSocketFallback()` connection reports the dial that
   carries the session, never `webtransport` while both are dialing, because the connection reads
   the factory only once `ready` has resolved, and `websocket` when the session moved there because
-  the relay's SETUP was late over WebTransport. Python's default
+  the WebSocket was ready before the relay's SETUP arrived over WebTransport. Python's default
   factory gives `native-quic`; Python has no WebSocket transport, so `websocket` appears there only
   from an application's own factory. The supervised connections' `framing` follows the connection
   that serves ([supervised connections](#supervised-connections)).
@@ -329,6 +337,7 @@ connection state, because it depends on the connection's registry.
 | Namespace | 1 to 32 non-empty string fields in an array (TypeScript) or a list or tuple (Python, typed `Namespace`, so a type checker refuses a string too); sent verbatim, never split or joined on `/`. The 32-field limit is `limits.maxNamespaceFields` in `protocol.json`. A discovery prefix follows the same rule. | any other container, including a single string; no fields; a field that is not a non-empty string | more than 32 fields | `connectRelayPublisher` / `connect_relay_publisher`; `publish` on a connection that publishes and subscribes; `subscribe`, `subscribeEvents` / `subscribe_events`, `trackSource.subscribe` / `track_source.subscribe`; the prefix of `namespaceEvents` / `namespace_events` |
 | Track name | A non-empty string, in both roles. | anything else | | `registerTrack` / `register_track`; the three subscriber entry points |
 | Properties | A list of `{type, value}` pairs. `type` is a non-negative integer; an even type carries a non-negative integer, an odd type carries bytes, which are copied. Integers are bounded by what the language's core varint carries: 2^53-1 in TypeScript, 2^64-1 in Python. Each byte value is at most `limits.maxPropertyValueBytes` (its 16-bit wire length). A track's properties encode to at most `limits.maxTrackPropertiesBytes` (65,525 bytes, the room SUBSCRIBE_OK leaves them), hold at most `relay.limits.maxTrackProperties` (64) pairs, and keep Default Publisher Priority (`0x0E`) at most 255 and Default Publisher Group Order (`0x22`) at 1 or 2 (`trackProperties`, draft-22 §10.4 and §10.5), because otherwise the track registers but every subscribe to it fails while the publisher's writes time out. An object's properties on `write` encode to at most `relay.limits.maxObjectPropertiesBytes` (64 KiB), because the relay drops a larger object without an error to either side. The SDK measures the encoding with the core's own encoder before any slot or stream is taken. | not a list; a pair without the shape; a type or integer value that is not a non-negative integer the varint carries; bytes where an integer belongs or an integer where bytes belong | a byte value longer than its wire length; a list whose encoding exceeds its bound; track properties with more than 64 pairs, or a `0x0E` or `0x22` value draft-22 rules out | `registerTrack` / `register_track`; `write` on a track or group writer |
+| Property constructor | `prop.int` / `prop_int` takes an even type, `prop.bytes` / `prop_bytes` an odd one; the value follows the Properties rule for its type, and byte values are copied. Track and object list bounds apply where the property is used, not here. | a type of the other parity; otherwise as Properties | as Properties, for one pair | `prop.int`, `prop.bytes` / `prop_int`, `prop_bytes` |
 | Endpoint | A string holding an absolute `https` URL with a host and no fragment or userinfo. A `jwt` query parameter, when present, is not empty; this holds for every `jwt` parameter when there are several. Or no endpoint at all (`undefined` in TypeScript, `None` in Python), when the token roots it (Token root). | not a string, including `null` in TypeScript; a string that does not parse as an absolute URL, including an `https` URL with no host | another scheme; a fragment or userinfo; an empty `jwt` parameter | `connectRelaySubscriber` / `connect_relay_subscriber`, `connectRelayPublisher` / `connect_relay_publisher` |
 | Token root | With no endpoint, a token provider whose token is a JWT: three `.`-separated parts whose second is a JSON object in unpadded base64url, read without verifying the token. Its `root` claim is a string. The root without its leading and trailing `/`, split on `/`, follows the Room rule; an empty root roots nothing ([token-rooted endpoint](#token-rooted-endpoint)). Checked after the provider runs, before the transport factory. | no token provider; no token or an empty one; a token that is not such a JWT; a `root` claim missing or not a string; as Room, such as an empty field (`acme//rooms`) | as Room: a field with a character the Room rule refuses, `.` or `..`, or more than 32 fields | the four connect calls with no endpoint |
 | Room | The endpoint follows the Endpoint rule and the room the Namespace rule. Each room field is also made only of the characters a URL path carries unchanged and the relay reads back as the same field, `A`–`Z`, `a`–`z`, `0`–`9` and `-._~!$&'()+,;=:@`, and is not `.` or `..` ([room-rooted endpoints](#room-rooted-endpoints)). Checked endpoint first, then room. | as Endpoint and Namespace | as Endpoint and Namespace; a room field with any other character, such as a space, `%`, `/`, `*`, `?`, `#`, `\` or a non-ASCII character, or a field that is `.` or `..` | `roomEndpoint` / `room_endpoint` |
@@ -2058,6 +2067,26 @@ moq-relay 0.15.8, the relay's
 [SUBSCRIBE_OK track properties](https://github.com/moq-dev/moq/blob/b00be0ffc3734addcdd5e6ad4b348ae055e70957/rs/moq-net/src/ietf/publisher.rs#L575-L587)
 and [frame model](https://github.com/moq-dev/moq/blob/b00be0ffc3734addcdd5e6ad4b348ae055e70957/rs/moq-net/src/model/frame.rs).
 
+### Typed properties
+
+The raw `{type, value}` pair (`PublishProperty` / `KeyValuePair` in TypeScript, `KeyValuePair` in Python) stays
+accepted everywhere. Next to it, both SDKs build and read properties by the form a type requires, so a caller names
+the form once instead of narrowing a `number | bytes` value by hand.
+
+- **Constructors.** `prop.int(type, value)` / `prop_int(type, value)` builds an integer property and
+  `prop.bytes(type, value)` / `prop_bytes(type, value)` a byte property, copying the bytes. Each refuses a type of the
+  other parity with a `TypeError` that names the other constructor, and checks the value as the
+  [Arguments](#arguments) Properties row does, at once. Both return a `KeyValuePair`, which a track's or an object's
+  property list accepts as is.
+- **Readers.** `intProperty(properties, type)` / `int_property(properties, type)` returns the first integer value of
+  `type`, and `bytesProperty` / `bytes_property` the first byte value; each returns nothing when there is none. A pair
+  whose value has the other form, which only a hand-built pair can hold, is skipped (a Python `bool` is not an
+  integer). They live in the core next to `KeyValuePair` and the product packages re-export them.
+  `publisherPriorityOf(properties)` / `publisher_priority_of(properties)` reads Default Publisher Priority (`0x0E`).
+- **Constants.** `DEFAULT_PUBLISHER_PRIORITY` (`0x0E`), `OBJECT_DELIVERY_TIMEOUT` (`0x02`) and
+  `SUBGROUP_DELIVERY_TIMEOUT` (`0x06`) are exported under the same names in both SDKs. The LOC ids stay in the media
+  package ([Media helpers](#media-helpers)).
+
 ## Text and JSON helpers
 
 - Both product SDKs provide opt-in text and JSON writes on track and group writers and standalone
@@ -2096,6 +2125,9 @@ to both languages.
   `round(value × 1,000,000 / timescale)`, ties upward. With no Timescale it is the value itself,
   LOC's wall-clock microseconds. A result past 2^53−1 reads as nothing. Pinned by `vectors/media.json`
   `locTimestamps`.
+- The LOC property readers return the first usable value of their id: `locTimescale` / `loc_timescale` the first
+  Timescale (0x08) that is a positive safe integer, from one property list (an object's or a track's), and
+  `locVideoConfig` / `loc_video_config` the Video Config (0x0D) bytes. Each returns nothing when there is none.
 - The independent MSF catalog is compact UTF-8 JSON with `version: "draft-01"` and explicit
   per-track namespace, LOC packaging, and live status. It omits `isComplete`: msf-01 §5.1.3 forbids
   the field while false and forbids removing it once added. Absent optional fields are
@@ -2109,16 +2141,21 @@ to both languages.
   array, encoded by the same rules. A publisher sends it only when a broadcast ends on purpose,
   after every media track has ended (closing a track sends PUBLISH_DONE Track Ended), and never on
   a crash or a lost connection.
-- `avc1` and `avc3` video entries are withheld without non-empty init data. With avcC, the codec
-  suffix comes from the record's profile/constraints/level. The `avc1`/`avc3` prefix is retained.
+- `avc1` and `avc3` video entries require non-empty init data: the builder rejects one without it
+  rather than leave the track out of the catalog. Build the catalog once the encoder or demuxer has
+  produced the avcC. The codec suffix comes from the record's profile/constraints/level. The `avc1`/`avc3` prefix is retained.
   Header inspection rejects truncated/wrong-version headers. It does not decode SPS semantics.
-- Opus always declares 48,000 Hz and defaults to channel configuration `"2"`. Video and audio
+- Audio defaults to Opus. Opus always declares 48,000 Hz and defaults to channel configuration
+  `"2"`. Any other audio codec, such as AAC (`mp4a.40.2`), has no defaults: the builder rejects an
+  entry without its sample rate and channel configuration, since Opus's would misconfigure its
+  decoder. In TypeScript the type requires both too; in Python `AudioTrackInfo` raises on
+  construction. Video and audio
   entries carry `renderGroup` (msf-01 §5.2.11), 1 unless the caller names another, and `altGroup`
   (§5.2.12) when the caller names one. Both must be non-negative safe integers, and the members of
   an alternate group must share a role and a render group ([media-layer.md](media-layer.md#several-media-tracks)). No target latency or buffer is set. Data entries have only name and optional role beyond the
   common fields, and reject the media roles `video`,
   `signlanguage`, `audio`, `audiodescription`, `caption`, and `subtitle`. Track names must be
-  non-empty and unique, including tracks temporarily withheld pending init data.
+  non-empty and unique.
 - Video entries carry the custom fields `rotation` (clockwise degrees: 90, 180 or 270) and `flip`
   (`true`: mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, when the
   caller gives them, and leave them out at 0 and `false` ([media-layer.md](media-layer.md#video-orientation),
@@ -2220,8 +2257,7 @@ to both languages.
   `packaging` and `role` `mediatimeline`, `mimetype` `application/json`, `isLive`, and `depends`.
   `depends` defaults to the video track's name followed by the audio track's, whichever exist. Each name must be a
   video or audio track of the same catalog, and the list must be non-empty with no duplicates.
-  Names listed but withheld pending init data are left out, and the entry is withheld when none
-  remains. The timeline's name defaults to `timeline` and joins the uniqueness check. The catalog
+  The timeline's name defaults to `timeline` and joins the uniqueness check. The catalog
   reader returns `depends` (string items only) and `mimetype` as declared. The timeline accumulator
   (`createMediaTimeline` / `MediaTimeline`) holds one broadcast's entries, each built as the entry
   helper builds it (wall-clock time defaulting to the timestamp), and keeps at most `maxEntries` / `max_entries` (a positive

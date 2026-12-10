@@ -53,7 +53,7 @@ TypeScript. Each row is now a helper or SDK behavior:
 | Catalog track | The document re-sent on every relay subscription, transient failures retried while demand remains | Catalog service | Video.js `parse-source.ts`; the demand semantics in behavior.md |
 | Group mapping | A video group opened on each keyframe, deltas appended; audio one group per frame; after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts` |
 | Source URL | `moqt://host/path#msf:<ns>--catalog&c4m=<token>`, with every byte outside `[A-Za-z0-9_]` in a namespace field escaped as `.xx` | `composeMoqSource` | msf-01 §11.1; Video.js `parse-source.ts` |
-| Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder withholds an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
+| Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder rejects an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
 
 ## Where the line goes
 
@@ -115,14 +115,19 @@ did; the last column names the module each helper came from.
 The catalog builder is where most of the value is, because it refuses to build what a player cannot
 play. Its rules come from what the example and the Video.js publisher learned:
 
-- An `avc1` or `avc3` entry with no init data is not emitted. WebCodecs never puts parameter sets in
-  band for `avc` format, and the relay drops the per-keyframe Video Config property, so a track
-  advertised without `initRef` is one a player configures from once and never recovers from.
+- An `avc1` or `avc3` entry with no init data is refused: the whole call fails rather than build a
+  catalog without the track, because a silently missing video track fails far from its cause. A
+  publisher builds the catalog once the encoder or demuxer has produced the avcC. WebCodecs never
+  puts parameter sets in band for `avc` format, and the relay drops the per-keyframe Video Config
+  property, so a track advertised without `initRef` is one a player configures from once and never
+  recovers from.
 - The H.264 codec string is derived from the avcC when one is supplied, not copied from the
   requested profile: an encoder may honor the profile and still choose its own constraint flags and
   level, and the string is the only place the player learns the bitstream contract.
 - Opus declares `samplerate: 48000` whatever the encoder was fed, because that is the rate an Opus
-  stream decodes at (RFC 7845 §5.1), and `channelConfig` is a string.
+  stream decodes at (RFC 7845 §5.1), and `channelConfig` is a string. Audio defaults to Opus, and
+  only Opus has defaults (48 kHz, `"2"`): an entry in any other codec, such as AAC, without its
+  sample rate and channel configuration is refused, since Opus's would misconfigure its decoder.
 - Members of one alternate group share a role and a render group (see
   [several media tracks](#several-media-tracks)).
 - Data tracks are emitted with name and role only, and a media role on one is refused: an entry
@@ -264,8 +269,7 @@ The builder refuses:
   they play with the same companions. A viewer picks one track per alternate group within a
   render group, which is only well defined when the alternate group sits inside one render group.
 
-Each H.264 entry is still withheld until it has init data, so an alternate group can list fewer
-members than the caller passed. The media timeline's default `depends` is the first video track
+The media timeline's default `depends` is the first video track
 then the first audio track. Name the tracks to index others. Alternates are time-aligned but their
 group IDs are not (see [switching tracks](behavior.md#switching-tracks)), so a timeline's
 locations point into its first dependency only.
@@ -1645,8 +1649,6 @@ description and lists the track after video and audio, before data tracks:
   example (§5.6.9) does. It defaults to the video and then the audio track, whichever the catalog
   has, and every name must be a media track in the same catalog. A location does not say which
   track it is in, so the entries' locations point into the first track listed.
-- While every track it depends on is withheld (an `avc1` entry waiting for its avcC), the
-  timeline entry is withheld too.
 - The default track name is `timeline` (`MEDIA_TIMELINE_TRACK`).
 
 The Video.js MoQ player (`mmcc/moq`, checked 2026-10-07) does not subscribe to a media timeline
