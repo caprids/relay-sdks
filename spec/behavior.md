@@ -347,7 +347,7 @@ connection state, because it depends on the connection's registry.
 
 | Argument | Rule | `TypeError` in both languages | `RangeError` (TypeScript) / `ValueError` (Python) | Checked at |
 | --- | --- | --- | --- | --- |
-| Namespace | 1 to 32 non-empty string fields in an array (TypeScript) or a list or tuple (Python, typed `Namespace`, so a type checker refuses a string too); sent verbatim, never split or joined on `/`. The 32-field limit is `limits.maxNamespaceFields` in `protocol.json`. A discovery prefix follows the same rule. | any other container, including a single string; no fields; a field that is not a non-empty string | more than 32 fields | `connectRelayPublisher` / `connect_relay_publisher`; `publish` on a connection that publishes and subscribes; `subscribe`, `subscribeEvents` / `subscribe_events`, `trackSource.subscribe` / `track_source.subscribe`; the prefix of `namespaceEvents` / `namespace_events` |
+| Namespace | 1 to 32 non-empty string fields in an array (TypeScript) or a list or tuple (Python, typed `Namespace`, so a type checker refuses a string too); sent verbatim, never split or joined on `/`. The 32-field limit is `limits.maxNamespaceFields` in `protocol.json`. A discovery prefix follows the same rule, except that it may be empty (0 to 32 fields): `[]` / `()` is the connection's whole scope. | any other container, including a single string; no fields; a field that is not a non-empty string | more than 32 fields | `connectRelayPublisher` / `connect_relay_publisher`; `publish` on a connection that publishes and subscribes; `subscribe`, `subscribeEvents` / `subscribe_events`, `trackSource.subscribe` / `track_source.subscribe`; the prefix of `namespaceEvents` / `namespace_events` |
 | Track name | A non-empty string, in both roles. | anything else | | `registerTrack` / `register_track`; the three subscriber entry points |
 | Properties | A list of `{type, value}` pairs. `type` is a non-negative integer; an even type carries a non-negative integer, an odd type carries bytes, which are copied. Integers are bounded by what the language's core varint carries: 2^53-1 in TypeScript, 2^64-1 in Python. Each byte value is at most `limits.maxPropertyValueBytes` (its 16-bit wire length). A track's properties encode to at most `limits.maxTrackPropertiesBytes` (65,525 bytes, the room SUBSCRIBE_OK leaves them), hold at most `relay.limits.maxTrackProperties` (64) pairs, and keep Default Publisher Priority (`0x0E`) at most 255 and Default Publisher Group Order (`0x22`) at 1 or 2 (`trackProperties`, draft-22 §10.4 and §10.5), because otherwise the track registers but every subscribe to it fails while the publisher's writes time out. An object's properties on `write` encode to at most `relay.limits.maxObjectPropertiesBytes` (64 KiB), because the relay drops a larger object without an error to either side. The SDK measures the encoding with the core's own encoder before any slot or stream is taken. | not a list; a pair without the shape; a type or integer value that is not a non-negative integer the varint carries; bytes where an integer belongs or an integer where bytes belong | a byte value longer than its wire length; a list whose encoding exceeds its bound; track properties with more than 64 pairs, or a `0x0E` or `0x22` value draft-22 rules out | `registerTrack` / `register_track`; `write` on a track or group writer |
 | Property constructor | `prop.int` / `prop_int` takes an even type, `prop.bytes` / `prop_bytes` an odd one; the value follows the Properties rule for its type, and byte values are copied. Track and object list bounds apply where the property is used, not here. | a type of the other parity; otherwise as Properties | as Properties, for one pair | `prop.int`, `prop.bytes` / `prop_int`, `prop_bytes` |
@@ -857,14 +857,19 @@ The iterator owns the request, never the connection.
 
 - Each event is `announced` or `unannounced`, with the full namespace: the prefix's fields followed
   by the rest, sent verbatim. The relay names each namespace relative to the prefix, and the SDK
-  joins the two. A namespace equal to the prefix is reported as the prefix itself.
+  joins the two. A namespace equal to the prefix is reported as the prefix itself: moq-relay names
+  it with the empty suffix ([measured](relay-interop.md#namespace-discovery)).
 - The events are edge-triggered per namespace. Draft-22 lets a relay name a namespace again, and
   moq-relay does when its route changes. Those repeats are dropped, so an application that tracks
   the `announced` set holds the relay's current view. A NAMESPACE_DONE for a namespace the relay
   never named closes the connection with `PROTOCOL_VIOLATION`, as draft-22 §9.15 requires.
-- The prefix follows the namespace argument rules (1 to 32 non-empty fields), checked before
-  connection state. Draft-22 also allows an empty prefix, meaning every namespace. The SDK does
-  not. The prefix matches whole fields: `['room', 'a']` does not cover `['room', 'ab']`.
+- The prefix follows the namespace argument rules, checked before connection state, except that it
+  may be empty (0 to 32 non-empty fields). The empty prefix is draft-22's "every namespace", which
+  moq-relay scopes to the connection: the namespaces under the connection's path that its token
+  grants. On a [room-rooted endpoint](#room-rooted-endpoints) that is the whole room, each namespace
+  reported relative to it, and nothing from other rooms
+  ([measured](relay-interop.md#namespace-discovery)). It overlaps every other prefix. The prefix
+  matches whole fields: `['room', 'a']` does not cover `['room', 'ab']`.
 - One connection discovers each prefix tree once. Draft-22 §9.15 has a relay answer a
   SUBSCRIBE_NAMESPACE whose prefix overlaps one already open on the session (equal, shorter or
   longer, field by field) with PREFIX_OVERLAP. moq-relay 0.17.0 does not enforce this, so the SDK
@@ -1405,7 +1410,7 @@ Python as a tuple of `PublishingRoot` in the same order.
   ([shared discovery](#shared-discovery)), or after its stream has failed, a pending removal waits
   for the next load, which settles it or starts the 100 ms again.
 - **`onChanged(change)`.** The first call is the load: `initial` is true and `added` lists every
-  root publishing, possibly none. It runs once, even for an empty prefix. Every later call names at
+  root publishing, possibly none. It runs once, even when nothing is publishing. Every later call names at
   least one root in `added` or `removed`. `present` is every root after the change, by id, in the
   order the view first saw them. It is the same object until the set of roots changes, so a UI can
   compare it by identity.
@@ -1439,7 +1444,8 @@ Python as a tuple of `PublishingRoot` in the same order.
   nothing is delivered after it.
 - **Arguments** are checked at once: an options object in TS, `PublishingRootsHandlers` with an
   `on_changed` in Python, and a prefix that follows the namespace rules with room for the two fields
-  under it (1 to 30 fields). The token must allow discovering the prefix. A prefix outside the
+  under it, or is empty (0 to 30 fields). The empty prefix follows the roots directly under the
+  connection's scope ([discovery](#discovery)). The token must allow discovering the prefix. A prefix outside the
   token's grant loads with no roots, since the relay accepts the request and sends nothing
   ([namespace discovery](relay-interop.md#namespace-discovery)), and `onError` is never called. An
   empty view with no error can therefore mean the token does not grant the prefix.
@@ -2632,7 +2638,15 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     missing group (a later object of the last group taken is not held), until
     the window has passed since that frame's group arrived (on the clock's local time). A missing
     group that arrives in time goes out in order with no `gap`. After the window the waiting frames
-    go out with `gap`. A group that ended or was reset with nothing in it releases the wait at once,
+    go out with `gap`. A newer group's frames wait the same way while the group taken before them
+    is still open (neither its end nor a reset has arrived), since a later object of it may still
+    come: with groups of several frames, the last frame of one group can arrive after the next
+    group's first, on a stream of its own (a customer's AAC test, with 47-frame groups over
+    WebSocket on iOS Safari, had such frames 21 to 43 ms out of order). That frame then goes out in
+    order, before them, and the wait ends with the group's end or reset. When the window ends first,
+    the newer frames go out with no `gap` (nothing was seen missing), and the open group's later
+    objects are behind. A group's end normally comes with its last frame, so frames in order are
+    not held. A group that ended or was reset with nothing in it releases the wait at once,
     whenever its end arrived, before the first delivery or after a restart included.
     A frame that turns late while it waits is dropped as late. For a reader that wants every frame
     of a talker, the window should be at least the publisher's delivery timeout (audio's default is

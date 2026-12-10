@@ -321,6 +321,21 @@ includes routes learned from cluster peers.
   the pushed PUBLISH_NAMESPACE with NOT_SUPPORTED and retry interval 0, which the relay reads as
   "never offer this again" (`refusal()` in `publisher.rs`) for the rest of the session.
 - A prefix outside the session's grant gets REQUEST_OK and no entries, not an error.
+- The prefix is scoped inside the session's own origin: the connection's path, filtered by its
+  token. The relay turns the prefix into the subtree pattern `<prefix>/**`, and the empty prefix into
+  `**`, so an empty prefix is the session's whole scope (`Pattern::subtree` and
+  `run_subscribe_namespace_stream` at `moq-relay-v0.17.18`; `NamespaceServe` scopes it the same way
+  at `moq-relay-v0.22.1`). A probe on 2026-12-08 against ord (0.17.18) used a room-rooted connection
+  to `<token root>/<room>` that published `[alice]`, `[bob]` and `[peers, carol]`, and a sibling room
+  `<room>-sib` that published `[eve]`. Results were the same in 3 of 3 runs:
+  - An empty prefix on the room's connection got the room's three namespaces, then live announces
+    and withdrawals in the room, and never `eve`.
+  - An empty prefix on a connection to the token root got both rooms, each namespace led by its
+    room.
+  - An empty prefix on a bare-host connection got the same namespaces led by the token root, and
+    nothing outside the token's grant.
+  - A prefix equal to a whole namespace, `[alice]` or `[peers, carol]`, got that namespace as the
+    empty suffix, which the SDKs report as the prefix itself.
 - It does not answer an overlapping SUBSCRIBE_NAMESPACE with PREFIX_OVERLAP, as draft-22 §9.15
   requires: a probe on 2026-10-06 held `[a, b, c]` and `[a, b, c, pre]` open on one session, and
   both received the namespace they share. The SDKs refuse an overlapping prefix before sending it, so
@@ -333,8 +348,8 @@ includes routes learned from cluster peers.
   within 0.13 ms of REQUEST_OK in 20 of 20 trials, and with 60 namespaces published on ord and the
   subscriber on fra, within 0.94 ms in 10 of 10
   ([measurement and probe](https://github.com/muxinc/relay-sdks/issues/422#issuecomment-6599550554)).
-  An empty prefix got REQUEST_OK and nothing. The SDK's quiet-window estimate of `loaded` rests on
-  this ([behavior.md](behavior.md#discovery)).
+  A prefix with nothing under it got REQUEST_OK and nothing. The SDK's quiet-window estimate of
+  `loaded` rests on this ([behavior.md](behavior.md#discovery)).
 - The relay also finishes a SUBSCRIBE_NAMESPACE stream on its own only when its origin goes away,
   and then it first sends NAMESPACE_DONE for every namespace (`withdraw_requests` in `publisher.rs`
   at `moq-relay-v0.17.7`).

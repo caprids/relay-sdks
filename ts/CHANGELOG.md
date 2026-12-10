@@ -17,6 +17,12 @@ each section says what changed and what to do about it. How to cut a release is 
   refuses UDP, where the WebSocket is ready within the second, sees no retry. When a WebTransport dial made again
   carries the session, the connection's `fallback` still says `failed`, with the last WebTransport failure as its
   `error`, and `onFallback` is not called. Nothing to change in an application.
+- `@caprid/relay`: `namespaceEvents({ prefix: [] })` and `publishingRoots({ prefix: [] })` accept the empty prefix,
+  which discovers the connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing
+  from other rooms. Both used to throw a `TypeError`, which an un-awaited roster loop could hide as a roster that never
+  filled. The empty prefix overlaps every other prefix, so `namespaceEvents` refuses another discovery on the same
+  connection with `PREFIX_OVERLAP` while it is open. A prefix that is not an array of non-empty strings now throws a
+  `TypeError` that names the prefix. Nothing to change in an application.
 - `@caprid/relay`: typed tracks (#616). `defineTrack(name, codec)` pairs a track name with a `PayloadCodec<T>`
   (`encode`, `decode`), and `jsonCodec(parse?)` is the JSON one, so a schema validator's parse function fits as it is
   (`defineTrack('chat', jsonCodec(ChatMessage.parse))`). Pass the typed track wherever a live track name goes and the
@@ -104,6 +110,20 @@ each section says what changed and what to do about it. How to cut a release is 
     `InterimTranscriptSegmentInput` (`final` absent or `false`, `untilUs` optional) or `EndedTranscriptSegmentInput`
     (`untilUs` and any `final`), both extending `TranscriptSegmentInputBase`. A call that sets `final: untilUs !==
     undefined` with an optional `untilUs` no longer compiles, though it never threw; branch on `untilUs` instead.
+- **Behavior change**, `@caprid/moq-media`: the audio player's defaults depend on the codec, and a gap no longer
+  replaces a WebCodecs decoder. Opus is unchanged. An input of any other codec (AAC's `mp4a.40.2`, FLAC, and so on)
+  has no loss concealment, so every frame dropped or audio trimmed is heard. Such an input now starts at a 250 ms jitter
+  buffer instead of 60 ms. Its floor defaults to that start instead of 20 ms, and it holds latency instead of trimming
+  it: the new `trimLatency` input option, true for Opus and false otherwise, turns off the once-a-second trim and keeps
+  only the ceiling as a hard bound. The new `audioPlayoutDefaults(codec)` gives these numbers, with a 150 ms
+  `reorderWindowUs` to pass to the track's frame sequencer, whose own default stays 0. Options the application sets
+  win. On the WebCodecs path, a frame after dropped or missing frames keeps the decoder: before, each such gap
+  replaced the decoder (`stats.decoderResets`), which made later frames wait for the old decoder's flush and started a
+  fresh AAC decoder without its overlap. The input now gives the decoder contiguous timestamps and maps each output
+  back to its own, so this works whether the decoder counts output timestamps from its first input, as Chromium's
+  does, or keeps the input's. A decoder is still replaced at a `resync` or `restart`, at a gap over 1 s, and after an
+  error. To keep the old behavior for a non-Opus track, pass `jitterTargetUs: 60_000, minJitterTargetUs: 20_000,
+  trimLatency: true`. See the GUIDE's [playing music or AAC](GUIDE.md#playing-music-or-aac).
 - `@caprid/relay`: connections, supervisors, and event views support `await using` (#621), matching Python's
   `async with`. Writing `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` when the
   block exits, including when it throws. Each disposer is `close()`. `RelaySession`, `RelayPublisher`,
@@ -122,6 +142,13 @@ each section says what changed and what to do about it. How to cut a release is 
   `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`. `@caprid/relay` now also exports
   `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. The raw `{ type, value }`
   shape is still accepted everywhere. Nothing to change in an application.
+- `@caprid/moq-media`: with a `reorderWindowUs` above 0, the frame sequencer keeps a frame of a multi-frame group that
+  arrives after the next group's first, instead of dropping it as behind. The next group now waits, up to the window,
+  while the group before it is still open (its end or reset not yet received), and the late frame goes out in order
+  before it. In a customer's AAC test with 47-frame groups over WebSocket on iOS Safari, such frames arrived 21 to
+  43 ms out of order and were all dropped, even with a 300 ms window. A group's end normally comes with its last
+  frame, so audio in order is not held. The default window of 0, keyframe grouping (video), and the Python sequencer
+  are unchanged.
 - Docs only, no code change:
   - Documented that the SDK still defaults to WebTransport in Safari, and that an application should configure
     `createWebSocketTransport()` from `@caprid/relay-websocket` for Safari itself, not `withWebSocketFallback()`, (`ts/GUIDE.md`, `ts/README.md`, `ts/packages/relay-websocket/README.md`,

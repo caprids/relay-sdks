@@ -134,14 +134,34 @@ async def test_sends_subscribe_namespace_for_the_prefix_and_yields_full_namespac
             await anext(events)
 
 
+async def test_discovers_the_connections_whole_scope_for_an_empty_prefix_which_overlaps_every_other(
+    connected: tuple[FakeTransport, RelaySubscriber],
+) -> None:
+    fake, connection = connected
+    async with connection.namespace_events(()) as events:
+        request = await fake.next_request_stream()
+        message = await request.first_message
+        assert isinstance(message, SubscribeNamespace)
+        assert message.track_namespace_prefix == []
+        await request.send(encode_request_ok())
+        await request.send(encode_namespace(["alice"]))
+        await request.send(encode_namespace(["peers", "carol"]))
+        assert await anext(events) == NamespaceEvent("announced", ("alice",))
+        assert await anext(events) == NamespaceEvent("announced", ("peers", "carol"))
+        with pytest.raises(RelayError) as overlap:
+            connection.namespace_events(["peers"])
+        assert (overlap.value.code, overlap.value.phase) == ("PREFIX_OVERLAP", "subscription")
+        events.close()
+
+
 async def test_checks_the_prefix_before_connection_state_and_before_sending_anything(
     connected: tuple[FakeTransport, RelaySubscriber],
 ) -> None:
     fake, connection = connected
     with pytest.raises(TypeError):
-        connection.namespace_events([])
-    with pytest.raises(TypeError):
         connection.namespace_events(["ok", ""])
+    with pytest.raises(ValueError):
+        connection.namespace_events(["f"] * 33)
     with pytest.raises(TypeError):
         connection.namespace_events("room")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="positive integer"):
@@ -150,7 +170,7 @@ async def test_checks_the_prefix_before_connection_state_and_before_sending_anyt
         await asyncio.wait_for(fake.next_request_stream(), 0.05)
     connection.close()
     with pytest.raises(TypeError):
-        connection.namespace_events([])
+        connection.namespace_events([""])
     with pytest.raises(RelayError) as closed:
         connection.namespace_events(["room"])
     assert closed.value.code == "CLOSED"
@@ -434,7 +454,7 @@ class TestLoadedWithoutActiveCount:
             assert not later.done()
             later.cancel()
 
-    async def test_yields_loaded_alone_on_an_empty_prefix(
+    async def test_yields_loaded_alone_when_nothing_is_under_the_prefix(
         self, connected: tuple[FakeTransport, RelaySubscriber]
     ) -> None:
         fake, connection = connected

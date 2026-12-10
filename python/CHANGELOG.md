@@ -6,6 +6,11 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: `namespace_events(())` and `publishing_roots((), ...)` accept the empty prefix, which discovers the
+  connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing from other rooms. Both
+  used to raise `TypeError`. The empty prefix overlaps every other prefix, so `namespace_events` refuses another
+  discovery on the same connection with `PREFIX_OVERLAP` while it is open. A prefix that is not a sequence of non-empty
+  strings now raises a `TypeError` that names the prefix. Nothing to change in an application.
 - `caprid-relay`: typed tracks (#616), as in the TypeScript SDK. `define_track(name, codec)` pairs a track name with a
   `PayloadCodec` (`encode(value) -> bytes`, `decode(payload) -> value`), and `json_codec(parse)` makes one for JSON
   (`json_codec(Model.model_validate)` with pydantic, or a plain function). Pass the `TypedTrack` wherever a live track

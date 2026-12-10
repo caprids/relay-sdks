@@ -302,7 +302,9 @@ _Avoid_: caption (a rendering), utterance (what the user said, in the example bo
 
 **Discontinuity** (reading):
 Why a frame the reader delivers is not the one decoded after the frame before it: a gap (frames
-were skipped), a resync, or a restart. A decoder resets there. On the writing side it is the frame's
+were skipped), a resync, or a restart. The video player decodes again from the next
+keyframe there; the audio player keeps its decoder through a gap of up to 1 s, and starts a new one
+on a resync or a restart. On the writing side it is the frame's
 flag that frames before it were dropped.
 _Avoid_: break, seek, reset (that is the decoder's response)
 
@@ -325,8 +327,8 @@ timeout it still clears what that relay sends late.
 _Avoid_: resync (that keeps the delay), skip, flush, fast-forward
 
 **Reorder window**:
-How long a frame reader holds newer audio for an earlier group that has not arrived, before going on
-with a gap. For a reader that wants every word it is at least the publisher's delivery timeout.
+How long a frame reader holds newer audio for an earlier group that has not arrived, or that has not
+ended and may still bring a frame, before going on. For a reader that wants every word it is at least the publisher's delivery timeout.
 _Avoid_: jitter buffer (the audio path's smoothing), deadline (one frame's), reorder buffer
 
 ### Subscribing internals
