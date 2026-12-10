@@ -510,6 +510,98 @@ misses about 320 ms. After a switch back to the speakers, Firefox's `outputLaten
 AirPods value (165 ms), and Chrome keeps about 44 ms of extra error. Both are player-side errors:
 the playout clock plays audio that much late, or early, and no publisher correction reaches them.
 
+#### Audio processing
+
+A browser's own noise suppression is a classical Wiener filter: it lets through typing, clatter,
+reverb and other noise that is not steady. Its echo canceller is the platform's, and in Chromium
+it hears only audio WebRTC plays (see [Echo cancellation](#audio-player)). `createAudioProcessor`
+runs the microphone through a pluggable engine in an `AudioWorklet` before the capture worklet, so
+the same processing runs in every engine with Web Audio worklets:
+
+- **The graph.** `MediaStreamAudioSourceNode` → `processor.node` → the capture worklet. The node
+  takes two inputs, both mixed down to mono: 0 the microphone, 1 the reference, the far-end audio
+  the page plays (`AUDIO_PROCESSOR_REFERENCE_INPUT`), which an echo canceller removes. Its one
+  output is the processed mono audio.
+- **Engines and kernels.** An engine is an algorithm: an id (the mode that selects it), the source
+  of a kernel factory that runs in the worklet scope, and a `load()` that fetches its WebAssembly on
+  the main thread, since the worklet scope cannot fetch. Each engine's factory is registered by a
+  worklet module of its own, so the processor's module never changes when an engine is added, and an
+  engine's assets load only when a processor first selects it. The worklet compiles the bytes:
+  Chromium (153) cannot post a compiled `WebAssembly.Module` to a worklet (the port's
+  `messageerror` fires), and it compiles asynchronously so a quantum does not stall.
+- **Frames.** A kernel processes fixed frames of `frameSize` samples. The processor fills them from
+  the 128-frame render quanta and delays its output by `frameSize − gcd(frameSize, quantum)`
+  samples, the most the processed audio can fall behind: 640 for 768-sample frames, 448 for 480.
+  `latencyUs` is that plus the kernel's own `latencyFrames`; 0 when off. Add it to the source
+  timeline's `captureLatencyUs`, or audio is stamped late by it.
+- **Switching.** `setMode` switches between `off` and the engines while audio flows. The output
+  jumps by the change in delay, a gap or a skip of up to a few tens of milliseconds, so it is for a
+  user's choice, not for adapting continuously. Audio passes through unchanged while an engine
+  loads.
+- **Failing open.** An engine that cannot start (a fetch, a compile, a sample rate it cannot run
+  at) or a kernel that throws leaves the processor passing audio through, with `state: 'failed'`
+  and `error` saying why: a call never loses its microphone to an engine.
+- **Not twice.** With a noise-suppression engine, open the microphone with
+  `noiseSuppression: false`: the browser's Wiener filter in front of a neural suppressor only adds
+  artefacts. With an echo-cancellation engine, `echoCancellation: false` too, and play the far end
+  directly rather than through the Chromium loopback.
+- **Figures.** The worklet reports every quarter second and at each change of state: rendered and
+  processed audio, kernel frames, the 95th percentile and the longest time a frame took, the share
+  of a core in all (`load`), and overruns, render quanta in which the kernel took longer than the
+  quantum lasts. Neither Chromium's (153) nor Firefox's (155) worklet scope has `performance`, so
+  it times with `Date.now()` (`timing: 'date'`): each frame's time is whole milliseconds, only `load`
+  stays close, and a quantum counts as an overrun only when its time is more than a millisecond
+  over, so some are missed.
+
+Applications pick engines by job: `noiseSuppressionEngine` and `echoCancellationEngine` run today's
+recommended algorithm for each, which follow.
+
+GTCRN ships as the first engine (`gtcrnEngine`): a small streaming speech-enhancement network (MIT)
+compiled to WebAssembly with SIMD by `@sapphi-red/gtcrn-wasm` (197 KB, 116 KB gzipped), which the
+application installs and passes in. At 48 kHz it takes 768-sample (16 ms) frames and runs the
+network at 16 kHz inside the WebAssembly. Its own delay, by cross-correlation of its output against
+its input, is 890 samples (18.5 ms); 256 (16 ms) at 16 kHz. In the processor that is 1,530 samples,
+31.9 ms. The kernel checks the module's imports and exports against the 0.0.3 release it adapts
+before running it. Heavier full-band engines (DeepFilterNet3) and commercial ones take the same
+contract; none ships yet.
+
+sonora ships as the echo canceller (`sonoraEngine`): WebRTC's audio processing module (AEC3, its
+high-pass filter, optionally its noise suppressor and AGC2) ported to Rust (BSD-3-Clause),
+compiled to WebAssembly with SIMD behind a small C ABI (`sonora/`, built by
+`scripts/build-sonora-wasm.sh` into `src/sonora-wasm.ts`, 508 KB, 181 KB gzipped, importing
+nothing). It is committed as base64, as the libopus decoder is, and `load()` imports it
+dynamically, so a bundler splits it into a chunk that loads only when an application selects the
+engine. It takes 480-sample (10 ms) frames at 48 kHz; the reference frame goes in before the
+microphone frame, and AEC3 estimates the delay between them itself. Its own delay is 238 samples
+(5.0 ms) by cross-correlation against white-noise bursts, 526 with its noise suppressor, so 14.3 ms
+(20.3 ms) in the processor. Its high-pass filter takes out what is below about 100 Hz, and it
+processes up to 32 kHz, so white noise loses part of its top band; a voice above 100 Hz keeps over
+80 % of its energy. To chain a neural suppressor after it, run a second processor with that engine
+on its output.
+
+Measured on 2026-12-04 with `mise run ts:test:audio-processing` (headless Chromium 153, a Linux
+Sprite; Firefox below): a voice-like harmonic series, on and off every 250 ms, under steady noise at about −30 dBFS.
+Offline (an `OfflineAudioContext`), the output was late by exactly the 1,530 samples reported, took
+the noise in the pauses down by 31.1 dB, and kept 97 % of the voice's level. Realtime, GTCRN
+processed 2,752 of 2,757 ms rendered in 172 frames, at 2 ms per 16 ms frame (p95, whole
+milliseconds) and no overrun; an echo-cancellation stand-in that subtracts its reference from the
+same signal output silence, so the reference reaches the kernel sample-aligned. The same network
+took 1.49 ms per frame in Node on that machine, about 9 % of its core; the audio-quality lab
+measured 1.89 % of an Apple Silicon core (DNSMOS OVRL on keyboard typing 1.92 raw, 2.13 with WebRTC's
+Wiener suppressor, 2.61 with GTCRN, 2.91 with DeepFilterNet3). No open model removes competing
+voices.
+
+sonora, in the same runs: an echo of the reference (the signal 50 ms later at half its level, through
+a `DelayNode`) taken down by 31.8 and 41.9 dB over the second half of a 3 s phase, at 1 ms per 10 ms
+frame (p95; the longest 11 to 13 ms, the first), in 3,000 ms of 3,008 rendered. Firefox 155, on a
+PulseAudio null sink, ran every phase the same: the offline output again late by exactly 1,530
+samples with the noise 31.1 dB down, and sonora's echo 34.1 dB down. Its worklet scope has no
+`performance` either. In Node, on a linear echo (50 ms, plus a reflection 5 ms after it), sonora
+reached 43 dB ERLE after 4 s and 32 dB in the first second, at 0.33 ms per frame; the audio-quality
+lab measured 29 to 38 dB ERLE (AECMOS echo 4.71 to 4.77) on 30 ms, 190 ms Bluetooth and nonlinear
+echo, at 1.76 % of an Apple Silicon core. On this Sprite GTCRN takes about 10 % of a core, in one
+burst every 16 ms: Firefox missed a quantum's deadline 2 to 7 times in 188 frames there.
+
 #### Stamping
 
 Stamp the encoder's input (`new VideoFrame(frame, { timestamp })`, the `AudioData` timestamp) and
@@ -1977,7 +2069,8 @@ record that turns Annex B into an avcC is a format helper. A class that opens li
 exception is Python's Opus encoder and decoder, which a voice bot needs both ways: `moq_media.opus`,
 on PyAV, behind the `opus` extra, and never imported by the package root
 ([ADR 0006](../docs/adr/0006-opus-codec-behind-an-extra.md)). The TypeScript audio player's libopus
-decoder is WebAssembly committed to the package as base64.
+decoder is WebAssembly committed to the package as base64, and so is the audio processor's sonora echo
+canceller, behind a dynamic import. The GTCRN suppressor's WebAssembly is the application's to install.
 
 ## Keeping the languages in lockstep
 

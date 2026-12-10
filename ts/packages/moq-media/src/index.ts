@@ -21,6 +21,27 @@ export {
   warmAudioPlayer,
 } from './audio-player.js';
 export {
+  AUDIO_PROCESSING_OFF,
+  AUDIO_PROCESSOR_REFERENCE_INPUT,
+  type AudioEngineAssets,
+  type AudioKernel,
+  type AudioKernelFactory,
+  type AudioKernelInit,
+  type AudioProcessingContext,
+  type AudioProcessingEngine,
+  type AudioProcessor,
+  type AudioProcessorOptions,
+  type AudioProcessorState,
+  type AudioProcessorStats,
+  createAudioProcessor,
+} from './audio-processing.js';
+export {
+  type EchoCancellationEngineOptions,
+  echoCancellationEngine,
+  type NoiseSuppressionEngineOptions,
+  noiseSuppressionEngine,
+} from './audio-processing-engines.js';
+export {
   type AudioTrackInfo,
   buildMsfCatalog,
   buildMsfEndCatalog,
@@ -60,6 +81,7 @@ export {
   type EchoCancellationLoopbackOptions,
 } from './echo-loopback.js';
 export { createFrameHold, type FrameHold, type FrameHoldStats } from './frame-hold.js';
+export { GTCRN_WASM_VERSION, type GtcrnEngineOptions, type GtcrnWasmSource, gtcrnEngine } from './gtcrn.js';
 export { avcCodecString } from './h264.js';
 export { hevcCodecString } from './h265.js';
 export { buildInterrupt, INTERRUPT_TRACK, type Interrupt, type InterruptInput, parseInterrupt } from './interrupt.js';
@@ -115,6 +137,7 @@ export {
   type SequencerPoll,
   type TimestampPlayoutOptions,
 } from './sequencer.js';
+export { type SonoraEngineOptions, sonoraEngine } from './sonora.js';
 export { type ComposeMoqSourceOptions, composeMoqSource, encodeNameComponent, encodeNamespaceName } from './source.js';
 export {
   buildMediaTimeline,

@@ -148,6 +148,20 @@ each section says what changed and what to do about it. How to cut a release is 
   43 ms out of order and were all dropped, even with a 300 ms window. A group's end normally comes with its last
   frame, so audio in order is not held. The default window of 0, keyframe grouping (video), and the Python sequencer
   are unchanged.
+- `@caprid/moq-media`: `createAudioProcessor(context, { engines, mode })` runs microphone audio through a pluggable
+  engine in an `AudioWorklet` before it is encoded, the same in every browser. Its node takes the microphone on input
+  0 and, for an echo canceller, the far-end playback on input 1 (`AUDIO_PROCESSOR_REFERENCE_INPUT`). `setMode('off' |
+  id)` switches while audio flows. A failing engine passes audio through (`stats.state: 'failed'`). `stats` reports the
+  processing time per frame, the share of a core, overruns, and `latencyUs`, the delay to add to the source timeline's
+  `captureLatencyUs`. `noiseSuppressionEngine({ wasm })` and `echoCancellationEngine()` name the engines by what they
+  do, and run the two below. The first is `gtcrnEngine({ wasm })`, GTCRN neural noise suppression on
+  `@sapphi-red/gtcrn-wasm` 0.0.3's WebAssembly, which the application installs and serves: 31.9 ms added at 48 kHz,
+  31 dB less noise in the pauses of a test signal in headless Chromium and Firefox. `sonoraEngine()` is echo
+  cancellation in every browser: WebRTC's AEC3, ported to Rust by sonora, embedded as WebAssembly (181 KB gzipped)
+  that loads in a chunk of its own only when selected. It took an echo of the reference down by 32 to 42 dB in
+  headless Chromium and 34 dB in Firefox, with no WebRTC loopback. Other engines, such as DeepFilterNet3, implement
+  `AudioProcessingEngine`. With a suppression engine, open the microphone with `noiseSuppression: false`, and with an
+  echo canceller `echoCancellation: false`. Nothing changes for an application that does not call it.
 - Docs only, no code change:
   - Documented that the SDK still defaults to WebTransport in Safari, and that an application should configure
     `createWebSocketTransport()` from `@caprid/relay-websocket` for Safari itself, not `withWebSocketFallback()`, (`ts/GUIDE.md`, `ts/README.md`, `ts/packages/relay-websocket/README.md`,
