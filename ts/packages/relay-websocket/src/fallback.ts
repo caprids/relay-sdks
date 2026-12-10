@@ -280,19 +280,10 @@ export class FallbackTransport implements MoqtTransport {
   /** The dial that carries the session for good. */
   readonly #settled: Promise<Dial>;
 
-  /**
-   * @param retryMs How long after a failed WebTransport handshake it is dialed again while the WebSocket dial is in
-   * progress, doubled after each failure; internal, for tests.
-   */
-  constructor(
-    url: string,
-    protocols: readonly string[],
-    options: WebSocketFallbackOptions = {},
-    retryMs = WEBTRANSPORT_RETRY_MS,
-  ) {
+  constructor(url: string, protocols: readonly string[], options: WebSocketFallbackOptions = {}) {
     const delayMs = assertFallbackOptions(options);
 
-    const { ready, settled } = this.#race(url, protocols, delayMs, retryMs, options.onFallback);
+    const { ready, settled } = this.#race(url, protocols, delayMs, options.onFallback);
     this.#ready = ready;
     this.#settled = settled;
     ready.catch(() => {});
@@ -355,7 +346,6 @@ export class FallbackTransport implements MoqtTransport {
     url: string,
     protocols: readonly string[],
     delayMs: number,
-    retryMs: number,
     onFallback: ((report: WebSocketFallbackReport) => void) | undefined,
   ): { ready: Promise<Dial>; settled: Promise<Dial> } {
     let resolveReady!: (dial: Dial) => void;
@@ -378,7 +368,7 @@ export class FallbackTransport implements MoqtTransport {
     let headStart: ReturnType<typeof setTimeout> | undefined;
     /** Dials WebTransport again, while the WebSocket dial is in progress after a WebTransport handshake failed. */
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let nextRetryMs = retryMs;
+    let nextRetryMs = WEBTRANSPORT_RETRY_MS;
     let webTransportPending = false;
     let webTransportFailure: unknown;
     let webTransportFailed = false;
