@@ -1104,6 +1104,16 @@ Without `parse`, documents are the parsed JSON, typed `unknown`. Treat a documen
 Any party whose token can publish under the prefix can send any JSON. The view reports a document
 that `parse` rejects nowhere, so log inside `parse` if you want to see those.
 
+To check the document type at both ends, define a [typed track](#typed-tracks) and pass it as `track`
+to both helpers in place of `parse`. Its codec encodes and checks each document, and a publisher whose
+document does not match the view's type no longer compiles:
+
+```ts
+const Presence = defineTrack(PRESENCE_TRACK, jsonCodec(parseProfile));
+const me = publishPresence(publisher, { name: 'Ada', handRaised: false }, { track: Presence });
+const room = createPresenceView(subscriber, { prefix, track: Presence }, { onChanged });
+```
+
 `createPresenceView` throws a `RelayError` with code `CLOSED` if its subscriber is already closed,
 and so does `publishingRoots()`.
 
@@ -1362,6 +1372,49 @@ value that produces no JSON (`undefined`, a function, or a symbol) throws a `Typ
 unsupported values such as cyclic objects or a bigint. `readJSON` uses `JSON.parse`. Neither adds
 schema validation or content-type properties. `writeText` uses `TextEncoder`, which turns unpaired
 UTF-16 surrogates into replacement characters. Raw byte `write()` and subscriptions stay available.
+
+### Typed tracks
+
+`readJSON` returns `unknown`, and nothing ties the track a subscriber names to the one a publisher
+registered. A typed track fixes both: define the track's name and how its payloads are encoded once,
+share the definition between the two ends, and the payload type follows the track from the writer to
+the handlers.
+
+```ts
+import { defineTrack, jsonCodec } from '@caprid/relay';
+import { z } from 'zod';
+
+const ChatMessage = z.object({ from: z.string(), text: z.string() });
+export const Chat = defineTrack('chat', jsonCodec(ChatMessage.parse));
+
+// Publisher: the writer also takes values.
+const chat = publisher.registerTrack({ track: Chat });
+await chat.writeValue({ from: 'ada', text: 'hi' });
+
+// Subscriber: onValue gets the decoded, checked value.
+subscriber.subscribe(
+  { namespace, track: Chat },
+  {
+    onValue: (message) => show(message.from, message.text),
+    onDecodeError: (error, object) => console.warn('skipped object', object.groupId, error),
+  },
+);
+```
+
+- `jsonCodec(parse)` encodes as `writeJSON` does and passes each parsed payload through `parse`. Any
+  function that returns the value or throws works, so a schema library is optional. Without `parse`
+  the values are `unknown`. To trust the publisher without checking, say so:
+  `jsonCodec((value) => value as ChatMessage)`.
+- For another encoding, pass your own codec: an object with `encode(value): Uint8Array` and
+  `decode(payload): T`.
+- `onObject` still sees every object, first. An object that only marks the end of a group or track
+  has no value and never reaches `onValue`. A payload the codec refuses goes to `onDecodeError`, or
+  to `console.error` without one, and the subscription carries on.
+- A typed track works everywhere a live track name does: `registerTrack` on every publisher kind,
+  `subscribe`, `subscribeSwitchable` and a supervised subscriber's `want`. Elsewhere, such as
+  `subscribeEvents` or fill objects, decode with `Chat.read(object)`.
+- The definition is only a name and a codec. It is not sent, and it does not include the namespace,
+  which you pass beside it as before. A subscriber that names the track as a string still reads it.
 
 ### Multi-object groups and relay demand
 
@@ -1929,27 +1982,36 @@ cockpit does the reverse. Each side's token must grant publishing under its own 
 subscribing under the other's.
 
 ```ts
-import { connectRelayPublisher, connectSupervisedSubscriber, readJSON } from '@caprid/relay';
+import { connectRelayPublisher, connectSupervisedSubscriber, defineTrack, jsonCodec } from '@caprid/relay';
 import { createDocumentService, createLatestValueReader } from '@caprid/relay/media';
+
+// Shared by both sides. parseTelemetry and parseControl check a value's shape and return it, or throw.
+const Telemetry = defineTrack('telemetry', jsonCodec(parseTelemetry));
+const Control = defineTrack('control', jsonCodec(parseControl)); // { sentAt: number; ... }
 
 // On the robot.
 const publisher = await connectRelayPublisher({ url, getToken, namespace: ['room', 'robot'] });
-const telemetry = createDocumentService(publisher.registerTrack({ track: 'telemetry' }));
+const telemetry = createDocumentService(publisher.registerTrack({ track: Telemetry }));
 telemetry.serve({ signal }).catch(onError);
-setInterval(() => telemetry.update(new TextEncoder().encode(JSON.stringify(readSensors()))), 50);
+setInterval(() => telemetry.update(readSensors()), 50);
 
 const subscriber = await connectSupervisedSubscriber({ url, getToken });
 const control = createLatestValueReader({
-  onValue: (object) => applyControl(readJSON(object)),
-  late: (object) => Date.now() - (readJSON(object) as { sentAt: number }).sentAt > 500,
+  codec: Control.codec,
+  onValue: (command) => applyControl(command),
+  late: (command) => Date.now() - command.sentAt > 500,
   onCatchUp: () => subscriber.catchUp('control'),
 });
 subscriber.want(
   'control',
-  { namespace: ['room', 'cockpit'], track: 'control', parameters: { subscriberPriority: 0 } },
+  { namespace: ['room', 'cockpit'], track: Control, parameters: { subscriberPriority: 0 } },
   { ...control, onError },
 );
 ```
+
+Given a typed track's writer, the document service takes values and encodes them with the track's
+codec; given a `codec`, the reader decodes each newer value once, before `late` and `onValue`. A
+payload the codec refuses counts in `reader.stats.undecodable`.
 
 The reader delivers a value only when it is newer than every value before it. The `late` and
 `onCatchUp` options are optional. The next section explains them.

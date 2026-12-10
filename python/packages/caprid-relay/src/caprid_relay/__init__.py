@@ -35,7 +35,7 @@ from ._supervisor import SupervisedPublication
 from ._validation import DEFAULT_PUBLISHER_PRIORITY, Namespace
 from ._write_slot import OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT
 from .cancellation import CancellationToken, Cancelled
-from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
+from .connect import RelaySubscriber, RelaySubscriptionHandlers, TypedSubscriptionHandlers, connect_relay_subscriber
 from .connect_session import ConnectingTransport, Framing, RelayCredential, RelayTransportFactory
 from .errors import RelayError, RelayErrorCode, RelayErrorPhase
 from .namespace_events import SNAPSHOT_LIMIT, SNAPSHOT_QUIET, NamespaceEvent, NamespaceEvents
@@ -65,11 +65,13 @@ from .supervised_relay import SupervisedRelay, connect_supervised_relay
 from .supervised_subscriber import (
     RestartReason,
     SupervisedSubscriber,
+    TypedWantHandlers,
     WantHandlers,
     WantSwitchedInfo,
     connect_supervised_subscriber,
 )
-from .switchable import SwitchableHandlers, SwitchableSubscription, SwitchedInfo
+from .switchable import SwitchableHandlers, SwitchableSubscription, SwitchedInfo, TypedSwitchableHandlers
+from .typed_track import PayloadCodec, TypedGroupWriter, TypedTrack, TypedTrackWriter, define_track, json_codec
 
 __all__ = [
     "DEFAULT_ENDPOINT",
@@ -95,6 +97,7 @@ __all__ = [
     "NamespaceEvent",
     "NamespaceEvents",
     "ObjectEvent",
+    "PayloadCodec",
     "PublishDone",
     "PublisherDoneEvent",
     "PublisherGeneration",
@@ -141,6 +144,12 @@ __all__ = [
     "SwitchableHandlers",
     "SwitchableSubscription",
     "SwitchedInfo",
+    "TypedGroupWriter",
+    "TypedSubscriptionHandlers",
+    "TypedSwitchableHandlers",
+    "TypedTrack",
+    "TypedTrackWriter",
+    "TypedWantHandlers",
     "UpdateOkEvent",
     "WantHandlers",
     "WantSwitchedInfo",
@@ -151,7 +160,9 @@ __all__ = [
     "connect_supervised_publisher",
     "connect_supervised_relay",
     "connect_supervised_subscriber",
+    "define_track",
     "int_property",
+    "json_codec",
     "prop_bytes",
     "prop_int",
     "publisher_priority_of",

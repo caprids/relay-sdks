@@ -15,6 +15,7 @@ import {
   type ConnectRelayPublisherOptions,
   connectRelayPublisher,
   type RegisterTrackOptions,
+  type RegisterTypedTrackOptions,
   type RelayPublisher,
   type RelayTrackWriter,
 } from './publish.js';
@@ -28,6 +29,7 @@ import {
   type SupervisionBackoff,
 } from './supervision.js';
 import { createSupervisor } from './supervisor.js';
+import type { TypedTrackWriter } from './typed-track.js';
 import { namespaceFields } from './validation.js';
 
 /** Options for `connectSupervisedPublisher`: the shared connection options, the root namespace and the policy. */
@@ -118,6 +120,8 @@ export interface SupervisedPublisher {
    * a frame writer treats it as an interruption and resumes at the next keyframe.
    */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /** With a typed track (see `defineTrack`), the writer also takes its values: `writeValue`, on it and on its groups. */
+  registerTrack<T>(options: RegisterTypedTrackOptions<T>): TypedTrackWriter<T>;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
   readonly closed: Promise<{
     /** The failure that stopped the supervisor, or the signal's reason; absent after `close()`. */
@@ -199,7 +203,8 @@ export async function superviseRelayPublisher(
             throw new RangeError('A publisher connection serves only the namespace it connected with');
           }
           return {
-            registerTrack: (trackOptions) => publisher.registerTrack(trackOptions),
+            // Supervised tracks register by name on each generation.
+            registerTrack: (trackOptions: RegisterTrackOptions) => publisher.registerTrack(trackOptions),
             closed: publisher.closed,
             close: () => publisher.close(),
           };
@@ -241,7 +246,7 @@ export async function superviseRelayPublisher(
       return supervisor.status;
     },
     closed: supervisor.closed,
-    registerTrack: (trackOptions: RegisterTrackOptions): RelayTrackWriter => publication.registerTrack(trackOptions),
+    registerTrack: publication.registerTrack,
     rotate: () => supervisor.rotate(),
     // A throwing onStatus reporting `closed` rejects the promise rather than throwing from the call.
     close: async () => supervisor.stop({}),

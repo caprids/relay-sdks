@@ -11,7 +11,7 @@ import type { Diagnostics } from './client-diagnostics.js';
 import type { RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { diagnosticsOption } from './diagnostics-report.js';
 import { asyncDisposable } from './disposal.js';
-import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
+import type { RegisterTrackOptions, RegisterTypedTrackOptions, RelayTrackWriter } from './publish.js';
 import { type ConnectRelaySessionOptions, connectRelay, type RelaySession } from './relay-session.js';
 import { createWantSurface, type WantSurface } from './supervised-subscriber.js';
 import {
@@ -24,6 +24,7 @@ import {
   type SupervisionBackoff,
 } from './supervision.js';
 import { createSupervisor } from './supervisor.js';
+import type { TypedTrackWriter } from './typed-track.js';
 import { namespaceFields } from './validation.js';
 
 /** Options for `connectSupervisedRelay`: `connectRelay`'s options plus the reconnection policy. */
@@ -90,6 +91,8 @@ export interface SupervisedPublication {
    * closes; writes wait for demand on the live connection, and fail with `RECONNECTING` while none is up.
    */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /** With a typed track (see `defineTrack`), the writer also takes its values: `writeValue`, on it and on its groups. */
+  registerTrack<T>(options: RegisterTypedTrackOptions<T>): TypedTrackWriter<T>;
   /**
    * End the publication's tracks, wait for their unacknowledged groups as `RelayPublication.close()` does, and
    * withdraw it. The connection and the other publications carry on. The root stays taken. Idempotent.
@@ -247,7 +250,7 @@ export async function superviseRelay(
         get namespace() {
           return publication.namespace;
         },
-        registerTrack: (trackOptions) => publication.registerTrack(trackOptions),
+        registerTrack: publication.registerTrack,
         close: () => publication.close(),
       };
     },
