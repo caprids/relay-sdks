@@ -226,11 +226,12 @@ function loadModule(context: AudioProcessingContext, key: string, source: string
  *
  * ```ts
  * const processor = await createAudioProcessor<AudioWorkletNode>(context, {
- *   engines: [gtcrnEngine({ wasm: gtcrnWasmUrl })],
- *   mode: 'gtcrn',
+ *   engines: [noiseSuppressionEngine({ wasm: gtcrnWasmUrl })],
  * });
  * context.createMediaStreamSource(stream).connect(processor.node);
  * processor.node.connect(captureNode);
+ * await processor.setMode('noise-suppression');
+ * // latencyUs is the running engine's delay: read it again after every setMode.
  * timeline.captureLatencyUs = deviceLatencyUs + processor.latencyUs;
  * ```
  *
@@ -303,10 +304,13 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
 
   node.port.onmessage = ({ data }) => {
     if (closed) return;
+    // A report from before the latest switch reached the worklet describes the engine that switch dropped: its
+    // counters still count, but its state, delay and error are no longer the processor's.
+    const current = data.generation === generation;
     if (localError !== null) stats.state = 'failed';
-    else if (data.generation === generation) stats.state = data.state;
+    else if (current) stats.state = data.state;
     else stats.state = mode === AUDIO_PROCESSING_OFF ? 'off' : 'loading';
-    stats.latencyUs = toUs(data.latencyFrames);
+    if (current) stats.latencyUs = toUs(data.latencyFrames);
     stats.renderedUs = toUs(data.frames);
     stats.processedUs = toUs(data.processedFrames);
     stats.blocks = data.blocks;
@@ -316,7 +320,7 @@ export async function createAudioProcessor<Node extends AudioPlayerNode = AudioP
     stats.load = data.processedFrames > 0 ? (data.processingMs * sampleRate) / 1000 / data.processedFrames : null;
     stats.timing = data.timing;
     stats.overruns = data.overruns;
-    stats.error = localError ?? data.error;
+    stats.error = localError ?? (current ? data.error : null);
     stats.reports++;
     if (data.state === 'active' || data.state === 'off') settle(data.generation);
     else if (data.state === 'failed')

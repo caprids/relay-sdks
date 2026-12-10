@@ -341,6 +341,29 @@ describe('createAudioProcessor', () => {
     expect(node.render(input)).toEqual(input);
   });
 
+  it('keeps no delay from a report the worklet sent before it took a switch', async () => {
+    const reports: AudioProcessorStats[] = [];
+    const processor = await create({
+      engines: [scaleEngine({ frameSize: 768, latencyFrames: 890 })],
+      onstats: (stats) => reports.push(stats),
+    });
+    await processor.setMode('scale');
+    node.render(ramp(QUANTUM * 8));
+    expect(processor.latencyUs).toBeGreaterThan(0);
+    // Messages to the worklet arrive a task later, as across a real port: the worklet still runs the engine, and
+    // reports it, after the switch to off.
+    const deliver = node.port.postMessage;
+    node.port.postMessage = (message) => setTimeout(() => deliver(message), 0);
+    const switching = processor.setMode('off');
+    reports.length = 0;
+    node.render(ramp(QUANTUM * 2));
+    expect(reports.length).toBeGreaterThan(0);
+    expect(reports.every((report) => report.latencyUs === 0 && report.state === 'off')).toBe(true);
+    expect(processor.latencyUs).toBe(0);
+    await switching;
+    expect(processor.stats).toMatchObject({ mode: 'off', state: 'off', latencyUs: 0 });
+  });
+
   it('fails open when the kernel throws', async () => {
     const engine = scaleEngine({ frameSize: 128 });
     engine.load.mockResolvedValueOnce({

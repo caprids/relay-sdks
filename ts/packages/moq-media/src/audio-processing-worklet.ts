@@ -172,6 +172,8 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
     overruns = 0;
     processingMs = 0;
     readonly timings: Float32Array;
+    /** Where `report` sorts the timings, allocated once: nothing is allocated on the rendering thread per report. */
+    readonly sorted: Float32Array;
     timed = 0;
     readonly reportFrames: number;
     sinceReport = 0;
@@ -180,6 +182,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
     constructor(options: { processorOptions: AudioProcessorProcessorOptions }) {
       super();
       this.timings = new Float32Array(Math.max(1, options.processorOptions.timingWindow));
+      this.sorted = new Float32Array(this.timings.length);
       this.reportFrames = options.processorOptions.reportFrames;
       this.port.onmessage = (event: MessageEvent<AudioProcessorCommand>) => this.command(event.data);
       this.report();
@@ -327,7 +330,11 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
       let max: number | null = null;
       const count = Math.min(this.timed, this.timings.length);
       if (count > 0) {
-        const sorted = this.timings.slice(0, count).sort();
+        // Slots past `count` may hold a previous engine's timings: they sort last as Infinity.
+        const sorted = this.sorted;
+        for (let index = 0; index < sorted.length; index++)
+          sorted[index] = index < count ? (this.timings[index] as number) : Number.POSITIVE_INFINITY;
+        sorted.sort();
         p95 = sorted[Math.min(count - 1, Math.ceil(count * 0.95) - 1)] as number;
         max = sorted[count - 1] as number;
       }
