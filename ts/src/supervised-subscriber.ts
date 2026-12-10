@@ -63,7 +63,7 @@ import {
   untilPredicate,
 } from './switchable.js';
 import { type TypedTrack, trackNameOf, valueHandlers } from './typed-track.js';
-import { namespaceFields } from './validation.js';
+import { namespaceFields, prefixFields } from './validation.js';
 
 /** Options for `connectSupervisedSubscriber`: the subscriber connection options and the reconnection policy. */
 export interface ConnectSupervisedSubscriberOptions extends ConnectRelaySubscriberOptions {
@@ -586,7 +586,7 @@ export function createWantSurface(
         throw new TypeError('publishingRoots takes an options object');
       }
       const safeHandlers = guard(handlers, 'publishingRoots');
-      const prefix = namespaceFields(rootsOptions.prefix);
+      const prefix = prefixFields(rootsOptions.prefix);
       namespaceFields([...prefix, 'x', 'x']);
       if (supervisor.stopped) throw supervisor.closedError();
       const view: PublishingRoots = openPublishingRoots(

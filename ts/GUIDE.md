@@ -515,8 +515,12 @@ and cannot tell these cases apart from other losses. Plan for:
   `TRANSPORT_ERROR` "Connection lost." in phase `connection`, with a `WebTransportError` cause.
 - **Networks that carry only small packets.** Some tunnels and VPNs with a small MTU never let the
   handshake through, and the connect fails as above.
+- **Safari's incoming stream limit.** A WebTransport subscriber in Safari stops receiving after a
+  fixed number of incoming streams, with no error or close. The SDK does not avoid this for you:
+  configure `createWebSocketTransport()` for Safari yourself ([Safari](#safari)).
 
-These figures come from Chromium 147 (2026-09). Other browsers are untested and may differ.
+The first three figures come from Chromium 147 (2026-09), and the incoming stream limit from Mac
+Safari 27.2 (2026-12-09); other browsers and Safari versions are untested and may differ.
 [Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits) records the QUIC-level causes.
 
 On a network that blocks UDP, none of this applies because nothing connects. See
@@ -574,10 +578,11 @@ and the keep-alive runs with them.
 ## Networks without UDP: QMux over WebSocket
 
 WebTransport and native QUIC both need UDP. The relay is still reachable over TCP 443 on a network
-that blocks UDP, and from a browser without a WebTransport that can negotiate protocols (Safari, or
-Firefox before 155). Caprid's relays serve MOQT on QMux over a WebSocket there. The optional
+that blocks UDP, and from a browser without a WebTransport that can negotiate protocols (Firefox
+before 155, older Safari). Caprid's relays serve MOQT on QMux over a WebSocket there. The optional
 [`@caprid/relay-websocket`](packages/relay-websocket/README.md) package is that transport. Nothing
-changes unless you pass it as `createTransport`:
+changes unless you pass it as `createTransport`: the SDK never chooses WebSocket on its own, in any
+browser, and that includes Safari, where you should configure it ([Safari](#safari)):
 
 ```ts
 import { connectRelayPublisher, connectRelaySubscriber } from '@caprid/relay';
@@ -636,6 +641,36 @@ These things change over WebSocket:
 [QMux over WebSocket](../spec/relay-interop.md#qmux-over-websocket) has the measurements and the
 relay's side. [Transport adapter](../spec/transport-adapter.md#known-deviations) lists the adapter's
 own deviations from the transport contract.
+
+### Safari
+
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the
+browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()`
+as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a
+connection, and the relay sends each group on a stream
+of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with
+one audio group per frame. The connection stays `ready`, with no error and no close.
+
+`withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or
+is slow to connect, and here WebTransport connects and works before it stalls. Longer groups
+postpone the stall and do not remove it. Measured on Mac Safari 27.2 only:
+[Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits) has the figures.
+
+Which browsers get WebSocket is your application's decision and its own browser check. For
+example, `createWebSocketTransport()` in Safari and `withWebSocketFallback()` elsewhere:
+
+```ts
+import { connectSupervisedSubscriber } from '@caprid/relay';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
+
+// isSafari() is your application's own function. The SDK has no browser check and never picks a transport by browser.
+const createTransport = isSafari() ? createWebSocketTransport() : withWebSocketFallback();
+
+const subscriber = await connectSupervisedSubscriber({ getToken, createTransport });
+```
+
+Using WebSocket in Safari carries the trade-offs listed above: head-of-line blocking across every
+track on one TCP connection, and no datagrams.
 
 ### Which transport a connection is on
 
@@ -745,9 +780,16 @@ estimate there: it comes once no namespace has arrived for 50 ms (`SNAPSHOT_QUIE
 up as `unannounced` within a few hundred milliseconds. A crashed publisher shows up only at the relay's QUIC idle timeout: about 12 s
 later for a publisher in a browser, about 3 s for one in Node or Python, whose transports offer a 3 s idle timeout. An announce on another relay of the cluster looks the same as a local one.
 
-A prefix matches whole fields. A prefix the token does not cover stays silent rather than being
-rejected. One connection discovers each prefix tree once. A prefix that equals, contains, or falls
-under one already being discovered throws `PREFIX_OVERLAP` until that iterator ends. If the relay
+A prefix matches whole fields: `['room', 'a']` does not cover `['room', 'ab']`. A namespace equal
+to the prefix is reported as the prefix itself, so `['program']` discovers a publisher on
+`['program']`. The empty prefix `[]` discovers the connection's whole scope. On a
+[room-rooted endpoint](#endpoint-and-credentials) that is every namespace in the room, and nothing
+from other rooms. On a connection to the token's root it is every room the token can discover. If
+the room also holds namespaces that are not participants, such as a shared `program` feed, publish
+the participants under a subspace like `['p', id]` and discover `['p']` instead. A prefix the token
+does not cover stays silent rather than being rejected. One connection discovers each prefix tree
+once. A prefix that equals, contains, or falls under one already being discovered throws
+`PREFIX_OVERLAP` until that iterator ends, and `[]` overlaps every other prefix. If the relay
 ends the request, the iterator first reports every remaining namespace `unannounced`, then finishes.
 `announced` means the relay routes the namespace, not that its tracks have content.
 
@@ -931,7 +973,10 @@ room/standup/ada                 a root: one live party, named by its last field
 room/standup/ada/0mwmoh58v0da3   a generation: one connection of ada's supervised publisher
 ```
 
-- The **prefix** is any namespace the subscriber's token allows it to discover.
+- The **prefix** is any namespace the subscriber's token allows it to discover, or `[]` for the
+  connection's whole scope. On a [room-rooted endpoint](#endpoint-and-credentials), `[]` makes each
+  participant a root directly under the room. Use a subspace such as `['p']` instead when the room
+  also holds namespaces that are not participants.
 - Each namespace one field below the prefix is a **root**. A root is one entry in the list, and its
   last field is its `id`.
 - A [supervised publisher](#stay-connected-supervised-connections) on `[...prefix, id]` announces
@@ -1657,8 +1702,9 @@ subscriber.subscribe({ namespace, track: 'audio' }, { ...reader, onError });
 // Later: reader.close(), cancel the subscription, input.remove(); player.close() when the call ends.
 ```
 
-The buffer starts at 60 ms. It grows by 40 ms after each underrun, and shrinks by 10 ms after each
-2 s of smooth playback, never below 20 ms. It trims audio it held but never needed. Decoded audio
+For Opus, the buffer starts at 60 ms. It grows by 40 ms after each underrun, and shrinks by 10 ms after each
+2 s of smooth playback, never below 20 ms. It trims audio it held but never needed. Other codecs have
+other defaults ([playing music or AAC](#playing-music-or-aac)). Decoded audio
 reaches the worklet from the main thread, so a page whose main thread stalls for tens of
 milliseconds can underrun at that floor. Such a page can pass `minJitterTargetUs: 40_000` to
 `addInput`, the floor in earlier releases. The buffer stays under 400 ms, and under the clock's target latency less the
@@ -1683,8 +1729,9 @@ The player fills a lost Opus frame rather than playing silence. It decodes Opus 
 compiled to WebAssembly, which rebuilds the frame from the next frame's in-band FEC when the
 publisher's encoder sent one, and otherwise conceals it (`stats.recoveredUs`, `stats.synthesizedUs`).
 To get rebuilt frames, publish with in-band FEC on and an expected loss above 0.
-`createAudioPlayer({ context, lossConcealment: false })` decodes with WebCodecs instead, which resets
-its decoder at every discontinuity and timestamp jump. A `resync` or `restart` flushes the buffer.
+`createAudioPlayer({ context, lossConcealment: false })` decodes with WebCodecs instead, as every other
+codec does. A frame lost or dropped then plays as silence, and the decoder is kept through the gap. It
+is replaced only at a gap over 1 s or after an error. A `resync` or `restart` flushes the buffer.
 
 To join quickly, which is how the WebCodecs example's `listenAudio` starts, build the audio side while the
 connection and the catalog are on their way, and subscribe to the audio track before the player exists. Create the
@@ -1775,6 +1822,55 @@ sync with the audio. The [WebCodecs example](examples/webcodecs/README.md)'s `li
 plays its microphone track this way. The [voice bot page](examples/voice-bot/README.md) plays a
 Python bot through the loopback while it publishes the microphone.
 
+### Playing music or AAC
+
+AAC and every other codec but Opus have no loss concealment. Every frame dropped and every bit of audio
+trimmed to shed latency is heard, as a click in music. `addInput` takes its defaults from the codec in
+`decoderConfig`. A non-Opus input holds 250 ms before it plays, and its floor is where it started, so
+it never shrinks below that. It holds latency instead of trimming it (`trimLatency: false`), and drops
+audio only past its ceiling: 400 ms, or the clock's target latency less the output delay and 40 ms.
+The default floor gives way to a lower ceiling; one you set does not.
+Opus keeps the voice defaults above. Options you pass win. `audioPlayoutDefaults(codec)` gives the
+numbers, with a reorder window for the track's frame sequencer. The sequencer does not know the
+codec, so pass it the window yourself. It keeps frames of one-frame groups that arrive swapped
+instead of dropping them as behind, and the deeper buffer absorbs the wait:
+
+```ts
+import {
+  AUDIO_ONLY_TARGET_LATENCY_US,
+  audioDecoderConfigFromTrack,
+  audioPlayoutDefaults,
+  createFrameSequencer,
+  createPlayoutClock,
+} from '@caprid/moq-media';
+
+const decoderConfig = audioDecoderConfigFromTrack(audioTrack); // 'mp4a.40.2' for AAC-LC
+const clock = createPlayoutClock({ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US });
+const input = player.addInput({ clock, decoderConfig }); // 250 ms that holds
+const { reorderWindowUs } = audioPlayoutDefaults(decoderConfig.codec); // 150 ms
+const sequencer = createFrameSequencer({ clock, grouping: 'frame', reorderWindowUs });
+const reader = createFrameReader(sequencer, { onFrame: input.push });
+```
+
+A customer's AAC test (measured: AAC-LC stereo, 48 kHz, 512 kbps, one frame per group, through
+Caprid on 0.9.0) found the voice defaults unusable for music. Chrome on Wi-Fi dropped 15% of the
+frames as behind and underran 17 times. Every latency shift of the 60-to-20 ms buffer was a click.
+Playback was clean with a 150 to 300 ms reorder window and a fixed buffer (`jitterTargetUs`,
+`minJitterTargetUs` and `maxJitterTargetUs` all the same) of 250 ms on desktop and 400 ms on an iPhone
+over Wi-Fi. Safari over WebSocket at 150 and 250 ms had no pops. The defaults above are the desktop
+row:
+
+| Listener | `reorderWindowUs` | `jitterTargetUs` and `minJitterTargetUs` | `maxJitterTargetUs` |
+| --- | --- | --- | --- |
+| Desktop (the non-Opus defaults) | 150,000 | 250,000 | 400,000 |
+| iPhone over Wi-Fi | 150,000 to 300,000 | 400,000 | 400,000 |
+
+A held buffer keeps the delay that underruns and bursts add, up to its ceiling. Past the ceiling the
+excess is trimmed, which clicks. A listener whose `stats.trimmedUs` grows, or whose
+`stats.jitterTargetUs` keeps reaching `maxJitterTargetUs`, wants a deeper buffer. The ceiling stays
+under the clock's target latency less the output delay and 40 ms. With a 400 ms buffer and a slow
+output, such as Bluetooth, raise the clock's `targetLatencyUs` to fit.
+
 ### Playing video
 
 `createVideoPlayer({ clock, decoderConfig, render })` from `@caprid/moq-media` plays one video track, with no UI. It
@@ -1861,7 +1957,7 @@ subscriber.want(
 );
 ```
 
-Leave a listener's reorder window at its default, none. Under frame grouping each audio frame is a
+Leave a voice listener's reorder window at its default, none. Music is different ([playing music or AAC](#playing-music-or-aac)). Under frame grouping each audio frame is a
 group of its own, and the relay sends each group on a stream of its own, so two neighbouring frames
 can arrive swapped. With no window the sequencer drops the second to arrive as behind
 (`stats.behind`), and the player conceals it. A window would wait for it, but it holds every later
@@ -1870,7 +1966,9 @@ resent too late to use: each costs the whole window, the player underruns, and i
 keeps the delay. Set a window only when `stats.behind` makes up most of the sequencer's discards
 (against `stats.late`) on a path with little loss, and size it just over the gap between a swapped
 frame and the one that overtook it, not to a resend. Audio that arrives in order is never held; a
-frame after a real loss waits up to the window, then plays with `gap`.
+frame after a real loss waits up to the window, then plays with `gap`. With groups of several
+frames, a window also keeps the last frame of a group that arrives after the next group's first: the
+next group waits for the earlier group's end, which normally comes with its last frame.
 
 On a path with little loss a window pays. In a 20-minute call between two browsers through one
 relay, on one machine (measured), the sequencer dropped 1.9% of audio frames as behind, nearly all

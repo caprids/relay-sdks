@@ -321,6 +321,21 @@ includes routes learned from cluster peers.
   the pushed PUBLISH_NAMESPACE with NOT_SUPPORTED and retry interval 0, which the relay reads as
   "never offer this again" (`refusal()` in `publisher.rs`) for the rest of the session.
 - A prefix outside the session's grant gets REQUEST_OK and no entries, not an error.
+- The prefix is scoped inside the session's own origin: the connection's path, filtered by its
+  token. The relay turns the prefix into the subtree pattern `<prefix>/**`, and the empty prefix into
+  `**`, so an empty prefix is the session's whole scope (`Pattern::subtree` and
+  `run_subscribe_namespace_stream` at `moq-relay-v0.17.18`; `NamespaceServe` scopes it the same way
+  at `moq-relay-v0.22.1`). A probe on 2026-12-08 against ord (0.17.18) used a room-rooted connection
+  to `<token root>/<room>` that published `[alice]`, `[bob]` and `[peers, carol]`, and a sibling room
+  `<room>-sib` that published `[eve]`. Results were the same in 3 of 3 runs:
+  - An empty prefix on the room's connection got the room's three namespaces, then live announces
+    and withdrawals in the room, and never `eve`.
+  - An empty prefix on a connection to the token root got both rooms, each namespace led by its
+    room.
+  - An empty prefix on a bare-host connection got the same namespaces led by the token root, and
+    nothing outside the token's grant.
+  - A prefix equal to a whole namespace, `[alice]` or `[peers, carol]`, got that namespace as the
+    empty suffix, which the SDKs report as the prefix itself.
 - It does not answer an overlapping SUBSCRIBE_NAMESPACE with PREFIX_OVERLAP, as draft-22 §9.15
   requires: a probe on 2026-10-06 held `[a, b, c]` and `[a, b, c, pre]` open on one session, and
   both received the namespace they share. The SDKs refuse an overlapping prefix before sending it, so
@@ -333,8 +348,8 @@ includes routes learned from cluster peers.
   within 0.13 ms of REQUEST_OK in 20 of 20 trials, and with 60 namespaces published on ord and the
   subscriber on fra, within 0.94 ms in 10 of 10
   ([measurement and probe](https://github.com/muxinc/relay-sdks/issues/422#issuecomment-6599550554)).
-  An empty prefix got REQUEST_OK and nothing. The SDK's quiet-window estimate of `loaded` rests on
-  this ([behavior.md](behavior.md#discovery)).
+  A prefix with nothing under it got REQUEST_OK and nothing. The SDK's quiet-window estimate of
+  `loaded` rests on this ([behavior.md](behavior.md#discovery)).
 - The relay also finishes a SUBSCRIBE_NAMESPACE stream on its own only when its origin goes away,
   and then it first sends NAMESPACE_DONE for every namespace (`withdraw_requests` in `publisher.rs`
   at `moq-relay-v0.17.7`).
@@ -1068,8 +1083,12 @@ in the same pull request that changes both cores.
 These are limits of the browser's QUIC stack, not of moq-relay, recorded here with the other
 transport findings. The
 [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits) guide gives the application-facing
-rules. Observed in Chromium 147 (2026-09); they may change between versions, and other browsers are
-untested.
+rules.
+
+### Chromium 147 (2026-09)
+
+Observed in Chromium 147 (2026-09); they may change between versions, and other browsers are
+untested for these limits.
 
 - **Handshake idle timeout, about 4 s.** The effective connect deadline is the smaller of
   `connectTimeoutMs` and about 4 s of silence, so a longer `connectTimeoutMs` never fires on a
@@ -1084,6 +1103,45 @@ untested.
 The Python SDK's aioquic transport behaves differently: it survives outages until the relay's idle
 timeout (10 s from moq-relay 0.17.0, 30 s before), waits out the full connect deadline, and sends
 1200-byte Initials.
+
+### Mac Safari 27.2 (2026-12-09)
+
+- **Frozen incoming unidirectional stream limit (`MAX_STREAMS`).** A tester on Mac Safari 27.2 saw a
+  WebTransport subscriber stop receiving after about 2,800 streams (about 61 s with one group per
+  AAC frame), with the connection staying open and no error, close, or restart; WebSocket never
+  stalled.
+- **Bench reproduction.** Reproduced on Mac Safari 27.2 with no relay and no SDK, using a bare
+  `aioquic` WebTransport server opening 350-byte unidirectional streams on a timer and a page
+  accepting them:
+  - Safari grants 100 incoming unidirectional streams initially (`initial_max_streams_uni = 100`),
+    raises its `MAX_STREAMS` limit only while roughly the 50th to 100th streams of the connection
+    close, and never raises it again for the life of the connection.
+  - Across runs at 1, 10, 47, and 200 streams/s, the limit froze between 6,080 and 7,444 streams
+    (7,393 in orderly runs at 1, 10, and 47 streams/s; 7,384–7,386 at 200 streams/s): a lifetime
+    stream count, not a rate or duration limit.
+  - Server-reset streams and streams held open among the first 100 lowered the frozen limit (down to
+    6,080 when 1 in 10 streams was reset).
+  - Once the limit is spent, the server blocks on stream credit while the page's `WebTransport`
+    stays `ready` with no error; watched blocked for two minutes without recovering.
+  - Client-side stream handling did not move the limit: reading every stream to completion,
+    cancelling every stream, and never reading them all froze at 7,393. There is no client-side
+    workaround on WebTransport and no API exposing the limit.
+- **Effect on MoQ subscriptions.** moq-relay sends each group on its own unidirectional stream, so
+  the budget is spent per group across every track on the connection:
+
+  | Streams per second | Lasts, at 2,800 | Lasts, at 7,400 |
+  | --- | --- | --- |
+  | 47 (one group per AAC frame, `grouping: 'frame'`) | about 1 min | about 2.6 min |
+  | 1 (1 s audio groups, audio only) | about 47 min | about 2 h |
+
+  Longer groups postpone the stall without removing it, and the publisher chooses the grouping, not
+  the subscriber. Because WebTransport connects and completes SETUP before stalling,
+  `withWebSocketFallback()` keeps it; Safari applications must pass `createWebSocketTransport()`
+  directly ([Safari](../docs/guides/connecting.md#safari)).
+- **Limits of the evidence.** Only Mac Safari 27.2 was measured; iOS Safari and other Safari
+  versions were not tested. The bench never froze as low as the tester's 2,800; that relay traffic
+  at join freezes the limit lower is an inference, not measured against a relay. No Apple or WebKit
+  bug has been filed yet, so there is no bug link to cite.
 
 ## QMux over WebSocket
 

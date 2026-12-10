@@ -42,9 +42,9 @@ group. Later groups keep arriving, so a viewer can receive them out of order. Th
 [frame sequencer](#lateness-drop-instead-of-stall) puts them back in order or drops the ones that
 are too late.
 
-On a network that blocks UDP, the TypeScript SDK can carry MOQT on QMux over a WebSocket instead, if
-you opt in with the `@caprid/relay-websocket` package
-([networks without UDP](guides/connecting.md#networks-without-udp-typescript)). The Python SDK has
+On a network that blocks UDP, or in Safari, the TypeScript SDK can carry MOQT on QMux over a
+WebSocket instead, but only if you opt in with the `@caprid/relay-websocket` package
+([networks without UDP and Safari](guides/connecting.md#networks-without-udp-typescript)). The Python SDK has
 no equivalent. A WebSocket runs over TCP, which also resends, but every track shares one ordered byte
 stream, so one lost packet holds up all of them until TCP resends it, and a make-before-break track
 switch queues the new track behind the old one
@@ -198,14 +198,22 @@ need.
   asked for ([stay connected](guides/connecting.md#token-expiry-and-proactive-rotation)). `staleAfterMs`
   resubscribes a track that went silent.
 - **Browser limits.** Chromium 147 closed a QUIC connection that heard nothing for about 5 s with
-  data outstanding, even after the network came back. Other browsers are untested
-  ([browser transport limits](guides/errors-and-recovery.md#browser-transport-limits)). A longer outage needs a new
-  connection, and a supervised connection opens one for you
+  data outstanding, even after the network came back (other browsers are untested for this timeout).
+  On Mac Safari 27.2 (2026-12-09), Safari's QUIC stack stopped raising its incoming unidirectional
+  stream limit (`MAX_STREAMS`) early in the connection, stalling WebTransport subscribers silently
+  once that lifetime count ran out, with no error or close (iOS Safari and other Safari versions
+  were not measured;
+  [browser transport limits](guides/errors-and-recovery.md#browser-transport-limits)). A longer
+  outage needs a new connection, and a supervised connection opens one for you
   ([publisher recovery](../spec/publisher-recovery.md)).
-- **Networks without UDP.** In TypeScript, opt in with `withWebSocketFallback()` from
-  `@caprid/relay-websocket`. It starts a WebSocket alongside WebTransport after 250 ms, so a network
-  that blocks UDP still connects, with the [costs above](#retransmission). Default connections never
-  fall back, and Python has no WebSocket transport.
+- **Networks without UDP, and Safari.** In TypeScript, pass `withWebSocketFallback()` from
+  `@caprid/relay-websocket` on networks that may block UDP: it starts a WebSocket alongside
+  WebTransport after 250 ms, with the [costs above](#retransmission). The SDK does not pick a
+  transport by browser, so for Safari configure `createWebSocketTransport()` yourself instead of
+  `withWebSocketFallback()`, because WebTransport
+  connects and completes SETUP before stalling on its incoming stream limit
+  ([Safari](guides/connecting.md#safari)). Default connections never fall back, and Python has no
+  WebSocket transport.
 
 ## Not available yet
 

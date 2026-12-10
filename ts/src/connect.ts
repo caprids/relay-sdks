@@ -42,7 +42,7 @@ import {
   type TypedSwitchableHandlers,
 } from './switchable.js';
 import { type TypedTrack, trackNameOf, valueHandlers } from './typed-track.js';
-import { namespaceFields, trackName } from './validation.js';
+import { namespaceFields, prefixFields, trackName } from './validation.js';
 
 export type {
   ConnectRelayOptions,
@@ -405,7 +405,7 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
       if (typeof options !== 'object' || options === null)
         throw new TypeError('namespaceEvents takes an options object');
       const { prefix: given, capacity, signal } = options;
-      const prefix = namespaceFields(given);
+      const prefix = prefixFields(given);
       assertOpen();
       return createNamespaceEvents(
         { subscribeNamespace: (...args) => connected.subscribeNamespace(...args), observeClosed, prefixes },
