@@ -4,9 +4,10 @@ The Relay SDK's transport adapter for QMux over WebSocket. It carries MOQT on
 [QMux](https://datatracker.ietf.org/doc/draft-ietf-quic-qmux/), which runs QUIC's streams over a reliable byte stream
 (wire format `qmux-01`), inside one WebSocket connection. moq-relay serves it on TCP 443
 ([draft-lcurley-qmux-websocket](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-qmux-websocket.md)). The
-adapter reaches the relay where WebTransport cannot or stalls: on networks that block UDP, in browsers whose
-WebTransport cannot negotiate protocols, and in Safari, where WebTransport stalls after a fixed lifetime count of
-incoming streams. It works in browsers and in Node 24.
+adapter reaches the relay where WebTransport cannot: on networks that block UDP, and in browsers whose WebTransport
+cannot negotiate protocols. It is also the transport to configure for Safari, whose WebTransport stalls after a fixed
+number of incoming streams ([Safari](#safari)). It works in browsers and in Node 24. Nothing uses it unless you pass
+it as `createTransport`.
 
 It follows the transport adapter contract in [`spec/transport-adapter.md`](https://github.com/caprids/relay-sdks/blob/main/spec/transport-adapter.md), with
 the deviations recorded there, and passes its conformance suite in Node, Chromium, Firefox and WebKit. QMux comes from
@@ -55,8 +56,9 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
 
 ### Safari
 
-In Safari, pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops raising its incoming
-stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the browser. For Safari,
+configure the WebSocket transport yourself: pass `createWebSocketTransport()` as `createTransport`. Safari's
+WebTransport stops raising its incoming stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops
 receiving once that limit is used up: after a minute or two with one audio group per frame. The connection stays
 `ready`, with no error and no close.
 
@@ -65,14 +67,13 @@ connect, and here WebTransport connects and works before it stalls. Measured on 
 [Browser QUIC limits](https://github.com/caprids/relay-sdks/blob/main/spec/relay-interop.md#browser-quic-limits) has
 the figures.
 
-The SDK has no built-in Safari switch, so the application chooses the transport. Browser detection is the
-application's own:
+Which browsers get WebSocket is your application's decision and its own browser check. For example:
 
 ```ts
 import { connectRelaySubscriber } from '@caprid/relay';
 import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 
-// Example browser check only; browser detection is the application's own.
+// isSafari() is your application's own function. The SDK has no browser check and never picks a transport by browser.
 const createTransport = isSafari() ? createWebSocketTransport() : withWebSocketFallback();
 
 const subscriber = await connectRelaySubscriber({ url, getToken, createTransport });

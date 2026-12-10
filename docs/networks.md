@@ -43,7 +43,7 @@ group. Later groups keep arriving, so a viewer can receive them out of order. Th
 are too late.
 
 On a network that blocks UDP, or in Safari, the TypeScript SDK can carry MOQT on QMux over a
-WebSocket instead, if you opt in with the `@caprid/relay-websocket` package
+WebSocket instead, but only if you opt in with the `@caprid/relay-websocket` package
 ([networks without UDP and Safari](guides/connecting.md#networks-without-udp-typescript)). The Python SDK has
 no equivalent. A WebSocket runs over TCP, which also resends, but every track shares one ordered byte
 stream, so one lost packet holds up all of them until TCP resends it, and a make-before-break track
@@ -208,8 +208,9 @@ need.
   ([publisher recovery](../spec/publisher-recovery.md)).
 - **Networks without UDP, and Safari.** In TypeScript, pass `withWebSocketFallback()` from
   `@caprid/relay-websocket` on networks that may block UDP: it starts a WebSocket alongside
-  WebTransport after 250 ms, with the [costs above](#retransmission). In Safari, pass
-  `createWebSocketTransport()` directly instead of `withWebSocketFallback()`, because WebTransport
+  WebTransport after 250 ms, with the [costs above](#retransmission). The SDK does not pick a
+  transport by browser, so for Safari configure `createWebSocketTransport()` yourself instead of
+  `withWebSocketFallback()`, because WebTransport
   connects and completes SETUP before stalling on its incoming stream limit
   ([Safari](guides/connecting.md#safari)). Default connections never fall back, and Python has no
   WebSocket transport.

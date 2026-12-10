@@ -516,8 +516,8 @@ and cannot tell these cases apart from other losses. Plan for:
 - **Networks that carry only small packets.** Some tunnels and VPNs with a small MTU never let the
   handshake through, and the connect fails as above.
 - **Safari's incoming stream limit.** A WebTransport subscriber in Safari stops receiving after a
-  fixed number of incoming streams, with no error or close. Use `createWebSocketTransport()` there
-  ([Safari](#safari)).
+  fixed number of incoming streams, with no error or close. The SDK does not avoid this for you:
+  configure `createWebSocketTransport()` for Safari yourself ([Safari](#safari)).
 
 The first three figures come from Chromium 147 (2026-09), and the incoming stream limit from Mac
 Safari 27.2 (2026-12-09); other browsers and Safari versions are untested and may differ.
@@ -578,11 +578,11 @@ and the keep-alive runs with them.
 ## Networks without UDP: QMux over WebSocket
 
 WebTransport and native QUIC both need UDP. The relay is still reachable over TCP 443 on a network
-that blocks UDP, from a browser without a WebTransport that can negotiate protocols (Firefox before
-155, older Safari), and in Safari, where WebTransport stalls after a fixed lifetime count of
-incoming streams ([Safari](#safari)). Caprid's relays serve MOQT on QMux over a WebSocket there. The
-optional [`@caprid/relay-websocket`](packages/relay-websocket/README.md) package is that transport.
-Nothing changes unless you pass it as `createTransport`:
+that blocks UDP, and from a browser without a WebTransport that can negotiate protocols (Firefox
+before 155, older Safari). Caprid's relays serve MOQT on QMux over a WebSocket there. The optional
+[`@caprid/relay-websocket`](packages/relay-websocket/README.md) package is that transport. Nothing
+changes unless you pass it as `createTransport`: the SDK never chooses WebSocket on its own, in any
+browser, and that includes Safari, where you should configure it ([Safari](#safari)):
 
 ```ts
 import { connectRelayPublisher, connectRelaySubscriber } from '@caprid/relay';
@@ -644,8 +644,10 @@ own deviations from the transport contract.
 
 ### Safari
 
-In Safari, pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops
-raising its incoming stream limit early in a connection, and the relay sends each group on a stream
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the
+browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()`
+as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a
+connection, and the relay sends each group on a stream
 of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with
 one audio group per frame. The connection stays `ready`, with no error and no close.
 
@@ -654,15 +656,14 @@ is slow to connect, and here WebTransport connects and works before it stalls. L
 postpone the stall and do not remove it. Measured on Mac Safari 27.2 only:
 [Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits) has the figures.
 
-The SDK has no built-in Safari switch, so the application chooses the transport. Browser detection
-is your application's own; pass `createWebSocketTransport()` in Safari and `withWebSocketFallback()`
-elsewhere:
+Which browsers get WebSocket is your application's decision and its own browser check. For
+example, `createWebSocketTransport()` in Safari and `withWebSocketFallback()` elsewhere:
 
 ```ts
 import { connectSupervisedSubscriber } from '@caprid/relay';
 import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 
-// Example browser check only; browser detection is the application's own.
+// isSafari() is your application's own function. The SDK has no browser check and never picks a transport by browser.
 const createTransport = isSafari() ? createWebSocketTransport() : withWebSocketFallback();
 
 const subscriber = await connectSupervisedSubscriber({ getToken, createTransport });

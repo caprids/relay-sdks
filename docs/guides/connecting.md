@@ -127,7 +127,7 @@ By default:
 
 ### Networks without UDP (TypeScript)
 
-Where UDP is blocked, the browser lacks WebTransport protocol negotiation (Firefox before 155, older Safari), or the browser is Safari, opt into QMux over WebSocket (TCP 443) with [`@caprid/relay-websocket`](../../ts/packages/relay-websocket/README.md). Keep the `https://` endpoint URL; the adapter dials `wss://` on the same host and port.
+Where UDP is blocked, the browser lacks WebTransport protocol negotiation (Firefox before 155, older Safari), opt into QMux over WebSocket (TCP 443) with [`@caprid/relay-websocket`](../../ts/packages/relay-websocket/README.md). The SDK never chooses WebSocket on its own, in any browser: for [Safari](#safari) you configure it. Keep the `https://` endpoint URL; the adapter dials `wss://` on the same host and port.
 
 ```ts
 import { connectSupervisedSubscriber } from '@caprid/relay';
@@ -143,7 +143,7 @@ const subscriber = await connectSupervisedSubscriber({
   }),
 });
 
-// Or force WebSocket (required for Safari; works in browsers and Node)
+// Or force WebSocket (browser or Node)
 const wsOnly = await connectSupervisedSubscriber({
   getToken,
   createTransport: createWebSocketTransport(),
@@ -166,17 +166,17 @@ showTransport(subscriber.framing);
 
 #### Safari
 
-In Safari, pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with one audio group per frame. The connection stays `ready`, with no error and no close.
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with one audio group per frame. The connection stays `ready`, with no error and no close.
 
 `withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or is slow to connect, and here WebTransport connects and works before it stalls. Measured on Mac Safari 27.2 only: [Browser QUIC limits](../../spec/relay-interop.md#browser-quic-limits) has the figures.
 
-The SDK has no built-in Safari switch, so the application chooses the transport. Browser detection is your application's own:
+Which browsers get WebSocket is your application's decision and its own browser check. For example:
 
 ```ts
 import { connectSupervisedSubscriber } from '@caprid/relay';
 import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 
-// Example browser check only; browser detection is the application's own.
+// isSafari() is your application's own function. The SDK has no browser check and never picks a transport by browser.
 const createTransport = isSafari() ? createWebSocketTransport() : withWebSocketFallback();
 
 const subscriber = await connectSupervisedSubscriber({ getToken, createTransport });
