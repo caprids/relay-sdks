@@ -94,7 +94,8 @@ against that file.
   ready before the WebTransport handshake completed) or `failed` (the handshake failed, including
   after the WebSocket dial had started as `slow`, or the session moved because the WebSocket was
   ready before the relay's SETUP arrived over WebTransport). When WebTransport was dialed again,
-  the report's error is the last dial's failure, and a WebTransport dial made again that carries the
+  the report's error is the last dial's handshake failure, or, when that dial was ready and the
+  session moved because the WebSocket was ready before its SETUP, the error saying so; a WebTransport dial made again that carries the
   session leaves the connection's report as it was, `failed`, with framing `webtransport`, and
   `onFallback` is not called. When WebTransport was ready by the end
   of the head start but its SETUP had not arrived, the report says `slow` with an error naming the

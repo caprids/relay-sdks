@@ -962,6 +962,32 @@ describe('withWebSocketFallback when WebTransport fails while the WebSocket dial
     }
   });
 
+  it('moves to a WebSocket that is ready before the SETUP arrives on a WebTransport dial made again', async () => {
+    const held = await heldServer(origin);
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const webTransport = fakeWebTransport(['fail', 'succeed']);
+      const onFallback = vi.fn();
+      const connected = accepting(held);
+      const transport = new FallbackTransport(`${held.origin}/`, ['moqt-22'], { onFallback });
+      await connected;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(webTransport.dialled).toHaveLength(2);
+      await transport.ready;
+      expect(transport.framing).toBe('webtransport');
+      held.release();
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(transport.framing).toBe('websocket'));
+      expect(webTransport.closed).toBe(2);
+      expect(onFallback).toHaveBeenCalledOnce();
+      expect(transport.fallback).toMatchObject({ from: 'webtransport', to: 'websocket', reason: 'failed' });
+      expect(String(transport.fallback?.error)).toMatch(/no SETUP over WebTransport before the WebSocket was ready/);
+      transport.close();
+    } finally {
+      await stop(held);
+    }
+  });
+
   it('reports a WebTransport dial made again that the runtime refuses, and makes no further one', async () => {
     const held = await heldServer(origin);
     try {
