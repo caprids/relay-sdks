@@ -12,11 +12,13 @@ import {
   createFrameSequencer,
   createPlayoutClock,
   LOC_TIMESTAMP,
+  type MsfAudioCatalogTrack,
+  type MsfCatalogTrack,
   opusPacketDurationUs,
   type PlayoutClock,
   warmAudioPlayer,
 } from '@caprid/moq-media';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { createFrameReader } from '../src/frame-reader.js';
 
 // A fake Web Audio graph that runs the player's real worklet source: the context renders 128-frame quanta through each
@@ -920,7 +922,15 @@ describe('audio helpers', () => {
 
   it('builds a decoder config from a catalog track', () => {
     const initData = new Uint8Array([1, 2]);
-    const track = { namespace: ['a'], name: 'audio', packaging: 'loc', isLive: true, codec: 'opus' };
+    const track: MsfAudioCatalogTrack = {
+      kind: 'audio',
+      role: 'audio',
+      namespace: ['a'],
+      name: 'audio',
+      packaging: 'loc',
+      isLive: true,
+      codec: 'opus',
+    };
     expect(audioDecoderConfigFromTrack({ ...track, samplerate: 48_000, channelConfig: '1', initData })).toEqual({
       codec: 'opus',
       sampleRate: 48_000,
@@ -929,8 +939,18 @@ describe('audio helpers', () => {
     });
     expect(audioDecoderConfigFromTrack(track)).toEqual({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 });
     expect(() => audioDecoderConfigFromTrack({ ...track, channelConfig: '5.1' })).toThrow(/channel count/);
-    const { codec: _, ...uncoded } = track;
-    expect(() => audioDecoderConfigFromTrack(uncoded)).toThrow(/codec/);
+  });
+
+  it('takes only an audio track, which always has a codec', () => {
+    const fields = { namespace: ['a'], name: 'audio', packaging: 'loc', isLive: true };
+    const other: MsfCatalogTrack = { kind: 'other', ...fields, role: 'audio', codec: 'opus' };
+    const uncoded = { kind: 'audio', role: 'audio', ...fields } as const;
+    expectTypeOf(audioDecoderConfigFromTrack).parameter(0).toEqualTypeOf<MsfAudioCatalogTrack>();
+    expectTypeOf(audioDecoderConfigFromTrack).toBeCallableWith({ ...uncoded, codec: 'opus' });
+    // @ts-expect-error a track must be narrowed to an audio track first, as `kind === 'audio'` does.
+    expectTypeOf(audioDecoderConfigFromTrack).toBeCallableWith(other);
+    // @ts-expect-error an audio track declares a codec.
+    expectTypeOf(audioDecoderConfigFromTrack).toBeCallableWith(uncoded);
   });
 });
 

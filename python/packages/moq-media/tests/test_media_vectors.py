@@ -4,7 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_type
 
 import pytest
 
@@ -575,7 +575,7 @@ def test_namespace_must_not_be_a_bare_string() -> None:
 def _track(
     name: str, *, role: str | None = "audio", render_group: int | None = 1, namespace: tuple[str, ...] = ("room",)
 ):
-    return media.MsfCatalogTrack(
+    return media.MsfOtherCatalogTrack(
         namespace=namespace, name=name, packaging="loc", is_live=True, role=role, render_group=render_group
     )
 
@@ -610,3 +610,46 @@ def test_find_replacement_track_does_not_count_a_same_named_track_of_another_nam
     current = _track("audio")
     replacement = _track("audio-2")
     assert media.find_replacement_track(current, [_track("audio", namespace=("other",)), replacement]) is replacement
+
+
+_KINDS = b"""{"version":"draft-01","tracks":[
+{"name":"video","role":"video","codec":"vp8","width":640},
+{"name":"audio","role":"audio","codec":"opus","samplerate":48000},
+{"name":"uncoded","role":"video"}]}"""
+
+
+def test_parsed_tracks_narrow_on_kind_to_a_track_that_has_a_codec() -> None:
+    tracks = media.parse_msf_catalog(_KINDS, catalog_namespace=["room"]).tracks
+    assert [(track.kind, track.role) for track in tracks] == [
+        ("video", "video"),
+        ("audio", "audio"),
+        ("other", "video"),
+    ]
+    assert [type(track) for track in tracks] == [
+        media.MsfVideoCatalogTrack,
+        media.MsfAudioCatalogTrack,
+        media.MsfOtherCatalogTrack,
+    ]
+    for track in tracks:
+        # ty checks these: a kind narrows the union, and any role's field reads without narrowing.
+        assert_type(track.width, int | None)
+        assert_type(track.samplerate, int | None)
+        assert_type(track.codec, str | None)
+        if track.kind == "video":
+            assert_type(track, media.MsfVideoCatalogTrack)
+            assert_type(track.codec, str)
+        elif track.kind == "audio":
+            assert_type(track.codec, str)
+        else:
+            assert_type(track, media.MsfOtherCatalogTrack)
+            assert_type(track.codec, str | None)
+
+
+def test_a_media_track_without_a_codec_is_other() -> None:
+    [track] = media.parse_msf_catalog(
+        b'{"version":"draft-01","tracks":[{"name":"a","role":"audio","codec":"","samplerate":48000}]}',
+        catalog_namespace=["room"],
+    ).tracks
+    assert track == media.MsfOtherCatalogTrack(
+        namespace=("room",), name="a", packaging="", is_live=False, role="audio", codec="", samplerate=48_000
+    )

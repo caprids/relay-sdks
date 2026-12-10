@@ -1558,6 +1558,9 @@ if (!video || track.hasDemand) encoder.encode(frame, { keyFrame });
 
 A player reads the same tracks back. Read the catalog first. `parseMsfCatalog` from
 [@caprid/moq-media](packages/moq-media/README.md) lists the tracks and their decoder configurations.
+Pick a track by its `kind`: `tracks.find((track) => track.kind === 'video')` is a video track with a
+codec, which `videoDecoderConfigFromTrack` takes. A track with role `video` but no codec has kind
+`'other'`, so the find skips it instead of handing the decoder a track it cannot decode.
 After a stall, a track's objects can arrive out of order across group streams, and a raw
 subscription delivers them as they arrive.
 

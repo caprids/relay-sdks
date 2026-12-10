@@ -2254,7 +2254,13 @@ to both languages.
   empty string and absent `isLive` as false. `initRef` resolves through `initDataList` to bytes.
   An unresolved reference leaves the track without init data. A video `rotation` is read only when
   it is 0, 90, 180 or 270, and `flip` only when it is a boolean (TypeScript; Python ignores both for
-  now). Every builder document must read
+  now). Every parsed track has a `kind`. It is `video` or `audio` only when the track's role is that
+  role and it declares a non-empty string codec, and such a track carries only its own role's
+  fields: the decoder-config helpers take only these two kinds, so their codec is always present.
+  Every other track is `other` and keeps its declared role, codec, and every field the reader
+  understands. That includes a `video` or `audio` track without a usable codec, which no decoder
+  can be built for, so a player that narrows on `kind` never picks it. Narrow on `kind`, not
+  `role`. Every builder document must read
   back as its vector's `parsed` value. `groupMsfTracks` / `group_msf_tracks` groups parsed tracks
   into the sets a viewer picks one track from: tracks sharing a render group and an alternate group
   form one set, every other track is a set of its own, and sets are ordered by their first track.

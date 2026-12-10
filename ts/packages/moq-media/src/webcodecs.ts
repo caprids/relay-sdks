@@ -5,7 +5,7 @@ import type { AudioTrackInfo, VideoTrackInfo } from './catalog.js';
 import { avcCodecString } from './h264.js';
 import { hevcCodecString, hevcHasParameterSets, parseHevcConfigurationRecord } from './h265.js';
 import { type LocPropertiesOptions, locProperties } from './loc.js';
-import type { MsfCatalogTrack } from './parse-catalog.js';
+import type { MsfAudioCatalogTrack, MsfVideoCatalogTrack } from './parse-catalog.js';
 
 function copyDescription(description: AllowSharedBufferSource | undefined): Uint8Array | undefined {
   if (!description || description.byteLength === 0) return undefined;
@@ -138,8 +138,7 @@ export function audioTrackFromDecoderConfig(config: AudioDecoderConfig): AudioTr
  * The decoder config for a catalog's audio track: its codec, sample rate (default 48 kHz) and channel count (default
  * 2), and its init data as the description.
  */
-export function audioDecoderConfigFromTrack(track: MsfCatalogTrack): AudioDecoderConfig {
-  if (!track.codec) throw new Error(`Track ${track.name} declares no codec`);
+export function audioDecoderConfigFromTrack(track: MsfAudioCatalogTrack): AudioDecoderConfig {
   const channels = track.channelConfig === undefined ? 2 : Number(track.channelConfig);
   if (!Number.isSafeInteger(channels) || channels < 1) {
     throw new Error(`Track ${track.name} declares channels ${track.channelConfig} that are not a channel count`);
@@ -160,8 +159,7 @@ export function audioDecoderConfigFromTrack(track: MsfCatalogTrack): AudioDecode
  * `displayHeight` are then the turned size. It sets `optimizeForLatency`, because a live player needs each frame as
  * soon as it decodes.
  */
-export function videoDecoderConfigFromTrack(track: MsfCatalogTrack): VideoDecoderConfig {
-  if (!track.codec) throw new Error(`Track ${track.name} declares no codec`);
+export function videoDecoderConfigFromTrack(track: MsfVideoCatalogTrack): VideoDecoderConfig {
   // `rotation` and `flip` are newer than the DOM typings; a browser without them ignores them.
   const orientation: { rotation?: number; flip?: boolean } = {
     ...(track.rotation ? { rotation: track.rotation } : {}),
