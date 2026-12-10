@@ -126,6 +126,13 @@ each section says what changed and what to do about it. How to cut a release is 
   `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`. `@caprid/relay` now also exports
   `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. The raw `{ type, value }`
   shape is still accepted everywhere. Nothing to change in an application.
+- `@caprid/moq-media`: with a `reorderWindowUs` above 0, the frame sequencer keeps a frame of a multi-frame group that
+  arrives after the next group's first, instead of dropping it as behind. The next group now waits, up to the window,
+  while the group before it is still open (its end or reset not yet received), and the late frame goes out in order
+  before it. In a customer's AAC test with 47-frame groups over WebSocket on iOS Safari, such frames arrived 21 to
+  43 ms out of order and were all dropped, even with a 300 ms window. A group's end normally comes with its last
+  frame, so audio in order is not held. The default window of 0, keyframe grouping (video), and the Python sequencer
+  are unchanged.
 - Docs only, no code change:
   - Documented that the SDK still defaults to WebTransport in Safari, and that an application should configure
     `createWebSocketTransport()` from `@caprid/relay-websocket` for Safari itself, not `withWebSocketFallback()`, (`ts/GUIDE.md`, `ts/README.md`, `ts/packages/relay-websocket/README.md`,

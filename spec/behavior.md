@@ -2619,7 +2619,15 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     missing group (a later object of the last group taken is not held), until
     the window has passed since that frame's group arrived (on the clock's local time). A missing
     group that arrives in time goes out in order with no `gap`. After the window the waiting frames
-    go out with `gap`. A group that ended or was reset with nothing in it releases the wait at once,
+    go out with `gap`. A newer group's frames wait the same way while the group taken before them
+    is still open (neither its end nor a reset has arrived), since a later object of it may still
+    come: with groups of several frames, the last frame of one group can arrive after the next
+    group's first, on a stream of its own (a customer's AAC test, with 47-frame groups over
+    WebSocket on iOS Safari, had such frames 21 to 43 ms out of order). That frame then goes out in
+    order, before them, and the wait ends with the group's end or reset. When the window ends first,
+    the newer frames go out with no `gap` (nothing was seen missing), and the open group's later
+    objects are behind. A group's end normally comes with its last frame, so frames in order are
+    not held. A group that ended or was reset with nothing in it releases the wait at once,
     whenever its end arrived, before the first delivery or after a restart included.
     A frame that turns late while it waits is dropped as late. For a reader that wants every frame
     of a talker, the window should be at least the publisher's delivery timeout (audio's default is
