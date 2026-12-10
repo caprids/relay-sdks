@@ -242,6 +242,9 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   if (keyframeGrouping && playout) throw new RangeError('timestampPlayout applies to frame grouping only');
   // How far ahead of the position a frame may arrive before the sequencer resyncs forward.
   const aheadUs = () => (playout ? playout.horizonUs : clock.targetLatencyUs);
+  // Under frame grouping a resync anchors the clock on the frame it delivers; timestamp playout keeps a position of its
+  // own until the player reports instead. Under keyframe grouping the player anchors it when it shows the keyframe.
+  const anchorsResync = !keyframeGrouping && !playout;
   const maxHeld = playout
     ? Math.max(MAX_HELD_FRAMES, Math.ceil(playout.horizonUs / SHORTEST_FRAME_US))
     : MAX_HELD_FRAMES;
@@ -311,6 +314,18 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   let lateLatestUs = 0;
   // A catch-up was signalled and no frame has been delivered since: it is not signalled again until one is.
   let caughtUp = false;
+  // Frame grouping: the subscription was replaced after a catch-up this sequencer signalled, and no frame of the
+  // replacement has been delivered against a position yet. The replacement starts at the live edge, so a frame of it
+  // that is late is late against a clock on another timeline, not behind a backlog: it resyncs at once.
+  let liveEdge = false;
+  // Frame grouping: when the latest object of this subscription arrived, on the clock's local time.
+  let lastArrivalUs: number | undefined;
+  // Frame grouping: a frame that arrived after nothing had for at least the target latency, and how long that was.
+  const resumed = new WeakMap<SequencedFrame, number>();
+  // Frame grouping: the sequencer reset the clock for a resync, and the frame it delivers next anchors it.
+  let anchorNext = false;
+  // The next delivery is a resync on the live edge after a catch-up: it does not arm the catch-up again.
+  let keepCaughtUp = false;
   // The group of the last frame delivered, under either grouping, for `missingGroups`; reset with the group IDs.
   let lastGroupOut: number | undefined;
   // Under a reorder window, the highest group an end or reset with nothing in it said was over. It moves no floor: a
@@ -425,7 +440,14 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
         : frame
     );
     lateSinceUs = undefined;
-    caughtUp = false;
+    if (!keepCaughtUp) caughtUp = false;
+    keepCaughtUp = false;
+    if (anchorNext) {
+      anchorNext = false;
+      // The resync's frame anchors the clock it reset, on this track's timeline: left idle, the next frame another
+      // track shows would anchor it on that track's, which can lead this one's by more than the late-drop limit.
+      if (clock.position() === undefined) clock.due(frame.timestampUs);
+    }
     lastDeliveredUs = frame.timestampUs;
     deliveredSinceRestart = true;
     starve = undefined;
@@ -633,9 +655,20 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
             return waitUs;
           }
         }
+        if (positionUs !== undefined && frame.timestampUs < lateBefore && notBehindBacklog(frame, positionUs)) {
+          // Late, but not behind anything the relay holds: the clock is on another timeline. Resync on it now, in a
+          // poll of its own, rather than drop the talker's audio until a catch-up or a resync.
+          if (out.length > 0) return 0;
+          keepCaughtUp = liveEdge && caughtUp;
+          resyncForward();
+          positionUs = undefined;
+          lateBefore = Number.NEGATIVE_INFINITY;
+        }
         group.frames.delete(objectId);
         floor = id - 1;
         cursor = { groupId: id, nextObjectId: objectId + 1 };
+        // Judged against a position: the replacement after a catch-up is on the clock's timeline now.
+        if (positionUs !== undefined) liveEdge = false;
         if (positionUs !== undefined && frame.timestampUs < lateBefore) {
           stats.late++;
           newestLate = { groupId: id, group: { frames: new Map([[objectId, frame]]), ended: true, reset: false } };
@@ -692,6 +725,21 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
     pending = pending === 'restart' ? 'restart' : 'resync';
     starve = undefined;
     newestLate = undefined;
+    anchorNext = anchorsResync;
+    liveEdge = false;
+  };
+
+  // A late frame that no relay backlog explains, judged while no audio report paces the clock (one that does is this
+  // track's own audio, or another audio track's, and audio is the master): the first frame of the live-edge
+  // replacement after a catch-up, or a frame that ended a silence of at least the target latency and is late by less
+  // than half that silence. Audio a relay held through a stall arrives about as late as the stall was long; audio sent
+  // after a mute, judged against a position that another track anchored or the wall clock carried through the silence,
+  // is late only by how far that position leads this track's timeline.
+  const notBehindBacklog = (frame: SequencedFrame, positionUs: number) => {
+    if (clock.mode === 'audio') return false;
+    if (liveEdge) return true;
+    const silenceUs = resumed.get(frame);
+    return silenceUs !== undefined && positionUs - frame.timestampUs < silenceUs / 2;
   };
 
   // Nothing within the budget for a whole target latency: deliver the newest late group or frame, and reset the
@@ -719,6 +767,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
     floor = groupId - 1;
     cursor = undefined;
     pending = pending === 'restart' ? 'restart' : 'resync';
+    anchorNext = anchorsResync;
     if (!keyframeGrouping) return pollFrames(out);
     // From the resynced keyframe on; the clock is idle, so nothing is late until it anchors again.
     cursor = { groupId, nextObjectId: 0 };
@@ -824,6 +873,14 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
         }
         return;
       }
+      let silenceUs: number | undefined;
+      if (!keyframeGrouping) {
+        const arrivedUs = clock.localNow();
+        if (lastArrivalUs !== undefined && arrivedUs - lastArrivalUs >= clock.targetLatencyUs) {
+          silenceUs = arrivedUs - lastArrivalUs;
+        }
+        lastArrivalUs = arrivedUs;
+      }
       if (behind(object.groupId, object.objectId)) {
         stats.behind++;
         return;
@@ -833,7 +890,9 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       // Only a keyframe that can still be delivered reports an interval: an old duplicate must not move the budget.
       if (keyframeGrouping && object.objectId === 0) noteKeyframe(object.groupId, timestampUs);
       group.arrivedUs ??= clock.localNow();
-      group.frames.set(object.objectId, frameOf(object, timestampUs));
+      const frame = frameOf(object, timestampUs);
+      if (silenceUs !== undefined) resumed.set(frame, silenceUs);
+      group.frames.set(object.objectId, frame);
       boundHeld();
     },
     groupEnded,
@@ -852,6 +911,11 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       lateSinceUs = undefined;
       starve = undefined;
       newestLate = undefined;
+      // A catch-up's replacement starts at the live edge, behind no backlog.
+      liveEdge = !keyframeGrouping && caughtUp;
+      lastArrivalUs = undefined;
+      anchorNext = false;
+      keepCaughtUp = false;
       // The new subscription's timestamps need not continue the old one's.
       ownAnchor = undefined;
       leastDelay = undefined;
