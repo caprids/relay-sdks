@@ -3,7 +3,12 @@
  * `connectRelaySubscriber` result, and the test drives what the relay would do to it.
  */
 import type { MoqtObject, RequestError, SubscribeOk } from '../../packages/moq-core/src/index.js';
-import type { RelaySubscriber, RelaySubscriptionHandlers, RelayTrackOptions } from '../../src/connect.js';
+import type {
+  RelaySubscriber,
+  RelaySubscriptionHandlers,
+  RelayTrackOptions,
+  RelayTypedTrackOptions,
+} from '../../src/connect.js';
 import type { TransportFraming } from '../../src/connect-session.js';
 import { RelayError } from '../../src/errors.js';
 import type { NamespaceEvent } from '../../src/namespace-events.js';
@@ -13,6 +18,7 @@ import {
   SubscriptionConnectionClosedError,
   type SubscriptionEnd,
 } from '../../src/subscription.js';
+import { typedRegister } from '../../src/typed-track.js';
 import { CALL_STARTED_AT, type CallStarted } from '../../src/write-slot.js';
 
 export function deferred<T = void>() {
@@ -94,7 +100,7 @@ export function fakePublisher(
       publisher.end();
     },
     [Symbol.asyncDispose]: () => publisher.close(),
-    registerTrack(options) {
+    registerTrack: typedRegister((options) => {
       if (isEnded) throw new RelayError('CLOSED', 'Relay publisher is closed', 'connection');
       if (tracks.has(options.track)) throw new RangeError('Track name is already registered');
       const listeners = new Set<(value: boolean | undefined) => void>();
@@ -219,7 +225,7 @@ export function fakePublisher(
       };
       tracks.set(options.track, track);
       return track.writer;
-    },
+    }),
   };
   return publisher;
 }
@@ -279,7 +285,8 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
       fake.end();
     },
     [Symbol.dispose]: () => fake.close(),
-    subscribe(options, handlers = {}) {
+    // The supervisors subscribe by track name; a typed track's handlers are folded into plain ones before this.
+    subscribe(options: RelayTrackOptions | RelayTypedTrackOptions<unknown>, handlers: RelaySubscriptionHandlers = {}) {
       if (isEnded) throw new RelayError('CLOSED', 'Relay connection is closed', 'connection');
       const subscribed = deferred<SubscribeOk>();
       const endedSub = deferred<SubscriptionEnd>();
@@ -300,7 +307,7 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
       };
       closers.add(onClose);
       const record: FakeSubscription = {
-        options,
+        options: options as RelayTrackOptions,
         handlers,
         cancelled: false,
         fills: [],
@@ -457,7 +464,7 @@ export function fakeSession(expiresAt?: Date, framing: TransportFraming = 'webtr
     return {
       namespace: [...namespace],
       announced: Promise.resolve(),
-      registerTrack: (options) => publisher.registerTrack(options),
+      registerTrack: publisher.registerTrack,
       registerStoredTrack: (options) => publisher.registerStoredTrack(options),
       serveNamespace: (options) => publisher.serveNamespace(options),
       closed: publisher.closed,

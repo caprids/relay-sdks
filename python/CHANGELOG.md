@@ -6,6 +6,16 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: typed tracks (#616), as in the TypeScript SDK. `define_track(name, codec)` pairs a track name with a
+  `PayloadCodec` (`encode(value) -> bytes`, `decode(payload) -> value`), and `json_codec(parse)` makes one for JSON
+  (`json_codec(Model.model_validate)` with pydantic, or a plain function). Pass the `TypedTrack` wherever a live track
+  name goes: `register_track` returns a `TypedTrackWriter` with `write_value` (its groups are `TypedGroupWriter`s),
+  and `subscribe`, `subscribe_switchable` and `want` take `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and
+  `TypedWantHandlers`, which add `on_value` and `on_decode_error`. Status-only objects never reach the codec, and a
+  decode error skips the object. `TypedTrack.read(obj)` decodes one object by hand. `caprid_relay.media` adds
+  `LatestValueReader(..., codec=...)`, whose `on_value` and `late` get decoded values, with a new
+  `LatestValueStats.undecodable` counter, and `TypedDocumentService` for a typed writer. Additive: track names and
+  bytes work as before.
 - **Breaking**, `caprid-moq-media`: `build_msf_catalog` no longer publishes a wrong catalog without saying so
   (#618). Both cases used to succeed and break playback far from the call.
   - An H.264 (`avc1`/`avc3`) `VideoTrackInfo` without non-empty `init_data` raises `ValueError`. It used to be left

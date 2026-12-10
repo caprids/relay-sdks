@@ -37,14 +37,20 @@ import {
   type SupervisedStatus,
   sleep,
 } from './supervision.js';
+import { type RegisterTrack, typedRegister } from './typed-track.js';
 import { trackName, trackPropertyPairs } from './validation.js';
 
 /** One connection as a supervisor sees it, whatever opened it. */
+/** A publication on one connection, as supervised tracks use it: they register by name on each generation. */
+type GenerationPublication = Pick<RelayPublication, 'closed' | 'close'> & {
+  registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+};
+
 export interface SupervisedConnection {
   /** The subscribing side; absent on a connection that only publishes. */
   readonly subscriber?: RelaySubscriber | undefined;
   /** Announce `namespace` on this connection; absent on a connection that only subscribes. */
-  publish?(namespace: string[]): Pick<RelayPublication, 'registerTrack' | 'closed' | 'close'>;
+  publish?(namespace: string[]): GenerationPublication;
   readonly closed: Promise<{ error?: unknown }>;
   readonly expiresAt: Date | undefined;
   /** Which transport carries the connection: the connection's own `framing`. */
@@ -99,7 +105,7 @@ export interface SupervisedPublicationState {
   readonly root: readonly string[];
   /** The namespace this publication serves on the live generation, or `undefined` between connections. */
   readonly namespace: string[] | undefined;
-  registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  readonly registerTrack: RegisterTrack;
   /** End the publication's tracks and withdraw it from every connection, draining as a publication's close does. */
   close(): Promise<void>;
 }
@@ -179,7 +185,7 @@ interface Live extends Connection {
 
 interface PublicationGeneration extends TrackGeneration {
   namespace: string[];
-  publisher: Pick<RelayPublication, 'registerTrack' | 'closed' | 'close'>;
+  publisher: GenerationPublication;
 }
 
 interface Publication {
@@ -914,7 +920,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         const state = current?.publications.get(publication);
         return state ? [...state.namespace] : undefined;
       },
-      registerTrack(trackOptions) {
+      registerTrack: typedRegister((trackOptions) => {
         if (typeof trackOptions !== 'object' || trackOptions === null) {
           throw new TypeError('registerTrack takes an options object');
         }
@@ -945,7 +951,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         const state = current?.publications.get(publication);
         if (state) supervised.bind(state);
         return supervised.writer;
-      },
+      }),
       close() {
         closing ??= (async () => {
           publication.closed = true;
