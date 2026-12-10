@@ -122,6 +122,12 @@ each section says what changed and what to do about it. How to cut a release is 
   `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`. `@caprid/relay` now also exports
   `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. The raw `{ type, value }`
   shape is still accepted everywhere. Nothing to change in an application.
+- Docs only, no code change:
+  - Documented that the SDK still defaults to WebTransport in Safari, and that an application should configure
+    `createWebSocketTransport()` from `@caprid/relay-websocket` for Safari itself, not `withWebSocketFallback()`, (`ts/GUIDE.md`, `ts/README.md`, `ts/packages/relay-websocket/README.md`,
+    `docs/guides/connecting.md`, `docs/guides/errors-and-recovery.md`, `docs/networks.md`, `docs/guides/browser-media.md`),
+    and recorded the Mac Safari 27.2 (2026-12-09) incoming `MAX_STREAMS` measurement in
+    [Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits).
 
 ## 0.9.0
 
