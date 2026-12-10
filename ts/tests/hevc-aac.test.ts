@@ -572,12 +572,19 @@ describe('the catalog of an HEVC and AAC file', () => {
       const parsed = parseMsfCatalog(bytes, { catalogNamespace: namespace });
       expect(parsed.tracks.map((track) => track.name)).toEqual(['video', 'audio']);
       const [parsedVideo, parsedAudio] = parsed.tracks;
-      expect(parsedVideo).toMatchObject({ role: 'video', codec, width: 64, height: 64, framerate: 10 });
+      expect(parsedVideo).toMatchObject({ kind: 'video', role: 'video', codec, width: 64, height: 64, framerate: 10 });
       expect(parsedVideo?.initData).toEqual(hvcc);
-      expect(parsedAudio).toMatchObject({ role: 'audio', codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2' });
+      expect(parsedAudio).toMatchObject({
+        kind: 'audio',
+        role: 'audio',
+        codec: 'mp4a.40.2',
+        samplerate: 48000,
+        channelConfig: '2',
+      });
       expect(parsedAudio?.initData).toEqual(ASC);
       expect(hex(parsedAudio?.initData)).toBe('119056e500');
-      expect(audioDecoderConfigFromTrack(parsedAudio!)).toEqual({
+      if (parsedAudio?.kind !== 'audio') throw new Error('expected an audio track');
+      expect(audioDecoderConfigFromTrack(parsedAudio)).toEqual({
         codec: 'mp4a.40.2',
         sampleRate: 48000,
         numberOfChannels: 2,

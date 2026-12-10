@@ -17,6 +17,27 @@ each section says what changed and what to do about it. How to cut a release is 
   refuses UDP, where the WebSocket is ready within the second, sees no retry. When a WebTransport dial made again
   carries the session, the connection's `fallback` still says `failed`, with the last WebTransport failure as its
   `error`, and `onFallback` is not called. Nothing to change in an application.
+- **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617),
+  so checking the kind types the codec as present. `MsfCatalogTrack` is now `MsfVideoCatalogTrack | MsfAudioCatalogTrack
+  | MsfOtherCatalogTrack`. A track has `kind: 'video'` or `'audio'` only when it declares that role and a non-empty
+  codec, and then `codec` is a `string` and the other role's fields are always `undefined`. Every other track, including
+  a `'video'` or `'audio'` track without a codec, has `kind: 'other'` and keeps its declared `role` and codec.
+  `videoDecoderConfigFromTrack` and `audioDecoderConfigFromTrack` take only the matching kind and no longer throw
+  `declares no codec`. To migrate, replace `tracks.find((t) => t.role === 'video')` and the `if (!track.codec)` guard
+  after it with `tracks.find((t) => t.kind === 'video')`. Checking `role` alone no longer narrows to a decodable track.
+  A track built by hand needs a `kind`. Reading a field without narrowing first still compiles. At runtime the only
+  differences are the new `kind` field, and that a `'video'` or `'audio'` track drops the other role's fields if a
+  catalog declares them.
+- `@caprid/relay`: connections, supervisors and event views support `await using`
+  ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
+  `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
+  throws. Each disposer is exactly `close()`: `[Symbol.asyncDispose]` on `RelaySession`, `RelayPublisher`,
+  `SupervisedPublisher` and `SupervisedRelay`, `[Symbol.dispose]` on `RelaySubscriber`, `SupervisedSubscriber`,
+  `SubscriptionEvents` and `NamespaceEvents`. It is installed only where the runtime defines the symbol (current
+  Chromium, Firefox and Node, not every Safari), with no polyfill; elsewhere nothing changes. Writers and publications
+  are not disposable. Two type-checking notes: a hand-written implementation of one of these interfaces, such as a test
+  double, needs the new member, and a consumer that checks library types (`skipLibCheck: false`) needs TypeScript 5.2
+  or later.
 - **Breaking**, `@caprid/moq-media`: `buildMsfCatalog` no longer publishes a wrong catalog without saying so
   (#618). Both cases used to succeed and break playback far from the call.
   - An H.264 (`avc1`/`avc3`) video track without non-empty `initData` throws a `TypeError`. It used to be left out of

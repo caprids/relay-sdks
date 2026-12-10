@@ -5,6 +5,8 @@ import {
   createPlayoutClock,
   createVideoPlayer,
   LOC_TIMESTAMP,
+  type MsfCatalogTrack,
+  type MsfVideoCatalogTrack,
   type PlayoutClock,
   parseMsfCatalog,
   type SequencedFrame,
@@ -15,7 +17,7 @@ import {
   type VideoPlayerOptions,
   videoDecoderConfigFromTrack,
 } from '@caprid/moq-media';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { connectRelayPublisher, connectRelaySubscriber } from '../src/index.js';
 import { createFrameReader, createFrameWriter } from '../src/media.js';
 import { createRelayHub } from './helpers/relay-hub.js';
@@ -618,7 +620,15 @@ describe('canvasRenderer', () => {
 describe('videoDecoderConfigFromTrack', () => {
   it('builds a decoder config from a catalog track', () => {
     const initData = new Uint8Array([1, 2]);
-    const track = { namespace: ['a'], name: 'video', packaging: 'loc', isLive: true, codec: 'avc1.42001f' };
+    const track: MsfVideoCatalogTrack = {
+      kind: 'video',
+      role: 'video',
+      namespace: ['a'],
+      name: 'video',
+      packaging: 'loc',
+      isLive: true,
+      codec: 'avc1.42001f',
+    };
     expect(videoDecoderConfigFromTrack({ ...track, width: 640, height: 360, initData })).toEqual({
       codec: 'avc1.42001f',
       description: initData,
@@ -631,12 +641,30 @@ describe('videoDecoderConfigFromTrack', () => {
       codec: 'avc1.42001f',
       optimizeForLatency: true,
     });
-    const { codec: _, ...uncoded } = track;
-    expect(() => videoDecoderConfigFromTrack(uncoded)).toThrow(/codec/);
+  });
+
+  it('takes only a video track, which always has a codec', () => {
+    const fields = { namespace: ['a'], name: 'video', packaging: 'loc', isLive: true };
+    const other: MsfCatalogTrack = { kind: 'other', ...fields, role: 'video', codec: 'vp8' };
+    const uncoded = { kind: 'video', role: 'video', ...fields } as const;
+    expectTypeOf(videoDecoderConfigFromTrack).parameter(0).toEqualTypeOf<MsfVideoCatalogTrack>();
+    expectTypeOf(videoDecoderConfigFromTrack).toBeCallableWith({ ...uncoded, codec: 'vp8' });
+    // @ts-expect-error a track must be narrowed to a video track first, as `kind === 'video'` does.
+    expectTypeOf(videoDecoderConfigFromTrack).toBeCallableWith(other);
+    // @ts-expect-error a video track declares a codec.
+    expectTypeOf(videoDecoderConfigFromTrack).toBeCallableWith(uncoded);
   });
 
   it("carries the catalog's orientation, which WebCodecs puts on every decoded frame", () => {
-    const track = { namespace: ['a'], name: 'video', packaging: 'loc', isLive: true, codec: 'hvc1.1.6.L93.B0' };
+    const track: MsfVideoCatalogTrack = {
+      kind: 'video',
+      role: 'video',
+      namespace: ['a'],
+      name: 'video',
+      packaging: 'loc',
+      isLive: true,
+      codec: 'hvc1.1.6.L93.B0',
+    };
     expect(videoDecoderConfigFromTrack({ ...track, rotation: 90 })).toEqual({
       codec: 'hvc1.1.6.L93.B0',
       rotation: 90,
@@ -658,7 +686,8 @@ describe('videoDecoderConfigFromTrack', () => {
       video: { codec: 'hvc1.1.6.L93.B0', width: 1920, height: 1080, rotation: 90, flip: true },
     });
     const [video] = parseMsfCatalog(catalog, { catalogNamespace: ['vod', 'clip'] }).tracks;
-    expect(videoDecoderConfigFromTrack(video!)).toMatchObject({
+    if (video?.kind !== 'video') throw new Error('expected a video track');
+    expect(videoDecoderConfigFromTrack(video)).toMatchObject({
       codedWidth: 1920,
       codedHeight: 1080,
       rotation: 90,

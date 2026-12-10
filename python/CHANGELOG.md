@@ -6,6 +6,14 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617), so checking
+  the kind types `codec` as present. `MsfCatalogTrack` is now the union `MsfVideoCatalogTrack | MsfAudioCatalogTrack |
+  MsfOtherCatalogTrack` of frozen dataclasses, and it is no longer a class you can construct. A track has `kind ==
+  "video"` or `"audio"` only when it declares that role and a non-empty codec, and then `codec` is a `str` and the other
+  role's fields are always `None`. Every other track, including a `video` or `audio` track without a codec, is an
+  `MsfOtherCatalogTrack` with its declared `role` and codec. Narrow with `track.kind == "video"` or `isinstance(track,
+  MsfVideoCatalogTrack)`, not `track.role`. Code that constructs `MsfCatalogTrack(...)` constructs one of the three
+  classes instead. Code that only reads fields keeps working.
 - **Breaking**, `caprid-moq-media`: `build_msf_catalog` no longer publishes a wrong catalog without saying so
   (#618). Both cases used to succeed and break playback far from the call.
   - An H.264 (`avc1`/`avc3`) `VideoTrackInfo` without non-empty `init_data` raises `ValueError`. It used to be left
