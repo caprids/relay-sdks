@@ -13,6 +13,8 @@ export {
   type AudioPlayerJoinPhases,
   type AudioPlayerNode,
   type AudioPlayerOptions,
+  type AudioPlayoutDefaults,
+  audioPlayoutDefaults,
   createAudioPlayer,
   opusPacketDurationUs,
   type WarmAudioPlayerOptions,
