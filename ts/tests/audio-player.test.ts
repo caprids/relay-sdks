@@ -1062,6 +1062,30 @@ describe('codecs without loss concealment (AAC)', () => {
     context.outputLatency = 0.3;
     context.render(80);
     expect(later.stats.jitterTargetUs).toBe(160_000);
+    // When it falls back, the floor and the target come back with the ceiling.
+    context.outputLatency = 0;
+    context.render(80);
+    expect(later.stats.jitterTargetUs).toBe(250_000);
+  });
+
+  it('keeps its decoder through a gap right after the first output tells it the frame length', async () => {
+    const { context, player } = await setUp();
+    const input = player.addInput({ decoderConfig: AAC, jitterTargetUs: 20_000 });
+    // Frame 0 decodes before its length is known; frame 2 comes after a loss, with the gap mark and without it.
+    input.push(aacFrame(0));
+    input.push({ ...aacFrame(2), discontinuity: 'gap' });
+    input.push(aacFrame(3));
+    input.push(aacFrame(5));
+    expect(input.stats).toMatchObject({ decoded: 4, decoderResets: 0 });
+    expect(FakeAacDecoder.instances).toHaveLength(1);
+    // Each frame plays at its own time: frames 1 and 4 are silence.
+    const played = context.render(150).get(nodeOf(context)) ?? [];
+    // The tone's first sample is 0: frame 0 starts one before the first sound.
+    const start = played.findIndex((sample) => sample !== 0) - 1;
+    const at = (index: number) => played[start + index * AAC_SAMPLES + 100] as number;
+    for (const index of [0, 2, 3, 5]) expect(at(index)).toBeCloseTo(toneAt(index * AAC_SAMPLES + 100), 2);
+    for (const index of [1, 4]) expect(at(index)).toBe(0);
+    expect(Math.abs(input.stats.concealedUs - 2 * AAC_FRAME_US)).toBeLessThanOrEqual(2);
   });
 
   it('keeps a cut of a frame still decoding after a gap, though its mapped timestamp rounds past the frame’s own', async () => {

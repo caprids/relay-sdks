@@ -193,7 +193,8 @@ function audioPlayerWorklet(name: string): void {
       } else if (command.type === 'ceiling') {
         if (this.floorYields) this.minTarget = Math.min(this.floor, command.maxTargetFrames);
         this.maxTarget = Math.max(this.minTarget, command.maxTargetFrames);
-        this.target = Math.min(this.target, this.maxTarget);
+        // A floor that gave way comes back with the ceiling: the target rises to it, as it never trims to get there.
+        this.target = Math.min(this.maxTarget, Math.max(this.minTarget, this.target));
       } else if (command.type === 'rate') this.rate = command.playbackRate;
       else this.stopped = true;
     }

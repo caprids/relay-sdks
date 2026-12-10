@@ -729,6 +729,9 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   // Where the next frame should start, and the end of the newest frame decoded: anything earlier arrived late.
   let expectedUs: number | undefined;
   let lastDurationUs: number | undefined;
+  // The newest frame's timestamp while its length is not known yet: a WebCodecs codec other than Opus learns frame
+  // lengths from the first output, and the next frame's `expectedUs` follows from it once it has.
+  let unmeasuredFromUs: number | undefined;
   // Frames arriving inside one of these ranges are inside a cut. A resync keeps them, since a talker's interrupted audio
   // can still arrive behind it; a restart clears them.
   let arrivalCuts: { fromUs: number; untilUs: number }[] = [];
@@ -984,6 +987,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   const flush = (id?: number) => {
     resetDecoder();
     expectedUs = undefined;
+    unmeasuredFromUs = undefined;
     post(id === undefined ? { type: 'flush' } : { type: 'flush', id });
   };
 
@@ -1044,6 +1048,9 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
       const { timestampUs, payload, discontinuity } = frame;
       if (discontinuity === 'resync' || discontinuity === 'restart') flush();
       if (discontinuity === 'restart') arrivalCuts = [];
+      if (expectedUs === undefined && unmeasuredFromUs !== undefined && lastDurationUs !== undefined) {
+        expectedUs = unmeasuredFromUs + lastDurationUs;
+      }
       const behind = expectedUs !== undefined && timestampUs < expectedUs - TIMESTAMP_TOLERANCE_US;
       if (behind || arrivalCuts.some((cut) => timestampUs >= cut.fromUs && timestampUs < cut.untilUs)) {
         stats.late++;
@@ -1093,6 +1100,7 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
         (expectedUs === undefined ? discontinuity !== undefined : gapUs > MAX_FILLED_GAP_US);
       const frameUs = (decoderConfig.codec === 'opus' ? opusPacketDurationUs(payload) : undefined) ?? lastDurationUs;
       expectedUs = frameUs === undefined ? undefined : timestampUs + frameUs;
+      unmeasuredFromUs = frameUs === undefined ? timestampUs : undefined;
       lastSentUs = timestampUs;
       send({ timestampUs, payload, jumps, gapUs });
     },
