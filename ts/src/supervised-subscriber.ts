@@ -62,7 +62,8 @@ import {
   type SwitchOptions,
   untilPredicate,
 } from './switchable.js';
-import { namespaceFields, trackName } from './validation.js';
+import { type TypedTrack, trackNameOf, valueHandlers } from './typed-track.js';
+import { namespaceFields } from './validation.js';
 
 /** Options for `connectSupervisedSubscriber`: the subscriber connection options and the reconnection policy. */
 export interface ConnectSupervisedSubscriberOptions extends ConnectRelaySubscriberOptions {
@@ -130,6 +131,12 @@ export interface WantOptions {
    * `switchTo`: 0 (the default) to 2147483647.
    */
   drainMs?: number;
+}
+
+/** {@link WantOptions} naming a {@link TypedTrack} instead of a track name, so the handlers receive its values. */
+export interface TypedWantOptions<T> extends Omit<WantOptions, 'track'> {
+  /** The typed track, whose name is the track name within the namespace. */
+  track: TypedTrack<T>;
 }
 
 /** Why a want replaced its subscription. */
@@ -208,6 +215,17 @@ export interface WantHandlers {
   onError?(error: unknown): void;
 }
 
+/** The handlers of a want of a {@link TypedTrack}: every {@link WantHandlers} callback, plus the decoded values. */
+export interface TypedWantHandlers<T> extends WantHandlers {
+  /**
+   * One object's payload decoded with the track's codec, after `onObject`, from whichever subscription is current.
+   * Status-only objects are never decoded. Fill objects are not decoded: read them with the track's `read()`.
+   */
+  onValue?: (value: T, object: MoqtObject) => void;
+  /** The codec refused an object's payload; it is skipped. Without this callback the refusal goes to `console.error`. */
+  onDecodeError?: (error: unknown, object: MoqtObject) => void;
+}
+
 /**
  * A subscriber that reconnects and keeps wanted tracks subscribed. Create one with
  * {@link connectSupervisedSubscriber}.
@@ -219,7 +237,9 @@ export interface SupervisedSubscriber {
    * and another track or parameters moves the subscription make-before-break. Another namespace or `generations`
    * replaces the want. Arguments are checked at once.
    */
-  want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  want(key: string, options: WantOptions, handlers?: WantHandlers & { onValue?: never; onDecodeError?: never }): void;
+  /** With a typed track (see `defineTrack`), the handlers also receive its decoded values: `onValue` and `onDecodeError`. */
+  want<T>(key: string, options: TypedWantOptions<T>, handlers?: TypedWantHandlers<T>): void;
   /** Cancel a want's subscription and forget it. Unknown keys are ignored. */
   unwant(key: string): void;
   /**
@@ -499,16 +519,16 @@ export function createWantSurface(
   };
 
   return {
-    want(key, wantOptions, handlers = {}) {
+    want(key: string, wantOptions: WantOptions | TypedWantOptions<unknown>, handlers: TypedWantHandlers<unknown> = {}) {
       if (typeof key !== 'string') throw new TypeError('want key must be a string');
       if (typeof wantOptions !== 'object' || wantOptions === null) {
         throw new TypeError('want takes an options object');
       }
-      const safeHandlers = guard(handlers, 'want');
+      const safeHandlers = guard(valueHandlers(wantOptions.track, handlers) ?? handlers, 'want');
       const { parameters, generations = false, staleAfterMs, retry, until, drainMs = 0 } = wantOptions;
       const namespace = namespaceFields(wantOptions.namespace);
       if (generations) namespaceFields([...namespace, 'x']);
-      const track = trackName(wantOptions.track);
+      const track = trackNameOf(wantOptions.track);
       if (staleAfterMs !== undefined) assertTimeoutMs('staleAfterMs', staleAfterMs);
       const retryBackoff = backoffOptions('retry', retry, RESUBSCRIBE_BACKOFF);
       const predicate = untilPredicate(until);

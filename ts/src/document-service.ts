@@ -1,5 +1,6 @@
 import { RelayError } from './errors.js';
 import type { RelayTrackWriter } from './publish.js';
+import { type TypedTrackWriter, typedTrackOf } from './typed-track.js';
 import { payloadBytes } from './validation.js';
 
 /** Options for {@link createCatalogService}. */
@@ -42,6 +43,20 @@ export interface DocumentService extends CatalogService {
   update(document: ArrayBufferView): void;
   /** The latest document, or `undefined` before the first. */
   readonly document: Uint8Array | undefined;
+}
+
+/**
+ * A {@link DocumentService} on a typed track's writer: it takes values and encodes each with the track's codec. Create
+ * one by passing a `TypedTrackWriter` to {@link createDocumentService}.
+ */
+export interface TypedDocumentService<T> extends Omit<DocumentService, 'update'> {
+  /**
+   * Replace the value, and send it if the relay is subscribed. It is encoded at once: a throw from the codec leaves the
+   * current value in place. Returns at once.
+   */
+  update: (value: T) => void;
+  /** The latest value, or `undefined` before the first. */
+  readonly value: T | undefined;
 }
 
 interface State {
@@ -195,24 +210,43 @@ export function createCatalogService(
  * document goes out as a new group on every relay subscription, as {@link createCatalogService} does, and again on
  * every `update()` while the relay is subscribed. Nothing is sent before the first document, and an update without
  * relay demand only replaces it.
+ *
+ * On the writer of a typed track the document is a value, encoded with the track's codec. An omitted or `undefined`
+ * value means no document yet, as it does for bytes. The codec comes from the writer itself, so a typed writer
+ * passed on as a plain `RelayTrackWriter` still encodes what it is given with its codec.
  */
+export function createDocumentService<T>(
+  track: TypedTrackWriter<T>,
+  value?: T,
+  options?: DocumentServiceOptions,
+): TypedDocumentService<T>;
 export function createDocumentService(
-  track: RelayTrackWriter,
+  track: RelayTrackWriter & { track?: never },
   document?: ArrayBufferView,
+  options?: DocumentServiceOptions,
+): DocumentService;
+export function createDocumentService(
+  track: RelayTrackWriter | TypedTrackWriter<unknown>,
+  document?: unknown,
   options: DocumentServiceOptions = {},
-): DocumentService {
+): DocumentService | TypedDocumentService<unknown> {
+  // A typed track's writer carries its codec: the service then takes values, and keeps the latest beside its bytes.
+  const typed = typedTrackOf((track as Partial<TypedTrackWriter<unknown>> | undefined)?.track);
+  const encode = (next: unknown) => (typed ? payloadBytes(typed.codec.encode(next)) : payloadBytes(next));
+  let value = document;
   const state: State = {
-    document: document === undefined ? undefined : payloadBytes(document),
+    document: document === undefined ? undefined : encode(document),
     due: false,
     sends: 0,
     failures: 0,
     notify: undefined,
   };
   const delayMs = retryDelay(options);
-  return {
-    serve: (serveOptions = {}) => serveDocument(track, state, delayMs, serveOptions),
-    update(next) {
-      state.document = payloadBytes(next);
+  const service = {
+    serve: (serveOptions: ServeOptions = {}) => serveDocument(track, state, delayMs, serveOptions),
+    update(next: unknown) {
+      state.document = encode(next);
+      value = next;
       state.due = true;
       state.notify?.();
     },
@@ -226,4 +260,6 @@ export function createDocumentService(
       return state.failures;
     },
   };
+  // A getter, so it reads the latest value; only a typed service has one.
+  return typed ? Object.defineProperty(service, 'value', { get: () => value, enumerable: true }) : service;
 }

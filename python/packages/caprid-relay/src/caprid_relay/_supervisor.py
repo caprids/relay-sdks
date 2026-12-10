@@ -17,7 +17,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar, Literal, NoReturn, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, TypeAlias, TypeVar, cast, overload
 from urllib.parse import parse_qsl, urlsplit
 
 from moq_core import Closed, Goaway, KeyValuePair
@@ -40,7 +40,7 @@ from ._supervision import (
     supervisor_closed,
     wait_any,
 )
-from ._validation import track_name, track_property_pairs
+from ._validation import track_property_pairs
 from ._write_slot import RelayTrackWriter, _observe
 from .cancellation import CancellationToken
 from .connect import _Subscribing
@@ -48,10 +48,13 @@ from .connect_session import _SESSION_HOOKS, Framing, RelayCredential, _SessionH
 from .errors import RelayError
 from .publish import DEFAULT_WRITE_TIMEOUT
 from .room_endpoint import _parse_endpoint
+from .typed_track import TypedTrack, TypedTrackWriter, _typed_name
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
     from .supervised_subscriber import _NamespaceWake
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1195,20 +1198,36 @@ class SupervisedPublication:
         state = None if current is None else current.publications.get(self._publication)
         return None if state is None else state.namespace
 
+    @overload
     def register_track(
         self,
         track: str,
         *,
         track_properties: Sequence[KeyValuePair] | None = None,
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
-    ) -> RelayTrackWriter:
+    ) -> RelayTrackWriter: ...
+    @overload
+    def register_track(
+        self,
+        track: TypedTrack[T],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> TypedTrackWriter[T]: ...
+    def register_track(
+        self,
+        track: str | TypedTrack[Any],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> RelayTrackWriter | TypedTrackWriter[Any]:
         """Register a track every generation serves under this root, and return the writer that outlives them.
 
         The rules of :meth:`SupervisedPublisher.register_track` apply, checked at once. Names are unique per
         publication, also after their writer closes. Writes wait for demand on the live connection, and
         raise ``RECONNECTING`` while none is up.
         """
-        name = track_name(track)
+        name, typed = _typed_name(track)
         properties = track_property_pairs(track_properties)
         validate_timeout("write_timeout", write_timeout)
         supervisor, publication = self._supervisor, self._publication
@@ -1229,7 +1248,7 @@ class SupervisedPublication:
         state = None if current is None else current.publications.get(publication)
         if state is not None:
             writer._bind_generation(state)
-        return writer
+        return writer if typed is None else TypedTrackWriter(writer, typed)
 
     async def close(self) -> None:
         """End the publication's tracks, wait for their unacknowledged groups, and withdraw it from every

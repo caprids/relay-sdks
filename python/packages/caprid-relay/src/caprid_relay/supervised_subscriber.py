@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, Self, TypeAlias
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, TypeVar, overload
 
 from moq_core import (
     PUBLISH_DONE_STATUS,
@@ -90,6 +90,9 @@ from .connect_session import (
 )
 from .publishing_roots import PublishingRoots, PublishingRootsHandlers
 from .switchable import Until, _check_drain, _held_after, _HeldEvent, _hold, _until_predicate
+from .typed_track import TypedTrack, _value_delivery
+
+T = TypeVar("T")
 
 _log = logging.getLogger("caprid_relay")
 
@@ -162,6 +165,35 @@ class WantHandlers:
     """A failure the want does not retry, after which it stops and is removed: a REQUEST_ERROR no
     wait fixes (credentials, an unsupported or malformed request) as a
     :class:`SubscriptionRequestError`, or discovery refusing the root."""
+
+
+@dataclass(slots=True, kw_only=True)
+class TypedWantHandlers(WantHandlers, Generic[T]):
+    """:class:`WantHandlers` for a :class:`~caprid_relay.TypedTrack`, plus its decoded values.
+
+    Pass it with the typed track to ``want``; with a plain track name it is a ``TypeError``. ``on_object`` still sees
+    every object, and runs first. Status-only objects never reach the codec or ``on_value``.
+    """
+
+    on_value: Callable[[T, MoqtObject], None] | None = None
+    """One normal object's payload, from whichever subscription is current, decoded by the track's codec."""
+    on_decode_error: Callable[[Exception, MoqtObject], None] | None = None
+    """The codec raised on a normal object, which is skipped; the want carries on. Without this callback the failure
+    is logged as a warning on the ``caprid_relay`` logger."""
+
+
+def _plain_want_handlers(handlers: WantHandlers, typed: TypedTrack[Any] | None) -> WantHandlers:
+    """Typed handlers folded into plain ones whose ``on_object`` also decodes; other handlers as they are."""
+    if not isinstance(handlers, TypedWantHandlers):
+        return handlers
+    if handlers.on_value is None and handlers.on_decode_error is None:
+        # No value callbacks: as plain handlers, with a track name too (a latest-value reader's handlers are typed).
+        return handlers
+    if typed is None:
+        raise TypeError("on_value and on_decode_error need a TypedTrack, not a track name")
+    plain = {handler_field.name: getattr(handlers, handler_field.name) for handler_field in fields(WantHandlers)}
+    plain["on_object"] = _value_delivery(typed, handlers.on_object, handlers.on_value, handlers.on_decode_error)
+    return WantHandlers(**plain)
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +313,7 @@ class _WantSurface:
         self,
         key: str,
         namespace: Namespace,
-        track: str,
+        track: str | TypedTrack[Any],
         handlers: WantHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,
@@ -297,13 +329,14 @@ class _WantSurface:
             handlers = WantHandlers()
         if not isinstance(handlers, WantHandlers):
             raise TypeError("want handlers must be WantHandlers")
-        safe_handlers = _guarded(handlers)
+        typed = track if isinstance(track, TypedTrack) else None
+        safe_handlers = _guarded(_plain_want_handlers(handlers, typed))
         fields_ = namespace_fields(namespace)
         if not isinstance(generations, bool):
             raise TypeError("generations must be a bool")
         if generations:
             namespace_fields((*fields_, "x"))
-        name = track_name(track)
+        name = track_name(track) if typed is None else typed.name
         if parameters is not None and not isinstance(parameters, MessageParameters):
             raise TypeError("parameters must be MessageParameters")
         if stale_after is not None:
@@ -439,11 +472,41 @@ class SupervisedSubscriber:
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
         return self._closed
 
+    @overload
     def want(
         self,
         key: str,
         namespace: Namespace,
         track: str,
+        handlers: WantHandlers | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    @overload
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: TypedTrack[T],
+        handlers: TypedWantHandlers[T] | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         handlers: WantHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,
@@ -473,6 +536,9 @@ class SupervisedSubscriber:
         the handlers, ``retry``, ``stale_after``, ``until`` and ``drain`` are swapped, and another
         track or parameters moves the subscription. Another namespace or ``generations`` replaces the
         want. Arguments are checked at once.
+
+        With a :class:`~caprid_relay.TypedTrack`, :class:`TypedWantHandlers` also receive each normal object's
+        decoded value in ``on_value``.
         """
         self._wants.want(
             key,
@@ -1984,4 +2050,11 @@ def _namespace_wake(connection: _Connection, namespace: tuple[str, ...]) -> tupl
     return watch, release
 
 
-__all__ = ["RestartReason", "SupervisedSubscriber", "WantHandlers", "WantSwitchedInfo", "connect_supervised_subscriber"]
+__all__ = [
+    "RestartReason",
+    "SupervisedSubscriber",
+    "TypedWantHandlers",
+    "WantHandlers",
+    "WantSwitchedInfo",
+    "connect_supervised_subscriber",
+]

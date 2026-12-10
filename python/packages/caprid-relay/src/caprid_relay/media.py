@@ -43,6 +43,7 @@ from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIOR
 from ._write_slot import SUBGROUP_DELIVERY_TIMEOUT
 from .connect_session import MAX_TIMEOUT
 from .errors import RelayError
+from .typed_track import TypedTrackWriter
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
@@ -172,6 +173,7 @@ def _settle(turn: asyncio.Future[FrameOutcome | None], outcome: FrameOutcome) ->
 
 
 F = TypeVar("F", bound=Frame)
+T = TypeVar("T")
 
 # Frame grouping has no default bound: a bound of its own dropped voice frames in outages of 2 s or more.
 _DEFAULT_BACKLOG: dict[Grouping, int | None] = {"keyframe": 8, "frame": None}
@@ -1081,6 +1083,68 @@ class DocumentService:
                 self._sends += 1
 
 
+class _Missing:
+    """The type of an omitted initial value, which ``None`` cannot mark: a codec may encode ``None``."""
+
+
+_MISSING = _Missing()
+
+
+class TypedDocumentService(Generic[T]):
+    """A :class:`DocumentService` for a typed track: the document is a value, encoded with the track's codec.
+
+    Give it the writer ``register_track`` returned for a :class:`~caprid_relay.TypedTrack`; the codec comes from the
+    writer's track, so there is no second place to name it. Any other writer is a ``TypeError``. ``value`` and every
+    :meth:`update` are encoded at once: an encoding error raises there and keeps the current document. Sending,
+    retries and :meth:`serve` behave as on :class:`DocumentService`.
+    """
+
+    __slots__ = ("_codec", "_service", "_value")
+
+    def __init__(self, track: TypedTrackWriter[T], value: T | _Missing = _MISSING, *, retry_delay: float = 1.0) -> None:
+        if not isinstance(track, TypedTrackWriter):
+            raise TypeError("TypedDocumentService needs the writer register_track returns for a TypedTrack")
+        self._codec = track.track.codec
+        # A None value is a document too (JSON null); only an omitted one leaves the service without one.
+        document = None if isinstance(value, _Missing) else self._codec.encode(value)
+        self._service = DocumentService(track, document, retry_delay=retry_delay)
+        self._value: T | None = None if isinstance(value, _Missing) else value
+
+    @property
+    def value(self) -> T | None:
+        """The latest value, or ``None`` before the first. A ``None`` value reads the same; :attr:`document` tells
+        them apart (``None`` before the first, the encoded bytes after)."""
+        return self._value
+
+    @property
+    def document(self) -> bytes | None:
+        """The latest value as encoded, or ``None`` before the first."""
+        return self._service.document
+
+    @property
+    def sends(self) -> int:
+        """Documents the transport accepted."""
+        return self._service.sends
+
+    @property
+    def failures(self) -> int:
+        """Writes that failed while the track stayed open, each followed by a retry or by lost demand."""
+        return self._service.failures
+
+    def update(self, value: T) -> None:
+        """Replace the value, and send it if the relay is subscribed. Returns at once.
+
+        It is encoded first, so an encoding error raises here and the current value stays.
+        """
+        document = self._codec.encode(value)
+        self._service.update(document)
+        self._value = value
+
+    async def serve(self) -> None:
+        """Run until cancelled or the track ends, as :meth:`DocumentService.serve` does."""
+        await self._service.serve()
+
+
 class _RegisteredTrack(_TrackWriter, Protocol):
     """What a replaceable track needs from a track it registered: a writer the application can close."""
 
@@ -1600,6 +1664,7 @@ __all__ = [
     "MediaKind",
     "ReplaceableTrack",
     "TrackReplacement",
+    "TypedDocumentService",
     "media_subscribe_parameters",
     "media_track_properties",
 ]

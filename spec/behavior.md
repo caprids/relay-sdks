@@ -2104,6 +2104,49 @@ the form once instead of narrowing a `number | bytes` value by hand.
 - Readers do not mutate payloads or metadata. Decode failures propagate to the caller. Applications
   catch them inside object callbacks when they want to skip malformed objects.
 
+## Typed tracks
+
+A typed track (`defineTrack` / `define_track`) is a track name with the codec its payloads use. Both SDKs accept one
+wherever a track name goes on a live track, and the value type then follows the track from the writer to the
+handlers. Every track name and bytes form stays as it is. See [vocabulary](vocabulary.md#typed-tracks-definetrack-typedtrack-payloadcodec-writevalue-onvalue)
+for the names.
+
+- **Definition.** `defineTrack(name, codec)` checks the name as a track name and the codec for `encode` and `decode`
+  functions (a `TypeError` otherwise). A typed track names a track, never a namespace. It registers and subscribes
+  under its name, so a subscriber may read a typed track by name and a typed subscriber may read a track written as
+  bytes: the codec is a convention between the two ends, never sent.
+- **JSON codec.** `jsonCodec(parse?)` / `json_codec(parse=None)` encodes as the JSON write helper does and decodes as
+  the JSON reader does, then passes the parsed value through `parse`, whose throw refuses the payload. Without `parse`
+  values are untyped (`unknown` / `Any`). Python's encoder also writes a pydantic model as its JSON-mode dump and a
+  dataclass as its fields, so `json_codec(Model.model_validate)` can encode the values it decodes; JavaScript's
+  `JSON.stringify` already serializes objects.
+- **Writing.** Where a typed track is registered (`registerTrack` on a publisher, a publication, a supervised publisher
+  or a supervised relay's publication), the writer also has `writeValue` / `write_value`, and so do its open groups.
+  It encodes with the codec, then writes as `write()` does, with the same options and semantics. An encode failure
+  fails the call before anything is sent and leaves the writer usable.
+- **Reading.** A typed track's subscription, switchable subscription or want takes handlers with `onValue` /
+  `on_value` and `onDecodeError` / `on_decode_error`.
+  - `onObject` still receives every object, first. Then a normal object's payload is decoded and `onValue` receives
+    the value and the object (and, on a switchable subscription, the active track name).
+  - A status-only object (an end of group or track) carries no value: it is never decoded and reaches no value
+    callback.
+  - A payload the codec refuses goes to `onDecodeError` with the error and the object, or, without one, is logged
+    (`console.error`; a warning on the `caprid_relay` logger). The object is skipped and the subscription carries on.
+  - Both callbacks follow the [synchronous callback policy](#synchronous-callback-policy).
+  - Value callbacks with a track name are a `TypeError` at the call.
+  - Fill objects, `subscribeEvents` / `subscribe_events` events and anything else that hands over raw objects are
+    read with `TypedTrack.read(object)`, which decodes a normal object and refuses a status-only one with a
+    `TypeError`.
+- **Readers and services.** The [latest-value reader](#latest-value-reading) takes a `codec`; the
+  [document service](#media-publishing) on a typed track's writer takes values (`TypedDocumentService`): `update`
+  encodes at once, an encode failure leaves the current value in place, and `value` is the latest value beside
+  `document`, its bytes.
+- **Types.** Writer, handlers, reader and service infer the value type from the typed track or codec: a value of
+  another type is a compile-time error in TypeScript and a ty diagnostic in Python. In TypeScript, value callbacks
+  on a track name do not compile either. Code that implements these interfaces itself (a test double for a
+  publisher or a subscriber) must accept the typed forms too; the SDK's own helpers that take such an object
+  (`createReplaceableTrack`, the presence helpers, `followDiagnostics`) need only the track name forms.
+
 ## Media helpers
 
 The optional `@caprid/moq-media` / `moq-media` packages implement pure format helpers. Raw Relay
@@ -2346,6 +2389,7 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   replaces the document. An update made during a write is sent after it. Retries follow the
   catalog's rule but always send the latest document. A retirement during a write ends the service
   with that failure. The track ending otherwise ends it quietly.
+  On a [typed track's](#typed-tracks) writer it takes values and encodes each with the track's codec.
 - A frame writer maps encoded frames onto one track's groups. Under keyframe grouping, the LOC
   mapping for video, a keyframe FINs the open group and opens a new one, and deltas append to it.
   Under frame grouping, for audio and any other independently decodable frames, every frame is its
@@ -2724,9 +2768,13 @@ is a subscription's or a want's handlers that deliver only values newer than the
   track's. Judged against the old track's newest group, every value would be superseded until the
   new track's IDs passed it. The first subscription on a reader, and one accepted right after a
   Restart (a want's retry), have nothing to forget. Like a restart, it does not re-arm the catch-up.
-- An exception from `onValue`, `late` or `onCatchUp` is logged, and the reader carries on. A `late`
+- With a `codec`, each judged object is decoded before `late`, and `late` and `onValue` / `on_value`
+  receive the value and the object. A payload the codec refuses is still judged, so it supersedes older
+  ones; it is counted as undecodable, goes to `onDecodeError` / `on_decode_error` (logged without
+  one), and is neither delivered nor late.
+- An exception from `onValue`, `late`, `onCatchUp` or `onDecodeError` is logged, and the reader carries on. A `late`
   predicate that raises counts as false, so the value is delivered.
-- Counters: delivered, superseded, late, catch-ups.
+- Counters: delivered, superseded, late, catch-ups, undecodable.
 
 ## Client diagnostics
 
