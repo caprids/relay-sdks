@@ -127,13 +127,13 @@ By default:
 
 ### Networks without UDP (TypeScript)
 
-Where UDP is blocked or the browser lacks WebTransport protocol negotiation (such as Safari), opt into QMux over WebSocket (TCP 443) with [`@caprid/relay-websocket`](../../ts/packages/relay-websocket/README.md). Keep the `https://` endpoint URL; the adapter dials `wss://` on the same host and port.
+Where UDP is blocked, the browser lacks WebTransport protocol negotiation (Firefox before 155, older Safari), opt into QMux over WebSocket (TCP 443) with [`@caprid/relay-websocket`](../../ts/packages/relay-websocket/README.md). The SDK never chooses WebSocket on its own, in any browser: for [Safari](#safari) you configure it. Keep the `https://` endpoint URL; the adapter dials `wss://` on the same host and port.
 
 ```ts
 import { connectSupervisedSubscriber } from '@caprid/relay';
 import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 
-// Race WebSocket if WebTransport has not connected after 250 ms (Happy Eyeballs)
+// Race WebSocket if the relay's SETUP has not arrived over WebTransport after 250 ms (Happy Eyeballs)
 const subscriber = await connectSupervisedSubscriber({
   getToken,
   createTransport: withWebSocketFallback({
@@ -150,7 +150,7 @@ const wsOnly = await connectSupervisedSubscriber({
 });
 ```
 
-WebSocket runs over TCP, so all tracks share one ordered byte stream and one lost packet stalls all tracks until TCP retransmits it. See [Unreliable networks](../networks.md#retransmission). Python does not have a WebSocket transport.
+WebSocket runs over TCP, so all tracks share one ordered byte stream (one lost packet stalls all tracks until TCP retransmits it) and datagrams are unavailable. See [Unreliable networks](../networks.md#retransmission). Python does not have a WebSocket transport.
 
 To show which transport a connection is on, read its `framing`: `'webtransport'`, `'native-quic'` or `'websocket'`. A supervised connection's `framing` is the current connection's, `undefined` (Python: `None`) while it reconnects, and already updated when `onStatus('live')` runs. The first `onStatus('live')` comes before the connect call returns, so read the first value from the returned handle:
 
@@ -163,6 +163,26 @@ subscriber = await connectSupervisedSubscriber({
 });
 showTransport(subscriber.framing);
 ```
+
+#### Safari
+
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with one audio group per frame. The connection stays `ready`, with no error and no close.
+
+`withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or is slow to connect, and here WebTransport connects and works before it stalls. Measured on Mac Safari 27.2 only: [Browser QUIC limits](../../spec/relay-interop.md#browser-quic-limits) has the figures.
+
+Which browsers get WebSocket is your application's decision and its own browser check. For example:
+
+```ts
+import { connectSupervisedSubscriber } from '@caprid/relay';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
+
+// isSafari() is your application's own function. The SDK has no browser check and never picks a transport by browser.
+const createTransport = isSafari() ? createWebSocketTransport() : withWebSocketFallback();
+
+const subscriber = await connectSupervisedSubscriber({ getToken, createTransport });
+```
+
+Using WebSocket in Safari carries the TCP trade-offs above: head-of-line blocking on one TCP connection, and no datagrams.
 
 ### Custom CAs and pinned certificates
 

@@ -16,10 +16,15 @@ players ([browser audio & video](https://www.caprid.com/docs/media/browser/)).
   (verified in Chromium and Firefox 155+).
 - **Node 24+**: import from `@caprid/relay/node`, which connects over native QUIC through
   `@caprid/relay-quic` ([Node](#node)).
-- **Networks without UDP / Safari**: pass
+- **Networks without UDP**: pass
   [`@caprid/relay-websocket`](https://github.com/caprids/relay-sdks/blob/main/ts/packages/relay-websocket/README.md)'s
-  `withWebSocketFallback()` or `createWebSocketTransport()` as `createTransport` to run QMux over
-  WebSocket on TCP 443 ([networks without UDP](https://www.caprid.com/docs/relay/connecting/#networks-without-udp-typescript)).
+  `withWebSocketFallback()` as `createTransport` to fall back to QMux over WebSocket on TCP 443
+  ([networks without UDP](https://www.caprid.com/docs/relay/connecting/#networks-without-udp-typescript)).
+- **Safari**: the SDK uses WebTransport there by default, and on Mac Safari 27.2 that connects and
+  then stalls silently once Safari's fixed incoming stream limit is spent. The SDK does not switch
+  for you: configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport`
+  for Safari in your application. `withWebSocketFallback()` does not catch the stall
+  ([Safari](https://github.com/caprids/relay-sdks/blob/main/ts/GUIDE.md#safari)).
 - **Credentials**: a short-lived Relay JWT authorized for the namespace you use (and an explicit
   `url` only for a relay other than the hosted one). The SDK consumes tokens; it does not issue them.
 - **TypeScript 5.2+**: the type declarations reference `lib="esnext.disposable"` for `await using`. Your own `lib`
@@ -36,7 +41,7 @@ Optional companion packages (install matching versions):
 | Package | When to add it |
 | --- | --- |
 | `@caprid/relay-quic` | Node 24+ native QUIC transport (`@caprid/relay/node`) |
-| `@caprid/relay-websocket` | Fallback over TCP 443 for Safari or UDP-blocked networks |
+| `@caprid/relay-websocket` | Opt-in QMux over WebSocket on TCP 443, for UDP-blocked networks or Safari |
 | `@caprid/moq-media` | Live browser audio/video players, LOC framing, MSF catalogs |
 | `@caprid/moq-mediabunny` | Publish existing media files with Mediabunny |
 
