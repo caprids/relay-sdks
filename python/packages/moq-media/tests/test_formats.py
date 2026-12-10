@@ -2,6 +2,7 @@
 
 import base64
 import json
+from typing import assert_type
 
 import pytest
 
@@ -161,3 +162,24 @@ def test_alternate_group_compares_roles_not_classes() -> None:
         )
     )
     assert [track["altGroup"] for track in catalog["tracks"]] == [1, 1]
+
+
+def test_h264_without_init_data_raises() -> None:
+    with pytest.raises(ValueError, match="init_data"):
+        build_msf_catalog(["ns"], video=VideoTrackInfo(codec="avc1.42E01F", width=640, height=360))
+    with pytest.raises(ValueError, match="init_data"):
+        build_msf_catalog(["ns"], media=[VideoTrackInfo(codec="avc3.42E01F", init_data=b"")])
+
+
+def test_only_opus_has_audio_defaults() -> None:
+    assert_type(AudioTrackInfo().samplerate, int | None)
+    assert_type(AudioTrackInfo().channel_config, str | None)
+    opus = json.loads(build_msf_catalog(["ns"], audio=AudioTrackInfo()))["tracks"][0]
+    assert (opus["codec"], opus["samplerate"], opus["channelConfig"]) == ("opus", 48_000, "2")
+    with pytest.raises(ValueError, match="samplerate and channel_config"):
+        AudioTrackInfo(codec="mp4a.40.2")
+    with pytest.raises(ValueError, match="samplerate and channel_config"):
+        AudioTrackInfo(codec="mp4a.40.2", samplerate=44_100)
+    aac = AudioTrackInfo(codec="mp4a.40.2", samplerate=44_100, channel_config="1")
+    entry = json.loads(build_msf_catalog(["ns"], audio=aac))["tracks"][0]
+    assert (entry["samplerate"], entry["channelConfig"]) == (44_100, "1")

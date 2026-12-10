@@ -2117,16 +2117,21 @@ to both languages.
   array, encoded by the same rules. A publisher sends it only when a broadcast ends on purpose,
   after every media track has ended (closing a track sends PUBLISH_DONE Track Ended), and never on
   a crash or a lost connection.
-- `avc1` and `avc3` video entries are withheld without non-empty init data. With avcC, the codec
-  suffix comes from the record's profile/constraints/level. The `avc1`/`avc3` prefix is retained.
+- `avc1` and `avc3` video entries require non-empty init data: the builder rejects one without it
+  rather than leave the track out of the catalog. Build the catalog once the encoder or demuxer has
+  produced the avcC. The codec suffix comes from the record's profile/constraints/level. The `avc1`/`avc3` prefix is retained.
   Header inspection rejects truncated/wrong-version headers. It does not decode SPS semantics.
-- Opus always declares 48,000 Hz and defaults to channel configuration `"2"`. Video and audio
+- Audio defaults to Opus. Opus always declares 48,000 Hz and defaults to channel configuration
+  `"2"`. Any other audio codec, such as AAC (`mp4a.40.2`), has no defaults: the builder rejects an
+  entry without its sample rate and channel configuration, since Opus's would misconfigure its
+  decoder. In TypeScript the type requires both too; in Python `AudioTrackInfo` raises on
+  construction. Video and audio
   entries carry `renderGroup` (msf-01 §5.2.11), 1 unless the caller names another, and `altGroup`
   (§5.2.12) when the caller names one. Both must be non-negative safe integers, and the members of
   an alternate group must share a role and a render group ([media-layer.md](media-layer.md#several-media-tracks)). No target latency or buffer is set. Data entries have only name and optional role beyond the
   common fields, and reject the media roles `video`,
   `signlanguage`, `audio`, `audiodescription`, `caption`, and `subtitle`. Track names must be
-  non-empty and unique, including tracks temporarily withheld pending init data.
+  non-empty and unique.
 - Video entries carry the custom fields `rotation` (clockwise degrees: 90, 180 or 270) and `flip`
   (`true`: mirror horizontally after the turn), WebCodecs' `VideoDecoderConfig` fields, when the
   caller gives them, and leave them out at 0 and `false` ([media-layer.md](media-layer.md#video-orientation),
@@ -2228,8 +2233,7 @@ to both languages.
   `packaging` and `role` `mediatimeline`, `mimetype` `application/json`, `isLive`, and `depends`.
   `depends` defaults to the video track's name followed by the audio track's, whichever exist. Each name must be a
   video or audio track of the same catalog, and the list must be non-empty with no duplicates.
-  Names listed but withheld pending init data are left out, and the entry is withheld when none
-  remains. The timeline's name defaults to `timeline` and joins the uniqueness check. The catalog
+  The timeline's name defaults to `timeline` and joins the uniqueness check. The catalog
   reader returns `depends` (string items only) and `mimetype` as declared. The timeline accumulator
   (`createMediaTimeline` / `MediaTimeline`) holds one broadcast's entries, each built as the entry
   helper builds it (wall-clock time defaulting to the timestamp), and keeps at most `maxEntries` / `max_entries` (a positive

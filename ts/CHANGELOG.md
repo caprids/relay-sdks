@@ -7,6 +7,18 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking**, `@caprid/moq-media`: `buildMsfCatalog` no longer publishes a wrong catalog without saying so
+  (#618). Both cases used to succeed and break playback far from the call.
+  - An H.264 (`avc1`/`avc3`) video track without non-empty `initData` throws a `TypeError`. It used to be left out of
+    the catalog, so viewers got no video and nothing said why. Build the catalog once you have the avcC
+    (`videoTrackFromDecoderConfig` on the encoder's or demuxer's first decoder config), as the examples already do.
+    With every track listed, a media timeline's `depends` is now always emitted as given, and an alternate group lists
+    every member you pass.
+  - Audio defaults (48 kHz, stereo) apply only to Opus. Any other codec, such as AAC (`mp4a.40.2`), needs `samplerate`
+    and `channelConfig`, and the builder throws a `TypeError` without them; it used to emit `samplerate: 48000,
+    channelConfig: '2'`, which misconfigures the decoder of 44.1 kHz or mono AAC. The type says so too:
+    `AudioTrackInfo` is now `OpusAudioTrackInfo | OtherAudioTrackInfo` (both exported), and a non-Opus entry without
+    both fields no longer type-checks. `audioTrackFromDecoderConfig` already fills both for AAC.
 - `@caprid/relay-websocket`: `withWebSocketFallback()` no longer waits 2 seconds for the relay's SETUP on a
   WebTransport session that is ready ([#543](https://github.com/muxinc/relay-sdks/issues/543)). WebTransport's head
   start (`webSocketDelayMs`, default 250 ms) now ends when the relay's SETUP arrives, not when the handshake
