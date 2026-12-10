@@ -1236,6 +1236,18 @@ The three `trackProperties` cases would leave the track unsubscribable. The SDK 
 with the core's own encoder, so an oversized property never opens a stream. The SDK adds no default
 timescale, timestamp, or LOC media packaging. An object's payload is limited to 16 MiB.
 
+`prop.int` and `prop.bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop.int` throws a `TypeError` for an odd type, and `prop.bytes` for an even
+one. On the way back, `intProperty`, `bytesProperty` and `publisherPriorityOf` return the value already
+narrowed, or `undefined` when there is none. `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`:
+
+```ts
+import { intProperty, OBJECT_DELIVERY_TIMEOUT, prop } from '@caprid/relay';
+
+const trackProperties = [prop.int(OBJECT_DELIVERY_TIMEOUT, 500)];
+const timeoutMs = intProperty(trackProperties, OBJECT_DELIVERY_TIMEOUT); // number | undefined
+```
+
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
 earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object Timestamp (`0x10`, or the
 older `0x06`) survives, rescaled to microseconds by the declared Timescale (`0x08`). The relay drops

@@ -337,6 +337,7 @@ connection state, because it depends on the connection's registry.
 | Namespace | 1 to 32 non-empty string fields in an array (TypeScript) or a list or tuple (Python, typed `Namespace`, so a type checker refuses a string too); sent verbatim, never split or joined on `/`. The 32-field limit is `limits.maxNamespaceFields` in `protocol.json`. A discovery prefix follows the same rule. | any other container, including a single string; no fields; a field that is not a non-empty string | more than 32 fields | `connectRelayPublisher` / `connect_relay_publisher`; `publish` on a connection that publishes and subscribes; `subscribe`, `subscribeEvents` / `subscribe_events`, `trackSource.subscribe` / `track_source.subscribe`; the prefix of `namespaceEvents` / `namespace_events` |
 | Track name | A non-empty string, in both roles. | anything else | | `registerTrack` / `register_track`; the three subscriber entry points |
 | Properties | A list of `{type, value}` pairs. `type` is a non-negative integer; an even type carries a non-negative integer, an odd type carries bytes, which are copied. Integers are bounded by what the language's core varint carries: 2^53-1 in TypeScript, 2^64-1 in Python. Each byte value is at most `limits.maxPropertyValueBytes` (its 16-bit wire length). A track's properties encode to at most `limits.maxTrackPropertiesBytes` (65,525 bytes, the room SUBSCRIBE_OK leaves them), hold at most `relay.limits.maxTrackProperties` (64) pairs, and keep Default Publisher Priority (`0x0E`) at most 255 and Default Publisher Group Order (`0x22`) at 1 or 2 (`trackProperties`, draft-22 §10.4 and §10.5), because otherwise the track registers but every subscribe to it fails while the publisher's writes time out. An object's properties on `write` encode to at most `relay.limits.maxObjectPropertiesBytes` (64 KiB), because the relay drops a larger object without an error to either side. The SDK measures the encoding with the core's own encoder before any slot or stream is taken. | not a list; a pair without the shape; a type or integer value that is not a non-negative integer the varint carries; bytes where an integer belongs or an integer where bytes belong | a byte value longer than its wire length; a list whose encoding exceeds its bound; track properties with more than 64 pairs, or a `0x0E` or `0x22` value draft-22 rules out | `registerTrack` / `register_track`; `write` on a track or group writer |
+| Property constructor | `prop.int` / `prop_int` takes an even type, `prop.bytes` / `prop_bytes` an odd one; the value follows the Properties rule for its type, and byte values are copied. Track and object list bounds apply where the property is used, not here. | a type of the other parity; otherwise as Properties | as Properties, for one pair | `prop.int`, `prop.bytes` / `prop_int`, `prop_bytes` |
 | Endpoint | A string holding an absolute `https` URL with a host and no fragment or userinfo. A `jwt` query parameter, when present, is not empty; this holds for every `jwt` parameter when there are several. Or no endpoint at all (`undefined` in TypeScript, `None` in Python), when the token roots it (Token root). | not a string, including `null` in TypeScript; a string that does not parse as an absolute URL, including an `https` URL with no host | another scheme; a fragment or userinfo; an empty `jwt` parameter | `connectRelaySubscriber` / `connect_relay_subscriber`, `connectRelayPublisher` / `connect_relay_publisher` |
 | Token root | With no endpoint, a token provider whose token is a JWT: three `.`-separated parts whose second is a JSON object in unpadded base64url, read without verifying the token. Its `root` claim is a string. The root without its leading and trailing `/`, split on `/`, follows the Room rule; an empty root roots nothing ([token-rooted endpoint](#token-rooted-endpoint)). Checked after the provider runs, before the transport factory. | no token provider; no token or an empty one; a token that is not such a JWT; a `root` claim missing or not a string; as Room, such as an empty field (`acme//rooms`) | as Room: a field with a character the Room rule refuses, `.` or `..`, or more than 32 fields | the four connect calls with no endpoint |
 | Room | The endpoint follows the Endpoint rule and the room the Namespace rule. Each room field is also made only of the characters a URL path carries unchanged and the relay reads back as the same field, `A`–`Z`, `a`–`z`, `0`–`9` and `-._~!$&'()+,;=:@`, and is not `.` or `..` ([room-rooted endpoints](#room-rooted-endpoints)). Checked endpoint first, then room. | as Endpoint and Namespace | as Endpoint and Namespace; a room field with any other character, such as a space, `%`, `/`, `*`, `?`, `#`, `\` or a non-ASCII character, or a field that is `.` or `..` | `roomEndpoint` / `room_endpoint` |
@@ -2066,6 +2067,26 @@ moq-relay 0.15.8, the relay's
 [SUBSCRIBE_OK track properties](https://github.com/moq-dev/moq/blob/b00be0ffc3734addcdd5e6ad4b348ae055e70957/rs/moq-net/src/ietf/publisher.rs#L575-L587)
 and [frame model](https://github.com/moq-dev/moq/blob/b00be0ffc3734addcdd5e6ad4b348ae055e70957/rs/moq-net/src/model/frame.rs).
 
+### Typed properties
+
+The raw `{type, value}` pair (`PublishProperty` / `KeyValuePair` in TypeScript, `KeyValuePair` in Python) stays
+accepted everywhere. Next to it, both SDKs build and read properties by the form a type requires, so a caller names
+the form once instead of narrowing a `number | bytes` value by hand.
+
+- **Constructors.** `prop.int(type, value)` / `prop_int(type, value)` builds an integer property and
+  `prop.bytes(type, value)` / `prop_bytes(type, value)` a byte property, copying the bytes. Each refuses a type of the
+  other parity with a `TypeError` that names the other constructor, and checks the value as the
+  [Arguments](#arguments) Properties row does, at once. Both return a `KeyValuePair`, which a track's or an object's
+  property list accepts as is.
+- **Readers.** `intProperty(properties, type)` / `int_property(properties, type)` returns the first integer value of
+  `type`, and `bytesProperty` / `bytes_property` the first byte value; each returns nothing when there is none. A pair
+  whose value has the other form, which only a hand-built pair can hold, is skipped (a Python `bool` is not an
+  integer). They live in the core next to `KeyValuePair` and the product packages re-export them.
+  `publisherPriorityOf(properties)` / `publisher_priority_of(properties)` reads Default Publisher Priority (`0x0E`).
+- **Constants.** `DEFAULT_PUBLISHER_PRIORITY` (`0x0E`), `OBJECT_DELIVERY_TIMEOUT` (`0x02`) and
+  `SUBGROUP_DELIVERY_TIMEOUT` (`0x06`) are exported under the same names in both SDKs. The LOC ids stay in the media
+  package ([Media helpers](#media-helpers)).
+
 ## Text and JSON helpers
 
 - Both product SDKs provide opt-in text and JSON writes on track and group writers and standalone
@@ -2104,6 +2125,9 @@ to both languages.
   `round(value × 1,000,000 / timescale)`, ties upward. With no Timescale it is the value itself,
   LOC's wall-clock microseconds. A result past 2^53−1 reads as nothing. Pinned by `vectors/media.json`
   `locTimestamps`.
+- The LOC property readers return the first usable value of their id: `locTimescale` / `loc_timescale` the first
+  Timescale (0x08) that is a positive safe integer, from one property list (an object's or a track's), and
+  `locVideoConfig` / `loc_video_config` the Video Config (0x0D) bytes. Each returns nothing when there is none.
 - The independent MSF catalog is compact UTF-8 JSON with `version: "draft-01"` and explicit
   per-track namespace, LOC packaging, and live status. It omits `isComplete`: msf-01 §5.1.3 forbids
   the field while false and forbids removing it once added. Absent optional fields are
