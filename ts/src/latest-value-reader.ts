@@ -1,5 +1,7 @@
 import type { MoqtObject } from '@caprid/moq-core';
+import { synchronousCallback } from './subscription.js';
 import type { WantSwitchedInfo } from './supervised-subscriber.js';
+import type { PayloadCodec } from './typed-track.js';
 
 /** Options for {@link createLatestValueReader}. */
 export interface LatestValueReaderOptions {
@@ -23,6 +25,26 @@ export interface LatestValueReaderOptions {
   onCatchUp?(): void;
 }
 
+/**
+ * Options for {@link createLatestValueReader} on a typed track: each object newer than every one judged before it is
+ * decoded with `codec`, and `late` and `onValue` receive the value.
+ */
+export interface TypedLatestValueReaderOptions<T> extends Omit<LatestValueReaderOptions, 'onValue' | 'late'> {
+  /** How the track's payloads decode: a typed track's `codec`. */
+  codec: PayloadCodec<T>;
+  /** Called synchronously with each decoded value newer than every one judged before it, and its object. */
+  onValue: (value: T, object: MoqtObject) => void;
+  /** The application's test that a newer value arrived too late to act on, given the decoded value. */
+  late?: (value: T, object: MoqtObject) => boolean;
+  /**
+   * The codec refused a newer object's payload. The object still supersedes older ones, is counted as `undecodable`,
+   * and is neither delivered nor judged late. Without this callback the refusal goes to `console.error`.
+   */
+  onDecodeError?: (error: unknown, object: MoqtObject) => void;
+  /** The first late value since the start or since a delivered value, as on {@link LatestValueReaderOptions}. */
+  onCatchUp?(): void;
+}
+
 /** What a {@link LatestValueReader} dropped and delivered. */
 export interface LatestValueStats {
   /** Values passed to `onValue`. */
@@ -33,6 +55,8 @@ export interface LatestValueStats {
   late: number;
   /** Times the reader signalled a catch-up. */
   catchUps: number;
+  /** Newer objects dropped because the codec refused their payloads; always 0 without a codec. */
+  undecodable: number;
 }
 
 /**
@@ -75,8 +99,31 @@ export interface LatestValueReader {
  * subscriber.want('telemetry', { namespace, track: 'telemetry' }, { ...telemetry, onError });
  * ```
  */
-export function createLatestValueReader(options: LatestValueReaderOptions): LatestValueReader {
-  const stats: LatestValueStats = { delivered: 0, superseded: 0, late: 0, catchUps: 0 };
+export function createLatestValueReader<T>(options: TypedLatestValueReaderOptions<T>): LatestValueReader;
+export function createLatestValueReader(options: LatestValueReaderOptions & { codec?: never }): LatestValueReader;
+export function createLatestValueReader(
+  options: LatestValueReaderOptions | TypedLatestValueReaderOptions<unknown>,
+): LatestValueReader {
+  const stats: LatestValueStats = { delivered: 0, superseded: 0, late: 0, catchUps: 0, undecodable: 0 };
+  const codec = 'codec' in options ? options.codec : undefined;
+  if (
+    codec !== undefined &&
+    (typeof codec !== 'object' ||
+      codec === null ||
+      typeof codec.decode !== 'function' ||
+      typeof codec.encode !== 'function')
+  ) {
+    throw new TypeError('codec must have encode and decode functions');
+  }
+  const givenDecodeError = 'onDecodeError' in options ? options.onDecodeError : undefined;
+  if (givenDecodeError !== undefined && typeof givenDecodeError !== 'function') {
+    throw new TypeError('onDecodeError must be a function');
+  }
+  // Held to the synchronous callback policy, as a typed subscription's is: an async one is refused here.
+  const onDecodeError = givenDecodeError && synchronousCallback('onDecodeError', givenDecodeError, options);
+  // Called on `options`, as before typed tracks; with a codec they also take the object after the value.
+  const call = (name: 'onValue' | 'late', args: unknown[]): unknown =>
+    Reflect.apply(options[name as keyof typeof options] as (...args: unknown[]) => unknown, options, args);
   let newest: { groupId: number; objectId: number } | undefined;
   let catchUpSignalled = false;
 
@@ -85,9 +132,9 @@ export function createLatestValueReader(options: LatestValueReaderOptions): Late
   const restart = () => {
     newest = undefined;
   };
-  const isLate = (object: MoqtObject) => {
+  const isLate = (value: unknown, object: MoqtObject) => {
     try {
-      return options.late?.(object) === true;
+      return options.late !== undefined && call('late', codec ? [value, object] : [object]) === true;
     } catch (error) {
       // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
       console.error(new Error('late threw; the latest-value reader delivers the value', { cause: error }));
@@ -110,7 +157,30 @@ export function createLatestValueReader(options: LatestValueReaderOptions): Late
         return;
       }
       newest = { groupId: object.groupId, objectId: object.objectId };
-      if (isLate(object)) {
+      let value: unknown = object;
+      if (codec) {
+        try {
+          value = codec.decode(object.payload);
+        } catch (error) {
+          stats.undecodable++;
+          try {
+            if (onDecodeError) {
+              onDecodeError(error, object);
+            } else {
+              const skipped = new Error('A newer object did not decode; the latest-value reader skips it', {
+                cause: error,
+              });
+              // biome-ignore lint/suspicious/noConsole: a refused payload with no onDecodeError has no caller to report to
+              console.error(skipped);
+            }
+          } catch (thrown) {
+            // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
+            console.error(new Error('onDecodeError threw; the latest-value reader carries on', { cause: thrown }));
+          }
+          return;
+        }
+      }
+      if (isLate(value, object)) {
         stats.late++;
         if (catchUpSignalled) return;
         catchUpSignalled = true;
@@ -126,7 +196,7 @@ export function createLatestValueReader(options: LatestValueReaderOptions): Late
       catchUpSignalled = false;
       stats.delivered++;
       try {
-        options.onValue(object);
+        call('onValue', codec ? [value, object] : [object]);
       } catch (error) {
         // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
         console.error(new Error('onValue threw; the latest-value reader carries on', { cause: error }));

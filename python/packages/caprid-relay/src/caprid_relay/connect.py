@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from types import TracebackType
-from typing import Self
+from typing import Any, Generic, Self, TypeVar, overload
 
 from moq_core import (
     Closed,
@@ -45,7 +45,7 @@ from ._subscription import (
     UpdateOkEvent,
     synchronous_callback,
 )
-from ._validation import namespace_fields, prefix_fields, track_name
+from ._validation import Namespace, namespace_fields, prefix_fields, track_name
 from .cancellation import CancellationToken
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
@@ -61,7 +61,16 @@ from .connect_session import (
 )
 from .namespace_events import NamespaceEvents, NamespaceRequestDependencies
 from .subscription_events import SubscriptionEvents
-from .switchable import SwitchableHandlers, SwitchableSubscription, snapshot_switchable_handlers
+from .switchable import (
+    SwitchableHandlers,
+    SwitchableSubscription,
+    TypedSwitchableHandlers,
+    plain_switchable_handlers,
+    snapshot_switchable_handlers,
+)
+from .typed_track import TypedTrack, _typed_name, _value_delivery
+
+T = TypeVar("T")
 
 IMPLEMENTATION_NAME = "caprid-relay (Python)"
 
@@ -147,6 +156,40 @@ class RelaySubscriptionHandlers:
 
     A GOAWAY on the connection itself ends the connection instead; observe ``closed`` for that.
     """
+
+
+@dataclass(slots=True, kw_only=True)
+class TypedSubscriptionHandlers(RelaySubscriptionHandlers, Generic[T]):
+    """:class:`RelaySubscriptionHandlers` for a :class:`~caprid_relay.TypedTrack`, plus its decoded values.
+
+    Pass it with the typed track to :meth:`RelaySubscriber.subscribe`; with a plain track name it is a ``TypeError``.
+    ``on_object`` still sees every object, and runs first. Status-only objects (an end of group or track) never reach
+    the codec or ``on_value``.
+    """
+
+    on_value: Callable[[T, MoqtObject], None] | None = None
+    """One normal object's payload, decoded by the track's codec, with the object."""
+    on_decode_error: Callable[[Exception, MoqtObject], None] | None = None
+    """The codec raised on a normal object, which is skipped; the subscription carries on. Without this callback the
+    failure is logged as a warning on the ``caprid_relay`` logger."""
+
+
+def _plain_handlers(
+    handlers: RelaySubscriptionHandlers | None, typed: TypedTrack[Any] | None
+) -> RelaySubscriptionHandlers | None:
+    """The handlers a subscription delivers to: typed ones folded into plain ones whose ``on_object`` also decodes."""
+    if not isinstance(handlers, TypedSubscriptionHandlers):
+        return handlers
+    if handlers.on_value is None and handlers.on_decode_error is None:
+        # No value callbacks: as plain handlers, with a track name too (a latest-value reader's handlers are typed).
+        return handlers
+    if typed is None:
+        raise TypeError("on_value and on_decode_error need a TypedTrack, not a track name")
+    plain = {
+        handler_field.name: getattr(handlers, handler_field.name) for handler_field in fields(RelaySubscriptionHandlers)
+    }
+    plain["on_object"] = _value_delivery(typed, handlers.on_object, handlers.on_value, handlers.on_decode_error)
+    return RelaySubscriptionHandlers(**plain)
 
 
 _EVENT_HANDLERS: dict[str, str] = {
@@ -324,10 +367,28 @@ class _Subscribing:
             consumers,
         )
 
+    @overload
     def subscribe(
         self,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
+        handlers: RelaySubscriptionHandlers | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+    ) -> RelaySubscription: ...
+    @overload
+    def subscribe(
+        self,
+        namespace: Namespace,
+        track: TypedTrack[T],
+        handlers: TypedSubscriptionHandlers[T] | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+    ) -> RelaySubscription: ...
+    def subscribe(
+        self,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         handlers: RelaySubscriptionHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,
@@ -339,14 +400,36 @@ class _Subscribing:
         ``handlers.on_subscribed`` and ``handlers.on_error`` report the same answer as callbacks.
         ``namespace`` fields are sent verbatim, without splitting or joining on slashes.
         ``parameters`` carries protocol subscription controls such as the location filter and priority.
+        With a :class:`~caprid_relay.TypedTrack`, :class:`TypedSubscriptionHandlers` also receive each normal object's
+        decoded value in ``on_value``; see :mod:`caprid_relay.typed_track`.
         """
+        name, typed = _typed_name(track)
+        handlers = _plain_handlers(handlers, typed)
         consumers = [_HandlersConsumer(handlers)] if handlers is not None else []
-        return self._subscription(self._admit(namespace, track, parameters), consumers)
+        return self._subscription(self._admit(namespace, name, parameters), consumers)
 
+    @overload
     def subscribe_switchable(
         self,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
+        handlers: SwitchableHandlers | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+    ) -> SwitchableSubscription: ...
+    @overload
+    def subscribe_switchable(
+        self,
+        namespace: Namespace,
+        track: TypedTrack[T],
+        handlers: TypedSwitchableHandlers[T] | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+    ) -> SwitchableSubscription: ...
+    def subscribe_switchable(
+        self,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         handlers: SwitchableHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,
@@ -359,8 +442,9 @@ class _Subscribing:
         do against moq-relay. Handlers see only the active subscription, with its track name.
         """
         # Every argument (the handlers' shape included) before connection state.
-        callbacks = snapshot_switchable_handlers(handlers)
-        admitted = self._admit(namespace, track, parameters)
+        name, typed = _typed_name(track)
+        callbacks = snapshot_switchable_handlers(plain_switchable_handlers(handlers, typed))
+        admitted = self._admit(namespace, name, parameters)
         fields_ = admitted.track_namespace
 
         def open_subscription(
@@ -372,8 +456,8 @@ class _Subscribing:
 
     def subscribe_events(
         self,
-        namespace: Sequence[str],
-        track: str,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         *,
         parameters: MessageParameters | None = None,
         capacity: int = 64,
@@ -381,17 +465,18 @@ class _Subscribing:
     ) -> SubscriptionEvents:
         """Create a bounded event iterator. Use ``async with`` around ``async for``.
 
-        Owns only this request. ``publisher_done`` permits trailing objects; it is not EOF.
+        Owns only this request. ``publisher_done`` permits trailing objects; it is not EOF. A
+        :class:`~caprid_relay.TypedTrack` subscribes by its name; decode its objects with ``track.read(obj)``.
         """
         # Admit before building the iterator: an already-cancelled token never runs its callback.
-        options = self._admit(namespace, track, parameters)
+        options = self._admit(namespace, _typed_name(track)[0], parameters)
         return SubscriptionEvents(
             lambda consumer: self._subscription(options, [consumer]), capacity=capacity, cancellation=cancellation
         )
 
     def namespace_events(
         self,
-        prefix: Sequence[str],
+        prefix: Namespace,
         *,
         capacity: int = 64,
         cancellation: CancellationToken | None = None,
@@ -502,4 +587,4 @@ async def connect_relay_subscriber(
     return RelaySubscriber(lifetime)
 
 
-__all__ = ["RelaySubscriber", "RelaySubscriptionHandlers", "connect_relay_subscriber"]
+__all__ = ["RelaySubscriber", "RelaySubscriptionHandlers", "TypedSubscriptionHandlers", "connect_relay_subscriber"]

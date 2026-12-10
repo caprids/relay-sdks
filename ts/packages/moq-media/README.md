@@ -36,9 +36,10 @@ Video.js provenance.
 
 `buildMsfCatalog` emits compact UTF-8 JSON bytes. It follows these rules:
 
-- It withholds `avc1` and `avc3` until non-empty init data exists. It derives the profile, constraint, and level suffix
-  from the avcC, and keeps `avc3` as `avc3`.
-- It forces Opus to 48 kHz.
+- It requires non-empty init data for `avc1` and `avc3`, and throws without it. It derives the profile, constraint, and
+  level suffix from the avcC, and keeps `avc3` as `avc3`.
+- Audio defaults to Opus, which it forces to 48 kHz and defaults to stereo. Any other codec, such as AAC, must give
+  `samplerate` and `channelConfig`.
 - It rejects empty or duplicate track names, and media roles on data tracks.
 - Catalog namespaces use the player's slash-joined dialect, so it rejects a field that is empty or contains `/`. Source
   URLs can escape a literal slash in a tuple field.
@@ -58,6 +59,12 @@ Do not send the end catalog after a crash or a lost connection.
 namespace tuple, name, packaging, live status, role, codec, dimensions, rates, bitrate, render group, and init data,
 resolved from `initRef` to bytes. The parser rejects unsupported versions and delta updates, and ignores unknown fields.
 It returns a packaging other than `loc`, such as moq-rs `cmaf`, as declared.
+
+Each description has a `kind`. `'video'` and `'audio'` tracks (`MsfVideoCatalogTrack`, `MsfAudioCatalogTrack`) declare
+that role and a codec, so `track.codec` is a `string` once you check `track.kind`, and they are what
+`videoDecoderConfigFromTrack` and `audioDecoderConfigFromTrack` take. Every other track is `'other'`
+(`MsfOtherCatalogTrack`), with its declared `role`. That includes a `'video'` or `'audio'` track without a codec, which
+no decoder can be built for. Narrow on `kind`, not `role`.
 
 For simulcast layers or a second source, pass `media`, a list of `{ role: 'video', ... }` and `{ role: 'audio', ... }`
 entries. Each entry takes an optional `renderGroup` and `altGroup`:
@@ -218,7 +225,11 @@ the frames it is pushed and does the following:
   concealment, or rebuilds it from the next frame's in-band FEC. Other codecs decode with WebCodecs, as does every input
   when you pass `lossConcealment: false` or WebAssembly is unavailable. `audioDecoderConfigFromTrack` reads the decoder
   config from a catalog track.
-- It holds them in an adaptive jitter buffer in an `AudioWorklet`: 60 ms to start, adapting between 20 ms and 400 ms.
+- It holds them in an adaptive jitter buffer in an `AudioWorklet`, sized by codec (`audioPlayoutDefaults(codec)` gives
+  the numbers). Opus starts at 60 ms and adapts between 20 ms and 400 ms, trimming held audio to shed latency. Any
+  other codec, such as AAC, has no loss concealment to cover a cut: it starts at 250 ms, never shrinks below that, and
+  holds latency rather than drop audio (`trimLatency: false`), growing up to 400 ms after underruns. Its frame
+  sequencer should take the 150 ms `reorderWindowUs` that `audioPlayoutDefaults` also gives.
 - It reports what is audible to the broadcast's playout clock.
 - It plays them through its own gain into `player.output`, the one mix that the application routes.
 

@@ -4,7 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_type
 
 import pytest
 
@@ -118,7 +118,7 @@ def test_catalog_reads_back_its_inputs(vector: dict[str, Any]) -> None:
     video = media.VideoTrackInfo(**track_input(raw["video"])) if "video" in raw else None
     audio = media.AudioTrackInfo(**track_input(raw["audio"])) if "audio" in raw else None
     listed = [video, audio, *(media_track(track) for track in raw.get("media", []))]
-    inputs = [track for track in listed if track is not None and track.name in parsed]
+    inputs = [track for track in listed if track is not None]
     for track in inputs:
         read = parsed[track.name]
         assert read.namespace == tuple(raw["namespace"])
@@ -132,8 +132,10 @@ def test_catalog_reads_back_its_inputs(vector: dict[str, Any]) -> None:
             if not track.codec.startswith(("avc1", "avc3")):
                 assert read.codec == track.codec
         else:
-            assert (read.codec, read.channel_config) == (track.codec, track.channel_config)
-            assert read.samplerate == (48_000 if track.codec == "opus" else track.samplerate)
+            opus = track.codec == "opus"
+            assert read.codec == track.codec
+            assert read.channel_config == ("2" if opus and track.channel_config is None else track.channel_config)
+            assert read.samplerate == (48_000 if opus else track.samplerate)
     for track in raw.get("data", []):
         assert (parsed[track["name"]].role, parsed[track["name"]].codec) == (track.get("role"), None)
 
@@ -365,6 +367,19 @@ def test_transcript_segment_errors(vector: dict[str, Any]) -> None:
         transcript_input(vector["input"])
 
 
+def test_a_final_transcript_segment_without_until_us_is_a_type_error_as_at_runtime() -> None:
+    with pytest.raises(ValueError):
+        media.build_transcript_segment(seq=0, from_us=0, text="hi", final=True)  # ty: ignore[invalid-argument-type]
+
+
+def test_takes_an_interim_segment_without_until_us_and_a_computed_final_flag_with_it() -> None:
+    def build(final: bool, until_us: int) -> bytes:
+        return media.build_transcript_segment(seq=0, from_us=0, text="hi", until_us=until_us, final=final)
+
+    assert media.build_transcript_segment(seq=0, from_us=0, text="hi", final=False)
+    assert build(True, 10)
+
+
 @pytest.mark.parametrize("vector", VECTORS["transcriptSegmentReads"], ids=lambda v: v["name"])
 def test_transcript_segment_reads(vector: dict[str, Any]) -> None:
     read = media.parse_transcript_segment(vector["json"].encode("utf-8"))
@@ -560,7 +575,7 @@ def test_namespace_must_not_be_a_bare_string() -> None:
 def _track(
     name: str, *, role: str | None = "audio", render_group: int | None = 1, namespace: tuple[str, ...] = ("room",)
 ):
-    return media.MsfCatalogTrack(
+    return media.MsfOtherCatalogTrack(
         namespace=namespace, name=name, packaging="loc", is_live=True, role=role, render_group=render_group
     )
 
@@ -595,3 +610,46 @@ def test_find_replacement_track_does_not_count_a_same_named_track_of_another_nam
     current = _track("audio")
     replacement = _track("audio-2")
     assert media.find_replacement_track(current, [_track("audio", namespace=("other",)), replacement]) is replacement
+
+
+_KINDS = b"""{"version":"draft-01","tracks":[
+{"name":"video","role":"video","codec":"vp8","width":640},
+{"name":"audio","role":"audio","codec":"opus","samplerate":48000},
+{"name":"uncoded","role":"video"}]}"""
+
+
+def test_parsed_tracks_narrow_on_kind_to_a_track_that_has_a_codec() -> None:
+    tracks = media.parse_msf_catalog(_KINDS, catalog_namespace=["room"]).tracks
+    assert [(track.kind, track.role) for track in tracks] == [
+        ("video", "video"),
+        ("audio", "audio"),
+        ("other", "video"),
+    ]
+    assert [type(track) for track in tracks] == [
+        media.MsfVideoCatalogTrack,
+        media.MsfAudioCatalogTrack,
+        media.MsfOtherCatalogTrack,
+    ]
+    for track in tracks:
+        # ty checks these: a kind narrows the union, and any role's field reads without narrowing.
+        assert_type(track.width, int | None)
+        assert_type(track.samplerate, int | None)
+        assert_type(track.codec, str | None)
+        if track.kind == "video":
+            assert_type(track, media.MsfVideoCatalogTrack)
+            assert_type(track.codec, str)
+        elif track.kind == "audio":
+            assert_type(track.codec, str)
+        else:
+            assert_type(track, media.MsfOtherCatalogTrack)
+            assert_type(track.codec, str | None)
+
+
+def test_a_media_track_without_a_codec_is_other() -> None:
+    [track] = media.parse_msf_catalog(
+        b'{"version":"draft-01","tracks":[{"name":"a","role":"audio","codec":"","samplerate":48000}]}',
+        catalog_namespace=["room"],
+    ).tracks
+    assert track == media.MsfOtherCatalogTrack(
+        namespace=("room",), name="a", packaging="", is_live=False, role="audio", codec="", samplerate=48_000
+    )

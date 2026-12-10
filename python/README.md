@@ -45,7 +45,8 @@ A connect call with no `url` dials the hosted Relay, `https://relay.mux.global`,
 root as the path. A token rooted at `acme/rooms/42` connects to
 `https://relay.mux.global/acme/rooms/42`. The SDK reads the root from the token without verifying
 it, and the relay verifies the token. Name namespaces relative to the root: `["p", "a"]`, not
-`["acme", "rooms", "42", "p", "a"]`. The connection cannot reach outside that root. A token that is
+`["acme", "rooms", "42", "p", "a"]`. A namespace is a list or tuple of fields (the `Namespace` type), never a
+slash path: a type checker refuses `"p/a"`, and at run time it raises `TypeError`. The connection cannot reach outside that root. A token that is
 not a JWT, or has no `root` claim, raises `TypeError` before anything connects and tells you to pass
 `url` ([token-rooted endpoint](../spec/behavior.md#token-rooted-endpoint)).
 
@@ -1099,6 +1100,18 @@ The SDK measures the encoding with the core's own encoder, so an oversized prope
 stream. The SDK adds no default timescale, timestamp, or LOC media packaging. An object's payload is
 limited to 16 MiB.
 
+`prop_int` and `prop_bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop_int` raises `TypeError` for an odd type, and `prop_bytes` for an even one.
+On the way back, `int_property`, `bytes_property` and `publisher_priority_of` return the value already
+narrowed, or `None` when there is none. `moq_media` adds `loc_timescale` and `loc_video_config`:
+
+```python
+from caprid_relay import OBJECT_DELIVERY_TIMEOUT, int_property, prop_int
+
+track_properties = [prop_int(OBJECT_DELIVERY_TIMEOUT, 500)]
+timeout_ms = int_property(track_properties, OBJECT_DELIVERY_TIMEOUT)  # int | None
+```
+
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
 earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object
 Timestamp (`0x10`, or the older `0x06`) survives, rescaled to microseconds by the declared Timescale
@@ -1342,6 +1355,70 @@ values, cycles, non-finite numbers, and unpaired surrogates fail locally. Readin
 and `Infinity`. Other conversions follow Python's standard JSON behavior. Text writing uses strict
 UTF-8 encoding. Raw byte `write()` and plain subscriptions remain available.
 
+### Typed tracks
+
+Define a track once, with its name and a codec for its payloads, and use the definition on both
+ends. The type checker then knows what the writer takes and what the reader gets:
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+from caprid_relay import MoqtObject, TypedSubscriptionHandlers, define_track, json_codec
+
+
+@dataclass
+class ChatMessage:
+    text: str
+    sender: str
+
+
+def parse_chat(value: Any) -> ChatMessage:
+    return ChatMessage(text=value["text"], sender=value["sender"])
+
+
+Chat = define_track("chat", json_codec(parse_chat))  # with pydantic: json_codec(ChatMessage.model_validate)
+
+writer = publisher.register_track(Chat)
+await writer.write_value(ChatMessage(text="hi", sender="ada"))
+
+
+def show(message: ChatMessage, obj: MoqtObject) -> None:
+    print(message.sender, message.text)
+
+
+subscriber.subscribe(["room", "42"], Chat, TypedSubscriptionHandlers(on_value=show, on_decode_error=log))
+```
+
+- A typed track is a track name, not a namespace: pass the namespace as before. `register_track`,
+  `subscribe`, `subscribe_switchable` and `want` accept one, on every connection kind, including the
+  supervised ones. The plain-name and bytes calls are unchanged.
+- `register_track(Chat)` returns a `TypedTrackWriter`: the usual writer plus
+  `write_value(value, properties=...)`, and its `open_group()` groups have `write_value` too. The value
+  is encoded before anything is sent, so an encoding error leaves the writer usable.
+- `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and `TypedWantHandlers` add
+  `on_value(value, obj)` and `on_decode_error(error, obj)` (a switchable's also get the track name
+  last). `on_object` still sees every object, first. Passing `on_value` or `on_decode_error` with a
+  plain track name raises `TypeError`.
+- Status-only objects (end of group or track) never reach the codec. When the codec raises, the
+  object is skipped and the subscription carries on; without `on_decode_error`, a warning goes to
+  the `caprid_relay` logger.
+- `json_codec(parse)` encodes as `write_json` does, and also writes a pydantic model as its JSON-mode
+  `model_dump()` and a dataclass as its fields. It decodes as `read_json` does, then calls `parse`,
+  which returns the value or raises. Without `parse`, values are the decoded JSON, typed `Any`. Any
+  object with `encode(value) -> bytes` and `decode(payload) -> value` methods is a codec too.
+- Where you read objects yourself, such as `subscribe_events()`, `Chat.read(obj)` decodes one
+  (check `obj.status == "normal"` first).
+- `LatestValueReader(on_value, codec=Telemetry.codec, late=...)` hands `on_value` and `late` the decoded
+  value, and its `subscription_handlers()` and `want_handlers()` work directly with a typed track. An
+  object that does not decode is still judged, so it supersedes older ones, and is counted in
+  `stats.undecodable`.
+- `caprid_relay.media.TypedDocumentService(writer, value)` is a document service for a typed writer:
+  `update(value)` takes a value and encodes it with the writer's codec.
+
+With ty, pass a named, annotated callback (as `show` above) to the handler dataclass; ty does not yet
+infer the parameter types of a `lambda` there.
+
 ## Control and telemetry
 
 Apps that send media often send small data beside it. A robot reports telemetry, and a remote
@@ -1468,7 +1545,7 @@ The publisher and the viewer set different things, under similar names:
 | Resync | viewer, automatic | When no frame has arrived within the budget for a whole target latency and the lateness is steady (a growing stall or a draining backlog restarts the wait), or the next keyframe is more than one target latency ahead, the `FrameSequencer` re-anchors the clock and marks the frame `resync`. A lasting increase in delay then costs about one target latency, not a stall ([media subscribing](../spec/behavior.md#media-subscribing)). |
 | `late` with `on_catch_up` on `LatestValueReader` | viewer | Drops values your predicate calls late, and on the first one calls `on_catch_up`, where `catch_up(key)` replaces the subscription at the live edge. The want restarts with reason `"catch-up"` ([latest-wins values](#latest-wins-values)). |
 | `stale_after` on `want` | viewer | Resubscribes a track that has been silent that many seconds. The want restarts with reason `"stale"`. Use it only for tracks that are never silent while live. |
-| `media_track_properties(kind, target_latency_us=...)` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
+| `media_track_properties("video", keyframe_interval_us=..., target_latency_us=...)` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. Video requires the keyframe interval; if you don't know it up front, as with live WebRTC ingest, pass the longest your source is expected to use, or `2_000_000` (2 s). |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
 
 The TypeScript sequencer can also ask to catch up when frames keep arriving late

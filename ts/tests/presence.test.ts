@@ -12,7 +12,6 @@ import {
 import type { PublishingRoot, PublishingRootsChange, PublishingRootsHandlers } from '../src/publishing-roots.js';
 import {
   type RestartReason,
-  type SupervisedSubscriber,
   superviseRelaySubscriber,
   type WantHandlers,
   type WantOptions,
@@ -81,7 +80,7 @@ function fakeRoom() {
           },
         };
       },
-      want(key, options, handlers = {}) {
+      want(key: string, options: WantOptions, handlers: WantHandlers = {}) {
         opened.push({ key, options, handlers });
       },
       unwant(key) {
@@ -91,7 +90,7 @@ function fakeRoom() {
         return status;
       },
       closed,
-    } satisfies Pick<SupervisedSubscriber, 'publishingRoots' | 'want' | 'unwant' | 'status' | 'closed'>,
+    } satisfies Parameters<typeof createPresenceView>[0],
     /** The supervisor stops: it closes the publishing-roots view and drops the wants without calling them, as `close()` does. */
     stop,
     change(added: string[], removed: string[] = [], initial = false) {

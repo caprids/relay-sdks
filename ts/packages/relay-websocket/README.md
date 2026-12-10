@@ -5,7 +5,9 @@ The Relay SDK's transport adapter for QMux over WebSocket. It carries MOQT on
 (wire format `qmux-01`), inside one WebSocket connection. moq-relay serves it on TCP 443
 ([draft-lcurley-qmux-websocket](https://github.com/moq-dev/moq/blob/main/drafts/draft-lcurley-qmux-websocket.md)). The
 adapter reaches the relay where WebTransport cannot: on networks that block UDP, and in browsers whose WebTransport
-cannot negotiate protocols. It works in browsers and in Node 24.
+cannot negotiate protocols. It is also the transport to configure for Safari, whose WebTransport stalls after a fixed
+number of incoming streams ([Safari](#safari)). It works in browsers and in Node 24. Nothing uses it unless you pass
+it as `createTransport`.
 
 It follows the transport adapter contract in [`spec/transport-adapter.md`](https://github.com/caprids/relay-sdks/blob/main/spec/transport-adapter.md), with
 the deviations recorded there, and passes its conformance suite in Node, Chromium, Firefox and WebKit. QMux comes from
@@ -31,16 +33,17 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
 - `createWebSocketTransport()` dials the endpoint's `wss:` URL and offers `qmux-01.moqt-22`, then `qmux-01.moqt-20`.
   `https:` becomes `wss:` with the path and query unchanged, so the token travels in the upgrade request. The factory
   declares `framing: 'websocket'`.
-- `withWebSocketFallback({ webSocketDelayMs, onFallback })` dials the runtime's `WebTransport` first. If that
-  handshake has not completed within `webSocketDelayMs` (default 250, as Happy Eyeballs), it dials WebSocket alongside
-  it; a WebTransport handshake that fails sooner starts the WebSocket at once. A WebSocket ready first carries the
-  session and WebTransport is closed. A WebTransport session ready first carries it once the relay's SETUP arrives on
-  it: until then the WebSocket dial is kept, and if the SETUP has not come within 2 seconds the session moves to the
-  WebSocket (the transport writes the session's CLIENT_SETUP again there) and WebTransport is closed. Where the runtime has no usable `WebTransport`, as in Node or a Safari without it, it dials
+- `withWebSocketFallback({ webSocketDelayMs, onFallback })` dials the runtime's `WebTransport` first. If the relay's
+  SETUP has not arrived over it within `webSocketDelayMs` of the dial starting (default 250, as Happy Eyeballs), it
+  dials WebSocket alongside it, whether or not the WebTransport handshake has completed; a WebTransport handshake that
+  fails sooner starts the WebSocket at once. WebTransport keeps the session if its SETUP arrives before the WebSocket
+  is ready. Otherwise the WebSocket carries the session and WebTransport is closed, and a session already running on
+  WebTransport moves (the transport writes its CLIENT_SETUP again on the WebSocket). Where the runtime has no usable
+  `WebTransport`, as in Node or an older Safari without it, it dials
   WebSocket at once. The adapter calls `onFallback(report)` each time a connection ends up on WebSocket, and every
   connection decides afresh. `report.reason` says why: `'unavailable'` (no usable `WebTransport`, or the runtime
   refused the dial), `'slow'` (the WebSocket was ready first) or `'failed'` (the WebTransport handshake failed, or the
-  session moved because the relay's SETUP was late), with what failed in `report.error`. It is the same
+  session moved because the WebSocket was ready before the relay's SETUP arrived), with what failed in `report.error`. It is the same
   `WebSocketFallbackReport` the connection's `fallback` holds, which also covers a connection that stayed on
   WebTransport after its WebSocket dial started (no callback then): `'slow'` with an `error` there means the SETUP was
   late but came before the WebSocket was ready. A WebSocket dial that failed while WebTransport was still in play is in
@@ -50,6 +53,33 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
   the transport's reads `undefined` and the factory result's reads `'webtransport'`. An application does not need
   either: every `@caprid/relay` connection, supervised or not, has a `framing` member that says which transport it
   is on.
+
+### Safari
+
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the browser. For Safari,
+configure the WebSocket transport yourself: pass `createWebSocketTransport()` as `createTransport`. Safari's
+WebTransport stops raising its incoming stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops
+receiving once that limit is used up: after a minute or two with one audio group per frame. The connection stays
+`ready`, with no error and no close.
+
+`withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or is slow to
+connect, and here WebTransport connects and works before it stalls. Measured on Mac Safari 27.2 only:
+[Browser QUIC limits](https://github.com/caprids/relay-sdks/blob/main/spec/relay-interop.md#browser-quic-limits) has
+the figures.
+
+Which browsers get WebSocket is your application's decision and its own browser check. For example:
+
+```ts
+import { connectRelaySubscriber } from '@caprid/relay';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
+
+// isSafari() is your application's own function. The SDK has no browser check and never picks a transport by browser.
+const createTransport = isSafari() ? createWebSocketTransport() : withWebSocketFallback();
+
+const subscriber = await connectRelaySubscriber({ url, getToken, createTransport });
+```
+
+The cost of using WebSocket in Safari is listed below (head-of-line blocking on one TCP connection, and no datagrams).
 
 ## What differs from WebTransport
 

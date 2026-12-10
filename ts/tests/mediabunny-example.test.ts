@@ -9,6 +9,7 @@ import {
 import { Input } from 'mediabunny';
 import { afterEach, expect, it, vi } from 'vitest';
 import { publishVideoFile } from '../examples/mediabunny/publish-video.js';
+import { typedRegister } from '../src/typed-track.js';
 
 const fixture = new Uint8Array(readFileSync(new URL('./fixtures/mediabunny-avc.mp4', import.meta.url)));
 const file = new Blob([fixture]);
@@ -102,7 +103,7 @@ function recordingPublisher(
     serveNamespace() {
       throw new Error('the example fakes serve no namespaces');
     },
-    registerTrack({ track }) {
+    registerTrack: typedRegister(({ track }) => {
       let end = () => {};
       const ended = new Promise<void>((resolve) => {
         end = resolve;
@@ -208,7 +209,7 @@ function recordingPublisher(
       };
       tracks.set(track, { writer, groups });
       return writer;
-    },
+    }),
   };
   /** The connection ends: its tracks close at once, and `closed` reports the error a little later, as in the SDK. */
   const endConnection = (error: RelayError, tracksToClose = [...tracks.keys()], reportAfterMs = 20) => {

@@ -15,7 +15,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self, TypeVar, overload
 
 from moq_core import Closed, KeyValuePair
 
@@ -31,14 +31,17 @@ from ._supervision import (
     rotate_before_option,
 )
 from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
-from ._validation import namespace_fields
+from ._validation import Namespace, namespace_fields
 from ._write_slot import RelayTrackWriter
 from .cancellation import CancellationToken
 from .connect_session import DEFAULT_CONNECT_TIMEOUT, Framing, RelayTransportFactory, TokenProvider
 from .publish import DEFAULT_WRITE_TIMEOUT, RelayPublisher, connect_relay_publisher
+from .typed_track import TypedTrack, TypedTrackWriter
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,13 +102,29 @@ class SupervisedPublisher:
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
         return self._closed
 
+    @overload
     def register_track(
         self,
         track: str,
         *,
         track_properties: Sequence[KeyValuePair] | None = None,
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
-    ) -> RelayTrackWriter:
+    ) -> RelayTrackWriter: ...
+    @overload
+    def register_track(
+        self,
+        track: TypedTrack[T],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> TypedTrackWriter[T]: ...
+    def register_track(
+        self,
+        track: str | TypedTrack[Any],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> RelayTrackWriter | TypedTrackWriter[Any]:
         """Register a track every generation serves, and return the writer that outlives the generations.
 
         The same rules as :meth:`RelayPublisher.register_track`, checked at once: track names are
@@ -114,6 +133,10 @@ class SupervisedPublisher:
         connection's end interrupts raises ``RECONNECTING`` too, never ``CLOSED``, so a frame writer
         treats it as an interruption and resumes at the next keyframe.
         """
+        if isinstance(track, TypedTrack):
+            return self._publication.register_track(
+                track, track_properties=track_properties, write_timeout=write_timeout
+            )
         return self._publication.register_track(track, track_properties=track_properties, write_timeout=write_timeout)
 
     def rotate(self) -> None:
@@ -143,7 +166,7 @@ class SupervisedPublisher:
 async def connect_supervised_publisher(
     url: str | None = None,
     *,
-    namespace: Sequence[str],
+    namespace: Namespace,
     generations: bool = True,
     get_token: TokenProvider | None = None,
     cancellation: CancellationToken | None = None,
@@ -221,7 +244,7 @@ async def connect_supervised_publisher(
 
 async def _supervise_relay_publisher(
     connect: ConnectPublisher,
-    namespace: Sequence[str],
+    namespace: Namespace,
     *,
     generations: bool = True,
     cancellation: CancellationToken | None = None,

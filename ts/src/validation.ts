@@ -150,26 +150,31 @@ export function objectPropertyPairs(properties: unknown = []): KeyValuePair[] {
   return pairs;
 }
 
+/**
+ * Check one property and copy its byte value: an even type takes a non-negative safe integer, an odd type an
+ * `ArrayBufferView` of at most 65535 bytes. `label` starts each error message.
+ */
+export function propertyPair(type: unknown, value: unknown, label: string): KeyValuePair {
+  if (typeof type !== 'number' || !Number.isSafeInteger(type) || type < 0)
+    throw new TypeError(`${label} type must be a non-negative integer`);
+  if (type % 2 === 0) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+      throw new TypeError(`${label} value must be a non-negative integer for an even type`);
+    return { type, value };
+  }
+  if (!ArrayBuffer.isView(value)) throw new TypeError(`${label} value must be an ArrayBufferView for an odd type`);
+  if (value.byteLength > MAX_PROPERTY_VALUE_LENGTH)
+    throw new RangeError(`${label} value exceeds the ${MAX_PROPERTY_VALUE_LENGTH}-byte limit`);
+  return { type, value: new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice() };
+}
+
 /** Check and copy a property list, returning it with its encoded length. */
 function measuredPairs(properties: unknown): { pairs: KeyValuePair[]; length: number } {
   if (!Array.isArray(properties)) throw new TypeError('Properties must be an array of {type, value} pairs');
-  const pairs = (properties as readonly (Partial<PublishProperty> | null | undefined)[]).map(
-    (property, index): KeyValuePair => {
-      const { type, value } = property ?? {};
-      if (typeof type !== 'number' || !Number.isSafeInteger(type) || type < 0)
-        throw new TypeError(`Property ${index} type must be a non-negative integer`);
-      if (type % 2 === 0) {
-        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
-          throw new TypeError(`Property ${index} value must be a non-negative integer for an even type`);
-        return { type, value };
-      }
-      if (!ArrayBuffer.isView(value))
-        throw new TypeError(`Property ${index} value must be an ArrayBufferView for an odd type`);
-      if (value.byteLength > MAX_PROPERTY_VALUE_LENGTH)
-        throw new RangeError(`Property ${index} value exceeds the ${MAX_PROPERTY_VALUE_LENGTH}-byte limit`);
-      return { type, value: new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice() };
-    },
-  );
+  const pairs = (properties as readonly (Partial<PublishProperty> | null | undefined)[]).map((property, index) => {
+    const { type, value } = property ?? {};
+    return propertyPair(type, value, `Property ${index}`);
+  });
   if (pairs.length === 0) return { pairs, length: 0 };
   const encoded = new ByteWriter(64);
   encodeKeyValuePairs(encoded, pairs);

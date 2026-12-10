@@ -476,7 +476,7 @@ async def test_checks_its_arguments_at_once(cleanup: list[Callable[[], object]])
     with pytest.raises(TypeError):
         subscriber.publishing_roots([""], quiet())
     with pytest.raises(TypeError):
-        subscriber.publishing_roots("room", quiet())
+        subscriber.publishing_roots("room", quiet())  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError):
         subscriber.publishing_roots(["f"] * 31, quiet())
     with pytest.raises(TypeError):

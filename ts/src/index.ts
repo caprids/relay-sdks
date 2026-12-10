@@ -12,6 +12,7 @@ export type {
   Subscription,
   SubscriptionHandlers,
 } from '@caprid/moq-core';
+export { bytesProperty, intProperty } from '@caprid/moq-core';
 export type {
   ConnectRelayOptions,
   ConnectRelaySubscriberOptions,
@@ -21,10 +22,13 @@ export type {
   RelaySubscriptionHandlers,
   RelayTrackOptions,
   RelayTransportFactory,
+  RelayTypedTrackOptions,
   TransportFallback,
   TransportFraming,
+  TypedSubscriptionHandlers,
 } from './connect.js';
 export { connectRelaySubscriber, webTransport } from './connect.js';
+export { OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT } from './delivery-timeouts.js';
 export { RelayError, type RelayErrorCode, type RelayErrorPhase } from './errors.js';
 export type { FillEnd, FillGroupFailure, FillOptions, FillRange, FillVia, RelayFill } from './fill.js';
 export {
@@ -35,11 +39,13 @@ export {
   SNAPSHOT_QUIET_MS,
 } from './namespace-events.js';
 export { readJSON, readText } from './payload.js';
+export { prop, publisherPriorityOf } from './properties.js';
 export type {
   ConnectRelayPublisherOptions,
   PublishProperty,
   RegisterStoredTrackOptions,
   RegisterTrackOptions,
+  RegisterTypedTrackOptions,
   RelayGroupWriter,
   RelayPublication,
   RelayPublisher,
@@ -88,6 +94,8 @@ export type {
   ConnectSupervisedSubscriberOptions,
   RestartReason,
   SupervisedSubscriber,
+  TypedWantHandlers,
+  TypedWantOptions,
   WantHandlers,
   WantOptions,
   WantSwitchedInfo,
@@ -100,4 +108,14 @@ export type {
   SwitchableSubscription,
   SwitchedInfo,
   SwitchOptions,
+  TypedSwitchableHandlers,
 } from './switchable.js';
+export {
+  defineTrack,
+  jsonCodec,
+  type PayloadCodec,
+  type TypedGroupWriter,
+  type TypedTrack,
+  type TypedTrackWriter,
+} from './typed-track.js';
+export { DEFAULT_PUBLISHER_PRIORITY } from './validation.js';

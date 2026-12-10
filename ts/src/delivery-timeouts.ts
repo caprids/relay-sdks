@@ -8,7 +8,7 @@
  * otherwise. 0 means no timeout. Nothing here rejects a value: a byte value is ignored, and a value above the timer
  * bound is clamped to it.
  */
-import type { KeyValuePair, MessageParameters } from '@caprid/moq-core';
+import { intProperty, type KeyValuePair, type MessageParameters } from '@caprid/moq-core';
 import { MAX_TIMEOUT_MS } from './connect-session.js';
 
 /** One side's delivery timeouts, or a group's effective ones, in milliseconds. 0 means no timeout. */
@@ -27,14 +27,6 @@ export const SUBGROUP_DELIVERY_TIMEOUT = 0x06;
 /** No timeout of either kind. */
 export const NO_DELIVERY_TIMEOUTS: DeliveryTimeouts = Object.freeze({ objectMs: 0, subgroupMs: 0 });
 
-/** The first integer value of `type` among `properties`, if any. A byte value is not a timeout. */
-function propertyValue(properties: readonly KeyValuePair[], type: number): number | undefined {
-  for (const property of properties) {
-    if (property.type === type && typeof property.value === 'number') return property.value;
-  }
-  return undefined;
-}
-
 /**
  * The publisher's values for a group: each timeout from the group's first object's properties when present there,
  * and from the track's otherwise (§5.2). Pass the track's own values as `fallback`.
@@ -44,8 +36,8 @@ export function publisherTimeouts(
   fallback: DeliveryTimeouts = NO_DELIVERY_TIMEOUTS,
 ): DeliveryTimeouts {
   return {
-    objectMs: propertyValue(properties, OBJECT_DELIVERY_TIMEOUT) ?? fallback.objectMs,
-    subgroupMs: propertyValue(properties, SUBGROUP_DELIVERY_TIMEOUT) ?? fallback.subgroupMs,
+    objectMs: intProperty(properties, OBJECT_DELIVERY_TIMEOUT) ?? fallback.objectMs,
+    subgroupMs: intProperty(properties, SUBGROUP_DELIVERY_TIMEOUT) ?? fallback.subgroupMs,
   };
 }
 

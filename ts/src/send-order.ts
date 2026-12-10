@@ -9,14 +9,10 @@
  * streams: a catalog or a timeline ahead of the media it describes.
  */
 import type { KeyValuePair, MoqtSendStreamOptions } from '@caprid/moq-core';
-import { DEFAULT_PUBLISHER_PRIORITY } from './validation.js';
+import { publisherPriorityOf } from './properties.js';
 
 /** The send options for each data stream of a track with these properties; the first integer 0x0E counts. */
 export function trackSendOptions(properties: readonly KeyValuePair[]): MoqtSendStreamOptions | undefined {
-  for (const property of properties) {
-    if (property.type === DEFAULT_PUBLISHER_PRIORITY && typeof property.value === 'number') {
-      return { sendOrder: -1 - property.value };
-    }
-  }
-  return undefined;
+  const priority = publisherPriorityOf(properties);
+  return priority === undefined ? undefined : { sendOrder: -1 - priority };
 }

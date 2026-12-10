@@ -23,6 +23,7 @@ from caprid_relay import (
     RelaySubscriber,
     connect_relay_publisher,
     connect_relay_subscriber,
+    room_endpoint,
 )
 from caprid_relay._validation import (
     DEFAULT_PUBLISHER_GROUP_ORDER,
@@ -188,6 +189,24 @@ class TestNamespaceVectors:
 
     def test_admits_a_tuple(self) -> None:
         assert namespace_fields(("live", "room/42")) == ("live", "room/42")
+
+    async def test_a_slash_path_string_fails_the_type_checker_and_raises(self, cleanup: Cleanup) -> None:
+        """``Namespace`` is a tuple or a list, so ty refuses the string ``Sequence[str]`` used to admit.
+
+        Each ``ty: ignore`` is the type test: ``unused-ignore-comment`` is an error, so ``ty check``
+        fails once the call type-checks again.
+        """
+        _, connection = await connect_fake_subscriber(cleanup)
+        with pytest.raises(TypeError, match="non-empty string fields"):
+            connection.subscribe("acme/room", "video")  # ty: ignore[no-matching-overload]
+        with pytest.raises(TypeError, match="non-empty string fields"):
+            connection.subscribe_events("acme/room", "video")  # ty: ignore[invalid-argument-type]
+        with pytest.raises(TypeError, match="non-empty string fields"):
+            connection.subscribe_switchable("acme/room", "video")  # ty: ignore[no-matching-overload]
+        with pytest.raises(TypeError, match="non-empty string fields"):
+            room_endpoint("acme")  # ty: ignore[invalid-argument-type]
+        with pytest.raises(TypeError, match="non-empty string fields"):
+            await connect_relay_publisher(URL, namespace="acme/room", create_transport=forbidden)  # ty: ignore[invalid-argument-type]
 
 
 class TestTrackNameVectors:

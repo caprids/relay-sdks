@@ -12,11 +12,12 @@ uv add caprid-moq-media
 `pip install caprid-moq-media` works too. The frame writer, frame reader, and catalog service that
 send and receive these formats are in `caprid_relay.media`, part of `caprid-relay`.
 
-The catalog builder emits compact UTF-8 JSON bytes. It withholds `avc1` and `avc3` until non-empty init
-data exists, derives their profile, constraint, and level suffix from avcC (keeping `avc3`), forces
-Opus to 48 kHz, and rejects duplicate names and media roles on data tracks. Catalog namespaces use the
-player's slash-joined dialect, so fields containing `/` or empty fields are rejected. Source URLs
-can escape literal slashes in tuple fields. Omitted fields never become JSON nulls. Empty init
+The catalog builder emits compact UTF-8 JSON bytes. It requires non-empty init data for `avc1` and
+`avc3` (raising `ValueError` without it), derives their profile, constraint, and level suffix from
+avcC (keeping `avc3`), forces Opus to 48 kHz, requires `samplerate` and `channel_config` for any
+other audio codec, and rejects duplicate names and media roles on data tracks. Catalog namespaces
+use the player's slash-joined dialect, so fields containing `/` or empty fields are rejected. Source
+URLs can escape literal slashes in tuple fields. Omitted fields never become JSON nulls. Empty init
 data is omitted for every codec, and catalog strings must be valid Unicode (no lone surrogates).
 
 LOC helpers accept nonnegative microsecond timestamps and a positive timescale, both safe integers
@@ -41,6 +42,12 @@ close it (msf-01 §11.3). Do not send it after a crash or a lost connection.
 dimensions, rates, bitrate, render group, and init data resolved from `initRef` to bytes. It raises `ValueError`
 on unsupported versions and delta updates, ignores unknown fields, and returns non-`loc` packagings
 (such as moq-rs `cmaf`) as declared.
+
+`MsfCatalogTrack` is a union narrowed on `kind`. A `video` or `audio` track that declares a
+codec is an `MsfVideoCatalogTrack` or `MsfAudioCatalogTrack`, so its `codec` is a `str` once
+you check `track.kind == "video"` (or use `isinstance`). Every other track is an
+`MsfOtherCatalogTrack` with its declared `role`. That includes a `video` or `audio` track
+without a codec, which no decoder can be built for. Narrow on `kind`, not `role`.
 
 For simulcast layers or a second source, pass `media`: a list of `VideoTrackInfo` and
 `AudioTrackInfo`, each with a `render_group` (default 1, tracks played together) and an optional

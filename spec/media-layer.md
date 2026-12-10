@@ -53,7 +53,7 @@ TypeScript. Each row is now a helper or SDK behavior:
 | Catalog track | The document re-sent on every relay subscription, transient failures retried while demand remains | Catalog service | Video.js `parse-source.ts`; the demand semantics in behavior.md |
 | Group mapping | A video group opened on each keyframe, deltas appended; audio one group per frame; after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts` |
 | Source URL | `moqt://host/path#msf:<ns>--catalog&c4m=<token>`, with every byte outside `[A-Za-z0-9_]` in a namespace field escaped as `.xx` | `composeMoqSource` | msf-01 §11.1; Video.js `parse-source.ts` |
-| Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder withholds an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
+| Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder rejects an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
 
 ## Where the line goes
 
@@ -115,14 +115,19 @@ did; the last column names the module each helper came from.
 The catalog builder is where most of the value is, because it refuses to build what a player cannot
 play. Its rules come from what the example and the Video.js publisher learned:
 
-- An `avc1` or `avc3` entry with no init data is not emitted. WebCodecs never puts parameter sets in
-  band for `avc` format, and the relay drops the per-keyframe Video Config property, so a track
-  advertised without `initRef` is one a player configures from once and never recovers from.
+- An `avc1` or `avc3` entry with no init data is refused: the whole call fails rather than build a
+  catalog without the track, because a silently missing video track fails far from its cause. A
+  publisher builds the catalog once the encoder or demuxer has produced the avcC. WebCodecs never
+  puts parameter sets in band for `avc` format, and the relay drops the per-keyframe Video Config
+  property, so a track advertised without `initRef` is one a player configures from once and never
+  recovers from.
 - The H.264 codec string is derived from the avcC when one is supplied, not copied from the
   requested profile: an encoder may honor the profile and still choose its own constraint flags and
   level, and the string is the only place the player learns the bitstream contract.
 - Opus declares `samplerate: 48000` whatever the encoder was fed, because that is the rate an Opus
-  stream decodes at (RFC 7845 §5.1), and `channelConfig` is a string.
+  stream decodes at (RFC 7845 §5.1), and `channelConfig` is a string. Audio defaults to Opus, and
+  only Opus has defaults (48 kHz, `"2"`): an entry in any other codec, such as AAC, without its
+  sample rate and channel configuration is refused, since Opus's would misconfigure its decoder.
 - Members of one alternate group share a role and a render group (see
   [several media tracks](#several-media-tracks)).
 - Data tracks are emitted with name and role only, and a media role on one is refused: an entry
@@ -264,8 +269,7 @@ The builder refuses:
   they play with the same companions. A viewer picks one track per alternate group within a
   render group, which is only well defined when the alternate group sits inside one render group.
 
-Each H.264 entry is still withheld until it has init data, so an alternate group can list fewer
-members than the caller passed. The media timeline's default `depends` is the first video track
+The media timeline's default `depends` is the first video track
 then the first audio track. Name the tracks to index others. Alternates are time-aligned but their
 group IDs are not (see [switching tracks](behavior.md#switching-tracks)), so a timeline's
 locations point into its first dependency only.
@@ -589,8 +593,9 @@ The target it is built for is the broadcast guidance of ITU-R BT.1359 and EBU R3
 about ±45 ms of video, and not audibly early.
 
 A player's decoders do not carry timestamps through either. After a gap in its input, Chromium's
-Opus decoder (147) keeps counting from before the gap, so reset the audio decoder wherever the next
-timestamp is not the one expected. Chromium does not trim Opus's 6.5 ms pre-skip, so its decoded
+Opus decoder (147) keeps counting from before the gap. So either reset the audio decoder wherever the
+next timestamp is not the one expected, or do what the [audio player](#audio-player) does: give the
+decoder contiguous timestamps and map its output back. Chromium does not trim Opus's 6.5 ms pre-skip, so its decoded
 audio plays that much late.
 
 #### Measured in browsers
@@ -865,13 +870,21 @@ frames-in, clock-out seam.
 
 **Decoding.** The decoder is built from the catalog entry (`audioDecoderConfigFromTrack`), or
 defaults to Opus at 48 kHz. Decoders count output timestamps on from their first input (see
-[Playout clock](#playout-clock-player)), so the input resets its decoder wherever a frame does not
-start where the previous one ended: at a `gap`, a `resync` or a `restart`, and at any jump of more
-than 1 ms. For Opus the previous frame's length is read from its TOC byte (RFC 6716 §3.1), so the
-check does not wait for decoder output. At a `gap` or a jump the old decoder is flushed, not closed:
-a frame reader can deliver frames and the gap after them in one poll, before any of them is decoded,
-so the old decoder first outputs what it was given, and the frames after the gap wait for the new
-decoder until it has. A frame that starts before the previous one ended is behind it and is dropped
+[Playout clock](#playout-clock-player)). A gap up to 1 s, from frames lost or dropped as behind or
+late, keeps the decoder. The input gives the decoder each frame with the gaps before it taken out,
+so the decoder's input is contiguous, and maps each output back by the gap in force where that output
+starts. This works whether a decoder counts on from its first input, as Chromium's does, or keeps its
+input's timestamps. The worklet fills the gap with silence. Replacing the decoder at every gap, as the
+input once did, cost more than the gap. In a customer's AAC test, 1,029 frames dropped as behind made
+564 decoder resets, one per run of dropped frames. Each reset made the frames after it wait for the
+old decoder's flush, and started a fresh AAC decoder without the previous frame's overlap. The input
+starts a new decoder only where a frame starts a new timeline: a gap over 1 s, as for Opus with
+concealment, or a discontinuity before any frame's length is known (an AAC frame's comes with the first
+decoded output). For Opus the previous frame's length is read from its TOC byte (RFC 6716 §3.1), so the
+check does not wait for decoder output. At a jump the old decoder is flushed, not closed: a frame reader
+can deliver frames and the jump after them in one poll, before any of them is decoded, so the old
+decoder first outputs what it was given, and the frames after the jump wait for the new decoder until
+it has. A frame that starts before the previous one ended is behind it and is dropped
 as late. A `resync` or `restart` closes the decoder, drops its pending output, and flushes what the
 buffer holds, all of which belongs to the replaced timeline. A `restart` also forgets earlier cuts.
 A `resync` keeps them, because audio a talker interrupted can still arrive behind one. A context at another rate than the decoder's gets linearly resampled
@@ -913,9 +926,28 @@ Huddle's player worklet runs with (`demos/huddle`):
 | Count an underrun only when audio comes back within the ceiling, and not after a flush | | A longer dry spell is the talker going quiet, which no buffer would cover; audio after a flush starts a new timeline |
 | Shrink the target after 2 s with no underrun | −10 ms, to 20 ms | The jitter is measured where it shows, in what the buffer never used (the trim below), so the floor only has to cover a render callback and timing noise. Measured on network arrivals replayed offline, not on a busy page: a main thread that stalls delays decoded audio on its way to the worklet, and a lower floor leaves less room for that before an underrun (which then grows the target). Huddle's 40 ms floor and 8 s cadence held audio 20–60 ms longer than WebRTC's NetEQ on every stage-2 netbench path, from the same arrivals (relay-dev `moq-netbench/docs/moq-optimisation.md`) |
 | Ceiling | 400 ms, and never more than the clock's target latency less the output delay and 40 ms | Huddle's ceiling; a frame further ahead of the clock than its target latency makes the frame sequencer resync forward, which would flush the buffer |
-| Trim, each second, held audio that never dipped to the target | when ≥ 5 ms, and not while the playback rate is below 1 | A burst after a stall would otherwise stay as lasting latency, since audio arrives as fast as it plays; a rate below 1 gains that delay on purpose |
-| Hard bound | 2 × target + 60 ms, under the ceiling | Huddle's backlog bound |
+| Trim, each second, held audio that never dipped to the target | when ≥ 5 ms, and not while the playback rate is below 1 or the input holds (`trimLatency: false`) | A burst after a stall would otherwise stay as lasting latency, since audio arrives as fast as it plays; a rate below 1 gains that delay on purpose |
+| Hard bound | 2 × target + 60 ms, under the ceiling; the ceiling when the input holds | Huddle's backlog bound |
 | A frame that never came, inside held audio | silence for its length, up to 1 s | Keeps later audio on time. With loss concealment the main thread fills an Opus gap before it reaches the worklet (above), so this covers what concealment leaves and the WebCodecs path |
+
+**Codecs without loss concealment.** The table's numbers are Opus's, measured on voice. Any
+other codec, such as AAC (`mp4a.40.2`), has no packet-loss concealment, so every frame dropped and
+every trim is heard. In music that is a click. An input whose `decoderConfig.codec` is not `opus`
+defaults to a 250 ms target, a floor at its start target (under its ceiling), and `trimLatency:
+false`. A default floor, for any codec, gives way to a lower ceiling from the clock's budget, so a deeper
+default never holds a frame further ahead than the clock's target latency. When the ceiling rises again,
+the floor comes back, and the target with it. A floor the application sets
+holds above it, as before. It holds the latency that underruns and bursts add, and only the ceiling drops audio. Each
+option the application sets wins. `audioPlayoutDefaults(codec)` returns the defaults and a 150 ms
+reorder window for the track's frame sequencer. The sequencer does not know the codec, and a quick
+join creates it before the catalog, so its own default stays 0. These numbers come from a customer's
+AAC test (AAC-LC stereo, 48 kHz, 512 kbps, one frame per group). With the Opus defaults, Chrome on Wi-Fi
+dropped 15% of the frames as behind, with 564 decoder resets and 17 underruns. Playback was clean with
+a 150 to 300 ms reorder window and a fixed 250 ms buffer on desktop, and a fixed 400 ms buffer on an
+iPhone over Wi-Fi. Holding, not shedding latency without a click, is the simplest clean choice. A rate
+nudge shifts the pitch, and a pitch-preserving time-stretch (WSOLA) is a project of its own. Trimming
+only in silence rarely finds any in music. A fixed buffer at the ceiling also trims a little whenever a
+frame arrives earlier than any before it, and played clean in that test.
 
 **Joining sooner.** The recommended join for a listener whose time to first audio matters, such as a voice
 conversation; the WebCodecs example's `listenAudio` joins this way. The parts are optional API, and a
@@ -1645,8 +1677,6 @@ description and lists the track after video and audio, before data tracks:
   example (§5.6.9) does. It defaults to the video and then the audio track, whichever the catalog
   has, and every name must be a media track in the same catalog. A location does not say which
   track it is in, so the entries' locations point into the first track listed.
-- While every track it depends on is withheld (an `avc1` entry waiting for its avcC), the
-  timeline entry is withheld too.
 - The default track name is `timeline` (`MEDIA_TIMELINE_TRACK`).
 
 The Video.js MoQ player (`mmcc/moq`, checked 2026-10-07) does not subscribe to a media timeline
@@ -1748,7 +1778,7 @@ own catalog. A consumer that ignores the fields shows the coded frame, which is 
 did before.
 
 **Rules.** `buildMsfCatalog` takes `rotation` and `flip` on `VideoTrackInfo` and refuses any other
-rotation and a non-boolean flip. `parseMsfCatalog` returns them on `MsfCatalogTrack`, reading
+rotation and a non-boolean flip. `parseMsfCatalog` returns them on `MsfVideoCatalogTrack` (and on `MsfOtherCatalogTrack`), reading
 `rotation` only when it is one of the four values and `flip` only when it is a boolean, and ignoring
 them otherwise as it ignores any field of the wrong type. `videoTrackFromDecoderConfig` keeps a
 WebCodecs decoder config's `rotation` and `flip`, and `videoDecoderConfigFromTrack` puts a catalog

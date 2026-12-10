@@ -32,6 +32,7 @@ export {
   type DocumentService,
   type DocumentServiceOptions,
   type ServeOptions,
+  type TypedDocumentService,
 } from './document-service.js';
 export {
   createFrameReader,
@@ -53,12 +54,16 @@ export {
   type LatestValueReader,
   type LatestValueReaderOptions,
   type LatestValueStats,
+  type TypedLatestValueReaderOptions,
 } from './latest-value-reader.js';
 export {
+  type AudioTrackPropertiesOptions,
   type MediaKind,
+  type MediaTrackPropertiesBaseOptions,
   type MediaTrackPropertiesOptions,
   mediaSubscribeParameters,
   mediaTrackProperties,
+  type VideoTrackPropertiesOptions,
 } from './media-track-properties.js';
 export {
   createPresenceView,
@@ -71,7 +76,9 @@ export {
   type PresenceViewHandlers,
   type PresenceViewOptions,
   type PublishPresenceOptions,
+  type PublishTypedPresenceOptions,
   publishPresence,
+  type TypedPresenceViewOptions,
 } from './presence.js';
 export {
   createReplaceableTrack,

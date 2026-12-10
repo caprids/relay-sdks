@@ -168,8 +168,8 @@ node hello.mjs
 It prints `received: hello, relay`. That line is what proves the round trip. A completed
 `writeText()` only means the transport accepted the object.
 
-On Node and in current Chromium and Firefox you can let a block close the connections instead, also when it throws.
-`await using` releases them in reverse order at the end of the enclosing block, here the module:
+In Node and current Chromium and Firefox, `await using` closes the connections in reverse order when the enclosing
+block exits, including when it throws. In this script, the enclosing block is the module:
 
 ```js
 await using subscriber = await connectSupervisedSubscriber({ getToken });
@@ -177,10 +177,10 @@ await using subscriber = await connectSupervisedSubscriber({ getToken });
 await using publisher = await connectRelayPublisher({ namespace, getToken });
 ```
 
-Each disposer is exactly `close()`, so drop the two `close()` calls at the end. The connection and supervisor
-types, and `subscribeEvents` / `namespaceEvents` iterators, all support it; writers do not. Not every Safari defines
-`Symbol.asyncDispose`, and there the objects have no disposer, so a page that must run there keeps
-`try { ... } finally { await x.close() }`.
+Each disposer is `close()`, so you can remove the two `close()` calls at the end. Connections, supervisors, and
+the `subscribeEvents` and `namespaceEvents` iterators all support `await using`; writers do not. Not every
+Safari version defines `Symbol.asyncDispose`, and the SDK installs no disposer where the symbol is absent, so
+pages targeting those Safari versions should keep `try { ... } finally { await x.close() }`.
 
 With no `url`, both connections dial the hosted Relay with the token's root as the path, so the
 namespace is relative to the root. To use another endpoint, pass `url` to both calls. The
@@ -515,8 +515,12 @@ and cannot tell these cases apart from other losses. Plan for:
   `TRANSPORT_ERROR` "Connection lost." in phase `connection`, with a `WebTransportError` cause.
 - **Networks that carry only small packets.** Some tunnels and VPNs with a small MTU never let the
   handshake through, and the connect fails as above.
+- **Safari's incoming stream limit.** A WebTransport subscriber in Safari stops receiving after a
+  fixed number of incoming streams, with no error or close. The SDK does not avoid this for you:
+  configure `createWebSocketTransport()` for Safari yourself ([Safari](#safari)).
 
-These figures come from Chromium 147 (2026-09). Other browsers are untested and may differ.
+The first three figures come from Chromium 147 (2026-09), and the incoming stream limit from Mac
+Safari 27.2 (2026-12-09); other browsers and Safari versions are untested and may differ.
 [Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits) records the QUIC-level causes.
 
 On a network that blocks UDP, none of this applies because nothing connects. See
@@ -574,10 +578,11 @@ and the keep-alive runs with them.
 ## Networks without UDP: QMux over WebSocket
 
 WebTransport and native QUIC both need UDP. The relay is still reachable over TCP 443 on a network
-that blocks UDP, and from a browser without a WebTransport that can negotiate protocols (Safari, or
-Firefox before 155). Caprid's relays serve MOQT on QMux over a WebSocket there. The optional
+that blocks UDP, and from a browser without a WebTransport that can negotiate protocols (Firefox
+before 155, older Safari). Caprid's relays serve MOQT on QMux over a WebSocket there. The optional
 [`@caprid/relay-websocket`](packages/relay-websocket/README.md) package is that transport. Nothing
-changes unless you pass it as `createTransport`:
+changes unless you pass it as `createTransport`: the SDK never chooses WebSocket on its own, in any
+browser, and that includes Safari, where you should configure it ([Safari](#safari)):
 
 ```ts
 import { connectRelayPublisher, connectRelaySubscriber } from '@caprid/relay';
@@ -592,17 +597,18 @@ const publisher = await connectRelayPublisher({ url, getToken, namespace, create
 
 The endpoint URL stays the `https://` one. The adapter dials `wss://` to the same host and port, with
 the path and token in the upgrade request. `withWebSocketFallback({ webSocketDelayMs, onFallback })`
-sets WebTransport's head start, and tells you when a connection ended up on WebSocket. If the
-WebTransport handshake has not completed within `webSocketDelayMs` (default 250 ms, as Happy
-Eyeballs), the WebSocket dial starts alongside it. A WebSocket ready first carries the connection
-and WebTransport is closed. A WebTransport session ready first carries it only once the relay's
-SETUP arrives on it: until then the WebSocket dial is kept, and if that SETUP has not come within
-2 seconds the connection moves to the WebSocket without the session noticing. A WebTransport handshake
+sets WebTransport's head start, and tells you when a connection ended up on WebSocket. The head
+start ends when the relay's SETUP arrives over WebTransport, not when the handshake completes: if
+that SETUP has not arrived within `webSocketDelayMs` of the dial starting (default 250 ms, as Happy
+Eyeballs), the WebSocket dial starts alongside it. WebTransport keeps the connection if its SETUP
+arrives before the WebSocket is ready. Otherwise the WebSocket carries it and WebTransport is
+closed, and a session already running on WebTransport moves without noticing. A WebTransport handshake
 that fails sooner starts the WebSocket at once, and where the runtime has no usable WebTransport the
 fallback dials WebSocket straight away. `onFallback(report)` gets a `WebSocketFallbackReport`, the
 same one the connection's `fallback` holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket
 was ready first) or `'failed'` (the WebTransport handshake failed, or the connection moved because
-the relay's SETUP was late), and `error` holds what went wrong on WebTransport. The connection's
+the WebSocket was ready before the relay's SETUP arrived), and `error` holds what went wrong on
+WebTransport. The connection's
 `fallback` (and client diagnostics) also covers dials that stayed on WebTransport, which
 `onFallback` does not hear about: there `'slow'` with an `error` means the SETUP was late but came
 before the WebSocket was ready. When the WebSocket dial itself failed, `toError` holds why, and a
@@ -610,9 +616,11 @@ connection that then times out carries it as its cause.
 
 The fallback decides again for every connection, including a supervisor's reconnects. On a network
 that silently drops UDP, every connect costs the head start plus the WebSocket connect. Where the
-network refuses UDP, it costs a few milliseconds. On a fast network where WebTransport usually needs
-longer than the head start, raise `webSocketDelayMs` so connections are not handed to the WebSocket
-needlessly.
+network refuses UDP, it costs a few milliseconds. Safari behind iCloud Private Relay costs the same
+as dropped UDP: its WebTransport session comes up but cannot carry the relay's SETUP (#543), so the
+connection lands on WebSocket. Where WebTransport usually needs longer than the head start to bring
+the relay's SETUP, as on a long round trip, raise `webSocketDelayMs` so connections are not handed
+to the WebSocket needlessly.
 
 These things change over WebSocket:
 
@@ -633,6 +641,36 @@ These things change over WebSocket:
 [QMux over WebSocket](../spec/relay-interop.md#qmux-over-websocket) has the measurements and the
 relay's side. [Transport adapter](../spec/transport-adapter.md#known-deviations) lists the adapter's
 own deviations from the transport contract.
+
+### Safari
+
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the
+browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()`
+as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a
+connection, and the relay sends each group on a stream
+of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with
+one audio group per frame. The connection stays `ready`, with no error and no close.
+
+`withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or
+is slow to connect, and here WebTransport connects and works before it stalls. Longer groups
+postpone the stall and do not remove it. Measured on Mac Safari 27.2 only:
+[Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits) has the figures.
+
+Which browsers get WebSocket is your application's decision and its own browser check. For
+example, `createWebSocketTransport()` in Safari and `withWebSocketFallback()` elsewhere:
+
+```ts
+import { connectSupervisedSubscriber } from '@caprid/relay';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
+
+// isSafari() is your application's own function. The SDK has no browser check and never picks a transport by browser.
+const createTransport = isSafari() ? createWebSocketTransport() : withWebSocketFallback();
+
+const subscriber = await connectSupervisedSubscriber({ getToken, createTransport });
+```
+
+Using WebSocket in Safari carries the trade-offs listed above: head-of-line blocking across every
+track on one TCP connection, and no datagrams.
 
 ### Which transport a connection is on
 
@@ -683,7 +721,8 @@ try {
 }
 ```
 
-Where the runtime has `Symbol.dispose`, `using events = subscriber.subscribeEvents(...)` replaces the `try`/`finally`.
+Where the runtime defines `Symbol.dispose`, `using events = subscriber.subscribeEvents(...)` replaces the
+`try`/`finally` block.
 
 The default capacity is **64 events**, lifecycle events included. It is a count limit, not a byte
 budget, and an object may be up to 16 MiB plus properties. Overflow discards the queued events,
@@ -1107,6 +1146,16 @@ Without `parse`, documents are the parsed JSON, typed `unknown`. Treat a documen
 Any party whose token can publish under the prefix can send any JSON. The view reports a document
 that `parse` rejects nowhere, so log inside `parse` if you want to see those.
 
+To check the document type at both ends, define a [typed track](#typed-tracks) and pass it as `track`
+to both helpers in place of `parse`. Its codec encodes and checks each document, and a publisher whose
+document does not match the view's type no longer compiles:
+
+```ts
+const Presence = defineTrack(PRESENCE_TRACK, jsonCodec(parseProfile));
+const me = publishPresence(publisher, { name: 'Ada', handRaised: false }, { track: Presence });
+const room = createPresenceView(subscriber, { prefix, track: Presence }, { onChanged });
+```
+
 `createPresenceView` throws a `RelayError` with code `CLOSED` if its subscriber is already closed,
 and so does `publishingRoots()`.
 
@@ -1242,6 +1291,18 @@ The three `trackProperties` cases would leave the track unsubscribable. The SDK 
 with the core's own encoder, so an oversized property never opens a stream. The SDK adds no default
 timescale, timestamp, or LOC media packaging. An object's payload is limited to 16 MiB.
 
+`prop.int` and `prop.bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop.int` throws a `TypeError` for an odd type, and `prop.bytes` for an even
+one. On the way back, `intProperty`, `bytesProperty` and `publisherPriorityOf` return the value already
+narrowed, or `undefined` when there is none. `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`:
+
+```ts
+import { intProperty, OBJECT_DELIVERY_TIMEOUT, prop } from '@caprid/relay';
+
+const trackProperties = [prop.int(OBJECT_DELIVERY_TIMEOUT, 500)];
+const timeoutMs = intProperty(trackProperties, OBJECT_DELIVERY_TIMEOUT); // number | undefined
+```
+
 The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
 earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object Timestamp (`0x10`, or the
 older `0x06`) survives, rescaled to microseconds by the declared Timescale (`0x08`). The relay drops
@@ -1353,6 +1414,49 @@ value that produces no JSON (`undefined`, a function, or a symbol) throws a `Typ
 unsupported values such as cyclic objects or a bigint. `readJSON` uses `JSON.parse`. Neither adds
 schema validation or content-type properties. `writeText` uses `TextEncoder`, which turns unpaired
 UTF-16 surrogates into replacement characters. Raw byte `write()` and subscriptions stay available.
+
+### Typed tracks
+
+`readJSON` returns `unknown`, and nothing ties the track a subscriber names to the one a publisher
+registered. A typed track fixes both: define the track's name and how its payloads are encoded once,
+share the definition between the two ends, and the payload type follows the track from the writer to
+the handlers.
+
+```ts
+import { defineTrack, jsonCodec } from '@caprid/relay';
+import { z } from 'zod';
+
+const ChatMessage = z.object({ from: z.string(), text: z.string() });
+export const Chat = defineTrack('chat', jsonCodec(ChatMessage.parse));
+
+// Publisher: the writer also takes values.
+const chat = publisher.registerTrack({ track: Chat });
+await chat.writeValue({ from: 'ada', text: 'hi' });
+
+// Subscriber: onValue gets the decoded, checked value.
+subscriber.subscribe(
+  { namespace, track: Chat },
+  {
+    onValue: (message) => show(message.from, message.text),
+    onDecodeError: (error, object) => console.warn('skipped object', object.groupId, error),
+  },
+);
+```
+
+- `jsonCodec(parse)` encodes as `writeJSON` does and passes each parsed payload through `parse`. Any
+  function that returns the value or throws works, so a schema library is optional. Without `parse`
+  the values are `unknown`. To trust the publisher without checking, say so:
+  `jsonCodec((value) => value as ChatMessage)`.
+- For another encoding, pass your own codec: an object with `encode(value): Uint8Array` and
+  `decode(payload): T`.
+- `onObject` still sees every object, first. An object that only marks the end of a group or track
+  has no value and never reaches `onValue`. A payload the codec refuses goes to `onDecodeError`, or
+  to `console.error` without one, and the subscription carries on.
+- A typed track works everywhere a live track name does: `registerTrack` on every publisher kind,
+  `subscribe`, `subscribeSwitchable` and a supervised subscriber's `want`. Elsewhere, such as
+  `subscribeEvents` or fill objects, decode with `Chat.read(object)`.
+- The definition is only a name and a codec. It is not sent, and it does not include the namespace,
+  which you pass beside it as before. A subscriber that names the track as a string still reads it.
 
 ### Multi-object groups and relay demand
 
@@ -1499,6 +1603,9 @@ if (!video || track.hasDemand) encoder.encode(frame, { keyFrame });
 
 A player reads the same tracks back. Read the catalog first. `parseMsfCatalog` from
 [@caprid/moq-media](packages/moq-media/README.md) lists the tracks and their decoder configurations.
+Pick a track by its `kind`: `tracks.find((track) => track.kind === 'video')` is a video track with a
+codec, which `videoDecoderConfigFromTrack` takes. A track with role `video` but no codec has kind
+`'other'`, so the find skips it instead of handing the decoder a track it cannot decode.
 After a stall, a track's objects can arrive out of order across group streams, and a raw
 subscription delivers them as they arrive.
 
@@ -1595,8 +1702,9 @@ subscriber.subscribe({ namespace, track: 'audio' }, { ...reader, onError });
 // Later: reader.close(), cancel the subscription, input.remove(); player.close() when the call ends.
 ```
 
-The buffer starts at 60 ms. It grows by 40 ms after each underrun, and shrinks by 10 ms after each
-2 s of smooth playback, never below 20 ms. It trims audio it held but never needed. Decoded audio
+For Opus, the buffer starts at 60 ms. It grows by 40 ms after each underrun, and shrinks by 10 ms after each
+2 s of smooth playback, never below 20 ms. It trims audio it held but never needed. Other codecs have
+other defaults ([playing music or AAC](#playing-music-or-aac)). Decoded audio
 reaches the worklet from the main thread, so a page whose main thread stalls for tens of
 milliseconds can underrun at that floor. Such a page can pass `minJitterTargetUs: 40_000` to
 `addInput`, the floor in earlier releases. The buffer stays under 400 ms, and under the clock's target latency less the
@@ -1621,8 +1729,9 @@ The player fills a lost Opus frame rather than playing silence. It decodes Opus 
 compiled to WebAssembly, which rebuilds the frame from the next frame's in-band FEC when the
 publisher's encoder sent one, and otherwise conceals it (`stats.recoveredUs`, `stats.synthesizedUs`).
 To get rebuilt frames, publish with in-band FEC on and an expected loss above 0.
-`createAudioPlayer({ context, lossConcealment: false })` decodes with WebCodecs instead, which resets
-its decoder at every discontinuity and timestamp jump. A `resync` or `restart` flushes the buffer.
+`createAudioPlayer({ context, lossConcealment: false })` decodes with WebCodecs instead, as every other
+codec does. A frame lost or dropped then plays as silence, and the decoder is kept through the gap. It
+is replaced only at a gap over 1 s or after an error. A `resync` or `restart` flushes the buffer.
 
 To join quickly, which is how the WebCodecs example's `listenAudio` starts, build the audio side while the
 connection and the catalog are on their way, and subscribe to the audio track before the player exists. Create the
@@ -1713,6 +1822,55 @@ sync with the audio. The [WebCodecs example](examples/webcodecs/README.md)'s `li
 plays its microphone track this way. The [voice bot page](examples/voice-bot/README.md) plays a
 Python bot through the loopback while it publishes the microphone.
 
+### Playing music or AAC
+
+AAC and every other codec but Opus have no loss concealment. Every frame dropped and every bit of audio
+trimmed to shed latency is heard, as a click in music. `addInput` takes its defaults from the codec in
+`decoderConfig`. A non-Opus input holds 250 ms before it plays, and its floor is where it started, so
+it never shrinks below that. It holds latency instead of trimming it (`trimLatency: false`), and drops
+audio only past its ceiling: 400 ms, or the clock's target latency less the output delay and 40 ms.
+The default floor gives way to a lower ceiling; one you set does not.
+Opus keeps the voice defaults above. Options you pass win. `audioPlayoutDefaults(codec)` gives the
+numbers, with a reorder window for the track's frame sequencer. The sequencer does not know the
+codec, so pass it the window yourself. It keeps frames of one-frame groups that arrive swapped
+instead of dropping them as behind, and the deeper buffer absorbs the wait:
+
+```ts
+import {
+  AUDIO_ONLY_TARGET_LATENCY_US,
+  audioDecoderConfigFromTrack,
+  audioPlayoutDefaults,
+  createFrameSequencer,
+  createPlayoutClock,
+} from '@caprid/moq-media';
+
+const decoderConfig = audioDecoderConfigFromTrack(audioTrack); // 'mp4a.40.2' for AAC-LC
+const clock = createPlayoutClock({ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US });
+const input = player.addInput({ clock, decoderConfig }); // 250 ms that holds
+const { reorderWindowUs } = audioPlayoutDefaults(decoderConfig.codec); // 150 ms
+const sequencer = createFrameSequencer({ clock, grouping: 'frame', reorderWindowUs });
+const reader = createFrameReader(sequencer, { onFrame: input.push });
+```
+
+A customer's AAC test (measured: AAC-LC stereo, 48 kHz, 512 kbps, one frame per group, through
+Caprid on 0.9.0) found the voice defaults unusable for music. Chrome on Wi-Fi dropped 15% of the
+frames as behind and underran 17 times. Every latency shift of the 60-to-20 ms buffer was a click.
+Playback was clean with a 150 to 300 ms reorder window and a fixed buffer (`jitterTargetUs`,
+`minJitterTargetUs` and `maxJitterTargetUs` all the same) of 250 ms on desktop and 400 ms on an iPhone
+over Wi-Fi. Safari over WebSocket at 150 and 250 ms had no pops. The defaults above are the desktop
+row:
+
+| Listener | `reorderWindowUs` | `jitterTargetUs` and `minJitterTargetUs` | `maxJitterTargetUs` |
+| --- | --- | --- | --- |
+| Desktop (the non-Opus defaults) | 150,000 | 250,000 | 400,000 |
+| iPhone over Wi-Fi | 150,000 to 300,000 | 400,000 | 400,000 |
+
+A held buffer keeps the delay that underruns and bursts add, up to its ceiling. Past the ceiling the
+excess is trimmed, which clicks. A listener whose `stats.trimmedUs` grows, or whose
+`stats.jitterTargetUs` keeps reaching `maxJitterTargetUs`, wants a deeper buffer. The ceiling stays
+under the clock's target latency less the output delay and 40 ms. With a 400 ms buffer and a slow
+output, such as Bluetooth, raise the clock's `targetLatencyUs` to fit.
+
 ### Playing video
 
 `createVideoPlayer({ clock, decoderConfig, render })` from `@caprid/moq-media` plays one video track, with no UI. It
@@ -1796,7 +1954,7 @@ subscriber.want(
 );
 ```
 
-Leave a listener's reorder window at its default, none. Under frame grouping each audio frame is a
+Leave a voice listener's reorder window at its default, none. Music is different ([playing music or AAC](#playing-music-or-aac)). Under frame grouping each audio frame is a
 group of its own, and the relay sends each group on a stream of its own, so two neighbouring frames
 can arrive swapped. With no window the sequencer drops the second to arrive as behind
 (`stats.behind`), and the player conceals it. A window would wait for it, but it holds every later
@@ -1805,7 +1963,9 @@ resent too late to use: each costs the whole window, the player underruns, and i
 keeps the delay. Set a window only when `stats.behind` makes up most of the sequencer's discards
 (against `stats.late`) on a path with little loss, and size it just over the gap between a swapped
 frame and the one that overtook it, not to a resend. Audio that arrives in order is never held; a
-frame after a real loss waits up to the window, then plays with `gap`.
+frame after a real loss waits up to the window, then plays with `gap`. With groups of several
+frames, a window also keeps the last frame of a group that arrives after the next group's first: the
+next group waits for the earlier group's end, which normally comes with its last frame.
 
 On a path with little loss a window pays. In a 20-minute call between two browsers through one
 relay, on one machine (measured), the sequencer dropped 1.9% of audio frames as behind, nearly all
@@ -1917,27 +2077,36 @@ cockpit does the reverse. Each side's token must grant publishing under its own 
 subscribing under the other's.
 
 ```ts
-import { connectRelayPublisher, connectSupervisedSubscriber, readJSON } from '@caprid/relay';
+import { connectRelayPublisher, connectSupervisedSubscriber, defineTrack, jsonCodec } from '@caprid/relay';
 import { createDocumentService, createLatestValueReader } from '@caprid/relay/media';
+
+// Shared by both sides. parseTelemetry and parseControl check a value's shape and return it, or throw.
+const Telemetry = defineTrack('telemetry', jsonCodec(parseTelemetry));
+const Control = defineTrack('control', jsonCodec(parseControl)); // { sentAt: number; ... }
 
 // On the robot.
 const publisher = await connectRelayPublisher({ url, getToken, namespace: ['room', 'robot'] });
-const telemetry = createDocumentService(publisher.registerTrack({ track: 'telemetry' }));
+const telemetry = createDocumentService(publisher.registerTrack({ track: Telemetry }));
 telemetry.serve({ signal }).catch(onError);
-setInterval(() => telemetry.update(new TextEncoder().encode(JSON.stringify(readSensors()))), 50);
+setInterval(() => telemetry.update(readSensors()), 50);
 
 const subscriber = await connectSupervisedSubscriber({ url, getToken });
 const control = createLatestValueReader({
-  onValue: (object) => applyControl(readJSON(object)),
-  late: (object) => Date.now() - (readJSON(object) as { sentAt: number }).sentAt > 500,
+  codec: Control.codec,
+  onValue: (command) => applyControl(command),
+  late: (command) => Date.now() - command.sentAt > 500,
   onCatchUp: () => subscriber.catchUp('control'),
 });
 subscriber.want(
   'control',
-  { namespace: ['room', 'cockpit'], track: 'control', parameters: { subscriberPriority: 0 } },
+  { namespace: ['room', 'cockpit'], track: Control, parameters: { subscriberPriority: 0 } },
   { ...control, onError },
 );
 ```
+
+Given a typed track's writer, the document service takes values and encodes them with the track's
+codec; given a `codec`, the reader decodes each newer value once, before `late` and `onValue`. A
+payload the codec refuses counts in `reader.stats.undecodable`.
 
 The reader delivers a value only when it is newer than every value before it. The `late` and
 `onCatchUp` options are optional. The next section explains them.
@@ -2007,7 +2176,7 @@ The publisher and the viewer set different things, under similar names:
 | `catchUpAfterUs` with `catchUp(key)` | viewer | Replaces the subscription at the live edge once frames keep arriving late. The want restarts with reason `'catch-up'` ([voice](#voice-delivery-per-direction)). |
 | `late` with `onCatchUp` on `createLatestValueReader` | viewer | Drops values your predicate calls late, and on the first one calls `onCatchUp`, where `catchUp(key)` replaces the subscription ([latest-wins values](#latest-wins-values)). |
 | `staleAfterMs` on `want` | viewer | Resubscribes a track that has been silent that long. The want restarts with reason `'stale'`. Use it only for tracks that are never silent while live. |
-| `mediaTrackProperties(kind, { targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
+| `mediaTrackProperties('video', { keyframeIntervalUs, targetLatencyUs })` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. Video requires the keyframe interval; if you don't know it up front, as with live WebRTC ingest, pass the longest your source is expected to use, or `2_000_000` (2 s). |
 | Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
 
 ## Client diagnostics

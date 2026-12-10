@@ -7,8 +7,9 @@ import json
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Literal, TypedDict
 
 from .h264 import avc_codec_string
 from .loc import AUDIO_TRACK, MEDIA_TIMELINE_TRACK, VIDEO_TRACK
@@ -20,9 +21,10 @@ MSF_CATALOG_VERSION = "draft-01"
 class VideoTrackInfo:
     """The video track :func:`build_msf_catalog` describes.
 
-    An ``avc1`` or ``avc3`` track needs ``init_data``: without it the track is left out of the
-    catalog, and with it the codec string's profile and level come from the avcC. Fields left as
-    ``None`` are omitted from the catalog.
+    An ``avc1`` or ``avc3`` track needs non-empty ``init_data``: the codec string's profile and level
+    come from the avcC, and :func:`build_msf_catalog` raises ``ValueError`` without it. Build the
+    catalog once the encoder or demuxer has produced the decoder config. Fields left as ``None`` are
+    omitted from the catalog.
     """
 
     name: str = VIDEO_TRACK
@@ -33,7 +35,9 @@ class VideoTrackInfo:
     framerate: float | None = None
     bitrate: int | None = None
     init_data: bytes | None = None
-    """Decoder configuration (avcC for ``avc1``), emitted inline as ``initDataList``."""
+    """Decoder configuration (avcC for ``avc1``), emitted inline as ``initDataList``.
+
+    Required, and non-empty, for ``avc1`` and ``avc3``."""
     render_group: int = 1
     """Render group (msf-01 §5.2.11): tracks sharing one play together on one timeline.
 
@@ -46,13 +50,19 @@ class VideoTrackInfo:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AudioTrackInfo:
-    """The audio track :func:`build_msf_catalog` describes. Fields left as ``None`` are omitted."""
+    """The audio track :func:`build_msf_catalog` describes. Fields left as ``None`` are omitted.
+
+    Opus, the default codec, needs nothing else: it declares 48 kHz and defaults to stereo. Any other
+    codec, such as AAC (``mp4a.40.2``), must give ``samplerate`` and ``channel_config``, since Opus's
+    values would misconfigure its decoder; construction raises ``ValueError`` without them.
+    """
 
     name: str = AUDIO_TRACK
     codec: str = "opus"
-    samplerate: int = 48_000
-    """Opus always declares 48000, the rate it decodes at, whatever is given here."""
-    channel_config: str = "2"
+    samplerate: int | None = None
+    """Output sample rate (msf-01 §5.2.20) in Hz. Opus always declares 48000, whatever is given here."""
+    channel_config: str | None = None
+    """Channel config (msf-01 §5.2.21), e.g. ``"1"`` or ``"5.1"``. Default ``"2"`` for Opus."""
     bitrate: int | None = None
     init_data: bytes | None = None
     """Decoder configuration, emitted inline as ``initDataList``."""
@@ -64,6 +74,10 @@ class AudioTrackInfo:
     """Alternate group (msf-01 §5.2.12): alternate versions of the same content, such as simulcast layers.
 
     A viewer subscribes to one member. Members share a role and a render group."""
+
+    def __post_init__(self) -> None:
+        if self.codec != "opus" and (self.samplerate is None or not self.channel_config):
+            raise ValueError(f"{self.codec} audio needs samplerate and channel_config; only Opus has defaults")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -79,7 +93,7 @@ class DataTrackInfo:
 class MediaTimelineTrackInfo:
     """The Media Timeline track (msf-01 §7) :func:`build_msf_catalog` announces.
 
-    The entry is listed only while a track it depends on is listed; see ``spec/media-layer.md``.
+    See ``spec/media-layer.md``.
     """
 
     name: str = MEDIA_TIMELINE_TRACK
@@ -123,7 +137,7 @@ def build_msf_catalog(
     """
     if isinstance(namespace, str):
         raise ValueError("namespace must be a sequence of fields, not a string")
-    if not namespace or any(not field or "/" in field for field in namespace):
+    if not namespace or any(not part or "/" in part for part in namespace):
         raise ValueError("catalog namespace fields must be non-empty and contain no slash")
     media_tracks = [track for track in (video, audio, *media) if track is not None]
     if any(not isinstance(track, (VideoTrackInfo, AudioTrackInfo)) for track in media_tracks):
@@ -173,7 +187,7 @@ def build_msf_catalog(
         if isinstance(track, VideoTrackInfo):
             h264 = track.codec.split(".")[0] in {"avc1", "avc3"}
             if h264 and not track.init_data:
-                continue
+                raise ValueError(f"{track.codec} video needs init_data (its avcC): the codec string is derived from it")
             codec = track.codec
             if h264 and track.init_data is not None:
                 codec = track.codec.split(".")[0] + avc_codec_string(track.init_data)[4:]
@@ -204,14 +218,13 @@ def build_msf_catalog(
                         **groups,
                         "codec": track.codec,
                         "samplerate": 48_000 if track.codec == "opus" else track.samplerate,
-                        "channelConfig": track.channel_config,
+                        "channelConfig": "2" if track.channel_config is None else track.channel_config,
                         "bitrate": track.bitrate,
                     }
                 )
             )
 
-    listed = {track["name"] for track in tracks}
-    if media_timeline is not None and (indexed := [name for name in depends if name in listed]):
+    if media_timeline is not None:
         tracks.append(
             {
                 **shared,
@@ -219,7 +232,7 @@ def build_msf_catalog(
                 "name": media_timeline.name,
                 "role": "mediatimeline",
                 "mimetype": "application/json",
-                "depends": indexed,
+                "depends": depends,
             }
         )
 
@@ -283,8 +296,8 @@ _SUPPORTED_MSF_VERSIONS = frozenset({"draft-01", "1"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class MsfCatalogTrack:
-    """One track object of an independent MSF catalog (msf-01 §5.2), as ``parse_msf_catalog`` reads it."""
+class _MsfCatalogTrackFields:
+    """The fields every track object of an independent MSF catalog (msf-01 §5.2) has, whatever its kind."""
 
     namespace: tuple[str, ...]
     """The track's own slash-joined ``namespace`` split into fields, else the catalog track's."""
@@ -293,13 +306,6 @@ class MsfCatalogTrack:
     """Payload encapsulation as declared (``loc``, or e.g. moq-rs ``cmaf``/``legacy``); empty when absent."""
     is_live: bool
     """``False`` when absent."""
-    role: str | None = None
-    codec: str | None = None
-    width: int | None = None
-    height: int | None = None
-    framerate: float | None = None
-    samplerate: int | None = None
-    channel_config: str | None = None
     bitrate: int | None = None
     render_group: int | None = None
     """Render group (§5.2.11): tracks sharing one are meant to play together."""
@@ -311,6 +317,74 @@ class MsfCatalogTrack:
     """Names of the tracks this one depends on (§5.2.14), its string items only."""
     init_data: bytes | None = None
     """Decoder init data, resolved from ``initRef`` through the catalog's inline ``initDataList``."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MsfVideoCatalogTrack(_MsfCatalogTrackFields):
+    """A catalog track with role ``video`` and a codec: one a player can build a video decoder for.
+
+    The audio fields are always ``None``, so they can be read before narrowing on ``kind``.
+    """
+
+    kind: Literal["video"] = field(default="video", init=False)
+    """Which arm of ``MsfCatalogTrack`` this is."""
+    role: Literal["video"] = field(default="video", init=False)
+    codec: str
+    """WebCodecs registry codec string; never empty."""
+    width: int | None = None
+    height: int | None = None
+    framerate: float | None = None
+    samplerate: None = field(default=None, init=False)
+    channel_config: None = field(default=None, init=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MsfAudioCatalogTrack(_MsfCatalogTrackFields):
+    """A catalog track with role ``audio`` and a codec: one a player can build an audio decoder for.
+
+    The video fields are always ``None``, so they can be read before narrowing on ``kind``.
+    """
+
+    kind: Literal["audio"] = field(default="audio", init=False)
+    """Which arm of ``MsfCatalogTrack`` this is."""
+    role: Literal["audio"] = field(default="audio", init=False)
+    codec: str
+    """WebCodecs registry codec string; never empty."""
+    samplerate: int | None = None
+    channel_config: str | None = None
+    width: None = field(default=None, init=False)
+    height: None = field(default=None, init=False)
+    framerate: None = field(default=None, init=False)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MsfOtherCatalogTrack(_MsfCatalogTrackFields):
+    """Any other catalog track, with every field the reader understands.
+
+    A data track, a track with another role or none, or a ``video`` or ``audio`` track that declares no
+    codec (or an empty one), which no decoder can be built for.
+    """
+
+    kind: Literal["other"] = field(default="other", init=False)
+    """Which arm of ``MsfCatalogTrack`` this is."""
+    role: str | None = None
+    """MSF role (§5.2.6) as declared, e.g. ``data``; may be ``video`` or ``audio`` on a track without a codec."""
+    codec: str | None = None
+    width: int | None = None
+    height: int | None = None
+    framerate: float | None = None
+    samplerate: int | None = None
+    channel_config: str | None = None
+
+
+MsfCatalogTrack = MsfVideoCatalogTrack | MsfAudioCatalogTrack | MsfOtherCatalogTrack
+"""One track object of an independent MSF catalog (msf-01 §5.2), as ``parse_msf_catalog`` reads it.
+
+Narrow on ``kind`` (or ``isinstance``), not ``role``: a ``video`` or ``audio`` track that declares a
+codec is an ``MsfVideoCatalogTrack`` or ``MsfAudioCatalogTrack``, with ``codec`` typed as present;
+every other track, including a media track without a codec, is an ``MsfOtherCatalogTrack`` with its
+declared ``role``.
+"""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -425,6 +499,30 @@ def _reject_constant(name: str) -> object:
     raise ValueError(f"MSF catalog is not valid JSON: {name}")
 
 
+class _TrackFields(TypedDict):
+    namespace: tuple[str, ...]
+    name: str
+    packaging: str
+    is_live: bool
+    bitrate: int | None
+    render_group: int | None
+    alt_group: int | None
+    mimetype: str | None
+    depends: tuple[str, ...] | None
+    init_data: bytes | None
+
+
+class _VideoFields(TypedDict):
+    width: int | None
+    height: int | None
+    framerate: float | None
+
+
+class _AudioFields(TypedDict):
+    samplerate: int | None
+    channel_config: str | None
+
+
 def _parse_track(
     raw: dict[str, object], inherited: tuple[str, ...], init_data_list: dict[str, bytes]
 ) -> MsfCatalogTrack | None:
@@ -438,25 +536,36 @@ def _parse_track(
     init_ref = _string(raw.get("initRef"))
     depends = raw.get("depends")
 
-    return MsfCatalogTrack(
-        namespace=tuple(field for field in namespace.split("/") if field) if isinstance(namespace, str) else inherited,
-        name=name,
-        packaging=_string(raw.get("packaging")) or "",
-        is_live=raw.get("isLive") is True,
-        role=_string(raw.get("role")),
-        codec=_string(raw.get("codec")),
-        width=_integer(raw.get("width")),
-        height=_integer(raw.get("height")),
-        framerate=_number(raw.get("framerate")),
-        samplerate=_integer(raw.get("samplerate")),
-        channel_config=_string(raw.get("channelConfig")),
-        bitrate=_integer(raw.get("bitrate")),
-        render_group=_integer(raw.get("renderGroup")),
-        alt_group=_integer(raw.get("altGroup")),
-        mimetype=_string(raw.get("mimetype")),
-        depends=tuple(name for name in depends if isinstance(name, str)) if isinstance(depends, list) else None,
-        init_data=None if init_ref is None else init_data_list.get(init_ref),
-    )
+    fields: _TrackFields = {
+        "namespace": tuple(part for part in namespace.split("/") if part) if isinstance(namespace, str) else inherited,
+        "name": name,
+        "packaging": _string(raw.get("packaging")) or "",
+        "is_live": raw.get("isLive") is True,
+        "bitrate": _integer(raw.get("bitrate")),
+        "render_group": _integer(raw.get("renderGroup")),
+        "alt_group": _integer(raw.get("altGroup")),
+        "mimetype": _string(raw.get("mimetype")),
+        "depends": tuple(name for name in depends if isinstance(name, str)) if isinstance(depends, list) else None,
+        "init_data": None if init_ref is None else init_data_list.get(init_ref),
+    }
+    video: _VideoFields = {
+        "width": _integer(raw.get("width")),
+        "height": _integer(raw.get("height")),
+        "framerate": _number(raw.get("framerate")),
+    }
+    audio: _AudioFields = {
+        "samplerate": _integer(raw.get("samplerate")),
+        "channel_config": _string(raw.get("channelConfig")),
+    }
+    role = _string(raw.get("role"))
+    codec = _string(raw.get("codec"))
+
+    # A media track is typed as one only when a decoder can be built for it; without a codec it is kept as other.
+    if codec and role == "video":
+        return MsfVideoCatalogTrack(**fields, codec=codec, **video)
+    if codec and role == "audio":
+        return MsfAudioCatalogTrack(**fields, codec=codec, **audio)
+    return MsfOtherCatalogTrack(**fields, role=role, codec=codec, **video, **audio)
 
 
 def _parse_init_data_list(raw: object) -> dict[str, bytes]:

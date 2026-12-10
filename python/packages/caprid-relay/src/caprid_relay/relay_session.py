@@ -22,7 +22,7 @@ from moq_core import (
     create_moqt_duplex_session,
 )
 
-from ._validation import namespace_fields
+from ._validation import Namespace, namespace_fields
 from ._write_slot import _observe
 from .cancellation import CancellationToken
 from .connect import IMPLEMENTATION_NAME, SESSION_SETUP_OPTIONS, _Subscribing
@@ -56,7 +56,7 @@ class RelaySession(_Subscribing):
         self._host = host
         self._shutdown: asyncio.Future[None] | None = None
 
-    def publish(self, namespace: Sequence[str]) -> RelayPublication:
+    def publish(self, namespace: Namespace) -> RelayPublication:
         """Announce ``namespace`` and return the publication that serves its tracks.
 
         The connection sends nothing for it until its first track is registered. ``namespace`` follows the
