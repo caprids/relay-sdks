@@ -204,6 +204,20 @@ describe('audio on a clock it shares with video (relay-dx5qiv)', () => {
     expect(windows[2]).toMatchObject({ modeAtEnd: 'audio' });
   });
 
+  it('still catches up once with a relay backlog that builds up as a talker resumes after a mute', () => {
+    const { windows, deliveredAt } = simulateCall([
+      TALK(5_000_000),
+      MUTE(600_000_000, { videoMoveAtUs: 60_000_000 }),
+      TALK(600_000, { stalled: true }),
+      TALK(5_000_000, { backlogUs: 600 * MS }),
+    ]);
+    const after = windows[3] as Window;
+    expect(after.catchUps).toBe(1);
+    expect(after.resyncs).toBe(1);
+    expect(lastSeconds(deliveredAt, 3_000_000)).toBe(150);
+    expect(windows[3]).toMatchObject({ modeAtEnd: 'audio' });
+  });
+
   it('still catches up once with a relay backlog after a stall longer than the target latency', () => {
     const { windows, deliveredAt } = simulateCall([
       TALK(5_000_000),

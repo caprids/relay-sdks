@@ -7,8 +7,8 @@ is in [docs/releasing.md](../docs/releasing.md).
 ## Unreleased
 
 - `caprid-moq-media`: under frame grouping, `FrameSequencer` anchors the clock on the frame a resync delivers, and
-  resyncs at once on a frame that ends a silence of at least the target latency and is late by less than half of it,
-  while no audio report paces the clock (relay-dx5qiv), as the TypeScript SDK does: audio that resumes after a mute,
+  resyncs at once on a frame that ends a silence of at least the target latency and is late by less than a quarter of
+  the target latency, while no audio report paces the clock (relay-dx5qiv), as the TypeScript SDK does: audio that resumes after a mute,
   judged against a position another track anchored meanwhile, is no longer dropped as late until a resync.
 
 - **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617), so checking

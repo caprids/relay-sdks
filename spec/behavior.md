@@ -2588,9 +2588,9 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     next poll returns `catchUp: true`, once, until a frame is delivered again. A restart does not
     re-arm it, so a replacement that is late from its first frame resyncs rather than catches up
     again. That replacement starts at the live edge, behind no backlog, so its lateness is the
-    clock's: until a frame of it is judged against a position, a late one (while no audio report
-    paces the clock) resyncs at once, as a frame that ends a silence does (below), and that resync
-    does not re-arm it either. The TypeScript reader calls `onCatchUp`, whose owner replaces the subscription at the
+    clock's: until a frame of it is judged against a position, one late by less than a quarter of
+    the target latency (while no audio report paces the clock) resyncs at once, as a frame that
+    ends a silence does (below), and that resync does not re-arm it either. The TypeScript reader calls `onCatchUp`, whose owner replaces the subscription at the
     live edge (a want's [catch-up](#supervised-subscriber)). Set it below the target latency, or a
     resync re-anchors on the late frames first.
 - A delivered frame whose group ID is more than one past the previous delivered frame's carries
@@ -2632,10 +2632,11 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   A lasting increase in delay therefore costs one target latency, not a black or silent player.
 - Resuming after a silence (frame grouping): a frame that arrives after nothing of the
   subscription arrived for at least the target latency (on the clock's local time), and that is
-  late by less than half that silence while no audio report paces the clock (the clock is not in
-  `audio` mode), resyncs at once: it is delivered marked `resync`, the clock is reset and anchored
-  on it, and nothing is dropped. Audio a relay held through a stall arrives about as late as the
-  stall was long, and is dropped as usual. Audio a talker sends after a mute is fresh: its lateness
+  late by less than a quarter of the target latency while no audio report paces the clock (the
+  clock is not in `audio` mode), resyncs at once: it is delivered marked `resync`, the clock is
+  reset and anchored on it, and nothing is dropped. Audio a relay held through a stall arrives about
+  as late as the stall was long, and is dropped as usual, as is audio a relay holds as the talker
+  resumes, once it is that late. Audio a talker sends after a mute is fresh: its lateness
   is how far the position leads its timeline, because another track anchored the clock during the
   silence or the wall clock carried the position through it. Video, on the same clock, anchors on
   pictures whose timestamps lead the audio that arrives with them by the audio's capture latency and

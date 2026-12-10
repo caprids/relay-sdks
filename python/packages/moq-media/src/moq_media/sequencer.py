@@ -133,9 +133,8 @@ class FrameSequencer:
         self._newest_late: tuple[int, _Group] | None = None
         # Frame grouping: when the latest object of this subscription arrived, on the clock's local time.
         self._last_arrival_us: float | None = None
-        # Frame grouping: frames that arrived after nothing had for at least the target latency, by (group, object),
-        # with how long that was.
-        self._resumed: dict[tuple[int, int], float] = {}
+        # Frame grouping: frames that arrived after nothing had for at least the target latency, by (group, object).
+        self._resumed: set[tuple[int, int]] = set()
         # Frame grouping: the sequencer reset the clock for a resync, and the frame it delivers next anchors it.
         self._anchor_next = False
         self._keyframes: dict[int, int] = {}
@@ -167,12 +166,11 @@ class FrameSequencer:
                     self._note_late(position, position - timestamp)
                 self._bound_held()
             return
-        silence: float | None = None
+        after_silence = False
         if not self._keyframe_grouping:
             arrived = self._clock.local_now_us()
             last = self._last_arrival_us
-            if last is not None and arrived - last >= self._clock.target_latency_us:
-                silence = arrived - last
+            after_silence = last is not None and arrived - last >= self._clock.target_latency_us
             self._last_arrival_us = arrived
         if self._behind(obj.group_id, obj.object_id):
             self.stats.behind += 1
@@ -180,8 +178,8 @@ class FrameSequencer:
         group = self._group_of(obj.group_id)
         if obj.object_id in group.frames:
             return
-        if silence is not None:
-            self._resumed[(obj.group_id, obj.object_id)] = silence
+        if after_silence:
+            self._resumed.add((obj.group_id, obj.object_id))
         # Only a keyframe that can still be delivered reports an interval: an old duplicate must not move the budget.
         if self._keyframe_grouping and obj.object_id == 0:
             self._note_keyframe(obj.group_id, timestamp)
@@ -500,11 +498,10 @@ class FrameSequencer:
                     self._resync_forward()
                     position = None
                     late_before = -math.inf
-                silence = self._resumed.get((group_id, object_id))
                 if (
                     position is not None
                     and frame.timestamp_us < late_before
-                    and self._not_behind_backlog(frame, position, silence)
+                    and self._not_behind_backlog(frame, position, (group_id, object_id) in self._resumed)
                 ):
                     # Late, but not behind anything the relay holds: the clock is on another timeline. Resync on it
                     # now, in a poll of its own, rather than drop the talker's audio until a resync.
@@ -514,7 +511,7 @@ class FrameSequencer:
                     position = None
                     late_before = -math.inf
                 del group.frames[object_id]
-                self._resumed.pop((group_id, object_id), None)
+                self._resumed.discard((group_id, object_id))
                 self._floor = group_id - 1
                 self._cursor = [group_id, object_id + 1]
                 if position is not None and frame.timestamp_us < late_before:
@@ -623,16 +620,17 @@ class FrameSequencer:
         # Under frame grouping the frame delivered next anchors the clock; under keyframe grouping the player does.
         self._anchor_next = not self._keyframe_grouping
 
-    def _not_behind_backlog(self, frame: SequencedFrame, position: float, silence: float | None) -> bool:
+    def _not_behind_backlog(self, frame: SequencedFrame, position: float, after_silence: bool) -> bool:
         """A late frame that no relay backlog explains, judged while no audio report paces the clock (one that does is
-        this track's own audio, or another audio track's, and audio is the master): a frame that ended a silence of at
-        least the target latency and is late by less than half that silence. Audio a relay held through a stall
+        this track's own audio, or another audio track's, and audio is the master): one that ended a silence of at least
+        the target latency, late by less than a quarter of the target latency. Audio a relay held through a stall
         arrives about as late as the stall was long; audio sent after a mute, judged against a position another track
         anchored or the wall clock carried through the silence, is late only by how far that position leads this
-        track's timeline."""
-        if self._clock.mode == "audio" or silence is None:
+        track's timeline, which is less. Lateness past the bound is judged as before, so a backlog that builds up as the
+        talker resumes is still dropped."""
+        if self._clock.mode == "audio" or not after_silence:
             return False
-        return position - frame.timestamp_us < silence / 2
+        return position - frame.timestamp_us < self._clock.target_latency_us / 4
 
     def _resync(self, out: list[SequencedFrame]) -> float | None:
         """Nothing within the budget for a whole target latency: deliver the newest late group or frame, and reset

@@ -67,8 +67,9 @@ export interface FrameSequencerBaseOptions {
    * subscriber. The poll after that frame returns `catchUp: true`, once, until a frame is delivered again; whoever owns
    * the subscription then replaces it at the live edge (a supervised subscriber's `catchUp(key)`), which drops the
    * relay's backlog, and restarts the sequencer. The replacement starts at the live edge: under frame grouping, until a
-   * frame of it is judged against a position, a late one (while no audio report paces the clock) is the clock's
-   * offset, not a backlog, and resyncs at once without arming the catch-up again. Set it below the clock's target
+   * frame of it is judged against a position, one late by less than a quarter of the target latency (while no audio
+   * report paces the clock) is the clock's offset, not a backlog, and resyncs at once without arming the catch-up
+   * again. Set it below the clock's target
    * latency, or a resync re-anchors on the late frames first. Default: never. Positive and finite.
    */
   catchUpAfterUs?: number;
@@ -325,8 +326,8 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   let liveEdge = false;
   // Frame grouping: when the latest object of this subscription arrived, on the clock's local time.
   let lastArrivalUs: number | undefined;
-  // Frame grouping: a frame that arrived after nothing had for at least the target latency, and how long that was.
-  const resumed = new WeakMap<SequencedFrame, number>();
+  // Frame grouping: frames that arrived after nothing had for at least the target latency.
+  const resumed = new WeakSet<SequencedFrame>();
   // Frame grouping: the sequencer reset the clock for a resync, and the frame it delivers next anchors it.
   let anchorNext = false;
   // The next delivery is a resync on the live edge after a catch-up: it does not arm the catch-up again.
@@ -735,16 +736,15 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   };
 
   // A late frame that no relay backlog explains, judged while no audio report paces the clock (one that does is this
-  // track's own audio, or another audio track's, and audio is the master): the first frame of the live-edge
-  // replacement after a catch-up, or a frame that ended a silence of at least the target latency and is late by less
-  // than half that silence. Audio a relay held through a stall arrives about as late as the stall was long; audio sent
-  // after a mute, judged against a position that another track anchored or the wall clock carried through the silence,
-  // is late only by how far that position leads this track's timeline.
+  // track's own audio, or another audio track's, and audio is the master): the live-edge replacement's after a
+  // catch-up, or one that ended a silence of at least the target latency, late by less than a quarter of the target
+  // latency. Audio a relay held through a stall arrives about as late as the stall was long; audio sent after a mute,
+  // judged against a position that another track anchored or the wall clock carried through the silence, is late only
+  // by how far that position leads this track's timeline, which is less. Lateness past the bound is judged as before,
+  // so a backlog that builds up as the talker resumes is still dropped and caught up with.
   const notBehindBacklog = (frame: SequencedFrame, positionUs: number) => {
-    if (clock.mode === 'audio') return false;
-    if (liveEdge) return true;
-    const silenceUs = resumed.get(frame);
-    return silenceUs !== undefined && positionUs - frame.timestampUs < silenceUs / 2;
+    if (clock.mode === 'audio' || !(liveEdge || resumed.has(frame))) return false;
+    return positionUs - frame.timestampUs < clock.targetLatencyUs / 4;
   };
 
   // Nothing within the budget for a whole target latency: deliver the newest late group or frame, and reset the
@@ -878,12 +878,10 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
         }
         return;
       }
-      let silenceUs: number | undefined;
+      let afterSilence = false;
       if (!keyframeGrouping) {
         const arrivedUs = clock.localNow();
-        if (lastArrivalUs !== undefined && arrivedUs - lastArrivalUs >= clock.targetLatencyUs) {
-          silenceUs = arrivedUs - lastArrivalUs;
-        }
+        afterSilence = lastArrivalUs !== undefined && arrivedUs - lastArrivalUs >= clock.targetLatencyUs;
         lastArrivalUs = arrivedUs;
       }
       if (behind(object.groupId, object.objectId)) {
@@ -896,7 +894,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       if (keyframeGrouping && object.objectId === 0) noteKeyframe(object.groupId, timestampUs);
       group.arrivedUs ??= clock.localNow();
       const frame = frameOf(object, timestampUs);
-      if (silenceUs !== undefined) resumed.set(frame, silenceUs);
+      if (afterSilence) resumed.add(frame);
       group.frames.set(object.objectId, frame);
       boundHeld();
     },

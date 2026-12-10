@@ -721,8 +721,9 @@ package, so the reader takes the sequencer as an argument.
   audio late again.
 - **Audio after a silence is not a backlog.** A talker who unmutes sends fresh frames, while a relay
   that held audio through a stall delivers it about as late as the stall was long. So a frame that
-  ends a silence of at least the target latency, late by less than half the silence, resyncs on
-  itself at once instead of being dropped, unless audio reports pace the clock. Without it, a
+  ends a silence of at least the target latency, late by less than a quarter of the target
+  latency, resyncs on itself at once instead of being dropped, unless audio reports pace the
+  clock. Later than that, it is judged as before, so a backlog is still dropped and caught up with. Without it, a
   camera that re-anchored the clock during a long mute left the talker's audio 40–60 ms late against
   it: every frame was dropped before the player could report, and each catch-up's replacement was as
   late again (relay-dx5qiv).

@@ -523,7 +523,7 @@
       ]
     },
     {
-      "name": "audio that ends a silence late by less than half of it resyncs on its first frame at once",
+      "name": "audio that ends a silence late by less than a quarter of the target latency resyncs on its first frame at once",
       "grouping": "frame",
       "steps": [
         { "at": "0", "report": "0" },
@@ -540,13 +540,13 @@
       ]
     },
     {
-      "name": "audio that ends a silence late by half of it or more is dropped, as a stall's held burst",
+      "name": "audio that ends a silence late by a quarter of the target latency or more is dropped, as a relay's backlog",
       "grouping": "frame",
       "steps": [
         { "at": "0", "anchor": "0" },
         { "at": "0", "object": ["0", "0", "0"] },
         { "at": "0", "poll": { "frames": [["0", "0"]], "waitUs": null } },
-        { "at": "3000000", "object": ["1", "0", "1500000"] },
+        { "at": "3000000", "object": ["1", "0", "2500000"] },
         { "at": "3000000", "poll": { "frames": [], "waitUs": "2000000" } },
         { "at": "3000000", "object": ["2", "0", "2960000"] },
         { "at": "3000000", "poll": { "frames": [["2", "0", "gap"]], "waitUs": null } },

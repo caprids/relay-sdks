@@ -13,8 +13,8 @@ each section says what changed and what to do about it. How to cut a release is 
   before the player could report and take the clock back, and each catch-up's replacement was as late again. A
   frame-grouped sequencer now: anchors the clock on the frame a resync delivers (not under
   `timestampPlayout`); resyncs at once on a frame that ends a silence of at least the target latency and is late by less
-  than half of it, while no audio report paces the clock; and resyncs at once on the first late frame of the live-edge
-  replacement after its own catch-up, without arming `catchUpAfterUs` again. A relay backlog after a stall is dropped
+  than a quarter of the target latency, while no audio report paces the clock; and resyncs at once on a frame of the
+  live-edge replacement after its own catch-up that is late by less than that, without arming `catchUpAfterUs` again. A relay backlog after a stall is dropped
   and caught up with as before.
 
 - **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617),
