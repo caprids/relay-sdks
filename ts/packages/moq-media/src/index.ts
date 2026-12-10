@@ -84,9 +84,12 @@ export {
 export {
   findReplacementTrack,
   groupMsfTracks,
+  type MsfAudioCatalogTrack,
   type MsfCatalog,
   type MsfCatalogTrack,
+  type MsfOtherCatalogTrack,
   type MsfTrackGroup,
+  type MsfVideoCatalogTrack,
   type ParseMsfCatalogOptions,
   parseMsfCatalog,
 } from './parse-catalog.js';

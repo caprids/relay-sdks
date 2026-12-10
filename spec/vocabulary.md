@@ -713,13 +713,16 @@ language-specific names of the original examples, and the table maps them.
 | Data description | `DataTrackInfo` | `DataTrackInfo` |
 | Video or audio entry of the catalog's media list | `MediaTrackInfo` (`{ role: 'video' \| 'audio', ... }`), `MsfCatalogInput.media` | `VideoTrackInfo \| AudioTrackInfo`, `build_msf_catalog(media=...)` |
 | Render group / alternate group of a media track (msf-01 §5.2.11, §5.2.12) | `renderGroup`, `altGroup` | `render_group`, `alt_group` |
-| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfCatalogTrack.rotation`, `.flip` | — (not yet) |
+| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfVideoCatalogTrack.rotation`, `.flip` | — (not yet) |
 | Catalog input | `MsfCatalogInput` | `build_msf_catalog` keyword arguments |
 | Build independent catalog bytes | `buildMsfCatalog` | `build_msf_catalog` |
 | Build the end-of-broadcast catalog (msf-01 §11.3) | `buildMsfEndCatalog` / `MsfEndCatalogInput` | `build_msf_end_catalog` keyword arguments |
 | Read an independent catalog object's payload | `parseMsfCatalog(payload, { catalogNamespace })` | `parse_msf_catalog(payload, catalog_namespace=...)` |
 | Catalog as read | `MsfCatalog` | `MsfCatalog` |
-| Track description as read | `MsfCatalogTrack` | `MsfCatalogTrack` |
+| Track description as read: one of three kinds, narrowed on `kind` | `MsfCatalogTrack` | `MsfCatalogTrack` |
+| A track description as read with role `video` and a codec (`kind: 'video'`) | `MsfVideoCatalogTrack` | `MsfVideoCatalogTrack` |
+| A track description as read with role `audio` and a codec (`kind: 'audio'`) | `MsfAudioCatalogTrack` | `MsfAudioCatalogTrack` |
+| Any other track description as read, including a media track without a codec (`kind: 'other'`) | `MsfOtherCatalogTrack` | `MsfOtherCatalogTrack` |
 | Sets of tracks a viewer picks one of | `groupMsfTracks` / `MsfTrackGroup` | `group_msf_tracks` / `MsfTrackGroup` |
 | The track a newer catalog lists in place of one playing (a track replacement) | `findReplacementTrack(current, tracks)` → `MsfCatalogTrack \| undefined` | `find_replacement_track(current, tracks)` → `MsfCatalogTrack \| None` |
 | Reader options | `ParseMsfCatalogOptions` | `parse_msf_catalog` keyword arguments |

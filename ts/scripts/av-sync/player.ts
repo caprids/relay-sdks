@@ -156,7 +156,8 @@ export async function startPlayer(options: PlayerOptions): Promise<Player> {
   }
   const videoTrack = catalog.find((track) => track.name === VIDEO_TRACK);
   const audioTrack = catalog.find((track) => track.name === AUDIO_TRACK);
-  if (!videoTrack?.codec || !audioTrack?.codec) throw new Error('The catalog must list video and audio');
+  if (videoTrack?.kind !== 'video' || audioTrack?.kind !== 'audio')
+    throw new Error('The catalog must list video and audio');
 
   // --- Video: decode, measure brightness, schedule with the playout clock.
   const probe = new OffscreenCanvas(8, 8).getContext('2d', { willReadFrequently: true });
