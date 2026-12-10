@@ -662,6 +662,16 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
           if (out.length > 0) return 0;
           resyncForward();
         }
+        if (positionUs !== undefined && frame.timestampUs < lateBefore && notBehindBacklog(frame, positionUs)) {
+          // Late, but not behind anything the relay holds: the clock is on another timeline. Resync on it now, in a
+          // poll of its own, rather than drop the talker's audio until a catch-up or a resync. Before timestamp
+          // playout's hold, so its own position anchors on this frame rather than the next one.
+          if (out.length > 0) return 0;
+          keepCaughtUp = liveEdge && caughtUp;
+          resyncForward();
+          positionUs = undefined;
+          lateBefore = Number.NEGATIVE_INFINITY;
+        }
         if (playout) {
           // Early: hold it, and every frame after it, until its timestamp is within the lead.
           const waitUs = frame.timestampUs - releaseBefore(frame);
@@ -672,15 +682,6 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
             }
             return waitUs;
           }
-        }
-        if (positionUs !== undefined && frame.timestampUs < lateBefore && notBehindBacklog(frame, positionUs)) {
-          // Late, but not behind anything the relay holds: the clock is on another timeline. Resync on it now, in a
-          // poll of its own, rather than drop the talker's audio until a catch-up or a resync.
-          if (out.length > 0) return 0;
-          keepCaughtUp = liveEdge && caughtUp;
-          resyncForward();
-          positionUs = undefined;
-          lateBefore = Number.NEGATIVE_INFINITY;
         }
         group.frames.delete(objectId);
         floor = id - 1;

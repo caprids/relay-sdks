@@ -727,7 +727,7 @@ package, so the reader takes the sequencer as an argument.
   clock. Later than that, it is judged as before, so a backlog is still dropped and caught up with. Without it, a
   camera that re-anchored the clock during a long mute left the talker's audio 40–60 ms late against
   it: every frame was dropped before the player could report, and each catch-up's replacement was as
-  late again (relay-dx5qiv).
+  late again.
 - **Resync forward.** A clock anchored on old frames, by a resync onto a delay that later
   recovered, sees fresher frames arrive more than the target latency ahead of its position. That is
   a resync too, forward, so the old delay does not become lasting latency. The player drops the

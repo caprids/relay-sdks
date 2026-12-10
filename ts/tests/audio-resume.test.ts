@@ -1,7 +1,7 @@
 /**
  * A listener's audio and camera on one playout clock, as Huddle wires them: a deterministic simulation of a call, to
  * check that a talker resuming after a long mute is heard at once and that a relay backlog is still caught up with.
- * Modelled on call aes-hehh-zyy (relay-dx5qiv): during a ten-minute mute the camera's Move reset the shared clock and
+ * Modelled on a call: during a ten-minute mute the camera's Move reset the shared clock, and
  * its next picture anchored wall pacing on a video timestamp, about 50 ms ahead of the audio that arrives with it.
  */
 import type { MoqtObject } from '@caprid/moq-core';
@@ -160,9 +160,9 @@ const lastSeconds = (deliveredAt: { at: number }[], us: number) => {
 const TALK = (us: number, extra: Partial<Phase> = {}): Phase => ({ us, talking: true, ...extra });
 const MUTE = (us: number, extra: Partial<Phase> = {}): Phase => ({ us, talking: false, ...extra });
 
-describe('audio on a clock it shares with video (relay-dx5qiv)', () => {
+describe('audio on a clock it shares with video', () => {
   it('plays a talker who unmutes after ten minutes in which the camera re-anchored the clock', () => {
-    // aes-hehh-zyy: muted 18:01:36-18:11:57, on for a second, muted again, on at 18:12:38.
+    // Muted for ten minutes, on for a second, muted again for 40 s, then on.
     const { windows } = simulateCall([
       TALK(5_000_000),
       MUTE(600_000_000, { videoMoveAtUs: 60_000_000 }),

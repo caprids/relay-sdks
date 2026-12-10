@@ -2699,11 +2699,10 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   silence or the wall clock carried the position through it. Video, on the same clock, anchors on
   pictures whose timestamps lead the audio that arrives with them by the audio's capture latency and
   framing, often more than `lateDropUs`. Dropping that audio kept the player from ever playing or
-  reporting it, so audio never took the clock back. In call aes-hehh-zyy (2026-12-09) two listeners dropped 471 and 371 frames
-  of a talker who unmuted after ten minutes, and caught up 19 times in under a minute, each
-  replacement as late as the audio before it (relay-dx5qiv). A frame judged while audio reports
-  pace the clock is judged as before: audio is the master, and it is this track's own audio or
-  another's.
+  reporting it, so audio never took the clock back: listeners of a talker who unmuted after a long
+  mute dropped hundreds of frames and caught up again and again, each replacement as late as the
+  audio before it. A frame judged while audio reports pace the clock is judged as before: audio is
+  the master, and it is this track's own audio or another's.
 - Timestamp playout (TypeScript only, frame grouping only, off by default): `timestampPlayout`
   holds a frame that arrives ahead of its timestamp, for a talker that sends faster than real time
   (a text-to-speech agent). A frame, and every one after it, waits until its timestamp is within

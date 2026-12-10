@@ -8,7 +8,7 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 - `caprid-moq-media`: under frame grouping, `FrameSequencer` anchors the clock on the frame a resync delivers, and
   resyncs at once on a frame that ends a silence of at least the target latency and is late by less than a quarter of
-  the target latency, while no audio report paces the clock (relay-dx5qiv), as the TypeScript SDK does: audio that resumes after a mute,
+  the target latency, while no audio report paces the clock, as the TypeScript SDK does: audio that resumes after a mute,
   judged against a position another track anchored meanwhile, is no longer dropped as late until a resync.
 - `caprid-relay`: `namespace_events(())` and `publishing_roots((), ...)` accept the empty prefix, which discovers the
   connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing from other rooms. Both

@@ -1058,7 +1058,20 @@ describe('createFrameSequencer: audio resuming on a shared clock', () => {
     expect(clock.position()).toBeUndefined();
   });
 
-  // aes-hehh-zyy (relay-dx5qiv): during a ten-minute mute the camera re-anchored the shared clock on its own timeline,
+  it('paces from the frame that ends a silence under timestamp playout', () => {
+    const { state, sequencer, put } = harness({ grouping: 'frame', timestampPlayout: { leadUs: 50_000 } });
+    put(0, 0);
+    sequencer.poll();
+    // After a silence, the first frame is 50 ms late against the wall-paced clock; the next is a second ahead of it.
+    state.now = 3_000_000;
+    put(1, 2_950_000);
+    put(2, 3_950_000);
+    expect(sequencer.poll()).toMatchObject({ frames: [{ groupId: 1, discontinuity: 'resync' }], waitUs: 950_000 });
+    state.now += 950_000;
+    expect(frames(sequencer.poll())).toEqual([[2]]);
+  });
+
+  // During a ten-minute mute the camera re-anchored the shared clock on its own timeline,
   // about 50 ms ahead of the audio. Dropping the resumed audio as late kept the player from ever reporting, and each
   // catch-up's replacement was as late as the audio before it.
   it('resyncs at once on a frame that ends a silence, late by less than a quarter of the target latency', () => {
