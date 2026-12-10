@@ -30,6 +30,7 @@ import { asyncDisposable } from './disposal.js';
 import { RelayError } from './errors.js';
 import { trackSendOptions } from './send-order.js';
 import { createSettlingGroups, type SettlingGroups } from './settling-groups.js';
+import { type TypedTrack, type TypedTrackWriter, typedRegister } from './typed-track.js';
 import { namespaceFields, objectPropertyPairs, payloadBytes, trackName, trackPropertyPairs } from './validation.js';
 import { createWriteSlot, noPublishGrantError, type WriteSlot } from './write-slot.js';
 
@@ -101,6 +102,12 @@ export interface RegisterTrackOptions {
   trackProperties?: readonly PublishProperty[];
   /** Deadline for relay demand and stream writes. Default 10 seconds, maximum 2147483647. */
   writeTimeoutMs?: number;
+}
+
+/** {@link RegisterTrackOptions} naming a {@link TypedTrack} instead of a track name, so the writer takes its values. */
+export interface RegisterTypedTrackOptions<T> extends Omit<RegisterTrackOptions, 'track'> {
+  /** The typed track, whose name is the track name, unique within this publisher connection. */
+  track: TypedTrack<T>;
 }
 
 /**
@@ -366,6 +373,8 @@ export interface RelayPublisher {
    * writer closes.
    */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /** With a typed track (see `defineTrack`), the writer also takes its values: `writeValue`, on it and on its groups. */
+  registerTrack<T>(options: RegisterTypedTrackOptions<T>): TypedTrackWriter<T>;
   /**
    * Register a stored track: one whose objects the application already holds and reads back on request, for video on
    * demand. Nothing is sent at registration. When the relay subscribes, the publisher answers with SUBSCRIBE_OK carrying
@@ -447,6 +456,8 @@ export interface RelayPublication {
   readonly announced: Promise<void>;
   /** Register a track in this namespace and return its writer, as {@link RelayPublisher.registerTrack} does. */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /** With a typed track (see `defineTrack`), the writer also takes its values: `writeValue`, on it and on its groups. */
+  registerTrack<T>(options: RegisterTypedTrackOptions<T>): TypedTrackWriter<T>;
   /** Register a stored track in this namespace, as {@link RelayPublisher.registerStoredTrack} does. */
   registerStoredTrack(options: RegisterStoredTrackOptions): RelayStoredTrack;
   /**
@@ -619,7 +630,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
         namespace,
         announced,
         closed,
-        registerTrack({ track, trackProperties, writeTimeoutMs = 10_000 }) {
+        registerTrack: typedRegister(({ track, trackProperties, writeTimeoutMs = 10_000 }) => {
           // Arguments first, then connection state, then the registry.
           const name = trackName(track);
           const properties = trackPropertyPairs(trackProperties);
@@ -657,7 +668,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
           tracks.set(name, slot);
           drainMs = Math.max(drainMs, writeTimeoutMs);
           return slot.writer;
-        },
+        }),
         registerStoredTrack({ track, ...definition }) {
           // Arguments first, then connection state, then the registry.
           const name = trackName(track);
@@ -849,7 +860,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
     closed,
     expiresAt: lifetime.expiresAt === undefined ? undefined : new Date(lifetime.expiresAt.getTime()),
     framing: lifetime.framing,
-    registerTrack: (options) => publication.registerTrack(options),
+    registerTrack: publication.registerTrack,
     registerStoredTrack: (options) => publication.registerStoredTrack(options),
     serveNamespace: (options) => publication.serveNamespace(options),
     close() {

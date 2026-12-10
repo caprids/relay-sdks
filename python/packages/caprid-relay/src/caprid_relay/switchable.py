@@ -16,7 +16,7 @@ import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, fields
-from typing import Literal
+from typing import Any, Generic, Literal, TypeVar
 
 from moq_core import (
     Goaway,
@@ -47,6 +47,9 @@ from ._validation import track_name
 from .cancellation import CancellationToken
 from .connect_session import MAX_TIMEOUT
 from .errors import RelayError
+from .typed_track import TypedTrack, _value_delivery
+
+T = TypeVar("T")
 
 _log = logging.getLogger("caprid_relay")
 
@@ -95,6 +98,38 @@ class SwitchableHandlers:
     """A cutover: ``to_track`` is now active and ``from_track`` has been cancelled (or is draining).
     Runs before the first object of ``to_track``, which is the one that passed ``until``. Decoders
     drop state that assumed continuity here."""
+
+
+@dataclass(slots=True)
+class TypedSwitchableHandlers(SwitchableHandlers, Generic[T]):
+    """:class:`SwitchableHandlers` for a :class:`~caprid_relay.TypedTrack`, plus its decoded values.
+
+    Pass it with the typed track to ``subscribe_switchable``; with a plain track name it is a ``TypeError``. Every
+    track the handle switches to is decoded with the same codec, and each callback receives the active track's name
+    last, as the other handlers do. Status-only objects never reach the codec or ``on_value``.
+    """
+
+    on_value: Callable[[T, MoqtObject, str], None] | None = None
+    """One normal object's payload from the active subscription, decoded by the track's codec, with the object."""
+    on_decode_error: Callable[[Exception, MoqtObject, str], None] | None = None
+    """The codec raised on a normal object, which is skipped. Without this callback the failure is logged as a
+    warning on the ``caprid_relay`` logger."""
+
+
+def plain_switchable_handlers(
+    handlers: SwitchableHandlers | None, typed: TypedTrack[Any] | None
+) -> SwitchableHandlers | None:
+    """Typed handlers folded into plain ones whose ``on_object`` also decodes; other handlers as they are."""
+    if not isinstance(handlers, TypedSwitchableHandlers):
+        return handlers
+    if handlers.on_value is None and handlers.on_decode_error is None:
+        # No value callbacks: as plain handlers, with a track name too (a latest-value reader's handlers are typed).
+        return handlers
+    if typed is None:
+        raise TypeError("on_value and on_decode_error need a TypedTrack, not a track name")
+    plain = {handler_field.name: getattr(handlers, handler_field.name) for handler_field in fields(SwitchableHandlers)}
+    plain["on_object"] = _value_delivery(typed, handlers.on_object, handlers.on_value, handlers.on_decode_error)
+    return SwitchableHandlers(**plain)
 
 
 _EVENT_HANDLERS: dict[str, str | None] = {
@@ -563,4 +598,4 @@ class SwitchableSubscription:
             self._call("on_error", end.error, self._active.track)
 
 
-__all__ = ["SwitchableHandlers", "SwitchableSubscription", "SwitchedInfo", "Until"]
+__all__ = ["SwitchableHandlers", "SwitchableSubscription", "SwitchedInfo", "TypedSwitchableHandlers", "Until"]

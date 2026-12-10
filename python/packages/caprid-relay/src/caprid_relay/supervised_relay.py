@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self, TypeVar, overload
 
 from moq_core import Closed, MessageParameters
 
@@ -41,11 +41,14 @@ from .connect_session import (
 )
 from .publishing_roots import PublishingRoots, PublishingRootsHandlers
 from .relay_session import RelaySession, connect_relay
-from .supervised_subscriber import WantHandlers, _WantSurface
+from .supervised_subscriber import TypedWantHandlers, WantHandlers, _WantSurface
 from .switchable import Until
+from .typed_track import TypedTrack
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
+
+T = TypeVar("T")
 
 
 class SupervisedRelay:
@@ -110,11 +113,41 @@ class SupervisedRelay:
             namespace_fields((*fields, new_generation()))
         return self._supervisor.publish(fields, generations=generations)
 
+    @overload
     def want(
         self,
         key: str,
         namespace: Namespace,
         track: str,
+        handlers: WantHandlers | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    @overload
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: TypedTrack[T],
+        handlers: TypedWantHandlers[T] | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         handlers: WantHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,

@@ -198,11 +198,11 @@ class TestNamespaceVectors:
         """
         _, connection = await connect_fake_subscriber(cleanup)
         with pytest.raises(TypeError, match="non-empty string fields"):
-            connection.subscribe("acme/room", "video")  # ty: ignore[invalid-argument-type]
+            connection.subscribe("acme/room", "video")  # ty: ignore[no-matching-overload]
         with pytest.raises(TypeError, match="non-empty string fields"):
             connection.subscribe_events("acme/room", "video")  # ty: ignore[invalid-argument-type]
         with pytest.raises(TypeError, match="non-empty string fields"):
-            connection.subscribe_switchable("acme/room", "video")  # ty: ignore[invalid-argument-type]
+            connection.subscribe_switchable("acme/room", "video")  # ty: ignore[no-matching-overload]
         with pytest.raises(TypeError, match="non-empty string fields"):
             room_endpoint("acme")  # ty: ignore[invalid-argument-type]
         with pytest.raises(TypeError, match="non-empty string fields"):

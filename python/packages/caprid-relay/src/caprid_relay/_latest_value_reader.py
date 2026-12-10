@@ -7,14 +7,18 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any, TypeVar, overload
 
 from moq_core import MoqtObject, PublishDone, RequestError, SubscribeOk
 
 from ._subscription import synchronous_callback
-from .connect import RelaySubscriptionHandlers
-from .supervised_subscriber import RestartReason, WantHandlers, WantSwitchedInfo, _with_track
+from .connect import TypedSubscriptionHandlers
+from .supervised_subscriber import RestartReason, TypedWantHandlers, WantSwitchedInfo, _with_track
+from .typed_track import PayloadCodec
 
 _log = logging.getLogger("caprid_relay")
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +33,8 @@ class LatestValueStats:
     """Newer values dropped because ``late`` returned true."""
     catch_ups: int = 0
     """Times the reader called ``on_catch_up``."""
+    undecodable: int = 0
+    """Newer objects dropped because the ``codec`` raised on them; each still supersedes older ones."""
 
 
 class LatestValueReader:
@@ -43,6 +49,11 @@ class LatestValueReader:
     is ``SupervisedSubscriber.catch_up(key)``, whose restart restarts the reader. An exception from any of the three
     is logged on the ``caprid_relay`` logger and the reader carries on; a ``late`` that raises counts as false.
 
+    With ``codec`` (a typed track's, such as ``Telemetry.codec``), ``on_value`` and ``late`` receive the decoded value
+    and the object. The location check runs first, then the codec, then ``late``. An object the codec raises on is
+    still judged, so it supersedes older ones, but it is neither delivered nor late: it counts in ``undecodable`` and
+    goes to ``on_decode_error``, or without one is logged as a warning.
+
     Pass :meth:`subscription_handlers` to ``RelaySubscriber.subscribe`` or :meth:`want_handlers` to
     ``SupervisedSubscriber.want``. A want read through a reader keeps ``drain`` at 0, the default: a drained old
     subscription's groups would arrive after the Move, numbered against the old one.
@@ -54,12 +65,33 @@ class LatestValueReader:
     deliver them.
     """
 
+    @overload
     def __init__(
         self,
         on_value: Callable[[MoqtObject], None],
         *,
+        codec: None = None,
         late: Callable[[MoqtObject], bool] | None = None,
         on_catch_up: Callable[[], None] | None = None,
+    ) -> None: ...
+    @overload
+    def __init__(
+        self,
+        on_value: Callable[[T, MoqtObject], None],
+        *,
+        codec: PayloadCodec[T],
+        late: Callable[[T, MoqtObject], bool] | None = None,
+        on_catch_up: Callable[[], None] | None = None,
+        on_decode_error: Callable[[Exception, MoqtObject], None] | None = None,
+    ) -> None: ...
+    def __init__(
+        self,
+        on_value: Callable[..., None],
+        *,
+        codec: PayloadCodec[Any] | None = None,
+        late: Callable[..., bool] | None = None,
+        on_catch_up: Callable[[], None] | None = None,
+        on_decode_error: Callable[[Exception, MoqtObject], None] | None = None,
     ) -> None:
         if not callable(on_value):
             raise TypeError("on_value must be callable")
@@ -67,20 +99,34 @@ class LatestValueReader:
             raise TypeError("late must be callable")
         if on_catch_up is not None and not callable(on_catch_up):
             raise TypeError("on_catch_up must be callable")
+        if codec is not None and (
+            not callable(getattr(codec, "encode", None)) or not callable(getattr(codec, "decode", None))
+        ):
+            raise TypeError("codec must have callable encode and decode")
+        if on_decode_error is not None and not callable(on_decode_error):
+            raise TypeError("on_decode_error must be callable")
+        if on_decode_error is not None and codec is None:
+            raise TypeError("on_decode_error needs a codec")
         self._on_value = on_value
+        self._codec = codec
         self._late = late
         self._on_catch_up = on_catch_up
+        # Held to the synchronous callback policy, as a typed subscription's is: an async one is refused here.
+        self._on_decode_error = (
+            None if on_decode_error is None else synchronous_callback("on_decode_error", on_decode_error)
+        )
         self._newest: tuple[int, int] | None = None
         self._catch_up_signalled = False
         self._delivered = 0
         self._superseded = 0
         self._late_count = 0
         self._catch_ups = 0
+        self._undecodable = 0
 
     @property
     def stats(self) -> LatestValueStats:
         """A snapshot of the counters."""
-        return LatestValueStats(self._delivered, self._superseded, self._late_count, self._catch_ups)
+        return LatestValueStats(self._delivered, self._superseded, self._late_count, self._catch_ups, self._undecodable)
 
     # --- handlers
 
@@ -89,9 +135,10 @@ class LatestValueReader:
         *,
         on_error: Callable[[RequestError], None] | None = None,
         on_publisher_done: Callable[[PublishDone], None] | None = None,
-    ) -> RelaySubscriptionHandlers:
-        """Handlers for one subscription, with the application's own error and completion callbacks."""
-        return RelaySubscriptionHandlers(
+    ) -> TypedSubscriptionHandlers[Any]:
+        """Handlers for one subscription, with the application's own error and completion callbacks. Typed handlers
+        with no value callbacks, so they go with a track name or with any typed track."""
+        return TypedSubscriptionHandlers(
             on_subscribed=self._subscribed,
             on_error=on_error,
             on_object=self._object,
@@ -108,7 +155,7 @@ class LatestValueReader:
         on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None,
         on_switched: Callable[[WantSwitchedInfo], None] | None = None,
         on_error: Callable[[BaseException], None] | None = None,
-    ) -> WantHandlers:
+    ) -> TypedWantHandlers[Any]:
         """Handlers for a want. A Restart and a Move start the reader over, since the new subscription numbers its
         groups afresh; so does a later accepted subscription after the reader judged a value (a new want handed the
         same reader). The application's callbacks run after. ``on_subscribed`` gets the track as its third argument
@@ -138,7 +185,7 @@ class LatestValueReader:
             if application_switched is not None:
                 application_switched(info)
 
-        return WantHandlers(
+        return TypedWantHandlers(
             on_subscribed=subscribed,
             on_object=self._object,
             on_publisher_done=on_publisher_done,
@@ -168,7 +215,16 @@ class LatestValueReader:
             self._superseded += 1
             return
         self._newest = location
-        if self._is_late(obj):
+        # With a codec, the value is what `late` and `on_value` judge; one that does not decode is judged and dropped.
+        args: tuple[Any, ...] = (obj,)
+        if self._codec is not None:
+            try:
+                args = (self._codec.decode(obj.payload), obj)
+            except Exception as error:
+                self._undecodable += 1
+                self._decode_failed(error, obj)
+                return
+        if self._is_late(args):
             self._late_count += 1
             if self._catch_up_signalled:
                 return
@@ -183,15 +239,29 @@ class LatestValueReader:
         self._catch_up_signalled = False
         self._delivered += 1
         try:
-            self._on_value(obj)
+            self._on_value(*args)
         except Exception:
             _log.exception("on_value raised; the latest-value reader carries on")
 
-    def _is_late(self, obj: MoqtObject) -> bool:
+    def _decode_failed(self, error: Exception, obj: MoqtObject) -> None:
+        if self._on_decode_error is None:
+            _log.warning(
+                "An object did not decode (group %d, object %d); the latest-value reader skips it",
+                obj.group_id,
+                obj.object_id,
+                exc_info=error,
+            )
+            return
+        try:
+            self._on_decode_error(error, obj)
+        except Exception:
+            _log.exception("on_decode_error raised; the latest-value reader carries on")
+
+    def _is_late(self, args: tuple[Any, ...]) -> bool:
         if self._late is None:
             return False
         try:
-            return self._late(obj) is True
+            return self._late(*args) is True
         except Exception:
             _log.exception("late raised; the latest-value reader delivers the value")
             return False

@@ -33,6 +33,9 @@ without a row here is a bug.
 | A fill in progress, and how it ended | `RelayFill` (`via`, `range`, `ended` resolving `FillEnd`, `cancel()`); `FillEnd` (`kind` `complete` \| `failed` \| `cancelled`, `cause` `groups` \| `subscription-ended` on `failed`, `end` or `error`, `objects`, `failedGroups`) | not yet (TypeScript only) |
 | A group of a fill that failed | `FillGroupFailure` (`group`, `cause` `request-error` \| `reset` \| `not-sent`, `error`), listed in `FillEnd.failedGroups` | not yet (TypeScript only) |
 | An object a fill delivered | `onFillObject(object)`; the `fillObject` event | not yet (TypeScript only) |
+| A track name with the codec its payloads use, shared by writer and reader | `defineTrack(name, codec)` returns `TypedTrack<T>` (`name`, `codec`, `read(object)`); `PayloadCodec<T>` (`encode`, `decode`); `jsonCodec(parse?)` | `define_track(name, codec)` returns `TypedTrack[T]` (`name`, `codec`, `read(obj)`); `PayloadCodec[T]` (`encode`, `decode`); `json_codec(parse=None)` |
+| Write one value of a typed track | `registerTrack({ track: Chat })` returns `TypedTrackWriter<T>`; `writer.writeValue(value)`; groups are `TypedGroupWriter<T>` | `register_track(Chat)` returns `TypedTrackWriter[T]`; `await writer.write_value(value)`; groups are `TypedGroupWriter[T]` |
+| Receive a typed track's values | `subscribe({ namespace, track: Chat }, TypedSubscriptionHandlers)` (`onValue(value, object)`, `onDecodeError(error, object)`); `TypedSwitchableHandlers`, `TypedWantHandlers` | `subscribe(namespace, Chat, TypedSubscriptionHandlers(...))` (`on_value(value, obj)`, `on_decode_error(error, obj)`); `TypedSwitchableHandlers`, `TypedWantHandlers` |
 | Subscribe through a handle that can move to another track make-before-break | `subscriber.subscribeSwitchable(options, SwitchableHandlers)` returns `SwitchableSubscription` | `subscriber.subscribe_switchable(namespace, track, SwitchableHandlers, parameters=...)` returns `SwitchableSubscription` |
 | Move it, and learn of the cutover | `switchable.switchTo(track, SwitchOptions)` (`parameters`, `until`, `drainMs`, `signal`) resolves `SwitchedInfo` (`from`, `to`, `subscribed`); `onSwitched(info)`; `switchable.track`, `switchable.pending` | `switchable.switch_to(track, parameters=..., until=..., drain=..., cancellation=...)` returns `RelayAwaitable[SwitchedInfo]` (`from_track`, `to_track`, `subscribed`); `on_switched(info)`; `switchable.track`, `switchable.pending` |
 | Learn which namespaces under a prefix are announced | `subscriber.namespaceEvents({ prefix })` (`NamespaceEventOptions`) returns `NamespaceEvents`, yielding `NamespaceEvent` | `subscriber.namespace_events(prefix)` returns `NamespaceEvents`, yielding `NamespaceEvent` |
@@ -685,6 +688,40 @@ reads `generation`. Not adopted: `transport` (the connection's `MoqtTransport` o
 does not expose), `carrier`, and a `RelayFraming` alias beside `TransportFraming` (a second name for
 the same type).
 
+## Typed tracks: `defineTrack`, `TypedTrack`, `PayloadCodec`, `writeValue`, `onValue`
+
+A typed track is a track name with the codec its payloads use, defined once and shared by the publisher and its
+subscribers, so the value type follows the track from the writer to the handlers:
+`defineTrack(name, codec)` / `define_track(name, codec)` returns a `TypedTrack<T>` / `TypedTrack[T]`. It names a
+track, not a namespace: wherever a track name goes on a live track (`registerTrack` / `register_track`, `subscribe`,
+`subscribeSwitchable` / `subscribe_switchable`, `want`), a typed track goes instead, and the namespace is given beside
+it as before. The track name and bytes forms are unchanged.
+
+- `PayloadCodec<T>` / `PayloadCodec[T]` is the pair `encode(value) -> bytes` and `decode(bytes) -> value`.
+  `jsonCodec(parse?)` / `json_codec(parse=None)` is the codec for UTF-8 JSON, encoded and parsed as the
+  [text and JSON helpers](behavior.md#text-and-json-helpers) are, with each parsed value passed through `parse`, which
+  is where a schema validator goes.
+- A typed track's writer is a `TypedTrackWriter`, the track writer plus `writeValue` / `write_value`; its open groups
+  are `TypedGroupWriter`s with the same method.
+- The handlers of a typed subscription, switchable subscription or want are `TypedSubscriptionHandlers`,
+  `TypedSwitchableHandlers` and `TypedWantHandlers`: the plain handlers plus `onValue` / `on_value` and
+  `onDecodeError` / `on_decode_error`. `TypedTrack.read(object)` is the typed read everywhere else
+  (`subscribeEvents` events, fill objects).
+- `createDocumentService` given a `TypedTrackWriter` returns a `TypedDocumentService` (Python:
+  `TypedDocumentService(writer, value)`), whose `update` takes values. `createLatestValueReader` /
+  `LatestValueReader` take a `codec`. The presence helpers take a typed track as `track`.
+
+"Typed track", not "track definition": `StoredTrackDefinition` already names a stored track's options, and a typed
+track adds a type to a name rather than defining anything on the relay. "Payload codec", not "track codec": in this
+SDK a codec is otherwise the media codec string a catalog carries (`avc1.…`, `opus`). `writeValue` is a method of
+its own, not an overload of `write`, because a codec whose values are bytes would make `write(bytes | value)`
+ambiguous. `onValue` runs after `onObject`, which keeps seeing every object.
+
+Not adopted: `TrackDef` / `TrackCodec` (the abbreviation, and the clash above); typing the plain handlers with a
+default type parameter (a value callback on a track name would compile and never run); new `subscribeEvents` event
+kinds (`read()` covers them); a codec on stored tracks and served namespaces, whose objects are bytes the application
+already holds.
+
 ## Names considered and left alone
 
 - `RelayTrackOptions`, the subscribe request shape (`namespace`, `track`, `parameters`), and
@@ -713,13 +750,16 @@ language-specific names of the original examples, and the table maps them.
 | Data description | `DataTrackInfo` | `DataTrackInfo` |
 | Video or audio entry of the catalog's media list | `MediaTrackInfo` (`{ role: 'video' \| 'audio', ... }`), `MsfCatalogInput.media` | `VideoTrackInfo \| AudioTrackInfo`, `build_msf_catalog(media=...)` |
 | Render group / alternate group of a media track (msf-01 §5.2.11, §5.2.12) | `renderGroup`, `altGroup` | `render_group`, `alt_group` |
-| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfCatalogTrack.rotation`, `.flip` | — (not yet) |
+| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfVideoCatalogTrack.rotation`, `.flip` | — (not yet) |
 | Catalog input | `MsfCatalogInput` | `build_msf_catalog` keyword arguments |
 | Build independent catalog bytes | `buildMsfCatalog` | `build_msf_catalog` |
 | Build the end-of-broadcast catalog (msf-01 §11.3) | `buildMsfEndCatalog` / `MsfEndCatalogInput` | `build_msf_end_catalog` keyword arguments |
 | Read an independent catalog object's payload | `parseMsfCatalog(payload, { catalogNamespace })` | `parse_msf_catalog(payload, catalog_namespace=...)` |
 | Catalog as read | `MsfCatalog` | `MsfCatalog` |
-| Track description as read | `MsfCatalogTrack` | `MsfCatalogTrack` |
+| Track description as read: one of three kinds, narrowed on `kind` | `MsfCatalogTrack` | `MsfCatalogTrack` |
+| A track description as read with role `video` and a codec (`kind: 'video'`) | `MsfVideoCatalogTrack` | `MsfVideoCatalogTrack` |
+| A track description as read with role `audio` and a codec (`kind: 'audio'`) | `MsfAudioCatalogTrack` | `MsfAudioCatalogTrack` |
+| Any other track description as read, including a media track without a codec (`kind: 'other'`) | `MsfOtherCatalogTrack` | `MsfOtherCatalogTrack` |
 | Sets of tracks a viewer picks one of | `groupMsfTracks` / `MsfTrackGroup` | `group_msf_tracks` / `MsfTrackGroup` |
 | The track a newer catalog lists in place of one playing (a track replacement) | `findReplacementTrack(current, tracks)` → `MsfCatalogTrack \| undefined` | `find_replacement_track(current, tracks)` → `MsfCatalogTrack \| None` |
 | Reader options | `ParseMsfCatalogOptions` | `parse_msf_catalog` keyword arguments |
@@ -862,7 +902,7 @@ sequencer as an argument.
 | One track's delivery policy | `catchUpAfterUs` on either grouping's options; `lateDropUs` and `reorderWindowUs` on `FrameGroupingSequencerOptions` only | not yet (TypeScript only) |
 | Hold early frames and release each at its timestamp, off unless used | `timestampPlayout: true` or `TimestampPlayoutOptions { horizonUs?, leadUs? }` on `FrameGroupingSequencerOptions` (frame grouping only; `leadUs` a number or a function read at every poll) | — |
 | The sequencer asks for its subscription to be replaced | `SequencerPoll.catchUp`; the reader's `onCatchUp()` on `FrameReaderOptions` | not yet (TypeScript only) |
-| Why a decoder resets before this frame | `FrameDiscontinuity`: `'gap'`, `'resync'`, `'restart'` | `FrameDiscontinuity`: `"gap"`, `"resync"`, `"restart"` |
+| Why this frame does not follow the last one decoded (video decodes again from a keyframe; the audio player keeps its decoder through a gap of up to 1 s) | `FrameDiscontinuity`: `'gap'`, `'resync'`, `'restart'` | `FrameDiscontinuity`: `"gap"`, `"resync"`, `"restart"` |
 | Counters | `stats`: `FrameSequencerStats { delivered, late, behind, skippedGroups, resyncs, untimed, early }` | `stats`: `FrameSequencerStats(delivered, late, behind, skipped_groups, resyncs, untimed)` |
 | A media track's subscriber priority, as subscription parameters | `mediaSubscribeParameters(kind, overrides?)` → `MessageParameters` (`MediaKind`) | `media_subscribe_parameters(kind, overrides=None)` → `MessageParameters` (`MediaKind`) |
 | A subscription's or a want's handlers that read frames | `createFrameReader(sequencer, { onFrame })` → `FrameReader` (`FrameReaderOptions`); spread into `subscribe` or `want` handlers | `FrameReader(sequencer)`; `subscription_handlers(on_error=, on_publisher_done=)`, `want_handlers(...)`; `async for frame in reader` |
@@ -910,7 +950,7 @@ the format package still does not depend on the product package.
 | Frames kept for a consumer not ready yet, passed on in order | `createFrameHold()` → `FrameHold { push(frame), release(consumer), clear(), isReleased, stats }` (`FrameHoldStats { held, maxHeld, released }`) | — |
 | The mix, which the application routes | `player.output` (the context's own gain node type) | — |
 | Delay after the output that the context does not report | `player.outputDelayUs` (settable) | — |
-| One track's playback, usually one speaker | `player.addInput({ clock, decoderConfig, gain, playbackRate, jitterTargetUs, minJitterTargetUs, maxJitterTargetUs, onError, onCutHeard })` → `AudioPlayerInput` (`AudioInputOptions`); `player.inputs` | — |
+| One track's playback, usually one speaker | `player.addInput({ clock, decoderConfig, gain, playbackRate, jitterTargetUs, minJitterTargetUs, maxJitterTargetUs, trimLatency, onError, onCutHeard })` → `AudioPlayerInput` (`AudioInputOptions`); `player.inputs` | — |
 | What an input calls on its clock; a `PlayoutClock` qualifies | `AudioInputClock { targetLatencyUs, localNow(), reportAudio(timestampUs, atUs, stats), stopAudio() }` | — |
 | Hand it a frame in decode order | `input.push(frame)` (`AudioPlayerFrame`: `timestampUs`, `payload`, `discontinuity?`; a `SequencedFrame` qualifies) | — |
 | Drop received audio in a timeline range | `input.cut({ fromUs?, untilUs? })` (`AudioCutRange`, which a parsed `Interrupt` is); `cut()` drops everything held | — |
@@ -921,6 +961,8 @@ the format package still does not depend on the product package.
 | Counters and buffer state | `input.stats`: `AudioInputStats { decoded, late, decoderResets, errors, underruns, playing, playStarts, heldUntilUs, dryAtUs, bufferedUs, jitterTargetUs, trimmedUs, concealedUs, synthesizedUs, recoveredUs, cutUs, cutHeardAtUs, reports }` | — |
 | What the player needs of Web Audio | `AudioPlayerContext`, `AudioPlayerNode`, `AudioPlayerGainNode` | — |
 | A catalog audio track's decoder config | `audioDecoderConfigFromTrack(track)` | — |
+| Whether the jitter buffer drops held audio to shed latency, or holds it (default by codec) | `trimLatency` on `AudioInputOptions` | — |
+| A codec's playout defaults: the jitter buffer's, and the frame sequencer's reorder window | `audioPlayoutDefaults(codec)` → `AudioPlayoutDefaults { jitterTargetUs, minJitterTargetUs, maxJitterTargetUs, trimLatency, reorderWindowUs }` | — |
 | An Opus packet's duration from its TOC byte | `opusPacketDurationUs(packet)` | `opus_packet_duration_us(packet)` (`moq_media`; see below) |
 | The target latency for a broadcast with no video | `AUDIO_ONLY_TARGET_LATENCY_US` (500,000) | `AUDIO_ONLY_TARGET_LATENCY_US` (500,000; `moq_media`), passed as `PlayoutClock(target_latency_us=...)` |
 | Play a node where Chromium's echo canceller hears it | `await createEchoCancellationLoopback(context, node, { sinkId, timeoutMs })` → `EchoCancellationLoopback { setSinkId, close }` (`EchoCancellationContext`, `EchoCancellationLoopbackOptions`) | — |

@@ -7,6 +7,52 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: typed tracks (#616). `defineTrack(name, codec)` pairs a track name with a `PayloadCodec<T>`
+  (`encode`, `decode`), and `jsonCodec(parse?)` is the JSON one, so a schema validator's parse function fits as it is
+  (`defineTrack('chat', jsonCodec(ChatMessage.parse))`). Pass the typed track wherever a live track name goes and the
+  value type follows it from the writer to the handlers:
+  - `registerTrack({ track: Chat })` on every publisher kind returns a `TypedTrackWriter<T>` with `writeValue(value)`,
+    and its open groups have it too.
+  - `subscribe`, `subscribeSwitchable` and `want` take `onValue(value, object)` and `onDecodeError(error, object)`
+    (`TypedSubscriptionHandlers`, `TypedSwitchableHandlers`, `TypedWantHandlers`). Status-only objects are never
+    decoded, and a refused payload is skipped. `Chat.read(object)` decodes anywhere else, such as `subscribeEvents`.
+  - `@caprid/relay/media`: `createLatestValueReader({ codec, onValue(value), late(value) })`, with
+    `stats.undecodable`; `createDocumentService(typedWriter, value)` returns a `TypedDocumentService<T>` whose
+    `update()` takes values; and `publishPresence` / `createPresenceView` take a typed track as `track`, so the
+    publisher's and the view's document types must match.
+
+  Track names and bytes work as before.
+- **Breaking** (types only), `@caprid/relay`, for code that implements the SDK's interfaces itself, such as a test
+  double: `registerTrack` on `RelayPublisher`, `RelayPublication`, `SupervisedPublisher` and `SupervisedPublication`,
+  `subscribe` and `subscribeSwitchable` on `RelaySubscriber`, and `want` on `SupervisedSubscriber` and
+  `SupervisedRelay` gained the typed overload, so an implementation must accept a typed track too (`subscribeEvents`
+  options widened the same way). Calling them is unchanged. `createReplaceableTrack`, the presence helpers and
+  `followDiagnostics` still take an object with only the track name forms.
+- **Breaking** (types only), `@caprid/relay/media`, the presence helpers: `PresencePublisher.update` and
+  `PresenceViewHandlers.onChanged` are checked strictly, so a publisher no longer widens to a document type it cannot
+  encode, and an `onChanged` can no longer require fields the documents lack. Only code that was unsound stops
+  compiling.
+- **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617),
+  so checking the kind types the codec as present. `MsfCatalogTrack` is now `MsfVideoCatalogTrack | MsfAudioCatalogTrack
+  | MsfOtherCatalogTrack`. A track has `kind: 'video'` or `'audio'` only when it declares that role and a non-empty
+  codec, and then `codec` is a `string` and the other role's fields are always `undefined`. Every other track, including
+  a `'video'` or `'audio'` track without a codec, has `kind: 'other'` and keeps its declared `role` and codec.
+  `videoDecoderConfigFromTrack` and `audioDecoderConfigFromTrack` take only the matching kind and no longer throw
+  `declares no codec`. To migrate, replace `tracks.find((t) => t.role === 'video')` and the `if (!track.codec)` guard
+  after it with `tracks.find((t) => t.kind === 'video')`. Checking `role` alone no longer narrows to a decodable track.
+  A track built by hand needs a `kind`. Reading a field without narrowing first still compiles. At runtime the only
+  differences are the new `kind` field, and that a `'video'` or `'audio'` track drops the other role's fields if a
+  catalog declares them.
+- `@caprid/relay`: connections, supervisors and event views support `await using`
+  ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
+  `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
+  throws. Each disposer is exactly `close()`: `[Symbol.asyncDispose]` on `RelaySession`, `RelayPublisher`,
+  `SupervisedPublisher` and `SupervisedRelay`, `[Symbol.dispose]` on `RelaySubscriber`, `SupervisedSubscriber`,
+  `SubscriptionEvents` and `NamespaceEvents`. It is installed only where the runtime defines the symbol (current
+  Chromium, Firefox and Node, not every Safari), with no polyfill; elsewhere nothing changes. Writers and publications
+  are not disposable. Two type-checking notes: a hand-written implementation of one of these interfaces, such as a test
+  double, needs the new member, and a consumer that checks library types (`skipLibCheck: false`) needs TypeScript 5.2
+  or later.
 - **Breaking**, `@caprid/moq-media`: `buildMsfCatalog` no longer publishes a wrong catalog without saying so
   (#618). Both cases used to succeed and break playback far from the call.
   - An H.264 (`avc1`/`avc3`) video track without non-empty `initData` throws a `TypeError`. It used to be left out of
@@ -48,6 +94,20 @@ each section says what changed and what to do about it. How to cut a release is 
     `InterimTranscriptSegmentInput` (`final` absent or `false`, `untilUs` optional) or `EndedTranscriptSegmentInput`
     (`untilUs` and any `final`), both extending `TranscriptSegmentInputBase`. A call that sets `final: untilUs !==
     undefined` with an optional `untilUs` no longer compiles, though it never threw; branch on `untilUs` instead.
+- **Behavior change**, `@caprid/moq-media`: the audio player's defaults depend on the codec, and a gap no longer
+  replaces a WebCodecs decoder. Opus is unchanged. An input of any other codec (AAC's `mp4a.40.2`, FLAC, and so on)
+  has no loss concealment, so every frame dropped or audio trimmed is heard. Such an input now starts at a 250 ms jitter
+  buffer instead of 60 ms. Its floor defaults to that start instead of 20 ms, and it holds latency instead of trimming
+  it: the new `trimLatency` input option, true for Opus and false otherwise, turns off the once-a-second trim and keeps
+  only the ceiling as a hard bound. The new `audioPlayoutDefaults(codec)` gives these numbers, with a 150 ms
+  `reorderWindowUs` to pass to the track's frame sequencer, whose own default stays 0. Options the application sets
+  win. On the WebCodecs path, a frame after dropped or missing frames keeps the decoder: before, each such gap
+  replaced the decoder (`stats.decoderResets`), which made later frames wait for the old decoder's flush and started a
+  fresh AAC decoder without its overlap. The input now gives the decoder contiguous timestamps and maps each output
+  back to its own, so this works whether the decoder counts output timestamps from its first input, as Chromium's
+  does, or keeps the input's. A decoder is still replaced at a `resync` or `restart`, at a gap over 1 s, and after an
+  error. To keep the old behavior for a non-Opus track, pass `jitterTargetUs: 60_000, minJitterTargetUs: 20_000,
+  trimLatency: true`. See the GUIDE's [playing music or AAC](GUIDE.md#playing-music-or-aac).
 - `@caprid/relay`: connections, supervisors, and event views support `await using` (#621), matching Python's
   `async with`. Writing `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` when the
   block exits, including when it throws. Each disposer is `close()`. `RelaySession`, `RelayPublisher`,
@@ -73,6 +133,12 @@ each section says what changed and what to do about it. How to cut a release is 
   43 ms out of order and were all dropped, even with a 300 ms window. A group's end normally comes with its last
   frame, so audio in order is not held. The default window of 0, keyframe grouping (video), and the Python sequencer
   are unchanged.
+- Docs only, no code change:
+  - Documented that the SDK still defaults to WebTransport in Safari, and that an application should configure
+    `createWebSocketTransport()` from `@caprid/relay-websocket` for Safari itself, not `withWebSocketFallback()`, (`ts/GUIDE.md`, `ts/README.md`, `ts/packages/relay-websocket/README.md`,
+    `docs/guides/connecting.md`, `docs/guides/errors-and-recovery.md`, `docs/networks.md`, `docs/guides/browser-media.md`),
+    and recorded the Mac Safari 27.2 (2026-12-09) incoming `MAX_STREAMS` measurement in
+    [Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits).
 
 ## 0.9.0
 

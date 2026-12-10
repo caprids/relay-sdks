@@ -7,16 +7,19 @@ import {
   type AudioPlayer,
   type AudioPlayerInput,
   audioDecoderConfigFromTrack,
+  audioPlayoutDefaults,
   createAudioPlayer,
   createEchoCancellationLoopback,
   createFrameSequencer,
   createPlayoutClock,
   LOC_TIMESTAMP,
+  type MsfAudioCatalogTrack,
+  type MsfCatalogTrack,
   opusPacketDurationUs,
   type PlayoutClock,
   warmAudioPlayer,
 } from '@caprid/moq-media';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { createFrameReader } from '../src/frame-reader.js';
 
 // A fake Web Audio graph that runs the player's real worklet source: the context renders 128-frame quanta through each
@@ -147,6 +150,8 @@ class FakeDecoder {
   static failOn: number | undefined;
   /** Output a ramp that rises `RAMP` per sample of the timeline from `BASE_US`, instead of the marker. */
   static ramp = false;
+  /** Stamp each output with its input's timestamp, rather than count on from the first input. */
+  static keepsTimestamps = false;
   state = 'unconfigured';
   config: AudioDecoderConfig | undefined;
   nextUs: number | undefined;
@@ -163,7 +168,7 @@ class FakeDecoder {
   decode(chunk: { timestamp: number; data: Uint8Array }) {
     if (this.state !== 'configured') throw new Error('Not configured');
     if (chunk.data[1] === FakeDecoder.failOn) throw new DOMException('Bad packet', 'EncodingError');
-    const timestamp = this.nextUs ?? chunk.timestamp;
+    const timestamp = FakeDecoder.keepsTimestamps ? chunk.timestamp : (this.nextUs ?? chunk.timestamp);
     this.nextUs = timestamp + FRAME_US;
     const value = (chunk.data[1] ?? 0) / 100;
     const output = () => {
@@ -223,6 +228,7 @@ beforeEach(() => {
   FakeDecoder.hold = false;
   FakeDecoder.failOn = undefined;
   FakeDecoder.ramp = false;
+  FakeDecoder.keepsTimestamps = false;
   vi.stubGlobal('AudioWorkletNode', FakeWorkletNode);
   vi.stubGlobal('AudioDecoder', FakeDecoder);
   vi.stubGlobal('EncodedAudioChunk', FakeChunk);
@@ -324,34 +330,50 @@ describe('createAudioPlayer', () => {
     );
     expect(Math.round((played[start + 3 * FRAME_SAMPLES] as number) * 100)).toBe(4);
     expect(input.stats.concealedUs).toBe(20_000);
-    expect(input.stats.decoderResets).toBe(1);
+    // The dropped frame does not reset the decoder.
+    expect(input.stats.decoderResets).toBe(0);
   });
 
-  it('lets a decoder replaced at a gap output what it still holds, then decodes on in order', async () => {
-    const { context, player } = await setUp();
-    const input = player.addInput();
-    // One poll of a frame reader: frames 1 to 3, then frame 5 after a gap, before the decoder has output anything.
-    FakeDecoder.hold = true;
-    for (let index = 1; index <= 3; index++) input.push(frameAt(index));
-    input.push(frameAt(5, 'gap'));
-    input.push(frameAt(6));
-    FakeDecoder.hold = false;
-    await settle();
-    for (const decoder of FakeDecoder.instances) decoder.release();
-    expect(input.stats).toMatchObject({ decoded: 5, decoderResets: 1 });
-    expect(FakeDecoder.instances).toHaveLength(2);
-    expect(markers(context.render(160).get(nodeOf(context)) ?? [])).toEqual([1, 2, 3, 5, 6]);
-    expect(input.stats.concealedUs).toBe(20_000);
-  });
+  it.each([
+    ['counts on from its first input, as Chromium’s does', false],
+    ['keeps its input’s timestamps', true],
+  ])(
+    'keeps its decoder through a gap, and plays the frames after it at their own time, from a decoder that %s',
+    async (_, keeps) => {
+      FakeDecoder.keepsTimestamps = keeps;
+      const { context, clock, player } = await setUp();
+      const input = player.addInput({ clock });
+      // One poll of a frame reader: frames 1 to 3, then frames 5 and 6 after a gap, and 9 after another, before the
+      // decoder has output anything.
+      FakeDecoder.hold = true;
+      for (const index of [1, 2, 3]) input.push(frameAt(index));
+      input.push(frameAt(5, 'gap'));
+      input.push(frameAt(6));
+      input.push(frameAt(9, 'gap'));
+      FakeDecoder.hold = false;
+      for (const decoder of FakeDecoder.instances) decoder.release();
+      await settle();
+      expect(input.stats).toMatchObject({ decoded: 6, decoderResets: 0 });
+      expect(FakeDecoder.instances).toHaveLength(1);
+      // The decoder saw a contiguous input; the worklet gets each frame at its own timestamp and fills the gaps.
+      const played = context.render(260).get(nodeOf(context)) ?? [];
+      const start = played.findIndex((sample) => sample !== 0);
+      const sampleAt = (index: number) => played[start + Math.round(((index - 1) * FRAME_US * RATE) / 1e6)] as number;
+      // Each frame's samples are its marker: frame 5's must play where frame 5 belongs, not where frame 4 would.
+      for (const index of [1, 2, 3, 5, 6, 9]) expect(Math.round(sampleAt(index) * 100)).toBe(index);
+      for (const index of [4, 7, 8]) expect(sampleAt(index)).toBe(0);
+      expect(input.stats.concealedUs).toBe(60_000);
+    },
+  );
 
   it('stops replaying frames that waited for a new decoder when an error callback removes the input', async () => {
     const { player } = await setUp();
     const input = player.addInput({ onError: () => input.remove() });
     FakeDecoder.hold = true;
     for (let index = 1; index <= 3; index++) input.push(frameAt(index));
-    // Frames 5 to 7 wait for the next decoder, which throws on frame 5.
-    FakeDecoder.failOn = 5;
-    for (let index = 5; index <= 7; index++) input.push(frameAt(index, index === 5 ? 'gap' : undefined));
+    // Frames 60 to 62, after a gap over 1 s, wait for the next decoder, which throws on frame 60.
+    FakeDecoder.failOn = 60;
+    for (let index = 60; index <= 62; index++) input.push(frameAt(index, index === 60 ? 'gap' : undefined));
     await settle();
     expect(input.removed).toBe(true);
     expect(input.stats).toMatchObject({ errors: 1, decoded: 3 });
@@ -364,31 +386,36 @@ describe('createAudioPlayer', () => {
     const input = player.addInput();
     FakeDecoder.hold = true;
     for (let index = 1; index <= 3; index++) input.push(frameAt(index));
-    input.push(frameAt(5, 'gap'));
+    // Over 1 s on: frame 60 waits for a new decoder.
+    input.push(frameAt(60, 'gap'));
     FakeDecoder.hold = false;
     input.push(frameAt(511, 'resync'));
     input.push(frameAt(512));
     input.push(frameAt(513));
     await settle();
     for (const decoder of FakeDecoder.instances) decoder.release();
-    // Frames 1 to 3 and 5 belong to the replaced timeline: only the new one plays.
+    // Frames 1 to 3 and 60 belong to the replaced timeline: only the new one plays.
     expect(markers(context.render(100).get(nodeOf(context)) ?? [])).toEqual([11, 12, 13]);
     expect(input.stats).toMatchObject({ decoded: 6, decoderResets: 1 });
   });
 
-  it('drops a frame behind what it already decoded, and resets the decoder at a timestamp jump', async () => {
+  it('drops a frame behind what it already decoded, and resets the decoder only at a jump over 1 s', async () => {
     const { player } = await setUp();
     const input = player.addInput();
     input.push(frameAt(1));
     input.push(frameAt(2));
     input.push(frameAt(1));
     expect(input.stats).toMatchObject({ decoded: 2, late: 1, decoderResets: 0 });
-    // Chromium's decoder would stamp frame 5 as frame 3: a fresh decoder stamps it from its input.
+    // A 40 ms jump keeps the decoder: it gets frame 5 as frame 3, its own next.
     input.push(frameAt(5));
+    expect(input.stats.decoderResets).toBe(0);
+    expect(FakeDecoder.instances).toHaveLength(1);
+    // Over 1 s on is a new start: a fresh decoder stamps it from its input.
+    input.push(frameAt(65));
     expect(input.stats.decoderResets).toBe(1);
     await settle();
     expect(FakeDecoder.instances).toHaveLength(2);
-    expect(FakeDecoder.instances[1]?.nextUs).toBe(frameAt(6).timestampUs);
+    expect(FakeDecoder.instances[1]?.nextUs).toBe(frameAt(66).timestampUs);
   });
 
   it('grows the target after an underrun and shrinks it after smooth playback', async () => {
@@ -909,6 +936,337 @@ describe('createAudioPlayer', () => {
   });
 });
 
+describe('codecs without loss concealment (AAC)', () => {
+  const AAC: AudioDecoderConfig = { codec: 'mp4a.40.2', sampleRate: RATE, numberOfChannels: 2 };
+  const AAC_SAMPLES = 1024;
+  const AAC_FRAME_US = (AAC_SAMPLES * 1e6) / RATE;
+  // A frame's timestamp as a demuxer gives it: its first sample's, in whole microseconds.
+  const aacUs = (index: number) => BASE_US + Math.round(index * AAC_FRAME_US);
+  // The payload is the frame's index; the fake decoder turns it into that frame's slice of one continuous tone, so the
+  // output steps only where audio is missing, trimmed or out of place.
+  const aacFrame = (index: number) => {
+    const payload = new Uint8Array(4);
+    new DataView(payload.buffer).setUint32(0, index);
+    return { timestampUs: aacUs(index), payload };
+  };
+  const TONE = 0.5;
+  const TONE_HZ = 440;
+  const toneAt = (sample: number) => TONE * Math.sin((2 * Math.PI * TONE_HZ * sample) / RATE);
+  // A step between neighbouring samples past the tone's own steepest (0.029) is a click.
+  const CLICK = 0.04;
+  // Counted from the first sound to the last: the start and the end of the stream are not clicks.
+  const clicks = (samples: number[]) => {
+    const start = samples.findIndex((sample) => sample !== 0);
+    let end = samples.length - 1;
+    while (end >= 0 && samples[end] === 0) end--;
+    let count = 0;
+    for (let index = Math.max(1, start + 1); index <= end; index++) {
+      if (Math.abs((samples[index] as number) - (samples[index - 1] as number)) > CLICK) count++;
+    }
+    return count;
+  };
+
+  /** Like Chromium's AAC decoder: 1,024 samples a frame, output timestamps counted on from the first input. */
+  class FakeAacDecoder {
+    static instances: FakeAacDecoder[] = [];
+    /** Hold output until `release()`, as a decoder still busy with it. */
+    static hold = false;
+    /** Stamp output with its input's timestamp, as a decoder that keeps them does, rather than count on. */
+    static keepsTimestamps = false;
+    held: (() => void)[] = [];
+    state = 'unconfigured';
+    decoded = 0;
+    firstUs: number | undefined;
+    readonly init: AudioDecoderInit;
+    constructor(init: AudioDecoderInit) {
+      this.init = init;
+      FakeAacDecoder.instances.push(this);
+    }
+    configure() {
+      this.state = 'configured';
+    }
+    decode(chunk: { timestamp: number; data: Uint8Array }) {
+      if (this.state !== 'configured') throw new Error('Not configured');
+      const index = new DataView(chunk.data.buffer, chunk.data.byteOffset).getUint32(0);
+      this.firstUs ??= chunk.timestamp;
+      const counted = this.firstUs + Math.round(this.decoded++ * AAC_FRAME_US);
+      const timestamp = FakeAacDecoder.keepsTimestamps ? chunk.timestamp : counted;
+      const output = () =>
+        this.init.output({
+          timestamp,
+          duration: Math.round(AAC_FRAME_US),
+          sampleRate: RATE,
+          numberOfFrames: AAC_SAMPLES,
+          numberOfChannels: 2,
+          copyTo(destination: Float32Array) {
+            for (let sample = 0; sample < AAC_SAMPLES; sample++) {
+              destination[sample] = toneAt(index * AAC_SAMPLES + sample);
+            }
+          },
+          close() {},
+        } as unknown as AudioData);
+      if (FakeAacDecoder.hold) this.held.push(output);
+      else output();
+    }
+    release() {
+      for (const output of this.held.splice(0)) output();
+    }
+    flush() {
+      this.release();
+      return Promise.resolve();
+    }
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  beforeEach(() => {
+    FakeAacDecoder.instances = [];
+    FakeAacDecoder.hold = false;
+    FakeAacDecoder.keepsTimestamps = false;
+    vi.stubGlobal('AudioDecoder', FakeAacDecoder);
+  });
+
+  // Every other frame lost, 4,000 times over: each gap is measured against a rounded frame length (21,333 us for
+  // 21,333 1/3), and a shift summed from them would drift 1/3 us a frame, past the tolerance a pending cut allows.
+  for (const keepsTimestamps of [false, true]) {
+    const decoderKind = keepsTimestamps ? 'a decoder that keeps timestamps' : 'a counting decoder';
+    it(`keeps output at its timestamp across many gaps, so a pending cut still finds it (${decoderKind})`, async () => {
+      FakeAacDecoder.keepsTimestamps = keepsTimestamps;
+      const { context, player } = await setUp();
+      const input = player.addInput({ decoderConfig: AAC });
+      const seen: number[] = [];
+      nodeOf(context).port.postMessage = (message: unknown) => {
+        const pcm = message as { type: string; timestampUs: number };
+        if (pcm.type === 'pcm') seen.push(pcm.timestampUs);
+      };
+      for (let n = 0; n < 4000; n++) input.push(aacFrame(n * 2));
+      expect(seen).toHaveLength(4000);
+      expect(Math.max(...seen.map((stamp, n) => Math.abs(stamp - aacUs(n * 2))))).toBeLessThanOrEqual(1);
+      expect(input.stats.decoderResets).toBe(0);
+      FakeAacDecoder.hold = true;
+      input.push(aacFrame(8000));
+      input.cut({ fromUs: aacUs(8000), untilUs: aacUs(8001) });
+      for (const decoder of FakeAacDecoder.instances) decoder.release();
+      expect(input.stats.cutUs).toBe(Math.round(AAC_FRAME_US));
+      expect(seen).toHaveLength(4000);
+    });
+  }
+
+  it('takes its codec’s defaults for each option the application leaves unset', async () => {
+    expect(audioPlayoutDefaults('opus')).toEqual({
+      jitterTargetUs: 60_000,
+      minJitterTargetUs: 20_000,
+      maxJitterTargetUs: 400_000,
+      trimLatency: true,
+      reorderWindowUs: 0,
+    });
+    expect(audioPlayoutDefaults('mp4a.40.2')).toEqual({
+      jitterTargetUs: 250_000,
+      minJitterTargetUs: 250_000,
+      maxJitterTargetUs: 400_000,
+      trimLatency: false,
+      reorderWindowUs: 150_000,
+    });
+    expect(audioPlayoutDefaults('flac').reorderWindowUs).toBe(150_000);
+    const { player } = await setUp();
+    expect(player.addInput().stats.jitterTargetUs).toBe(60_000);
+    expect(player.addInput({ decoderConfig: AAC }).stats.jitterTargetUs).toBe(250_000);
+    // What the application sets wins, and the floor, which defaults to the start, follows it.
+    expect(player.addInput({ decoderConfig: AAC, jitterTargetUs: 100_000 }).stats.jitterTargetUs).toBe(100_000);
+    expect(player.addInput({ decoderConfig: AAC, maxJitterTargetUs: 200_000 }).stats.jitterTargetUs).toBe(200_000);
+    expect(() => player.addInput({ decoderConfig: AAC, minJitterTargetUs: 500_000 })).toThrow(RangeError);
+  });
+
+  it('keeps its default floor under the clock’s budget, and a floor the application set over it', async () => {
+    const { context, player } = await setUp();
+    const clock = createPlayoutClock({ now: () => nowUs, targetLatencyUs: 200_000 });
+    // 200 ms less the 40 ms margin: the 250 ms default gives way to it.
+    const input = player.addInput({ clock, decoderConfig: AAC });
+    expect(input.stats.jitterTargetUs).toBe(160_000);
+    expect(player.addInput({ clock, decoderConfig: AAC, minJitterTargetUs: 250_000 }).stats.jitterTargetUs).toBe(
+      250_000,
+    );
+    // An output delay that grows lowers the ceiling, and the default floor with it.
+    const roomy = createPlayoutClock({ now: () => nowUs, targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US });
+    const later = player.addInput({ clock: roomy, decoderConfig: AAC });
+    expect(later.stats.jitterTargetUs).toBe(250_000);
+    context.outputLatency = 0.3;
+    context.render(80);
+    expect(later.stats.jitterTargetUs).toBe(160_000);
+    // When it falls back, the floor and the target come back with the ceiling.
+    context.outputLatency = 0;
+    context.render(80);
+    expect(later.stats.jitterTargetUs).toBe(250_000);
+  });
+
+  it('keeps its decoder through a gap right after the first output tells it the frame length', async () => {
+    const { context, player } = await setUp();
+    const input = player.addInput({ decoderConfig: AAC, jitterTargetUs: 20_000 });
+    // Frame 0 decodes before its length is known; frame 2 comes after a loss, with the gap mark and without it.
+    input.push(aacFrame(0));
+    input.push({ ...aacFrame(2), discontinuity: 'gap' });
+    input.push(aacFrame(3));
+    input.push(aacFrame(5));
+    expect(input.stats).toMatchObject({ decoded: 4, decoderResets: 0 });
+    expect(FakeAacDecoder.instances).toHaveLength(1);
+    // Each frame plays at its own time: frames 1 and 4 are silence.
+    const played = context.render(150).get(nodeOf(context)) ?? [];
+    // The tone's first sample is 0: frame 0 starts one before the first sound.
+    const start = played.findIndex((sample) => sample !== 0) - 1;
+    const at = (index: number) => played[start + index * AAC_SAMPLES + 100] as number;
+    for (const index of [0, 2, 3, 5]) expect(at(index)).toBeCloseTo(toneAt(index * AAC_SAMPLES + 100), 2);
+    for (const index of [1, 4]) expect(at(index)).toBe(0);
+    expect(Math.abs(input.stats.concealedUs - 2 * AAC_FRAME_US)).toBeLessThanOrEqual(2);
+  });
+
+  it('keeps a cut of a frame still decoding after a gap, though its mapped timestamp rounds past the frame’s own', async () => {
+    const { context, player } = await setUp();
+    const input = player.addInput({ decoderConfig: AAC, jitterTargetUs: 20_000 });
+    // Frames 0 and 1 decode, so the frame length is known; frame 2 is lost; frame 3 is still decoding at the cut.
+    input.push(aacFrame(0));
+    input.push(aacFrame(1));
+    FakeAacDecoder.hold = true;
+    input.push(aacFrame(3));
+    input.cut({ fromUs: aacUs(3), untilUs: aacUs(4) });
+    for (const decoder of FakeAacDecoder.instances) decoder.release();
+    expect(input.stats.cutUs).toBe(Math.round(AAC_FRAME_US));
+    const played = context.render(150).get(nodeOf(context)) ?? [];
+    // Frames 0 and 1 only: frame 3 never plays.
+    const sounding = played.filter((sample) => sample !== 0).length;
+    expect(sounding).toBeGreaterThan(2 * AAC_SAMPLES - 4);
+    expect(sounding).toBeLessThanOrEqual(2 * AAC_SAMPLES);
+  });
+
+  it('holds a backlog instead of trimming it, and never shrinks below where it started', async () => {
+    const { context, player } = await setUp();
+    // As the Opus trim test: a burst after a stall leaves the held audio 100 ms past a 60 ms target.
+    const input = player.addInput({ decoderConfig: AAC, jitterTargetUs: 60_000 });
+    let next = 0;
+    for (let index = 0; index < 8; index++) input.push(aacFrame(next++));
+    const played: number[] = [];
+    for (let tick = 0; tick < 300; tick++) {
+      played.push(...(context.render(AAC_FRAME_US / 1000).get(nodeOf(context)) ?? []));
+      input.push(aacFrame(next++));
+    }
+    expect(input.stats).toMatchObject({ trimmedUs: 0, underruns: 0, decoderResets: 0, jitterTargetUs: 60_000 });
+    expect(input.stats.bufferedUs).toBeGreaterThan(120_000);
+    expect(clicks(played)).toBe(0);
+    // The application can still ask for trimming.
+    const trimming = player.addInput({ decoderConfig: AAC, jitterTargetUs: 60_000, trimLatency: true });
+    next = 0;
+    for (let index = 0; index < 8; index++) trimming.push(aacFrame(next++));
+    for (let tick = 0; tick < 60; tick++) {
+      context.render(AAC_FRAME_US / 1000);
+      trimming.push(aacFrame(next++));
+    }
+    expect(trimming.stats.trimmedUs).toBeGreaterThan(0);
+  });
+
+  // A jittered Wi-Fi-like arrival schedule for one-frame groups, through the frame sequencer and the player: swapped
+  // neighbours, stalls of 100 to 200 ms that end in a burst, and nothing lost. Returns what was dropped, reset, trimmed
+  // and heard.
+  async function playJittered(options: { voice: boolean }) {
+    const { context, player } = await setUp();
+    const clock = createPlayoutClock({ now: () => nowUs, targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US });
+    const defaults = audioPlayoutDefaults(AAC.codec);
+    // The voice settings are Opus's, forced on AAC: what a player got before codec defaults.
+    const voice = audioPlayoutDefaults('opus');
+    const input = player.addInput({
+      clock,
+      decoderConfig: AAC,
+      ...(options.voice
+        ? {
+            jitterTargetUs: voice.jitterTargetUs,
+            minJitterTargetUs: voice.minJitterTargetUs,
+            trimLatency: voice.trimLatency,
+          }
+        : {}),
+    });
+    const sequencer = createFrameSequencer({
+      clock,
+      grouping: 'frame',
+      reorderWindowUs: options.voice ? voice.reorderWindowUs : defaults.reorderWindowUs,
+    });
+    let seed = 20261209;
+    const random = () => {
+      // A linear congruential generator: the same schedule every run.
+      seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+      return seed / 2 ** 32;
+    };
+    const SECONDS = 30;
+    const count = Math.floor((SECONDS * 1e6) / AAC_FRAME_US);
+    const arrivalMs = Array.from({ length: count }, (_, index) => (index * AAC_FRAME_US) / 1000 + 20 + random() * 10);
+    // Stalls: what would arrive during one arrives at its end, in order.
+    for (let atMs = 500; atMs < SECONDS * 1000; atMs += 1000 + random() * 2000) {
+      const endMs = atMs + 100 + random() * 100;
+      for (let index = 0; index < count; index++) {
+        const at = arrivalMs[index] as number;
+        if (at >= atMs && at < endMs) arrivalMs[index] = endMs + index * 0.01;
+      }
+    }
+    // Swaps: a frame arrives 1 to 8 ms after the one that follows it.
+    for (let index = 0; index + 1 < count; index++) {
+      if (random() < 0.05) arrivalMs[index] = (arrivalMs[index + 1] as number) + 1 + random() * 7;
+    }
+    const order = [...arrivalMs.keys()].sort((a, b) => (arrivalMs[a] as number) - (arrivalMs[b] as number));
+    const played: number[] = [];
+    let next = 0;
+    for (let ms = 0; ms < SECONDS * 1000 + 1000; ms++) {
+      while (next < order.length && (arrivalMs[order[next] as number] as number) <= ms) {
+        const index = order[next++] as number;
+        const { timestampUs, payload } = aacFrame(index);
+        sequencer.object({
+          groupId: index,
+          objectId: 0,
+          subgroupId: 0,
+          status: 'normal',
+          properties: [{ type: LOC_TIMESTAMP, value: timestampUs }],
+          payload,
+        });
+        sequencer.groupEnded(index);
+      }
+      for (const frame of sequencer.poll().frames) input.push(frame);
+      // Let promise callbacks run between network events, as a page does: a decoder's flush resolves in one.
+      await Promise.resolve();
+      played.push(...(context.render(1).get(nodeOf(context)) ?? []));
+    }
+    return {
+      frames: count,
+      behind: sequencer.stats.behind,
+      late: sequencer.stats.late + input.stats.late,
+      decoderResets: input.stats.decoderResets,
+      underruns: input.stats.underruns,
+      trimmedUs: input.stats.trimmedUs,
+      concealedUs: input.stats.concealedUs,
+      clicks: clicks(played),
+    };
+  }
+
+  it('plays a jittered AAC track with its defaults: nothing dropped, reset or trimmed, and no click', async () => {
+    const result = await playJittered({ voice: false });
+    expect(result).toMatchObject({
+      behind: 0,
+      late: 0,
+      decoderResets: 0,
+      underruns: 0,
+      trimmedUs: 0,
+      concealedUs: 0,
+      clicks: 0,
+    });
+  });
+
+  it('with the voice settings drops swapped frames, trims and clicks, yet keeps its decoder', async () => {
+    const result = await playJittered({ voice: true });
+    expect(result.behind).toBeGreaterThan(0);
+    expect(result.trimmedUs).toBeGreaterThan(0);
+    expect(result.clicks).toBeGreaterThan(0);
+    // A dropped frame is a gap the decoder is kept through, however many there are.
+    expect(result.decoderResets).toBe(0);
+    expect(FakeAacDecoder.instances).toHaveLength(1);
+  });
+});
+
 describe('audio helpers', () => {
   it('reads an Opus packet duration from its TOC byte', () => {
     expect(opusPacketDurationUs(new Uint8Array([OPUS_20MS]))).toBe(20_000);
@@ -920,7 +1278,15 @@ describe('audio helpers', () => {
 
   it('builds a decoder config from a catalog track', () => {
     const initData = new Uint8Array([1, 2]);
-    const track = { namespace: ['a'], name: 'audio', packaging: 'loc', isLive: true, codec: 'opus' };
+    const track: MsfAudioCatalogTrack = {
+      kind: 'audio',
+      role: 'audio',
+      namespace: ['a'],
+      name: 'audio',
+      packaging: 'loc',
+      isLive: true,
+      codec: 'opus',
+    };
     expect(audioDecoderConfigFromTrack({ ...track, samplerate: 48_000, channelConfig: '1', initData })).toEqual({
       codec: 'opus',
       sampleRate: 48_000,
@@ -929,8 +1295,18 @@ describe('audio helpers', () => {
     });
     expect(audioDecoderConfigFromTrack(track)).toEqual({ codec: 'opus', sampleRate: 48_000, numberOfChannels: 2 });
     expect(() => audioDecoderConfigFromTrack({ ...track, channelConfig: '5.1' })).toThrow(/channel count/);
-    const { codec: _, ...uncoded } = track;
-    expect(() => audioDecoderConfigFromTrack(uncoded)).toThrow(/codec/);
+  });
+
+  it('takes only an audio track, which always has a codec', () => {
+    const fields = { namespace: ['a'], name: 'audio', packaging: 'loc', isLive: true };
+    const other: MsfCatalogTrack = { kind: 'other', ...fields, role: 'audio', codec: 'opus' };
+    const uncoded = { kind: 'audio', role: 'audio', ...fields } as const;
+    expectTypeOf(audioDecoderConfigFromTrack).parameter(0).toEqualTypeOf<MsfAudioCatalogTrack>();
+    expectTypeOf(audioDecoderConfigFromTrack).toBeCallableWith({ ...uncoded, codec: 'opus' });
+    // @ts-expect-error a track must be narrowed to an audio track first, as `kind === 'audio'` does.
+    expectTypeOf(audioDecoderConfigFromTrack).toBeCallableWith(other);
+    // @ts-expect-error an audio track declares a codec.
+    expectTypeOf(audioDecoderConfigFromTrack).toBeCallableWith(uncoded);
   });
 });
 

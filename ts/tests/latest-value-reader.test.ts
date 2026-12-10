@@ -46,7 +46,7 @@ describe('createLatestValueReader', () => {
     reader.onObject(object(3));
     reader.onObject(object(4));
     expect(values).toEqual(['1.0', '3.0', '4.0']);
-    expect(reader.stats).toEqual({ delivered: 3, superseded: 2, late: 0, catchUps: 0 });
+    expect(reader.stats).toEqual({ delivered: 3, superseded: 2, late: 0, catchUps: 0, undecodable: 0 });
   });
 
   it('orders objects within a group, then across groups', () => {
@@ -67,7 +67,7 @@ describe('createLatestValueReader', () => {
     reader.onObject(object(1, 2, 'end-of-track'));
     reader.onObject(object(2));
     expect(values).toEqual(['1.0', '2.0']);
-    expect(reader.stats).toEqual({ delivered: 2, superseded: 0, late: 0, catchUps: 0 });
+    expect(reader.stats).toEqual({ delivered: 2, superseded: 0, late: 0, catchUps: 0, undecodable: 0 });
   });
 
   it.each([
@@ -81,7 +81,7 @@ describe('createLatestValueReader', () => {
     reader.onObject(object(0));
     reader.onObject(object(1));
     expect(values).toEqual(['40.0', '0.0', '1.0']);
-    expect(reader.stats).toEqual({ delivered: 3, superseded: 1, late: 0, catchUps: 0 });
+    expect(reader.stats).toEqual({ delivered: 3, superseded: 1, late: 0, catchUps: 0, undecodable: 0 });
   });
 
   it('forgets the newest group when a later subscription is accepted after a value, so a new track is not superseded', () => {
@@ -96,7 +96,7 @@ describe('createLatestValueReader', () => {
     reader.onObject(object(141));
     reader.onObject(object(140));
     expect(values).toEqual(['300.0', '301.0', '140.0', '141.0']);
-    expect(reader.stats).toEqual({ delivered: 4, superseded: 1, late: 0, catchUps: 0 });
+    expect(reader.stats).toEqual({ delivered: 4, superseded: 1, late: 0, catchUps: 0, undecodable: 0 });
   });
 
   it('does not re-arm the catch-up at a later subscription', () => {
@@ -106,7 +106,7 @@ describe('createLatestValueReader', () => {
     reader.onSubscribed();
     reader.onObject(object(0));
     expect(catchUps()).toBe(1);
-    expect(reader.stats).toEqual({ delivered: 0, superseded: 0, late: 2, catchUps: 1 });
+    expect(reader.stats).toEqual({ delivered: 0, superseded: 0, late: 2, catchUps: 1, undecodable: 0 });
   });
 
   it('drops late values, signals one catch-up until a value is delivered, and lets a late value supersede', () => {
@@ -123,7 +123,7 @@ describe('createLatestValueReader', () => {
     reader.onObject(object(6));
     expect(values).toEqual(['1.0', '5.0']);
     expect(catchUps()).toBe(2);
-    expect(reader.stats).toEqual({ delivered: 2, superseded: 1, late: 4, catchUps: 2 });
+    expect(reader.stats).toEqual({ delivered: 2, superseded: 1, late: 4, catchUps: 2, undecodable: 0 });
   });
 
   it('does not signal a catch-up again after a restart until a value is delivered', () => {
@@ -140,7 +140,7 @@ describe('createLatestValueReader', () => {
     lateNow = true;
     reader.onObject(object(3));
     expect(catchUps()).toBe(2);
-    expect(reader.stats).toEqual({ delivered: 1, superseded: 0, late: 5, catchUps: 2 });
+    expect(reader.stats).toEqual({ delivered: 1, superseded: 0, late: 5, catchUps: 2, undecodable: 0 });
   });
 
   it('restarts cleanly when onCatchUp restarts it synchronously', () => {
@@ -158,7 +158,7 @@ describe('createLatestValueReader', () => {
     reader.onObject(object(0));
     reader.onObject(object(11));
     expect(catchUps).toBe(2);
-    expect(reader.stats).toEqual({ delivered: 1, superseded: 0, late: 2, catchUps: 2 });
+    expect(reader.stats).toEqual({ delivered: 1, superseded: 0, late: 2, catchUps: 2, undecodable: 0 });
   });
 
   it('logs throwing callbacks and carries on; a throwing late predicate delivers the value', () => {
@@ -183,7 +183,7 @@ describe('createLatestValueReader', () => {
     reader.onObject(object(4));
     expect(values).toEqual(['1.0', '2.0', '4.0']);
     expect(logged).toHaveBeenCalledTimes(3);
-    expect(reader.stats).toEqual({ delivered: 3, superseded: 0, late: 1, catchUps: 1 });
+    expect(reader.stats).toEqual({ delivered: 3, superseded: 0, late: 1, catchUps: 1, undecodable: 0 });
   });
 });
 
@@ -230,7 +230,7 @@ describe('createLatestValueReader on a supervised want', () => {
       third.object(0);
       third.object(1);
       expect(values).toEqual([4, 5, 9, 0, 1]);
-      expect(reader.stats).toEqual({ delivered: 5, superseded: 0, late: 1, catchUps: 1 });
+      expect(reader.stats).toEqual({ delivered: 5, superseded: 0, late: 1, catchUps: 1, undecodable: 0 });
     } finally {
       await subscriber.close();
     }
@@ -263,7 +263,7 @@ describe('createLatestValueReader on a supervised want', () => {
       second.object(140);
       second.object(141);
       expect(values).toEqual(['300.0', '301.0', '140.0', '141.0']);
-      expect(reader.stats).toEqual({ delivered: 4, superseded: 0, late: 0, catchUps: 0 });
+      expect(reader.stats).toEqual({ delivered: 4, superseded: 0, late: 0, catchUps: 0, undecodable: 0 });
     } finally {
       await subscriber.close();
     }
