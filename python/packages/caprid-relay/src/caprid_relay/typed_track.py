@@ -153,6 +153,12 @@ class TypedGroupWriter(Generic[T]):
         """Objects accepted by the transport so far."""
         return self._group.object_count
 
+    @property
+    def _moved_off(self) -> bool:
+        """A supervised group's rotation marker, which the frame writer reads to ask for the next generation's
+        keyframe."""
+        return bool(getattr(self._group, "_moved_off", False))
+
     async def write_value(self, value: T, *, properties: Sequence[KeyValuePair] | None = None) -> None:
         """Encode ``value`` with the track's codec and append it as one object. An encoding error leaves the group
         usable."""

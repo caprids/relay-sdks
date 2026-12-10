@@ -9,6 +9,7 @@ import type {
 } from './publish.js';
 import { synchronousCallback } from './subscription.js';
 import { trackName } from './validation.js';
+import { type MaybeMovedOff, MOVED_OFF } from './write-slot.js';
 
 /**
  * How a typed track turns its values into object payloads and back. `decode` throws for a payload it refuses: a
@@ -171,7 +172,11 @@ export function typedTrackWriter<T>(writer: RelayTrackWriter, track: TypedTrack<
 }
 
 function typedGroupWriter<T>(group: RelayGroupWriter, track: TypedTrack<T>): TypedGroupWriter<T> {
-  return {
+  const typed: TypedGroupWriter<T> & MaybeMovedOff = {
+    // A supervised group's rotation marker, which the frame writer reads to ask for the next generation's keyframe.
+    get [MOVED_OFF]() {
+      return (group as MaybeMovedOff)[MOVED_OFF] === true;
+    },
     get groupId() {
       return group.groupId;
     },
@@ -188,6 +193,7 @@ function typedGroupWriter<T>(group: RelayGroupWriter, track: TypedTrack<T>): Typ
     writeJSON: (value, options) => group.writeJSON(value, options),
     writeValue: async (value, options) => group.write(track.codec.encode(value), options),
   };
+  return typed;
 }
 
 /** The value callbacks a typed track adds to a subscription's, a switchable subscription's or a want's handlers. */

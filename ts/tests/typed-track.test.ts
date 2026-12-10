@@ -6,6 +6,7 @@ import {
   defineTrack,
   jsonCodec,
   type PayloadCodec,
+  type RelayGroupWriter,
   type RelaySubscriber,
   type RelayTrackWriter,
   type SupervisedPublisher,
@@ -26,6 +27,7 @@ import {
 } from '../src/media.js';
 import { superviseRelaySubscriber } from '../src/supervised-subscriber.js';
 import { typedTrackWriter, valueHandlers } from '../src/typed-track.js';
+import { type MaybeMovedOff, MOVED_OFF } from '../src/write-slot.js';
 import { createRelayHub } from './helpers/relay-hub.js';
 import { settle } from './helpers/slot-track.js';
 import { type FakeSubscriber, fakePublisher, fakeSubscriber, until } from './helpers/supervision-fakes.js';
@@ -323,6 +325,25 @@ describe('value handlers', () => {
     expect(values).toHaveLength(1);
     const composed = valueHandlers(Chat, { onValue() {}, async onSubscribed() {} })!;
     expect(Object.prototype.toString.call(composed.onSubscribed)).toBe('[object AsyncFunction]');
+  });
+});
+
+describe('typed writers', () => {
+  it("carry a supervised group's rotation marker, so the frame writer still sees a rotation", async () => {
+    let movedOff = false;
+    const group = {
+      groupId: 1,
+      objectCount: 0,
+      closed: false,
+      get [MOVED_OFF]() {
+        return movedOff;
+      },
+    } as unknown as RelayGroupWriter;
+    const writer = typedTrackWriter({ openGroup: async () => group } as unknown as RelayTrackWriter, Chat);
+    const typed = (await writer.openGroup()) as MaybeMovedOff;
+    expect(typed[MOVED_OFF]).toBe(false);
+    movedOff = true;
+    expect(typed[MOVED_OFF]).toBe(true);
   });
 });
 

@@ -212,7 +212,8 @@ export function createCatalogService(
  * relay demand only replaces it.
  *
  * On the writer of a typed track the document is a value, encoded with the track's codec. An omitted or `undefined`
- * value means no document yet, as it does for bytes.
+ * value means no document yet, as it does for bytes. The codec comes from the writer itself, so a typed writer
+ * passed on as a plain `RelayTrackWriter` still encodes what it is given with its codec.
  */
 export function createDocumentService<T>(
   track: TypedTrackWriter<T>,

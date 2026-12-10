@@ -22,6 +22,7 @@ from relay_helpers.supervision_fakes import FakeSubscriber, until
 from caprid_relay import (
     CancellationToken,
     PayloadCodec,
+    RelayGroupWriter,
     RelayPublisher,
     RelaySubscriber,
     RelaySubscriptionHandlers,
@@ -476,6 +477,16 @@ class TestLatestValueReader:
             LatestValueReader(lambda _obj: None, on_decode_error=lambda _e, _o: None)  # ty: ignore[no-matching-overload]
         with pytest.raises(TypeError, match="encode and decode"):
             LatestValueReader(lambda _v, _o: None, codec=object())  # ty: ignore[no-matching-overload]
+
+
+class TestTypedGroupWriter:
+    def test_carries_a_supervised_groups_rotation_marker(self) -> None:
+        class Group:
+            _moved_off = True
+
+        group = TypedGroupWriter(cast(RelayGroupWriter, Group()), ChatTrack)
+        assert group._moved_off is True
+        assert TypedGroupWriter(cast(RelayGroupWriter, object()), ChatTrack)._moved_off is False
 
 
 class TestTypedDocumentService:
