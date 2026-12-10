@@ -143,7 +143,7 @@ export interface ConnectRelayOptions {
    * PADDING stream (type 0x132B3E28, which the relay reads and discards), and another every `intervalMs` while that
    * stays true. A session that is sending or receiving media sends none. Without it a browser page that only listens
    * sends nothing, so after a network change the relay never learns its new address, and the session ends at the
-   * browser's idle timeout (about 9 s in Chrome against moq-relay 0.17.x) instead of migrating.
+   * browser's idle timeout (about 9 s in Chrome) instead of migrating.
    *
    * On by default, every 1000 ms; `{ intervalMs }` sets the interval and `false` turns it off. Only a `'webtransport'`
    * framing uses it: native QUIC (`@caprid/relay-quic`) has its transport's own keep-alive, and a WebSocket runs over

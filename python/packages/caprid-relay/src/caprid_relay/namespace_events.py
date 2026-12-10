@@ -53,9 +53,7 @@ class NamespaceEvent:
 SNAPSHOT_QUIET = 0.05
 """Without MoQ Active Count, how long, in seconds, the request's stream stays quiet after the relay
 accepts it before the relay's snapshot counts as loaded. Each entry restarts it, so a prefix with
-nothing under it loads this long after acceptance. Provisional: moq-relay 0.17.x wrote 60 entries within 0.94 ms of
-REQUEST_OK, cross-relay, a 50x margin (2026-11-03,
-https://github.com/muxinc/relay-sdks/issues/422#issuecomment-6599550554)."""
+nothing under it loads this long after acceptance."""
 
 SNAPSHOT_LIMIT = 1.0
 """Without MoQ Active Count, the latest ``loaded`` comes this many seconds after the relay accepts,

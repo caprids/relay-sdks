@@ -35,10 +35,8 @@ export type RelayErrorCode =
   | 'TRANSPORT_UNAVAILABLE'
   /**
    * The relay refused the connection's credentials: in phase `connecting`, a refusal to connect; in phase
-   * `connection`, the end of a live session whose token expired or whose grant was revoked. Over native QUIC
-   * (`@caprid/relay/node`) this is always reported, and so it is in a browser against moq-relay 0.17.0 or later, which
-   * delivers its CLOSE_WEBTRANSPORT_SESSION (code 2, `unauthorized`). Against older relays a browser loses that close,
-   * and it arrives as `TRANSPORT_ERROR` (muxinc/relay-sdks#14).
+   * `connection`, the end of a live session whose token expired or whose grant was revoked. Reported in browsers
+   * and over native QUIC (`@caprid/relay/node`).
    */
   | 'UNAUTHORIZED';
 

@@ -36,8 +36,8 @@ export interface FillOptions {
   via?: FillVia;
   /**
    * SUBSCRIBER_PRIORITY for the fill's FETCHes, 0 (most urgent) to 255. Default 255, the lowest, so a relay that ranks
-   * FETCH streams against live ones by subscriber priority sends the live objects first. moq-relay 0.17.11 does not
-   * rank them that way yet (moq-dev/moq#5470 is unreleased), so there the priority has no effect.
+   * FETCH streams against live ones by subscriber priority sends the live objects first. On a relay that does not rank
+   * FETCH against live subscriptions by priority, this setting has no effect.
    */
   priority?: number;
   /**

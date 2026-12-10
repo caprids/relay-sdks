@@ -135,10 +135,9 @@ class RelaySubscriptionHandlers:
     later. Back off, and do not resubscribe to a track the publisher ended. A done that follows this
     subscription's own ``update()`` is different: moq-relay ends the subscription on any update, the
     track is still live, and resubscribing is how to apply the change. After a publisher crash the
-    done arrives only at the relay's QUIC idle timeout, as status 0 about 11 s later (10.8-13.1 s
-    through relay.mux.global, moq-relay 0.17.9); a clean close arrives as status 2 within about
-    0.1 s. To follow a publisher that restarts, use the supervised subscriber's ``want()``. See
-    spec/relay-interop.md, "Publisher restarts".
+    done arrives only at the relay's QUIC idle timeout, as status 0 about 11 s later; a clean close
+    arrives as status 2 within about 0.1 s. To follow a publisher that restarts, use the supervised
+    subscriber's ``want()``. See spec/relay-interop.md, "Publisher restarts".
     """
     on_update_ok: Callable[[], None] | None = None
     """The relay acknowledged an ``update()`` on this subscription (REQUEST_OK).
@@ -324,8 +323,7 @@ class _Subscribing:
 
         When it did, a ``parameters.max_age`` on ``subscribe``, ``subscribe_switchable``, ``subscribe_events``,
         ``update()`` or ``track_source.subscribe`` reaches it. While ``False`` the SDK leaves ``max_age`` off every
-        request, as the extension requires. moq-dev main declares it; moq-relay 0.17.x does not. Fixed for the
-        connection's life.
+        request, as the extension requires. Fixed for the connection's life.
         """
         # The relay's SETUP arrived before the connection was returned, so this never changes.
         return self._lifetime.session.max_age_supported

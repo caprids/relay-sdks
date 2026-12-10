@@ -484,7 +484,7 @@ class RelayPublisher:
         That is no earlier than the first :meth:`register_track`, and it is the strongest fact the
         publisher has: the relay acknowledges an announce with nothing and routes subscribes for the
         namespace about a round trip later, so a subscribe that races it is rejected (request error
-        16 ``unroutable`` on moq-relay 0.15.8 and later; see ``spec/behavior.md``). It stays pending while no
+        16 ``unroutable``; see ``spec/behavior.md``). It stays pending while no
         solicitation covers the namespace. A write waiting for demand then reports
         ``NAMESPACE_NOT_SOLICITED`` at its deadline if solicitations arrived and none covers it, or
         ``WRITE_TIMEOUT`` if none arrived at all. One exception: when the token grants no publishing at all

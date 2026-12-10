@@ -1566,8 +1566,8 @@ def media_track_properties(
     latency. ``subgroup_timeout_us`` replaces the default for either kind.
     Then a Default Publisher Priority (0x0E) that puts audio ahead of video: 16 for audio, 96 for
     video, lower being more urgent; ``publisher_priority``, an integer from 0 to 255, replaces it.
-    moq-relay 0.17 passes it on to viewers in SUBSCRIBE_OK but orders delivery by subscriber
-    priority alone, so on that relay it changes nothing yet.
+    The relay passes it on to viewers in SUBSCRIBE_OK, and orders delivery by subscriber priority
+    alone.
     No object timeout is set, in either SDK: through a frame writer in a browser it would count
     only a group's wait for settling room, because the writer opens each group with its first frame
     and, once the stream is open, the browser's transport takes each object at once even during a
@@ -1615,9 +1615,9 @@ def media_subscribe_parameters(kind: MediaKind, overrides: MessageParameters | N
 
     The result is a new ``MessageParameters`` with a SUBSCRIBER_PRIORITY of 16 for audio and 96 for
     video, lower being more urgent: the same values ``media_track_properties`` gives as publisher
-    priorities. moq-relay 0.17 orders what it sends a viewer by subscriber priority alone and ignores
-    the publisher's, so this is the priority that decides delivery there. It cannot be changed later:
-    on that relay any ``update()`` ends the subscription. ``overrides`` are copied onto the result,
+    priorities. The relay orders what it sends a viewer by subscriber priority alone and ignores
+    the publisher's, so this is the priority that decides delivery. It cannot be changed later:
+    any ``update()`` ends the subscription. ``overrides`` are copied onto the result,
     such as a ``location_filter``; an explicit ``subscriber_priority``, an integer from 0 to 255,
     replaces the default.
     """

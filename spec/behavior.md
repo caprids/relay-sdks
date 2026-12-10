@@ -1966,6 +1966,28 @@ higher value goes first and every other stream has 0.
 - It orders only what the publisher still holds. A backlog already in the network, in a deep
   bottleneck queue, delays audio and video alike. What the relay sends each viewer is ordered by the
   viewer's subscriber priority.
+- Over QMux on WebSocket that is most of the backlog. `@moq/qmux` hands the socket bytes whenever
+  less than 64 KiB is waiting on it, and the browser's TCP send buffer below takes as much as the
+  kernel allows, first in, first out. A browser cannot bound that buffer, as the Rust QMux in
+  moq-dev/moq does with `TCP_NOTSENT_LOWAT`, so on an uplink that video fills, audio waits behind
+  seconds of video.
+  Measured on 2026-12-09 with `ts/scripts/websocket-audio` (`mise run ts:bench:websocket-audio`,
+  `WS_AUDIO_NETNS`): Chromium 153 published audio and 30 fps video (a 10-delta keyframe every 2 s)
+  through the SDK's frame writers over real TCP to an in-memory relay 40 ms away (a 40 ms round
+  trip, the floor of every audio figure):
+
+  | uplink | video | audio p50 | p95 | max | audio writes over 100 ms |
+  | --- | --- | --- | --- | --- | --- |
+  | no cap | 1.5 Mbit/s | 41 ms | 42 ms | 211 ms | 0 of 9,001 |
+  | 2 Mbit/s | 1.5 Mbit/s | 66 ms | 338 ms | 457 ms | 0 of 3,001 |
+  | 1 Mbit/s | 1.5 / 0.4 Mbit/s, 15 s each | 2.1 s | 4.2 s | 4.6 s | 1,056 of 4,501 |
+  | 700 kbit/s | 1.5 Mbit/s | 5.5 s | 6.6 s | 7.1 s | 1,991 of 2,958 |
+
+  At 700 kbit/s the browser's TCP stack held 250–430 kB the relay had not read, and a 16 KiB
+  `@moq/qmux` send buffer instead of 64 KiB moved audio by 0.4 s (p50 5.1 s). On the 1 Mbit/s
+  link audio was 0.6 s late a second after the step up to 1.5 Mbit/s, 4 s late nine seconds in,
+  and back to 41 ms seven seconds after the step down. A 3 s outage of a 3 Mbit/s uplink stopped
+  audio for 5 s and left it 6.6 s late.
 - Measured on 2026-10-20 with `ts/scripts/probe-send-order.mjs`: a Firefox 155 page published
   50 fps audio (160-byte frames, one group per frame) and about 1 Mbit/s of 30 fps video (a 40 kB
   keyframe each second) to sjc through an uplink capped at 800 kbit/s, and a subscriber on a clean
@@ -2658,7 +2680,10 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     dropped as late to the latest one at least this long apart (on the clock's local time), the
     next poll returns `catchUp: true`, once, until a frame is delivered again. A restart does not
     re-arm it, so a replacement that is late from its first frame resyncs rather than catches up
-    again. The TypeScript reader calls `onCatchUp`, whose owner replaces the subscription at the
+    again. That replacement starts at the live edge, behind no backlog, so its lateness is the
+    clock's: until a frame of it is judged against a position, one late by less than a quarter of
+    the target latency (while no audio report paces the clock) resyncs at once, as a frame that
+    ends a silence does (below), and that resync does not re-arm it either. The TypeScript reader calls `onCatchUp`, whose owner replaces the subscription at the
     live edge (a want's [catch-up](#supervised-subscriber)). Set it below the target latency, or a
     resync re-anchors on the late frames first.
 - A delivered frame whose group ID is more than one past the previous delivered frame's carries
@@ -2671,7 +2696,11 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
 - Resync: once frames have arrived but none within the budget for one whole target latency of the
   position, with their lateness steady, the sequencer delivers the newest late group that still has
   its keyframe (or the newest late frame), marks it `resync`, and resets the clock, which
-  re-anchors on the next frame shown. Lateness is steady while it stays within a quarter of the
+  re-anchors on the next frame shown. Under frame grouping the sequencer anchors it on the frame
+  it delivers (`due()` from idle), except under timestamp playout, whose own position stands in
+  until the player reports: left idle, the clock would be anchored by another track's next frame
+  (video's), whose timeline can lead audio's by more than the late-drop limit, and the audio after
+  the resync would be dropped again before the player could report. Lateness is steady while it stays within a quarter of the
   target latency of where it stood when the wait began, judged on every late object, held or
   arriving. A stall's growing lateness and a draining backlog's shrinking one restart the wait.
   That group keeps collecting its later objects and its end while it waits. The wait is measured on
@@ -2682,7 +2711,8 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
 - Resync forward: a keyframe that would open the next delivered group (or, under frame grouping, a
   frame) more than the target latency ahead of the position means the clock was anchored on a
   backlog, as after a resync during a long stall. The sequencer resets the clock and marks that
-  frame `resync`, so the backlog does not become lasting latency. It does so in a poll of its own:
+  frame `resync`, so the backlog does not become lasting latency. Under frame grouping that frame
+  anchors the clock, as at a resync. It does so in a poll of its own:
   frames before it in the same poll are returned first, with a wait of 0.
   A wait for a missing frame does not put this off (#511). When the sequencer is waiting on a gap
   inside the group being delivered, or on a next group that started without its keyframe, and the
@@ -2693,6 +2723,21 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   deliver the keyframe marked `gap` on a clock that was never reset, and the backlog would stay as
   latency for the rest of the stream.
   A lasting increase in delay therefore costs one target latency, not a black or silent player.
+- Resuming after a silence (frame grouping): a frame that arrives after nothing of the
+  subscription arrived for at least the target latency (on the clock's local time), and that is
+  late by less than a quarter of the target latency while no audio report paces the clock (the
+  clock is not in `audio` mode), resyncs at once: it is delivered marked `resync`, the clock is
+  reset and anchored on it, and nothing is dropped. Audio a relay held through a stall arrives about
+  as late as the stall was long, and is dropped as usual, as is audio a relay holds as the talker
+  resumes, once it is that late. Audio a talker sends after a mute is fresh: its lateness
+  is how far the position leads its timeline, because another track anchored the clock during the
+  silence or the wall clock carried the position through it. Video, on the same clock, anchors on
+  pictures whose timestamps lead the audio that arrives with them by the audio's capture latency and
+  framing, often more than `lateDropUs`. Dropping that audio kept the player from ever playing or
+  reporting it, so audio never took the clock back: listeners of a talker who unmuted after a long
+  mute dropped hundreds of frames and caught up again and again, each replacement as late as the
+  audio before it. A frame judged while audio reports pace the clock is judged as before: audio is
+  the master, and it is this track's own audio or another's.
 - Timestamp playout (TypeScript only, frame grouping only, off by default): `timestampPlayout`
   holds a frame that arrives ahead of its timestamp, for a talker that sends faster than real time
   (a text-to-speech agent). A frame, and every one after it, waits until its timestamp is within

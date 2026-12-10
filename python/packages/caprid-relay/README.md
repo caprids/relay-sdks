@@ -80,8 +80,7 @@ Before 1.0, a minor version can break the API, and
 [CHANGELOG.md](https://github.com/caprids/relay-sdks/blob/main/python/CHANGELOG.md) says what changed.
 `caprid-relay`, `caprid-moq-core`, and `caprid-moq-media` always release together at the same version,
 and `caprid-relay` pins `caprid-moq-core` exactly. A release supports Python 3.11 or later, and MOQT
-draft 22 (`moqt-22`) with draft 20 (`moqt-20`) as an offered fallback, against moq-relay 0.15.4 or
-later.
+draft 22 (`moqt-22`) with draft 20 (`moqt-20`) as an offered fallback.
 
 ## Documentation
 

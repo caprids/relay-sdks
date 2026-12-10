@@ -1009,6 +1009,164 @@ describe('createFrameSequencer: catchUpAfterUs', () => {
   });
 });
 
+describe('createFrameSequencer: audio resuming on a shared clock', () => {
+  const frames = (poll: { frames: SequencedFrame[] }) =>
+    poll.frames.map((frame) => [frame.groupId, ...(frame.discontinuity ? [frame.discontinuity] : [])]);
+
+  it('anchors the clock on the frame a resync delivers, so another track cannot re-anchor it first', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame' });
+    state.now = 1_000_000;
+    put(10, 500_000);
+    expect(frames(sequencer.poll())).toEqual([]);
+    state.now = 2_000_000;
+    put(11, 1_500_000);
+    sequencer.poll();
+    state.now = 3_000_000;
+    put(12, 2_500_000);
+    expect(frames(sequencer.poll())).toEqual([[12, 'resync']]);
+    expect(clock.position()).toBe(2_500_000);
+    // The camera's next picture, ahead of the audio, waits instead of anchoring the clock on its own timeline.
+    expect(clock.due(2_600_000)).toMatchObject({ action: 'wait' });
+    state.now = 3_020_000;
+    put(13, 2_520_000);
+    expect(frames(sequencer.poll())).toEqual([[13]]);
+    expect(sequencer.stats).toMatchObject({ late: 2, resyncs: 1, delivered: 2 });
+  });
+
+  it('anchors the clock on the frame it resyncs forward on', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame' });
+    put(0, 0);
+    sequencer.poll();
+    state.now = 20_000;
+    put(1, 2_100_000);
+    expect(frames(sequencer.poll())).toEqual([[1, 'resync']]);
+    expect(clock.position()).toBe(2_100_000);
+  });
+
+  it('leaves the clock to the player under timestamp playout', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame', timestampPlayout: true });
+    for (const [at, group] of [
+      [1_000_000, 10],
+      [2_000_000, 11],
+      [3_000_000, 12],
+    ] as const) {
+      state.now = at;
+      put(group, at - 500_000);
+      sequencer.poll();
+    }
+    expect(sequencer.stats.resyncs).toBe(1);
+    expect(clock.position()).toBeUndefined();
+  });
+
+  it('paces from the frame that ends a silence under timestamp playout', () => {
+    const { state, sequencer, put } = harness({ grouping: 'frame', timestampPlayout: { leadUs: 50_000 } });
+    put(0, 0);
+    sequencer.poll();
+    // After a silence, the first frame is 50 ms late against the wall-paced clock; the next is a second ahead of it.
+    state.now = 3_000_000;
+    put(1, 2_950_000);
+    put(2, 3_950_000);
+    expect(sequencer.poll()).toMatchObject({ frames: [{ groupId: 1, discontinuity: 'resync' }], waitUs: 950_000 });
+    state.now += 950_000;
+    expect(frames(sequencer.poll())).toEqual([[2]]);
+  });
+
+  // During a ten-minute mute the camera re-anchored the shared clock on its own timeline,
+  // about 50 ms ahead of the audio. Dropping the resumed audio as late kept the player from ever reporting, and each
+  // catch-up's replacement was as late as the audio before it.
+  it('resyncs at once on a frame that ends a silence, late by less than a quarter of the target latency', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame', catchUpAfterUs: 300_000 });
+    put(0, 0);
+    sequencer.poll();
+    state.now = 600_000_000;
+    clock.reset();
+    clock.due(600_000_000);
+    put(1, 599_950_000);
+    expect(frames(sequencer.poll())).toEqual([[1, 'resync']]);
+    expect(clock.position()).toBe(599_950_000);
+    let catchUps = 0;
+    for (let group = 2; group < 152; group++) {
+      state.now += 20_000;
+      // The camera, 50 ms ahead of the audio, waits on the clock audio anchored.
+      expect(clock.due(state.now)).toMatchObject({ action: 'wait' });
+      put(group, state.now - 50_000);
+      const poll = sequencer.poll();
+      expect(frames(poll)).toEqual([[group]]);
+      if (poll.catchUp) catchUps++;
+    }
+    expect(catchUps).toBe(0);
+    expect(sequencer.stats).toMatchObject({ late: 0, resyncs: 1, delivered: 152 });
+  });
+
+  it('drops a frame that ends a silence late by a quarter of the target latency or more, as a backlog', () => {
+    // A relay that held the talker's audio through a stall, or holds it as they resume, delivers it that late.
+    const { state, sequencer, put } = harness({ grouping: 'frame' });
+    put(0, 0);
+    sequencer.poll();
+    state.now = 600_000_000;
+    put(1, 599_500_000);
+    expect(frames(sequencer.poll())).toEqual([]);
+    expect(sequencer.stats).toMatchObject({ late: 1, resyncs: 0 });
+
+    const other = harness({ grouping: 'frame' });
+    other.put(0, 0);
+    other.sequencer.poll();
+    other.state.now = 600_000_000;
+    other.put(1, 599_500_001);
+    expect(frames(other.sequencer.poll())).toEqual([[1, 'resync']]);
+  });
+
+  it('does not count a silence shorter than the target latency', () => {
+    const { state, sequencer, put } = harness({ grouping: 'frame' });
+    put(0, 0);
+    sequencer.poll();
+    state.now = 1_999_999;
+    put(1, 1_900_000);
+    expect(frames(sequencer.poll())).toEqual([]);
+    expect(sequencer.stats.late).toBe(1);
+  });
+
+  it('judges a frame that ends a silence late as usual while audio reports pace the clock', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame' });
+    put(0, 0);
+    sequencer.poll();
+    state.now = 3_000_000;
+    clock.reportAudio(3_000_000);
+    put(1, 2_900_000);
+    expect(frames(sequencer.poll())).toEqual([]);
+    expect(sequencer.stats).toMatchObject({ late: 1, resyncs: 0 });
+  });
+
+  it("resyncs at once on a catch-up's late replacement, without arming the catch-up again", () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame', catchUpAfterUs: 200_000 });
+    put(0, 0);
+    sequencer.poll();
+    state.now = 1_000_000;
+    put(1, 100_000);
+    sequencer.poll();
+    state.now = 1_300_000;
+    put(2, 200_000);
+    expect(sequencer.poll().catchUp).toBe(true);
+    sequencer.restart();
+    // The camera anchors the reset clock on its own timeline before the replacement's first frame arrives.
+    clock.due(1_300_000);
+    state.now = 1_320_000;
+    put(0, 1_250_000);
+    expect(frames(sequencer.poll())).toEqual([[0, 'restart']]);
+    expect(clock.position()).toBe(1_250_000);
+    expect(sequencer.stats.resyncs).toBe(1);
+    // A link too slow for the track: the replacement falls behind again, and is not caught up with again.
+    // (A replacement late by a quarter of the target latency or more is dropped as before: see 'does not signal again
+    // after a restart until a frame is delivered'.)
+    state.now = 1_700_000;
+    put(1, 1_270_000);
+    expect(frames(sequencer.poll())).toEqual([]);
+    state.now = 2_000_000;
+    put(2, 1_290_000);
+    expect(sequencer.poll().catchUp).toBeUndefined();
+  });
+});
+
 describe('createFrameSequencer: missingGroups', () => {
   it('is absent while group IDs follow one another', () => {
     const { state, sequencer, put } = harness({ grouping: 'frame' });

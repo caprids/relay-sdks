@@ -157,7 +157,7 @@ groups; its [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples
 relay does with it. The behavior contract is in
 [served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
 
-The relay keeps a request stream open for each track it holds (30 s on moq-relay 0.17.9), more than QUIC's usual 100
+The relay keeps a request stream open for each track it holds while caching it, which exceeds QUIC's usual 100
 once a mapper is busy. `serveNamespace` raises the connection's stream credit to match, with no option, on
 `@caprid/relay-quic` (Node's default transport). Over WebSocket the credit stays 100, so serve from Node over native
 QUIC. See
@@ -269,8 +269,7 @@ install matching versions. A release supports:
 
 - browsers with WebTransport, and Node 24 or later on the platforms `@caprid/relay-quic` ships
   binaries for (Linux x64 and arm64 with glibc or musl, macOS arm64 and x64, Windows x64).
-- MOQT draft 22 (`moqt-22`), with draft 20 (`moqt-20`) as an offered fallback, against moq-relay
-  0.15.4 or later.
+- MOQT draft 22 (`moqt-22`), with draft 20 (`moqt-20`) as an offered fallback.
 
 ## Documentation
 
