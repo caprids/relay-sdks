@@ -259,9 +259,13 @@ export async function listenAudio(
     release.push(stopCatalog);
     catalogReleased = true;
     // The audio track; one that joins after a replacement finds the replacement, the catalog's audio track.
-    const named = tracks.find((candidate) => candidate.name === AUDIO_TRACK);
-    const track = named?.kind === 'audio' ? named : tracks.find((candidate) => candidate.kind === 'audio');
-    if (!track) throw new Error(`The catalog at ${namespace.join('/')} lists no ${AUDIO_TRACK} track`);
+    // The track by its conventional name wins, and must be one a decoder can be built for: no other track stands in.
+    const track =
+      tracks.find((candidate) => candidate.name === AUDIO_TRACK) ??
+      tracks.find((candidate) => candidate.kind === 'audio');
+    if (track?.kind !== 'audio') {
+      throw new Error(`The catalog at ${namespace.join('/')} lists no ${AUDIO_TRACK} track with an audio codec`);
+    }
     if (track.name !== AUDIO_TRACK) {
       // The track wanted by its conventional name was replaced before this listener joined: play the catalog's.
       dropAudio(audio);

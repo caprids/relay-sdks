@@ -163,9 +163,13 @@ export async function watchVideo(
     stopCatalog();
     catalogStopped = true;
     options.signal?.throwIfAborted();
-    const named = tracks.find((candidate) => candidate.name === VIDEO_TRACK);
-    const track = named?.kind === 'video' ? named : tracks.find((candidate) => candidate.kind === 'video');
-    if (!track) throw new Error(`The catalog at ${namespace.join('/')} lists no ${VIDEO_TRACK} track`);
+    // The track by its conventional name wins, and must be one a decoder can be built for: no other track stands in.
+    const track =
+      tracks.find((candidate) => candidate.name === VIDEO_TRACK) ??
+      tracks.find((candidate) => candidate.kind === 'video');
+    if (track?.kind !== 'video') {
+      throw new Error(`The catalog at ${namespace.join('/')} lists no ${VIDEO_TRACK} track with a video codec`);
+    }
     if (track.name !== VIDEO_TRACK) {
       dropVideo(video);
       hold.clear();
