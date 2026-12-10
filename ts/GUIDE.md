@@ -515,11 +515,9 @@ and cannot tell these cases apart from other losses. Plan for:
   `TRANSPORT_ERROR` "Connection lost." in phase `connection`, with a `WebTransportError` cause.
 - **Networks that carry only small packets.** Some tunnels and VPNs with a small MTU never let the
   handshake through, and the connect fails as above.
-- **Safari's incoming stream limit.** On Mac Safari 27.2 (2026-12-09), Safari's QUIC stack stops
-  raising its incoming unidirectional stream limit (`MAX_STREAMS`) early in a connection, so a
-  WebTransport subscriber stops receiving silently once the connection's lifetime stream count runs
-  out, with no error or close. Use `createWebSocketTransport()` in Safari instead of WebTransport or
-  `withWebSocketFallback()` ([Safari](#safari)).
+- **Safari's incoming stream limit.** A WebTransport subscriber in Safari stops receiving after a
+  fixed number of incoming streams, with no error or close. Use `createWebSocketTransport()` there
+  ([Safari](#safari)).
 
 The first three figures come from Chromium 147 (2026-09), and the incoming stream limit from Mac
 Safari 27.2 (2026-12-09); other browsers and Safari versions are untested and may differ.
@@ -646,39 +644,15 @@ own deviations from the transport contract.
 
 ### Safari
 
-In Safari, pass `createWebSocketTransport()` as `createTransport`. Do not rely on
-`withWebSocketFallback()` in Safari.
+In Safari, pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops
+raising its incoming stream limit early in a connection, and the relay sends each group on a stream
+of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with
+one audio group per frame. The connection stays `ready`, with no error and no close.
 
-On Mac Safari 27.2, Safari's QUIC stack grants 100 incoming unidirectional streams at the start of a
-WebTransport connection, raises its `MAX_STREAMS` limit only while roughly the 50th to 100th streams
-close, and never raises it again for the life of the connection. Once that lifetime stream count is
-used up, the server is blocked on stream credit: delivery stops silently while the page's
-`WebTransport` stays `ready` with no error, no close, and no reconnect. Nothing the page does
-changes the limit (reading streams to completion, cancelling them, or leaving them unread all froze
-at the same count), and WebTransport exposes no API to read the remaining credit.
-
-Because the relay sends each group on a unidirectional stream of its own, the budget is spent per
-group across every track on the connection. On the bench against a bare WebTransport server
-(2026-12-09), Mac Safari 27.2 froze between 6,080 and 7,444 streams (7,393 in an orderly run), at 1,
-10, 47, and 200 streams/s; in a live report against a relay, a subscriber stalled after about 2,800
-streams (about 61 s with one group per AAC frame). With the SDK's documented audio mapping of one
-group per frame (`grouping: 'frame'`, about 47 streams/s for AAC), the stall arrives in a minute or
-two:
-
-| Streams per second | Lasts, at 2,800 | Lasts, at 7,400 |
-| --- | --- | --- |
-| 47 (one group per AAC frame) | about 1 min | about 2.6 min |
-| 1 (1 s audio groups, audio only) | about 47 min | about 2 h |
-
-Longer groups postpone the stall; they do not remove it, and the publisher chooses the grouping, not
-the subscriber. `withWebSocketFallback()` does not protect against this either: it moves to
-WebSocket only when WebTransport fails or is slow to bring the relay's SETUP (as behind iCloud
-Private Relay, #543). Outside Private Relay, Safari's WebTransport connects, receives SETUP, and
-delivers normally until its stream budget runs out a minute or more later, so the fallback keeps it.
-
-Only Mac Safari 27.2 was measured; iOS Safari and other Safari versions were not tested, and the
-lower 2,800-stream count against a relay was reported rather than reproduced on the bench
-([Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits)).
+`withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or
+is slow to connect, and here WebTransport connects and works before it stalls. Longer groups
+postpone the stall and do not remove it. Measured on Mac Safari 27.2 only:
+[Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits) has the figures.
 
 The SDK has no built-in Safari switch, so the application chooses the transport. Browser detection
 is your application's own; pass `createWebSocketTransport()` in Safari and `withWebSocketFallback()`

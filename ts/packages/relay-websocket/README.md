@@ -55,18 +55,15 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
 
 ### Safari
 
-In Safari, pass `createWebSocketTransport()` as `createTransport`. Do not rely on `withWebSocketFallback()` in Safari.
+In Safari, pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops raising its incoming
+stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops
+receiving once that limit is used up: after a minute or two with one audio group per frame. The connection stays
+`ready`, with no error and no close.
 
-On Mac Safari 27.2 (measured 2026-12-09), Safari's QUIC stack stops raising its incoming unidirectional stream limit
-(`MAX_STREAMS`) after roughly the 50th to 100th streams close, leaving a fixed lifetime stream budget for the
-connection (6,080 to 7,444 streams on the bench, 7,393 in an orderly run; about 2,800 reported against a relay). Once
-that count is spent, delivery stops silently while `WebTransport` stays `ready` with no error or close. Because the
-relay opens one stream per group across every track, one-group-per-frame AAC audio (~47 streams/s) stalls in roughly
-1 to 2.6 minutes; longer groups postpone the stall without removing it, and the publisher chooses the grouping.
-`withWebSocketFallback()` does not protect against this because it switches to WebSocket only when WebTransport fails
-or is slow to bring the relay's SETUP, whereas Safari's WebTransport connects and completes SETUP before stalling
-later. Only Mac Safari 27.2 was measured; iOS Safari and other Safari versions were not tested
-([Browser QUIC limits](https://github.com/caprids/relay-sdks/blob/main/spec/relay-interop.md#browser-quic-limits)).
+`withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or is slow to
+connect, and here WebTransport connects and works before it stalls. Measured on Mac Safari 27.2 only:
+[Browser QUIC limits](https://github.com/caprids/relay-sdks/blob/main/spec/relay-interop.md#browser-quic-limits) has
+the figures.
 
 The SDK has no built-in Safari switch, so the application chooses the transport. Browser detection is the
 application's own:
