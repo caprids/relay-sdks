@@ -163,7 +163,9 @@ describe('framing on a WebSocket fallback connection', () => {
         url: 'https://relay.example.com/moq',
         connectTimeoutMs: 5_000,
         createTransport: (endpoint, protocols) => {
-          transport = new FallbackTransport(endpoint.replace('https://relay.example.com', origin), protocols, {}, 50);
+          transport = new FallbackTransport(endpoint.replace('https://relay.example.com', origin), protocols, {
+            webSocketDelayMs: 50,
+          });
           return {
             transport,
             ready: transport.ready,
@@ -233,7 +235,7 @@ describe('a credentials refusal before SETUP through the WebSocket fallback (#54
   }
 
   const factory: RelayTransportFactory = (endpoint, protocols) => {
-    const transport = new FallbackTransport(endpoint, protocols, {}, 1_000);
+    const transport = new FallbackTransport(endpoint, protocols, { webSocketDelayMs: 1_000 });
     return { transport, ready: transport.ready, framing: 'webtransport' };
   };
 

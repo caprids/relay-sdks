@@ -19,6 +19,19 @@ each section says what changed and what to do about it. How to cut a release is 
     channelConfig: '2'`, which misconfigures the decoder of 44.1 kHz or mono AAC. The type says so too:
     `AudioTrackInfo` is now `OpusAudioTrackInfo | OtherAudioTrackInfo` (both exported), and a non-Opus entry without
     both fields no longer type-checks. `audioTrackFromDecoderConfig` already fills both for AAC.
+- `@caprid/relay-websocket`: `withWebSocketFallback()` no longer waits 2 seconds for the relay's SETUP on a
+  WebTransport session that is ready ([#543](https://github.com/muxinc/relay-sdks/issues/543)). WebTransport's head
+  start (`webSocketDelayMs`, default 250 ms) now ends when the relay's SETUP arrives, not when the handshake
+  completes: with no SETUP by then the WebSocket is dialed, and it takes the session if it is ready before the SETUP
+  arrives. Safari behind iCloud Private Relay, whose WebTransport session comes up but cannot carry a SETUP, now
+  reaches WebSocket after the head start plus the WebSocket connect on every connection, where it waited 2 seconds
+  more. Two things behave differently. A connection whose WebTransport handshake and SETUP together take longer than
+  the head start now starts a WebSocket dial, and goes to the WebSocket if that is ready first; raise
+  `webSocketDelayMs` where that happens on a healthy path. And a WebSocket that is ready while WebTransport waits for
+  its SETUP takes the session at once, so the `fallback` report's `error` names the head start, or says the WebSocket
+  was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did. A relay that ends the
+  WebTransport session before its SETUP still keeps the session on WebTransport when that is seen before a WebSocket
+  is ready; a WebSocket that is ready first has taken the session by then, and the relay's answer comes from it.
 - **Breaking** (types only), `@caprid/relay`, `@caprid/moq-media`: options the types allowed but the code refused at
   runtime are now type errors (#466). Only calls that already threw stop compiling, plus the two noted below (audio's
   ignored options, and a computed transcript `final`); the runtime checks are unchanged for JavaScript callers.
