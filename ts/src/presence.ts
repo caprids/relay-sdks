@@ -58,7 +58,7 @@ export interface PresencePublisher<T> {
    * Replace the document. It is encoded at once, and a `TypeError` or `RangeError` leaves the current one in place;
    * it is sent only if its JSON differs. Returns at once.
    */
-  update(document: T): void;
+  update: (document: T) => void;
 }
 
 /**
@@ -217,7 +217,7 @@ export interface PresenceViewHandlers<T> {
    * member's publisher rotating with the same document, the relay repeating a document, and the subscriber's
    * reconnects and rotations call nothing.
    */
-  onChanged?(change: PresenceChange<T>): void;
+  onChanged?: (change: PresenceChange<T>) => void;
   /**
    * The publishing-roots view failed in a way no wait fixes, as `PublishingRootsHandlers.onError` describes. The view
    * is closed. A prefix outside the token's grant is not one: the roster loads empty and this is never called.

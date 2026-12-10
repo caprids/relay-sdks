@@ -16,7 +16,14 @@ import {
   type TypedTrackWriter,
   type TypedWantHandlers,
 } from '../src/index.js';
-import { createDocumentService, createLatestValueReader, type DocumentService } from '../src/media.js';
+import {
+  createDocumentService,
+  createLatestValueReader,
+  type DocumentService,
+  type PresenceChange,
+  type PresencePublisher,
+  type PresenceViewHandlers,
+} from '../src/media.js';
 import { superviseRelaySubscriber } from '../src/supervised-subscriber.js';
 import { typedTrackWriter, valueHandlers } from '../src/typed-track.js';
 import { createRelayHub } from './helpers/relay-hub.js';
@@ -409,6 +416,18 @@ describe('typed latest-value reader', () => {
     expect(() => createLatestValueReader({ codec: Byte.codec, onValue() {}, onDecodeError: async () => {} })).toThrow(
       'synchronous',
     );
+  });
+
+  it('never widens a presence publisher, nor narrows a presence callback', () => {
+    const check = (me: PresencePublisher<Chat>) => {
+      // @ts-expect-error the publisher's encoder needs every field
+      const widened: PresencePublisher<{ text: string }> = me;
+      const narrow = { onChanged: (change: PresenceChange<Chat & { extra: string }>) => change };
+      // @ts-expect-error a callback cannot require a field the track never supplies
+      const handlers: PresenceViewHandlers<Chat> = narrow;
+      return [widened, handlers];
+    };
+    expect(check).toBeTypeOf('function');
   });
 
   it('never widens a typed track to accept values its codec cannot encode', () => {

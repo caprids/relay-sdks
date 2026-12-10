@@ -28,6 +28,10 @@ each section says what changed and what to do about it. How to cut a release is 
   `SupervisedRelay` gained the typed overload, so an implementation must accept a typed track too (`subscribeEvents`
   options widened the same way). Calling them is unchanged. `createReplaceableTrack`, the presence helpers and
   `followDiagnostics` still take an object with only the track name forms.
+- **Breaking** (types only), `@caprid/relay/media`, the presence helpers: `PresencePublisher.update` and
+  `PresenceViewHandlers.onChanged` are checked strictly, so a publisher no longer widens to a document type it cannot
+  encode, and an `onChanged` can no longer require fields the documents lack. Only code that was unsound stops
+  compiling.
 
 - **Breaking**, `@caprid/moq-media`: `buildMsfCatalog` no longer publishes a wrong catalog without saying so
   (#618). Both cases used to succeed and break playback far from the call.
