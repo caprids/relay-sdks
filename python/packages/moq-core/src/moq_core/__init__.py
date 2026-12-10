@@ -29,6 +29,8 @@ from .control_messages import (
     RequestError,
     SubscribeOk,
     TrackNamespace,
+    bytes_property,
+    int_property,
 )
 from .duplex_session import MoqtDuplexSession, MoqtDuplexSessionConfig, create_moqt_duplex_session
 from .errors import SESSION_ERROR, MoqtProtocolError, is_moqt_protocol_error
@@ -146,9 +148,11 @@ __all__ = [
     "TrackNamespace",
     "TrackStatusHandlers",
     "TrackStatusOk",
+    "bytes_property",
     "create_moqt_duplex_session",
     "create_moqt_publish_session",
     "create_moqt_session",
     "create_subgroup_writer",
+    "int_property",
     "is_moqt_protocol_error",
 ]

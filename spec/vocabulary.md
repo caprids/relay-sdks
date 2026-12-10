@@ -48,6 +48,10 @@ without a row here is a bug.
 | Send one UTF-8 text object | `writer.writeText(text, options)` | `await writer.write_text(text, properties=...)` |
 | Send one JSON object | `writer.writeJSON(value, options)` | `await writer.write_json(value, properties=...)` |
 | Read an object as UTF-8 text or JSON | `readText(object)`, `readJSON(object)` | `read_text(obj)`, `read_json(obj)` |
+| Build a property in the form its type requires (even: integer, odd: bytes) | `prop.int(type, value)`, `prop.bytes(type, value)` return a `KeyValuePair` | `prop_int(type, value)`, `prop_bytes(type, value)` return a `KeyValuePair` |
+| Read the first integer or byte value of a property type | `intProperty(properties, type)`, `bytesProperty(properties, type)` (from the core, re-exported) | `int_property(properties, type)`, `bytes_property(properties, type)` (from the core, re-exported) |
+| A track's Default Publisher Priority (0x0E) | `publisherPriorityOf(properties)` | `publisher_priority_of(properties)` |
+| Property types the SDK uses by name | `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT`, `SUBGROUP_DELIVERY_TIMEOUT` | the same names |
 | SDK failure with a stable code and operation phase | `RelayError`, `RelayErrorCode`, `RelayErrorPhase` | `RelayError`, `RelayErrorCode`, `RelayErrorPhase` |
 | Send several objects in one group | `writer.openGroup()` returns `RelayGroupWriter`; `openGroup({ payload, properties })` opens it with object 0 | `await writer.open_group()` returns `RelayGroupWriter`; `open_group(payload, properties=...)` opens it with object 0 |
 | Does the relay currently want this track | `writer.hasDemand` | `writer.has_demand` |
@@ -177,6 +181,21 @@ The TypeScript options type follows the method: `RegisterTrackOptions` (track na
 properties, write deadline). The generic core has a type of the same name for the same step one
 level down, where the namespace is an explicit field; the product type omits it because the
 publisher connection already fixes the namespace.
+
+## Typed properties: `prop.int`, `prop.bytes`, `intProperty`, `publisherPriorityOf`
+
+A property's form follows its type's parity, so the constructor is named after the form, not the id:
+`prop.int` and `prop.bytes`. In TypeScript `prop` is a frozen object so the pair reads as one family at the call
+site. Python has no such namespace convention, so the same names are `prop_int` and `prop_bytes`. The readers say what
+they return, `intProperty` and `bytesProperty`. They sit in the core beside `KeyValuePair`, because the media
+package reads properties too and depends only on the core. A reader for one well-known id is named after the
+property with `Of` (`publisherPriorityOf`), or after the LOC field in the media package (`locTimescale`,
+`locVideoConfig`), as `locTimestampUs` already was. The constants keep the draft's names (`DEFAULT_PUBLISHER_PRIORITY`,
+`OBJECT_DELIVERY_TIMEOUT`, `SUBGROUP_DELIVERY_TIMEOUT`).
+
+Not adopted: `timescaleOf` (the first sketch; it drops the `loc` prefix every other LOC helper carries);
+`property.int` (shadows a common variable name); and a union type keyed on known ids, because the raw pair has to
+stay open to any id and a union would not narrow a received list.
 
 ## Stored tracks: `registerStoredTrack`, `readObjects`, `largestObject`, `endOfTrack`
 
@@ -690,7 +709,7 @@ language-specific names of the original examples, and the table maps them.
 | Concept | TypeScript | Python |
 | --- | --- | --- |
 | Video description | `VideoTrackInfo` | `VideoTrackInfo` |
-| Audio description | `AudioTrackInfo` | `AudioTrackInfo` |
+| Audio description | `AudioTrackInfo`: `OpusAudioTrackInfo` (every field defaults) or `OtherAudioTrackInfo` (`codec`, `samplerate` and `channelConfig` required) | `AudioTrackInfo` (raises unless Opus or given `samplerate` and `channel_config`) |
 | Data description | `DataTrackInfo` | `DataTrackInfo` |
 | Video or audio entry of the catalog's media list | `MediaTrackInfo` (`{ role: 'video' \| 'audio', ... }`), `MsfCatalogInput.media` | `VideoTrackInfo \| AudioTrackInfo`, `build_msf_catalog(media=...)` |
 | Render group / alternate group of a media track (msf-01 §5.2.11, §5.2.12) | `renderGroup`, `altGroup` | `render_group`, `alt_group` |
@@ -707,6 +726,8 @@ language-specific names of the original examples, and the table maps them.
 | LOC track properties | `locTrackProperties` | `loc_track_properties` |
 | LOC object properties from microseconds | `locProperties` / `LocPropertiesOptions` | `loc_properties` keyword arguments |
 | An object's LOC Timestamp in microseconds | `locTimestampUs(properties, { trackProperties? })` (`LocTimestampOptions`) | `loc_timestamp_us(properties, *, track_properties=())` |
+| The first usable LOC Timescale in a property list | `locTimescale(properties)` | `loc_timescale(properties)` |
+| An object's LOC Video Config bytes | `locVideoConfig(properties)` | `loc_video_config(properties)` |
 | Compose source URL | `composeMoqSource` / `ComposeMoqSourceOptions` | `compose_player_url` keyword arguments |
 | Escape UTF-8 component | `encodeNameComponent` | `encode_name_component` |
 | Encode namespace plus track name | `encodeNamespaceName` | `encode_namespace_name` |

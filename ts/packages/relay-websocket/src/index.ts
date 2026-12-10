@@ -97,10 +97,10 @@ export type FallbackTransportFactory = (url: string, protocols: string[]) => Fal
 
 /**
  * A transport factory for the SDK's `createTransport` option that dials the runtime's `WebTransport` first and, unless
- * that handshake completes within `webSocketDelayMs` (default 250 ms, as Happy Eyeballs, RFC 8305), dials QMux over
- * WebSocket alongside it. A WebSocket ready first carries the session and WebTransport is closed. A WebTransport session
- * ready first carries it once the relay's SETUP arrives on it: until then the WebSocket dial is kept, and if that SETUP
- * has not come within 2 seconds the session moves to the WebSocket. A WebTransport handshake that fails sooner starts
+ * the relay's SETUP arrives over it within `webSocketDelayMs` of the dial starting (default 250 ms, as Happy Eyeballs,
+ * RFC 8305), dials QMux over WebSocket alongside it. WebTransport keeps the session if its SETUP arrives before the
+ * WebSocket is ready; otherwise the WebSocket carries the session and WebTransport is closed, and a session already
+ * running on WebTransport moves there. A WebTransport handshake that fails sooner starts
  * the WebSocket at once, and while the WebSocket dial is in progress a failed WebTransport handshake is dialed again
  * after 1 second, then 2, 4 and so on, racing it. Where the runtime has no usable `WebTransport` (Safari before
  * WebTransport, Node), it dials WebSocket at once. Each connection decides afresh.

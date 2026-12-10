@@ -64,7 +64,6 @@ from caprid_relay.media import (
 from moq_media import (
     AUDIO_TRACK,
     CATALOG_TRACK,
-    LOC_VIDEO_CONFIG,
     MEDIA_TIMELINE_TRACK,
     MICROSECONDS_PER_SECOND,
     TRACK_TIMESCALE_PROPERTIES,
@@ -81,6 +80,7 @@ from moq_media import (
     compose_player_url,
     loc_properties,
     loc_timestamp_us,
+    loc_video_config,
     parse_media_timeline,
     parse_msf_catalog,
 )
@@ -1104,7 +1104,7 @@ async def verify(
 
             # Relays drop odd-typed object properties they do not know, so the per-keyframe Video
             # Config usually does not survive the hop; the catalog's initDataList is the copy players use.
-            if any(p.type == LOC_VIDEO_CONFIG for p in obj.properties):
+            if loc_video_config(obj.properties) is not None:
                 result.keyframes_with_config += 1
 
         if result.first_timestamp_us is None:

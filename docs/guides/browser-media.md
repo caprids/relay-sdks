@@ -45,7 +45,7 @@ void writer.write(chunkToLocFrame(chunk, { videoConfig })).then((outcome) => {
 
 Viewers subscribe to the catalog first, read the track list, and only then subscribe to `video`—which is what creates demand on `video`. If your catalog waits for the encoder's first decoder config, and your encoder waits for `videoTrack.hasDemand`, neither ever starts.
 
-Either build the catalog up front from known encoder settings, or encode unconditionally until the first decoder config arrives and publish the catalog before gating on demand:
+For H.264, `buildMsfCatalog` needs the avcC from the first decoder config and throws without it, so encode unconditionally until that config arrives and publish the catalog before gating on demand. (A codec whose catalog entry needs no init data, such as VP8, can instead build the catalog up front from known encoder settings.)
 
 ```ts
 // Encode until the catalog has been published, then encode only while someone is watching.

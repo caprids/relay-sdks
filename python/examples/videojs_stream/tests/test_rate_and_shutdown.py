@@ -36,9 +36,7 @@ def test_cbr_payload_reaches_target_on_the_actual_test_pattern(width: int, heigh
     # The encoder attaches the LOC properties the SDK's frame writer sends: a timestamp on every
     # frame, and the decoder configuration on keyframes only.
     assert all(any(p.type == LOC_TIMESTAMP for p in sample.properties) for sample in samples)
-    assert [
-        i for i, sample in enumerate(samples) if any(p.type == stream.LOC_VIDEO_CONFIG for p in sample.properties)
-    ] == [
+    assert [i for i, sample in enumerate(samples) if stream.loc_video_config(sample.properties) is not None] == [
         0,
         60,
         120,

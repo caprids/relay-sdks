@@ -415,6 +415,31 @@ export interface KeyValuePair {
   value: number | Uint8Array;
 }
 
+/**
+ * The first integer value of `type` among `pairs`, or `undefined` when none has one. A byte value under an integer
+ * type (which only a hand-built pair can hold) is skipped. Takes received pairs and a publisher's properties alike.
+ */
+export function intProperty(
+  pairs: readonly { readonly type: number; readonly value: unknown }[],
+  type: number
+): number | undefined {
+  for (const pair of pairs) {
+    if (pair.type === type && typeof pair.value === 'number') return pair.value;
+  }
+  return undefined;
+}
+
+/**
+ * The first byte value of `type` among `pairs`, as the pair's own `Uint8Array` (not a copy), or `undefined` when none
+ * has one. An integer value under a byte type is skipped.
+ */
+export function bytesProperty(pairs: readonly KeyValuePair[], type: number): Uint8Array | undefined {
+  for (const pair of pairs) {
+    if (pair.type === type && pair.value instanceof Uint8Array) return pair.value;
+  }
+  return undefined;
+}
+
 /** Serialize pairs in ascending type order with delta-encoded types. */
 export function encodeKeyValuePairs(writer: ByteWriter, pairs: readonly KeyValuePair[]): void {
   const sorted = [...pairs].sort((a, b) => a.type - b.type);

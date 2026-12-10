@@ -16,6 +16,31 @@ each section says what changed and what to do about it. How to cut a release is 
   refuses UDP, where the WebSocket is ready within the second, sees no retry. When a WebTransport dial made again
   carries the session, the connection's `fallback` still says `failed`, with the last WebTransport failure as its
   `error`, and `onFallback` is not called. Nothing to change in an application.
+- **Breaking**, `@caprid/moq-media`: `buildMsfCatalog` no longer publishes a wrong catalog without saying so
+  (#618). Both cases used to succeed and break playback far from the call.
+  - An H.264 (`avc1`/`avc3`) video track without non-empty `initData` throws a `TypeError`. It used to be left out of
+    the catalog, so viewers got no video and nothing said why. Build the catalog once you have the avcC
+    (`videoTrackFromDecoderConfig` on the encoder's or demuxer's first decoder config), as the examples already do.
+    With every track listed, a media timeline's `depends` is now always emitted as given, and an alternate group lists
+    every member you pass.
+  - Audio defaults (48 kHz, stereo) apply only to Opus. Any other codec, such as AAC (`mp4a.40.2`), needs `samplerate`
+    and `channelConfig`, and the builder throws a `TypeError` without them; it used to emit `samplerate: 48000,
+    channelConfig: '2'`, which misconfigures the decoder of 44.1 kHz or mono AAC. The type says so too:
+    `AudioTrackInfo` is now `OpusAudioTrackInfo | OtherAudioTrackInfo` (both exported), and a non-Opus entry without
+    both fields no longer type-checks. `audioTrackFromDecoderConfig` already fills both for AAC.
+- `@caprid/relay-websocket`: `withWebSocketFallback()` no longer waits 2 seconds for the relay's SETUP on a
+  WebTransport session that is ready ([#543](https://github.com/muxinc/relay-sdks/issues/543)). WebTransport's head
+  start (`webSocketDelayMs`, default 250 ms) now ends when the relay's SETUP arrives, not when the handshake
+  completes: with no SETUP by then the WebSocket is dialed, and it takes the session if it is ready before the SETUP
+  arrives. Safari behind iCloud Private Relay, whose WebTransport session comes up but cannot carry a SETUP, now
+  reaches WebSocket after the head start plus the WebSocket connect on every connection, where it waited 2 seconds
+  more. Two things behave differently. A connection whose WebTransport handshake and SETUP together take longer than
+  the head start now starts a WebSocket dial, and goes to the WebSocket if that is ready first; raise
+  `webSocketDelayMs` where that happens on a healthy path. And a WebSocket that is ready while WebTransport waits for
+  its SETUP takes the session at once, so the `fallback` report's `error` names the head start, or says the WebSocket
+  was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did. A relay that ends the
+  WebTransport session before its SETUP still keeps the session on WebTransport when that is seen before a WebSocket
+  is ready; a WebSocket that is ready first has taken the session by then, and the relay's answer comes from it.
 - **Breaking** (types only), `@caprid/relay`, `@caprid/moq-media`: options the types allowed but the code refused at
   runtime are now type errors (#466). Only calls that already threw stop compiling, plus the two noted below (audio's
   ignored options, and a computed transcript `final`); the runtime checks are unchanged for JavaScript callers.
@@ -41,6 +66,15 @@ each section says what changed and what to do about it. How to cut a release is 
   and adds no polyfill; in other runtimes, behavior is unchanged. Writers and publications are not disposable.
   Hand-written implementations of these interfaces, such as test doubles, must add the new member. Projects that
   check library types (`skipLibCheck: false`) need TypeScript 5.2 or later.
+- `@caprid/relay`, `@caprid/moq-core`, `@caprid/moq-media`: typed constructors and readers for track and object
+  properties (#620). `prop.int(type, value)` and
+  `prop.bytes(type, value)` build a property in the form its type requires and throw a `TypeError` on the wrong parity
+  (an even type carries an integer, an odd one bytes) as soon as the property is made. `intProperty(properties, type)`
+  and `bytesProperty(properties, type)` (in `@caprid/moq-core`, re-exported by `@caprid/relay`) and
+  `publisherPriorityOf(properties)` return the value already narrowed, so reading a received property needs no cast.
+  `@caprid/moq-media` adds `locTimescale` and `locVideoConfig`. `@caprid/relay` now also exports
+  `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. The raw `{ type, value }`
+  shape is still accepted everywhere. Nothing to change in an application.
 
 ## 0.9.0
 

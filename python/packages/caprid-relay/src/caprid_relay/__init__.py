@@ -24,19 +24,23 @@ from moq_core import (
     SubscribeOk,
     Subscription,
     SubscriptionHandlers,
+    bytes_property,
+    int_property,
 )
 
 from ._awaitable import RelayAwaitable
 from ._subscription import RelaySubscription, SubscriptionEnd, SubscriptionEndKind
 from ._supervision import SupervisedStatus, SupervisionBackoff
 from ._supervisor import SupervisedPublication
-from ._validation import Namespace
+from ._validation import DEFAULT_PUBLISHER_PRIORITY, Namespace
+from ._write_slot import OBJECT_DELIVERY_TIMEOUT, SUBGROUP_DELIVERY_TIMEOUT
 from .cancellation import CancellationToken, Cancelled
 from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
 from .connect_session import ConnectingTransport, Framing, RelayCredential, RelayTransportFactory
 from .errors import RelayError, RelayErrorCode, RelayErrorPhase
 from .namespace_events import SNAPSHOT_LIMIT, SNAPSHOT_QUIET, NamespaceEvent, NamespaceEvents
 from .payload import read_json, read_text
+from .properties import prop_bytes, prop_int, publisher_priority_of
 from .publish import RelayGroupWriter, RelayPublication, RelayPublisher, RelayTrackWriter, connect_relay_publisher
 from .publishing_roots import PublishingRoot, PublishingRoots, PublishingRootsChange, PublishingRootsHandlers
 from .relay_session import RelaySession, connect_relay
@@ -69,8 +73,11 @@ from .switchable import SwitchableHandlers, SwitchableSubscription, SwitchedInfo
 
 __all__ = [
     "DEFAULT_ENDPOINT",
+    "DEFAULT_PUBLISHER_PRIORITY",
+    "OBJECT_DELIVERY_TIMEOUT",
     "SNAPSHOT_LIMIT",
     "SNAPSHOT_QUIET",
+    "SUBGROUP_DELIVERY_TIMEOUT",
     "CancellationToken",
     "Cancelled",
     "Closed",
@@ -137,12 +144,17 @@ __all__ = [
     "UpdateOkEvent",
     "WantHandlers",
     "WantSwitchedInfo",
+    "bytes_property",
     "connect_relay",
     "connect_relay_publisher",
     "connect_relay_subscriber",
     "connect_supervised_publisher",
     "connect_supervised_relay",
     "connect_supervised_subscriber",
+    "int_property",
+    "prop_bytes",
+    "prop_int",
+    "publisher_priority_of",
     "read_json",
     "read_text",
     "room_endpoint",

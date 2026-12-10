@@ -25,8 +25,11 @@ REPO = Path(__file__).resolve().parents[4]
 
 PUBLIC_NAMES = [
     "DEFAULT_ENDPOINT",
+    "DEFAULT_PUBLISHER_PRIORITY",
+    "OBJECT_DELIVERY_TIMEOUT",
     "SNAPSHOT_LIMIT",
     "SNAPSHOT_QUIET",
+    "SUBGROUP_DELIVERY_TIMEOUT",
     "CancellationToken",
     "Cancelled",
     "Closed",
@@ -93,12 +96,17 @@ PUBLIC_NAMES = [
     "SwitchedInfo",
     "WantHandlers",
     "WantSwitchedInfo",
+    "bytes_property",
     "connect_relay",
     "connect_relay_publisher",
     "connect_relay_subscriber",
     "connect_supervised_publisher",
     "connect_supervised_relay",
     "connect_supervised_subscriber",
+    "int_property",
+    "prop_bytes",
+    "prop_int",
+    "publisher_priority_of",
     "read_json",
     "read_text",
     "room_endpoint",
@@ -219,6 +227,12 @@ def test_core_reexports_are_exactly_what_the_typescript_sdk_reexports_plus_close
     block = re.search(r"export type \{([^}]*)\} from '@caprid/moq-core';", index)
     assert block is not None, "ts/src/index.ts no longer has a single core re-export block"
     typescript = {name.strip() for name in block.group(1).split(",") if name.strip()}
+    values = re.search(r"^export \{([^}]*)\} from '@caprid/moq-core';", index, re.MULTILINE)
+    if values is not None:
+        # Functions are re-exported by value, and their Python names are snake_case.
+        typescript |= {
+            re.sub(r"(?<!^)(?=[A-Z])", "_", name.strip()).lower() for name in values.group(1).split(",") if name.strip()
+        }
     python = {name for name in caprid_relay.__all__ if getattr(moq_core, name, None) is getattr(caprid_relay, name)}
     assert python == typescript | {"Closed"}
 

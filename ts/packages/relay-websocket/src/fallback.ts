@@ -21,15 +21,15 @@ export interface WebSocketFallbackReport {
   readonly to: 'websocket';
   /**
    * `unavailable`: the runtime has no usable `WebTransport`, or refused the dial outright (`error`). `slow`: the
-   * WebTransport handshake had not completed within the WebSocket delay, or the relay's SETUP had not arrived on it
-   * within 2 seconds (with `error`); WebTransport may still carry the session. `failed`: the handshake failed, or the
-   * session moved to the WebSocket because the SETUP was late, with `error`.
+   * WebTransport handshake had not completed within the WebSocket delay, or it had but the relay's SETUP had not
+   * arrived on it by then (with `error`); WebTransport may still carry the session. `failed`: the handshake failed, or
+   * the session moved to the WebSocket because that was ready before the SETUP arrived, with `error`.
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
   /**
    * What the WebTransport dial failed with (the last one's, when it was dialed again while the WebSocket dial was in
-   * progress), or what refused it; or, once WebTransport was ready, an error saying the relay's SETUP did not arrive on
-   * it in time.
+   * progress), or what refused it; or, once WebTransport was ready, an error saying the relay's SETUP had not arrived on
+   * it.
    */
   readonly error?: unknown;
   /**
@@ -42,20 +42,20 @@ export interface WebSocketFallbackReport {
 /** Options for {@link withWebSocketFallback}. */
 export interface WebSocketFallbackOptions {
   /**
-   * The WebTransport dial's head start, in milliseconds: if its handshake has not completed by then, the WebSocket dial
-   * starts too and the first to be ready carries the session. Default 250, the Connection Attempt Delay of Happy
-   * Eyeballs (RFC 8305). 0 starts both dials at once. A WebTransport handshake that fails sooner starts the WebSocket
-   * dial straight away, and WebTransport is dialed again 1 second later, then after 2, 4 and so on, for as long as
-   * the WebSocket dial is still in progress: whichever is ready first carries the session.
+   * The WebTransport dial's head start, in milliseconds: if the relay's SETUP has not arrived over WebTransport by
+   * then, the WebSocket dial starts too, and it carries the session if it is ready before that SETUP arrives. Default
+   * 250, the Connection Attempt Delay of Happy Eyeballs (RFC 8305). 0 starts both dials at once. A WebTransport
+   * handshake that fails sooner starts the WebSocket dial straight away, and WebTransport is dialed again 1 second
+   * later, then after 2, 4 and so on, for as long as the WebSocket dial is still in progress.
    */
   webSocketDelayMs?: number;
   /**
    * Called once when a connection ends up on WebSocket, with why WebTransport was not used. Branch on `report.reason`:
    * `unavailable` where the runtime has no usable `WebTransport` or refused the dial, `slow` where the WebSocket was
    * ready before the WebTransport handshake completed, `failed` where that handshake failed or the session moved off
-   * WebTransport because the relay's SETUP did not arrive on it within 2 seconds. `report.error` holds what failed or refused it. The report is the one the
-   * connection's `fallback` holds. Not called for a connection
-   * that stays on WebTransport, or one where both dials fail. For logging; it cannot change the outcome.
+   * WebTransport because the WebSocket was ready before the relay's SETUP arrived on it. `report.error` holds what
+   * failed or refused it. The report is the one the connection's `fallback` holds. Not called for a connection that
+   * stays on WebTransport, or one where both dials fail. For logging; it cannot change the outcome.
    */
   onFallback?: (report: WebSocketFallbackReport) => void;
 }
@@ -83,6 +83,14 @@ export function assertFallbackOptions(options: WebSocketFallbackOptions): number
   return value;
 }
 
+/**
+ * How long after a failed WebTransport handshake, while the WebSocket dial is still in progress, WebTransport is dialed
+ * again; doubled after each further failure. A short path blip fails the handshake at once and can hold up the WebSocket
+ * dial's TCP connect for seconds: the retry lets WebTransport carry the session once the path is back, instead of
+ * waiting for the connection deadline. A WebSocket ready sooner, as on a network that blocks UDP, never sees one.
+ */
+const WEBTRANSPORT_RETRY_MS = 1_000;
+
 function closeQuietly(transport: Dial, info?: { closeCode?: number; reason?: string }): void {
   try {
     transport.close(info);
@@ -90,21 +98,6 @@ function closeQuietly(transport: Dial, info?: { closeCode?: number; reason?: str
     // A failed handshake may leave a transport that already refuses close().
   }
 }
-
-/**
- * How long a WebTransport session that is ready has to bring the relay's SETUP before the session moves to the
- * WebSocket (#544). A relay sends its SETUP within a round trip of the session's own.
- */
-const SETUP_DEADLINE_MS = 2_000;
-
-/**
- * How long after a failed WebTransport handshake, while the WebSocket dial is still in progress, WebTransport is dialed
- * again; doubled after each further failure. A short path blip fails the handshake at once and can hold up the WebSocket
- * dial's TCP connect for seconds: the retry lets WebTransport carry the session once the path is back, instead of
- * waiting for the connection deadline. A WebSocket ready sooner, as on a network that blocks UDP, never
- * sees one.
- */
-const WEBTRANSPORT_RETRY_MS = 1_000;
 
 /**
  * A send stream the session opened on a WebTransport whose relay has not sent its SETUP yet. It keeps what is written,
@@ -226,14 +219,14 @@ class HeldSendStream {
 }
 
 /**
- * A transport that dials WebTransport and, unless that is ready within the WebSocket delay, QMux over WebSocket
- * alongside it. The race is decided on the relay's SETUP, not on the handshake alone (#544): a WebTransport session
- * that is ready carries the session at once, but until the relay's first stream (its SETUP) arrives on it the
- * WebSocket dial is kept, and if that SETUP has not arrived within 2 seconds the session moves to the
- * WebSocket, its first writes written again there. A WebSocket ready before WebTransport carries the session outright.
- * A WebTransport handshake that fails while the WebSocket dial is in progress is tried again after 1 second, then 2, 4
- * and so on, one WebTransport dial at a time, until one of the dials is ready or the WebSocket dial fails: a short path
- * blip that fails the handshake at once can hold up the WebSocket's TCP connect for seconds too.
+ * A transport that dials WebTransport and, unless the relay's SETUP has arrived over it within the WebSocket delay,
+ * QMux over WebSocket alongside it. The race is between the relay's SETUP over WebTransport and the WebSocket being
+ * ready, not between the two handshakes (#544, #543): a WebTransport session that is ready carries the session at
+ * once, but until the relay's first stream (its SETUP) arrives on it the WebSocket dial goes on, and a WebSocket that
+ * is ready first takes the session, its first writes written again there. A WebTransport handshake that fails while
+ * the WebSocket dial is in progress is tried again after 1 second, then 2, 4 and so on, one WebTransport dial at a
+ * time, until one of the dials carries the session or the WebSocket dial fails: a short path blip that fails the
+ * handshake at once can hold up the WebSocket's TCP connect for seconds too.
  * Before `ready` it stands in for the dials in progress; after, it is the dial's that carries the session.
  */
 export class FallbackTransport implements MoqtTransport {
@@ -254,7 +247,7 @@ export class FallbackTransport implements MoqtTransport {
   /** The incoming bidirectional streams of the dial that carries the session. */
   readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStreamLike>;
 
-  /** The dials not yet settled: in progress, ready and waiting for the relay's SETUP, or held in reserve. */
+  /** The dials not yet settled: in progress, or ready and waiting for the relay's SETUP. */
   readonly #dials = new Set<Dial>();
   /**
    * The WebTransport session's `getStats()`, once it carries the session for good and when it has one (a browser's
@@ -287,7 +280,6 @@ export class FallbackTransport implements MoqtTransport {
   readonly #settled: Promise<Dial>;
 
   /**
-   * @param setupDeadlineMs How long a ready WebTransport session has to bring the relay's SETUP; internal, for tests.
    * @param retryMs How long after a failed WebTransport handshake it is dialed again while the WebSocket dial is in
    * progress, doubled after each failure; internal, for tests.
    */
@@ -295,12 +287,11 @@ export class FallbackTransport implements MoqtTransport {
     url: string,
     protocols: readonly string[],
     options: WebSocketFallbackOptions = {},
-    setupDeadlineMs = SETUP_DEADLINE_MS,
     retryMs = WEBTRANSPORT_RETRY_MS,
   ) {
     const delayMs = assertFallbackOptions(options);
 
-    const { ready, settled } = this.#race(url, protocols, delayMs, setupDeadlineMs, retryMs, options.onFallback);
+    const { ready, settled } = this.#race(url, protocols, delayMs, retryMs, options.onFallback);
     this.#ready = ready;
     this.#settled = settled;
     ready.catch(() => {});
@@ -363,7 +354,6 @@ export class FallbackTransport implements MoqtTransport {
     url: string,
     protocols: readonly string[],
     delayMs: number,
-    setupDeadlineMs: number,
     retryMs: number,
     onFallback: ((report: WebSocketFallbackReport) => void) | undefined,
   ): { ready: Promise<Dial>; settled: Promise<Dial> } {
@@ -385,7 +375,6 @@ export class FallbackTransport implements MoqtTransport {
     };
 
     let headStart: ReturnType<typeof setTimeout> | undefined;
-    let setupTimer: ReturnType<typeof setTimeout> | undefined;
     /** Dials WebTransport again, while the WebSocket dial is in progress after a WebTransport handshake failed. */
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let nextRetryMs = retryMs;
@@ -394,16 +383,14 @@ export class FallbackTransport implements MoqtTransport {
     let webTransportFailed = false;
     /** Set when the runtime refused to construct the dial at all. */
     let webTransportRefused = false;
-    /** Set when WebTransport was ready but the relay's SETUP did not arrive on it in time. */
-    let setupMissed: WebSocketSessionError | undefined;
+    /** Set when WebTransport was ready but the relay's SETUP had not arrived on it by the end of the head start. */
+    let setupLate: WebSocketSessionError | undefined;
     let webSocketStarted = false;
-    let webSocketReady: WebSocketTransport | undefined;
     let webSocketFailure: { error: unknown } | undefined;
 
     const end = (info?: { closeCode?: number; reason?: string }) => {
       this.#cancel = undefined;
       clearTimeout(headStart);
-      clearTimeout(setupTimer);
       clearTimeout(retryTimer);
       for (const dial of this.#dials) closeQuietly(dial, info);
       this.#dials.clear();
@@ -450,32 +437,32 @@ export class FallbackTransport implements MoqtTransport {
       webTransportPending = false;
       // With no WebSocket to move to, there is nothing to wait for.
       if (webSocketFailure) return settle(dial, 'webtransport');
-      clearTimeout(headStart);
+      // The head start goes on: the relay's SETUP ends it, not the handshake.
       this.#provisional = dial;
       this.#framing = 'webtransport';
       const reader = dial.incomingUnidirectionalStreams.getReader();
       const next = reader.read();
       next.catch(() => {});
       this.#watch = { dial, reader, next };
-      // The relay's first stream is its SETUP. One that ends the session before it, a credentials refusal among them,
-      // is the session's to report, and is not retried over WebSocket.
+      // The relay's first stream is its SETUP. A relay that ends the session before it, a credentials refusal among
+      // them, leaves the session here to report it, provided that is seen before a WebSocket is ready. A WebSocket
+      // that is ready first has already taken the session (moveTo), and the relay answers there instead.
       const keep = () => {
         if (this.#provisional === dial) settle(dial, 'webtransport');
       };
       next.then(keep, keep);
       Promise.resolve(dial.closed).then(keep, keep);
-      setupTimer = setTimeout(() => missSetup(dial), setupDeadlineMs);
       resolveReady(dial);
     };
-    const missSetup = (dial: Dial) => {
-      if (this.#provisional !== dial || !this.#cancel) return;
-      setupMissed = new WebSocketSessionError(
-        `the relay sent no SETUP over WebTransport within ${setupDeadlineMs} ms of its session being ready`,
-      );
-      if (!webSocketStarted) return dialWebSocket();
-      // Late, not failed: WebTransport may yet carry the session if its SETUP comes before the WebSocket is ready.
-      this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'slow', error: setupMissed };
-      if (webSocketReady) moveTo(webSocketReady);
+    /** The head start is over with no SETUP from the relay over WebTransport: the WebSocket is dialed too. */
+    const endHeadStart = () => {
+      // Late, not failed: WebTransport still carries the session if its SETUP comes before the WebSocket is ready.
+      if (this.#provisional) {
+        setupLate = new WebSocketSessionError(
+          `the relay sent no SETUP over WebTransport within ${delayMs} ms of the dial starting`,
+        );
+      }
+      dialWebSocket();
     };
     /** Move the session from the provisional WebTransport to the WebSocket, writing again what it wrote. */
     const moveTo = (webSocket: WebSocketTransport) => {
@@ -483,7 +470,10 @@ export class FallbackTransport implements MoqtTransport {
       // The session's writes so far were encoded for the version WebTransport selected.
       if (webSocket.protocol !== from.protocol) return settle(from, 'webtransport');
       // Now WebTransport has failed to carry the session.
-      this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'failed', error: setupMissed };
+      const error =
+        setupLate ??
+        new WebSocketSessionError('the relay sent no SETUP over WebTransport before the WebSocket was ready');
+      this.#fallback = { from: 'webtransport', to: 'websocket', reason: 'failed', error };
       for (const held of this.#held) held.moveTo(webSocket.createUnidirectionalStream(held.options));
       this.#held.clear();
       this.#watch?.reader.cancel().catch(() => {});
@@ -506,11 +496,9 @@ export class FallbackTransport implements MoqtTransport {
     };
     const dialWebSocket = () => {
       if (!this.#cancel || webSocketStarted) return;
-      // WebTransport is ready: the WebSocket is dialed only once its SETUP is late.
-      if (this.#provisional && !setupMissed) return;
       webSocketStarted = true;
-      this.#fallback = setupMissed
-        ? { from: 'webtransport', to: 'websocket', reason: 'slow', error: setupMissed }
+      this.#fallback = setupLate
+        ? { from: 'webtransport', to: 'websocket', reason: 'slow', error: setupLate }
         : webTransportPending
           ? { from: 'webtransport', to: 'websocket', reason: 'slow' }
           : webTransportFailed
@@ -532,24 +520,9 @@ export class FallbackTransport implements MoqtTransport {
       webSocket.ready.then(
         () => {
           if (!this.#cancel) return closeQuietly(webSocket);
-          webSocketReady = webSocket;
-          // Held while WebTransport's SETUP may still come; moved to at once when it is already late.
-          if (!this.#provisional) return settle(webSocket, 'websocket');
-          if (setupMissed) return moveTo(webSocket);
-          // A held WebSocket that ends is no longer one to move to.
-          const lost = (outcome: unknown) => {
-            if (webSocketReady !== webSocket || this.#winner === webSocket || !this.#cancel) return;
-            webSocketReady = undefined;
-            this.#dials.delete(webSocket);
-            webSocketFailed(
-              outcome instanceof Error
-                ? outcome
-                : new WebSocketSessionError('the WebSocket closed while held in reserve', {
-                    close: outcome as CloseInfo,
-                  }),
-            );
-          };
-          webSocket.closed.then(lost, lost);
+          // Ready before the relay's SETUP arrived over WebTransport, or before WebTransport was ready at all.
+          if (this.#provisional) moveTo(webSocket);
+          else settle(webSocket, 'websocket');
         },
         (error: unknown) => {
           this.#dials.delete(webSocket);
@@ -604,13 +577,14 @@ export class FallbackTransport implements MoqtTransport {
     /**
      * WebTransport failed while the WebSocket dial is in progress: dial it again after a backoff, racing the WebSocket,
      * so a path that failed the handshake for a moment does not leave the connection waiting on a WebSocket dial alone.
+     * A WebSocket that is ready ends the race, and with it the backoff.
      */
     const retryLater = (Native: typeof WebTransport) => {
-      if (!this.#cancel || !webSocketStarted || webSocketReady || webSocketFailure || webTransportPending) return;
+      if (!this.#cancel || !webSocketStarted || webSocketFailure || webTransportPending) return;
       clearTimeout(retryTimer);
       retryTimer = setTimeout(() => {
         retryTimer = undefined;
-        if (!this.#cancel || webSocketReady || webSocketFailure || webTransportPending) return;
+        if (!this.#cancel || webSocketFailure || webTransportPending) return;
         dialWebTransport(Native);
       }, nextRetryMs);
       nextRetryMs = Math.min(nextRetryMs * 2, 2_147_483_647);
@@ -619,7 +593,7 @@ export class FallbackTransport implements MoqtTransport {
       dialWebSocket();
       return { ready, settled };
     }
-    headStart = setTimeout(dialWebSocket, delayMs);
+    headStart = setTimeout(endHeadStart, delayMs);
     return { ready, settled };
   }
 
