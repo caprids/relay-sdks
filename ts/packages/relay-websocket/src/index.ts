@@ -101,7 +101,8 @@ export type FallbackTransportFactory = (url: string, protocols: string[]) => Fal
  * RFC 8305), dials QMux over WebSocket alongside it. WebTransport keeps the session if its SETUP arrives before the
  * WebSocket is ready; otherwise the WebSocket carries the session and WebTransport is closed, and a session already
  * running on WebTransport moves there. A WebTransport handshake that fails sooner starts
- * the WebSocket at once. Where the runtime has no usable `WebTransport` (Safari before
+ * the WebSocket at once, and while the WebSocket dial is in progress a failed WebTransport handshake is dialed again
+ * after 1 second, then 2, 4 and so on, racing it. Where the runtime has no usable `WebTransport` (Safari before
  * WebTransport, Node), it dials WebSocket at once. Each connection decides afresh.
  *
  * ```ts

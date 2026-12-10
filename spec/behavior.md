@@ -68,9 +68,17 @@ against that file.
   SETUP) has not arrived over WebTransport within `webSocketDelayMs` of the dial starting (default
   250 ms, the Connection Attempt Delay of Happy Eyeballs, RFC 8305), it dials QMux over WebSocket
   alongside it, whether or not the WebTransport handshake has completed, and a WebTransport
-  handshake that fails sooner starts the WebSocket dial at once. A WebTransport session that is
-  ready carries the session from then on, and keeps it if the relay's SETUP arrives before the
-  WebSocket is ready: the WebSocket dial is then closed. A WebSocket that is ready first carries the
+  handshake that fails sooner starts the WebSocket dial at once. While the WebSocket dial is in
+  progress, a WebTransport handshake that failed, sooner or later, is dialed again 1 second after the
+  failure, then 2, 4 and so on after each further one, one WebTransport dial at a time, racing the
+  WebSocket. A short path blip can fail the handshake at once and stall the WebSocket's TCP connect
+  for seconds; the retry lets WebTransport carry the session once the path is back, instead of
+  leaving the connection to the WebSocket dial until the connection deadline. Retries stop once a
+  dial carries the session, the connection is closed or the WebSocket dial fails, so a network that
+  refuses UDP, where the WebSocket is ready within the second, sees none. A WebTransport dial made
+  again races as the first one does. A WebTransport session that is ready carries the session from
+  then on, and keeps it if the relay's SETUP arrives before the WebSocket is ready: the WebSocket
+  dial is then closed. A WebSocket that is ready first carries the
   session and WebTransport is closed. If WebTransport was ready by then and the WebSocket selected
   the same MOQT version, the session moves: what it wrote is written again on the WebSocket (its
   CLIENT_SETUP), and the connection's framing is `websocket`. The session does not see the move, and
@@ -86,12 +94,17 @@ against that file.
   `unavailable` (no usable WebTransport, or the runtime refused the dial), `slow` (WebSocket was
   ready before the WebTransport handshake completed) or `failed` (the handshake failed, including
   after the WebSocket dial had started as `slow`, or the session moved because the WebSocket was
-  ready before the relay's SETUP arrived over WebTransport). When WebTransport was ready by the end
-  of the head start but its SETUP had not arrived, the report says `slow` with an error naming the
-  head start, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
+  ready before the relay's SETUP arrived over WebTransport). When WebTransport was dialed again,
+  the report's error is the last dial's handshake failure, or, when that dial was ready and the
+  session moved because the WebSocket was ready before its SETUP, the error saying so. A
+  WebTransport dial made again that carries the session leaves the connection's report as it was,
+  `failed`, with framing `webtransport`, and `onFallback` is not called. When WebTransport was ready
+  by the end of the head start but its SETUP had not arrived, the report says `slow` with an error
+  naming the head start, and stays so if WebTransport then keeps the session. A WebSocket dial that fails while WebTransport is still dialing or waiting
   for its SETUP is recorded on the report as `toError`, and a connection that then times out
   carries it as the `CONNECTION_TIMEOUT`'s cause. The connection fails only once both dials have
-  failed, with the WebSocket dial's failure. Where the
+  failed, the WebTransport dial in progress when the WebSocket dial failed included, with the
+  WebSocket dial's failure; no WebTransport dial starts after the WebSocket dial has failed. Where the
   runtime has no WebTransport that can negotiate protocols, it dials WebSocket at once. Each connection, a supervisor's reconnects and rotations included, decides
   afresh. Nothing is remembered between connections. A WebTransport session that is refused after
   the relay's SETUP (for example when its credentials expire) is not retried over WebSocket.

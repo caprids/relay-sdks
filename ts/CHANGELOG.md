@@ -7,6 +7,16 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay-websocket`: `withWebSocketFallback()` dials WebTransport again while the WebSocket dial is in
+  progress. A WebTransport handshake that failed used to leave the connection to the WebSocket dial alone: in a short
+  path blip, which fails the handshake at once and can stall the WebSocket's TCP connect too, a supervised reconnect
+  waited out the whole `connectTimeoutMs` (10 s) on the WebSocket before it tried WebTransport again, which then
+  connected in under 200 ms. Now a failed WebTransport handshake is dialed again 1 second later, then after 2, 4 and so
+  on, one at a time, racing the WebSocket as the first dial does: a retry that is ready keeps the session if the
+  relay's SETUP arrives on it before the WebSocket is ready. A network that
+  refuses UDP, where the WebSocket is ready within the second, sees no retry. When a WebTransport dial made again
+  carries the session, the connection's `fallback` still says `failed`, with the last WebTransport failure as its
+  `error`, and `onFallback` is not called. Nothing to change in an application.
 - `@caprid/moq-media`: audio resuming after a mute is heard at once instead of dropped as late while catch-ups loop.
   On a clock audio shares with video, the camera could re-anchor the clock during the mute on its own
   timeline, which leads the audio by its capture latency and framing; the resumed audio, 40–60 ms behind it, was dropped

@@ -27,8 +27,9 @@ export interface WebSocketFallbackReport {
    */
   readonly reason: 'unavailable' | 'slow' | 'failed';
   /**
-   * What the WebTransport dial failed with, or what refused it; or, once WebTransport was ready, an error saying the
-   * relay's SETUP had not arrived on it.
+   * What the WebTransport dial failed with (the last one's, when it was dialed again while the WebSocket dial was in
+   * progress), or what refused it; or, once WebTransport was ready, an error saying the relay's SETUP had not arrived
+   * on it.
    */
   readonly error?: unknown;
   /**
@@ -44,7 +45,8 @@ export interface WebSocketFallbackOptions {
    * The WebTransport dial's head start, in milliseconds: if the relay's SETUP has not arrived over WebTransport by
    * then, the WebSocket dial starts too, and it carries the session if it is ready before that SETUP arrives. Default
    * 250, the Connection Attempt Delay of Happy Eyeballs (RFC 8305). 0 starts both dials at once. A WebTransport
-   * handshake that fails sooner starts the WebSocket dial straight away.
+   * handshake that fails sooner starts the WebSocket dial straight away, and WebTransport is dialed again 1 second
+   * later, then after 2, 4 and so on, for as long as the WebSocket dial is still in progress.
    */
   webSocketDelayMs?: number;
   /**
@@ -80,6 +82,15 @@ export function assertFallbackOptions(options: WebSocketFallbackOptions): number
     throw new RangeError('webSocketDelayMs must be between 0 and 2147483647 milliseconds');
   return value;
 }
+
+/**
+ * How long after a failed WebTransport handshake, while the WebSocket dial is still in progress, WebTransport is
+ * dialed again; doubled after each further failure. A short path blip fails the handshake at once and can hold up the
+ * WebSocket dial's TCP connect for seconds: the retry lets WebTransport carry the session once the path is back,
+ * instead of waiting for the connection deadline. A WebSocket ready sooner, as on a network that blocks UDP, never sees
+ * one.
+ */
+const WEBTRANSPORT_RETRY_MS = 1_000;
 
 function closeQuietly(transport: Dial, info?: { closeCode?: number; reason?: string }): void {
   try {
@@ -213,7 +224,10 @@ class HeldSendStream {
  * QMux over WebSocket alongside it. The race is between the relay's SETUP over WebTransport and the WebSocket being
  * ready, not between the two handshakes (#544, #543): a WebTransport session that is ready carries the session at
  * once, but until the relay's first stream (its SETUP) arrives on it the WebSocket dial goes on, and a WebSocket that
- * is ready first takes the session, its first writes written again there.
+ * is ready first takes the session, its first writes written again there. A WebTransport handshake that fails while
+ * the WebSocket dial is in progress is tried again after 1 second, then 2, 4 and so on, one WebTransport dial at a
+ * time, until one of the dials carries the session or the WebSocket dial fails: a short path blip that fails the
+ * handshake at once can hold up the WebSocket's TCP connect for seconds too.
  * Before `ready` it stands in for the dials in progress; after, it is the dial's that carries the session.
  */
 export class FallbackTransport implements MoqtTransport {
@@ -266,10 +280,19 @@ export class FallbackTransport implements MoqtTransport {
   /** The dial that carries the session for good. */
   readonly #settled: Promise<Dial>;
 
-  constructor(url: string, protocols: readonly string[], options: WebSocketFallbackOptions = {}) {
+  /**
+   * @param retryMs How long after a failed WebTransport handshake it is dialed again while the WebSocket dial is in
+   * progress, doubled after each failure; internal, for tests.
+   */
+  constructor(
+    url: string,
+    protocols: readonly string[],
+    options: WebSocketFallbackOptions = {},
+    retryMs = WEBTRANSPORT_RETRY_MS,
+  ) {
     const delayMs = assertFallbackOptions(options);
 
-    const { ready, settled } = this.#race(url, protocols, delayMs, options.onFallback);
+    const { ready, settled } = this.#race(url, protocols, delayMs, retryMs, options.onFallback);
     this.#ready = ready;
     this.#settled = settled;
     ready.catch(() => {});
@@ -293,9 +316,10 @@ export class FallbackTransport implements MoqtTransport {
   /**
    * Why the WebSocket dial started, once it has: set whichever dial then carries the session. Given the late-SETUP
    * error, still `slow`, when WebTransport is ready but the relay's SETUP does not arrive on it in time; updated to
-   * `failed` when a slow WebTransport handshake fails or the session moves to the WebSocket; and given `toError` when
-   * the WebSocket dial fails, while the race is undecided. It does not change once one
-   * dial carries the session for good. `undefined` while WebTransport alone is dialing, or once it won alone.
+   * `failed` when a slow WebTransport handshake fails or the session moves to the WebSocket, and given each later
+   * WebTransport dial's failure as its `error`; and given `toError` when the WebSocket dial fails, while the race is
+   * undecided. A WebTransport dial made again that then carries the session leaves it as it was. It does not change
+   * once one dial carries the session for good. `undefined` while WebTransport alone is dialing, or once it won alone.
    */
   get fallback(): WebSocketFallbackReport | undefined {
     return this.#fallback;
@@ -331,6 +355,7 @@ export class FallbackTransport implements MoqtTransport {
     url: string,
     protocols: readonly string[],
     delayMs: number,
+    retryMs: number,
     onFallback: ((report: WebSocketFallbackReport) => void) | undefined,
   ): { ready: Promise<Dial>; settled: Promise<Dial> } {
     let resolveReady!: (dial: Dial) => void;
@@ -351,6 +376,9 @@ export class FallbackTransport implements MoqtTransport {
     };
 
     let headStart: ReturnType<typeof setTimeout> | undefined;
+    /** Dials WebTransport again, while the WebSocket dial is in progress after a WebTransport handshake failed. */
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let nextRetryMs = retryMs;
     let webTransportPending = false;
     let webTransportFailure: unknown;
     let webTransportFailed = false;
@@ -364,6 +392,7 @@ export class FallbackTransport implements MoqtTransport {
     const end = (info?: { closeCode?: number; reason?: string }) => {
       this.#cancel = undefined;
       clearTimeout(headStart);
+      clearTimeout(retryTimer);
       for (const dial of this.#dials) closeQuietly(dial, info);
       this.#dials.clear();
     };
@@ -461,6 +490,8 @@ export class FallbackTransport implements MoqtTransport {
     };
     const webSocketFailed = (error: unknown) => {
       webSocketFailure = { error };
+      // Only a WebTransport dial already under way can still carry the session.
+      clearTimeout(retryTimer);
       if (this.#cancel && this.#fallback) this.#fallback = { ...this.#fallback, toError: error };
       failIfLost();
     };
@@ -502,47 +533,68 @@ export class FallbackTransport implements MoqtTransport {
     };
 
     const NativeWebTransport = usableWebTransport();
-    let webTransport: Dial | undefined;
-    if (NativeWebTransport) {
+    /** Dial WebTransport; false when the runtime refused to construct the dial. */
+    const dialWebTransport = (Native: typeof WebTransport): boolean => {
+      let dial: Dial;
       try {
-        webTransport = new NativeWebTransport(url, { protocols: [...protocols] }) as unknown as Dial;
+        dial = new Native(url, { protocols: [...protocols] }) as unknown as Dial;
       } catch (error) {
-        // A runtime that refuses the dial outright (a policy, a URL it will not take) falls back too.
+        // A runtime that refuses the dial outright (a policy, a URL it will not take) falls back too. Refusing one
+        // made again, it is the last WebTransport failure, and no further one is made.
         webTransportFailure = error;
         webTransportFailed = true;
         webTransportRefused = true;
+        if (this.#cancel && this.#fallback) this.#fallback = { ...this.#fallback, error };
+        return false;
       }
-    }
-    if (!webTransport) {
+      dial.closed.catch(() => {});
+      this.#dials.add(dial);
+      webTransportPending = true;
+      dial.ready.then(
+        () => provisional(dial),
+        (error: unknown) => {
+          webTransportPending = false;
+          webTransportFailure = error;
+          webTransportFailed = true;
+          // Slow, then failed: the WebSocket dial is already under way, and now WebTransport could not have won. A
+          // retry that fails too gives the report its own failure.
+          if (this.#cancel && this.#fallback && this.#fallback.reason !== 'unavailable') {
+            this.#fallback = {
+              from: 'webtransport',
+              to: 'websocket',
+              reason: 'failed',
+              error,
+              ...(webSocketFailure ? { toError: webSocketFailure.error } : {}),
+            };
+          }
+          if (this.#dials.delete(dial)) closeQuietly(dial);
+          dialWebSocket();
+          failIfLost();
+          retryLater(Native);
+        },
+      );
+      return true;
+    };
+    /**
+     * WebTransport failed while the WebSocket dial is in progress: dial it again after a backoff, racing the WebSocket,
+     * so a path that failed the handshake for a moment does not leave the connection waiting on a WebSocket dial alone.
+     * A WebSocket that is ready ends the race, and with it the backoff.
+     */
+    const retryLater = (Native: typeof WebTransport) => {
+      if (!this.#cancel || !webSocketStarted || webSocketFailure || webTransportPending) return;
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        if (!this.#cancel || webSocketFailure || webTransportPending) return;
+        dialWebTransport(Native);
+      }, nextRetryMs);
+      nextRetryMs = Math.min(nextRetryMs * 2, 2_147_483_647);
+    };
+    if (!NativeWebTransport || !dialWebTransport(NativeWebTransport)) {
       dialWebSocket();
       return { ready, settled };
     }
-    const dial = webTransport;
-    dial.closed.catch(() => {});
-    this.#dials.add(dial);
-    webTransportPending = true;
     headStart = setTimeout(endHeadStart, delayMs);
-    dial.ready.then(
-      () => provisional(dial),
-      (error: unknown) => {
-        webTransportPending = false;
-        webTransportFailure = error;
-        webTransportFailed = true;
-        // Slow, then failed: the WebSocket dial is already under way, and now WebTransport could not have won.
-        if (this.#fallback?.reason === 'slow' && this.#cancel) {
-          this.#fallback = {
-            from: 'webtransport',
-            to: 'websocket',
-            reason: 'failed',
-            error,
-            ...(webSocketFailure ? { toError: webSocketFailure.error } : {}),
-          };
-        }
-        if (this.#dials.delete(dial)) closeQuietly(dial);
-        dialWebSocket();
-        failIfLost();
-      },
-    );
     return { ready, settled };
   }
 

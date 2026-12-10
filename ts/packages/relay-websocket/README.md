@@ -36,11 +36,14 @@ const other = await connectRelaySubscriber({ url, getToken, createTransport: cre
 - `withWebSocketFallback({ webSocketDelayMs, onFallback })` dials the runtime's `WebTransport` first. If the relay's
   SETUP has not arrived over it within `webSocketDelayMs` of the dial starting (default 250, as Happy Eyeballs), it
   dials WebSocket alongside it, whether or not the WebTransport handshake has completed; a WebTransport handshake that
-  fails sooner starts the WebSocket at once. WebTransport keeps the session if its SETUP arrives before the WebSocket
-  is ready. Otherwise the WebSocket carries the session and WebTransport is closed, and a session already running on
-  WebTransport moves (the transport writes its CLIENT_SETUP again on the WebSocket). Where the runtime has no usable
-  `WebTransport`, as in Node or an older Safari without it, it dials
-  WebSocket at once. The adapter calls `onFallback(report)` each time a connection ends up on WebSocket, and every
+  fails sooner starts the WebSocket at once. While the WebSocket dial is in progress, a failed WebTransport handshake is
+  dialed again after 1 second, then 2, 4 and so on, one at a time, racing it, so a short path blip that also stalls the
+  WebSocket's TCP connect costs about a second, not the connection deadline. A network that refuses UDP, where the
+  WebSocket is ready within the second, sees no retry. WebTransport keeps the session if its SETUP arrives before the
+  WebSocket is ready. Otherwise the WebSocket carries the session and WebTransport is closed, and a session already
+  running on WebTransport moves (the transport writes its CLIENT_SETUP again on the WebSocket). Where the runtime has
+  no usable `WebTransport`, as in Node or an older Safari without it, it dials WebSocket at once. The adapter calls
+  `onFallback(report)` each time a connection ends up on WebSocket, and every
   connection decides afresh. `report.reason` says why: `'unavailable'` (no usable `WebTransport`, or the runtime
   refused the dial), `'slow'` (the WebSocket was ready first) or `'failed'` (the WebTransport handshake failed, or the
   session moved because the WebSocket was ready before the relay's SETUP arrived), with what failed in `report.error`. It is the same

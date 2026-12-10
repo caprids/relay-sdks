@@ -601,7 +601,10 @@ that SETUP has not arrived within `webSocketDelayMs` of the dial starting (defau
 Eyeballs), the WebSocket dial starts alongside it. WebTransport keeps the connection if its SETUP
 arrives before the WebSocket is ready. Otherwise the WebSocket carries it and WebTransport is
 closed, and a session already running on WebTransport moves without noticing. A WebTransport handshake
-that fails sooner starts the WebSocket at once, and where the runtime has no usable WebTransport the
+that fails sooner starts the WebSocket at once. While the WebSocket dial is in progress, a failed
+WebTransport handshake is dialed again after 1 second, then 2, 4 and so on, racing it, so a short
+network blip that stalls the WebSocket's TCP connect too costs about a second rather than the
+connection deadline. Where the runtime has no usable WebTransport the
 fallback dials WebSocket straight away. `onFallback(report)` gets a `WebSocketFallbackReport`, the
 same one the connection's `fallback` holds. Its `reason` is `'unavailable'`, `'slow'` (the WebSocket
 was ready first) or `'failed'` (the WebTransport handshake failed, or the connection moved because
