@@ -195,8 +195,8 @@ export interface RelaySubscriber {
     handlers?: TypedSwitchableHandlers<T>,
   ): SwitchableSubscription;
   /** Bounded async events. Owns its subscription; break/return cancels it. */
-  subscribeEvents(
-    options: RelayTrackOptions | RelayTypedTrackOptions<unknown>,
+  subscribeEvents<T>(
+    options: RelayTrackOptions | RelayTypedTrackOptions<T>,
     buffer?: SubscriptionEventOptions,
   ): SubscriptionEvents;
   /**
@@ -326,11 +326,11 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
    * Admit the arguments of one public call: checked and copied first, then the connection state.
    * Both entry points do this synchronously, before anything (an iterator, a subscription) exists.
    */
-  const admit = ({
+  const admit = <T>({
     namespace,
     track,
     parameters,
-  }: RelayTrackOptions | RelayTypedTrackOptions<unknown>): MoqtSubscribeOptions => {
+  }: RelayTrackOptions | RelayTypedTrackOptions<T>): MoqtSubscribeOptions => {
     const trackNamespace = namespaceFields(namespace);
     const name = trackNameOf(track);
     assertOpen();

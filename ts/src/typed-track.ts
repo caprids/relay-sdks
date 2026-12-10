@@ -16,7 +16,7 @@ import { trackName } from './validation.js';
  */
 export interface PayloadCodec<T> {
   /** One value as one object's payload. A throw fails the write before anything is sent. */
-  encode(value: T): Uint8Array;
+  encode: (value: T) => Uint8Array;
   /** One object's payload as a value, or a throw for a payload that is not one. */
   decode(payload: Uint8Array): T;
 }
@@ -42,7 +42,7 @@ export interface TypedTrack<T> {
 /** A {@link RelayGroupWriter} of a typed track, from {@link TypedTrackWriter.openGroup}. */
 export interface TypedGroupWriter<T> extends RelayGroupWriter {
   /** Encode the value with the track's codec and write it as one object, as `write()` would. An encode throw rejects and writes nothing. */
-  writeValue(value: T, options?: { properties?: readonly PublishProperty[] }): Promise<void>;
+  writeValue: (value: T, options?: { properties?: readonly PublishProperty[] }) => Promise<void>;
 }
 
 /** A {@link RelayTrackWriter} registered from a {@link TypedTrack}: everything a writer does, plus `writeValue`. */
@@ -59,7 +59,7 @@ export interface TypedTrackWriter<T> extends RelayTrackWriter {
    * Encode the value with the track's codec and write it as one object/group, with the semantics of `write()`. An
    * encode throw rejects before anything is sent and leaves the writer usable.
    */
-  writeValue(value: T, options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal }): Promise<void>;
+  writeValue: (value: T, options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal }) => Promise<void>;
 }
 
 const TYPED: unique symbol = Symbol('typedTrack');
@@ -246,9 +246,17 @@ export function valueHandlers<H extends object>(track: unknown, handlers: H | un
   composed['onObject'] = (received: MoqtObject, ...extra: unknown[]) => {
     try {
       object?.(received, ...extra);
-    } finally {
-      deliver(received, extra);
+    } catch (error) {
+      // The value is still delivered, but onObject's error is the one that propagates.
+      try {
+        deliver(received, extra);
+      } catch (valueError) {
+        // biome-ignore lint/suspicious/noConsole: a second callback error has no caller to report to
+        console.error(valueError);
+      }
+      throw error;
     }
+    deliver(received, extra);
   };
   return composed as H;
 }

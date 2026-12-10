@@ -283,8 +283,15 @@ def _value_delivery(
         try:
             if object_callback is not None:
                 object_callback(obj, *rest)
-        finally:
-            decode(obj, rest)
+        except Exception:
+            # The value is still delivered, but on_object's error is the one that propagates.
+            try:
+                decode(obj, rest)
+            except Exception:
+                _log.exception("on_value raised after on_object raised")
+            raise
+        # A cancellation (or other BaseException) from on_object propagates untouched, without delivery.
+        decode(obj, rest)
 
     def decode(obj: MoqtObject, rest: tuple[object, ...]) -> None:
         # A status object (an end of group or track) carries no value.

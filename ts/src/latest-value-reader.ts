@@ -100,7 +100,7 @@ export interface LatestValueReader {
  * ```
  */
 export function createLatestValueReader<T>(options: TypedLatestValueReaderOptions<T>): LatestValueReader;
-export function createLatestValueReader(options: LatestValueReaderOptions): LatestValueReader;
+export function createLatestValueReader(options: LatestValueReaderOptions & { codec?: never }): LatestValueReader;
 export function createLatestValueReader(
   options: LatestValueReaderOptions | TypedLatestValueReaderOptions<unknown>,
 ): LatestValueReader {

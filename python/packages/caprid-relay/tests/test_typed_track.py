@@ -41,6 +41,7 @@ from caprid_relay import (
 )
 from caprid_relay.media import LatestValueReader, LatestValueStats, TypedDocumentService
 from caprid_relay.supervised_subscriber import _supervise_relay_subscriber
+from caprid_relay.typed_track import _value_delivery
 from moq_core import MoqtObject
 
 NAMESPACE = ["testing", "typed"]
@@ -313,6 +314,30 @@ class TestDecodeRules:
         self.deliver(handlers, MoqtObject(group_id=0, subgroup_id=0, object_id=1, status="end-of-group"))
         self.deliver(handlers, MoqtObject(group_id=0, subgroup_id=0, object_id=2, status="end-of-track"))
         assert len(objects) == 2 and values == [] and errors == []
+
+    async def test_on_objects_error_wins_over_on_values(self, cleanup: Cleanup) -> None:
+        def on_object(_obj: MoqtObject) -> None:
+            raise KeyError("first")
+
+        def on_value(_value: Chat, _obj: MoqtObject) -> None:
+            raise ValueError("second")
+
+        on = _value_delivery(ChatTrack, on_object, on_value, None)
+        assert on is not None
+        with pytest.raises(KeyError, match="first"):
+            on(normal(chat_json("hi"), group=1))
+
+    async def test_a_cancellation_in_on_object_propagates_without_delivery(self, cleanup: Cleanup) -> None:
+        values: list[Chat] = []
+
+        def on_object(_obj: MoqtObject) -> None:
+            raise asyncio.CancelledError
+
+        on = _value_delivery(ChatTrack, on_object, lambda value, _obj: values.append(value), None)
+        assert on is not None
+        with pytest.raises(asyncio.CancelledError):
+            on(normal(chat_json("hi"), group=1))
+        assert values == []
 
     async def test_a_decode_error_goes_to_on_decode_error_and_the_next_object_still_decodes(
         self, cleanup: Cleanup

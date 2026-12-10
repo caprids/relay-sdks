@@ -268,6 +268,22 @@ describe('value handlers', () => {
     expect(values).toEqual([{ from: 'a', text: 'b' }]);
   });
 
+  it("keeps onObject's error when onValue throws too", () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const handlers = valueHandlers(Chat, {
+      onObject: () => {
+        throw new Error('first');
+      },
+      onValue: () => {
+        throw new Error('second');
+      },
+    })!;
+    expect(() => (handlers.onObject as (received: MoqtObject) => void)(object(json({ from: 'a', text: 'b' })))).toThrow(
+      'first',
+    );
+    errors.mockRestore();
+  });
+
   it("calls every callback on the handlers' own receiver, private fields included", () => {
     class Handlers {
       #seen: string[] = [];
@@ -395,6 +411,17 @@ describe('typed latest-value reader', () => {
     );
   });
 
+  it('never widens a typed track to accept values its codec cannot encode', () => {
+    // @ts-expect-error Chat's encoder needs every field
+    const wide: TypedTrack<{ text: string }> = Chat;
+    const check = (writer: TypedTrackWriter<Chat>) => {
+      // @ts-expect-error nor does its writer widen
+      const widened: TypedTrackWriter<{ text: string }> = writer;
+      return widened;
+    };
+    expect([wide, check]).toHaveLength(2);
+  });
+
   it('types the callbacks by the codec', () => {
     createLatestValueReader({
       codec: Chat.codec,
@@ -405,6 +432,9 @@ describe('typed latest-value reader', () => {
     createLatestValueReader({ codec: Chat.codec, onValue: (value: number) => value });
     // @ts-expect-error a callback cannot require a field the codec never supplies
     createLatestValueReader({ codec: Chat.codec, onValue: (value: Chat & { extra: string }) => value.extra });
+    const raw = { codec: Chat.codec, onValue: (received: MoqtObject) => received.payload.byteLength };
+    // @ts-expect-error with a codec, onValue receives values, not objects
+    createLatestValueReader(raw);
   });
 });
 

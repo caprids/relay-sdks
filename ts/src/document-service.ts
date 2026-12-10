@@ -54,7 +54,7 @@ export interface TypedDocumentService<T> extends Omit<DocumentService, 'update'>
    * Replace the value, and send it if the relay is subscribed. It is encoded at once: a throw from the codec leaves the
    * current value in place. Returns at once.
    */
-  update(value: T): void;
+  update: (value: T) => void;
   /** The latest value, or `undefined` before the first. */
   readonly value: T | undefined;
 }
@@ -210,6 +210,9 @@ export function createCatalogService(
  * document goes out as a new group on every relay subscription, as {@link createCatalogService} does, and again on
  * every `update()` while the relay is subscribed. Nothing is sent before the first document, and an update without
  * relay demand only replaces it.
+ *
+ * On the writer of a typed track the document is a value, encoded with the track's codec. An omitted or `undefined`
+ * value means no document yet, as it does for bytes.
  */
 export function createDocumentService<T>(
   track: TypedTrackWriter<T>,
