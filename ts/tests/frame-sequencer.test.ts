@@ -779,6 +779,23 @@ describe('createFrameSequencer: reorderWindowUs, a straggler from the group befo
     expect(groupIds(sequencer.poll().frames)).toEqual([1]);
   });
 
+  it('keeps the end of a group that came while its late frame was the candidate, once a later frame of it takes over', () => {
+    const { state, clock, sequencer, put, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(sequencer.poll().frames).toEqual([]);
+    put(0, 905_000, 1);
+    sequencer.groupEnded(0);
+    // Object 1 is late too, and becomes the candidate in object 0's place.
+    expect(sequencer.poll().frames).toEqual([]);
+    expect(sequencer.stats.late).toBe(2);
+    clock.reset();
+    expect(groupIds(sequencer.poll().frames)).toEqual([0]);
+    // Group 0 is over, so group 1 is not held.
+    put(1, 1_000_000, 0);
+    expect(groupIds(sequencer.poll().frames)).toEqual([1]);
+  });
+
   it('drops it as behind once the window has passed, and the next group went out', () => {
     const { taken, stats } = straggler(20_000, 45_000);
     expect(taken).toEqual(inOrder.filter(([groupId, objectId]) => !(groupId === 0 && objectId === 46)));

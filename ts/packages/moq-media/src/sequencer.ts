@@ -758,6 +758,9 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
     if (!keyframeGrouping && cursor?.groupId === groupId) cursorOver = true;
     if (newestLate?.groupId === groupId) {
       newestLate.group[how] = true;
+      // Under frame grouping its later objects may be held apart; one of them may become the candidate in its place.
+      const held = groups.get(groupId);
+      if (held) held[how] = true;
       return;
     }
     if (floor !== undefined && groupId <= floor) return;
