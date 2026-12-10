@@ -28,8 +28,8 @@ export interface WebSocketFallbackReport {
   readonly reason: 'unavailable' | 'slow' | 'failed';
   /**
    * What the WebTransport dial failed with (the last one's, when it was dialed again while the WebSocket dial was in
-   * progress), or what refused it; or, once WebTransport was ready, an error saying the relay's SETUP had not arrived on
-   * it.
+   * progress), or what refused it; or, once WebTransport was ready, an error saying the relay's SETUP had not arrived
+   * on it.
    */
   readonly error?: unknown;
   /**
@@ -84,10 +84,11 @@ export function assertFallbackOptions(options: WebSocketFallbackOptions): number
 }
 
 /**
- * How long after a failed WebTransport handshake, while the WebSocket dial is still in progress, WebTransport is dialed
- * again; doubled after each further failure. A short path blip fails the handshake at once and can hold up the WebSocket
- * dial's TCP connect for seconds: the retry lets WebTransport carry the session once the path is back, instead of
- * waiting for the connection deadline. A WebSocket ready sooner, as on a network that blocks UDP, never sees one.
+ * How long after a failed WebTransport handshake, while the WebSocket dial is still in progress, WebTransport is
+ * dialed again; doubled after each further failure. A short path blip fails the handshake at once and can hold up the
+ * WebSocket dial's TCP connect for seconds: the retry lets WebTransport carry the session once the path is back,
+ * instead of waiting for the connection deadline. A WebSocket ready sooner, as on a network that blocks UDP, never sees
+ * one.
  */
 const WEBTRANSPORT_RETRY_MS = 1_000;
 
@@ -317,8 +318,8 @@ export class FallbackTransport implements MoqtTransport {
    * error, still `slow`, when WebTransport is ready but the relay's SETUP does not arrive on it in time; updated to
    * `failed` when a slow WebTransport handshake fails or the session moves to the WebSocket, and given each later
    * WebTransport dial's failure as its `error`; and given `toError` when the WebSocket dial fails, while the race is
-   * undecided. A WebTransport dial made again that then carries the session leaves it as it was. It does not change once one
-   * dial carries the session for good. `undefined` while WebTransport alone is dialing, or once it won alone.
+   * undecided. A WebTransport dial made again that then carries the session leaves it as it was. It does not change
+   * once one dial carries the session for good. `undefined` while WebTransport alone is dialing, or once it won alone.
    */
   get fallback(): WebSocketFallbackReport | undefined {
     return this.#fallback;
