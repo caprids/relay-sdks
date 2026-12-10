@@ -385,6 +385,12 @@ interface Pending {
 interface DecoderTimeline {
   /** Whether a frame was sent: a gap before the first is not the decoder's. */
   started: boolean;
+  /** The decoder timestamp of its first input, which a counting decoder counts on from. */
+  firstUs: number;
+  /** The exact length of the frames sent whose length was known when sent (an Opus packet's). */
+  sentUs: number;
+  /** Frames sent whose length was not known then: they count at the length the outputs give. */
+  sentFrames: number;
   /** The gaps taken out so far: a frame's timestamp less this is the decoder's. */
   shiftUs: number;
   /** From each decoder timestamp on, the shift that maps it back, oldest first; the first applies before the second. */
@@ -729,6 +735,9 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
   // Where the next frame should start, and the end of the newest frame decoded: anything earlier arrived late.
   let expectedUs: number | undefined;
   let lastDurationUs: number | undefined;
+  // The newest output's length unrounded, from its sample count: a 1,024-sample AAC frame at 48 kHz is 21,333 1/3 us,
+  // and a decoder's position summed from rounded lengths would drift from the samples it counts.
+  let exactDurationUs: number | undefined;
   // The newest frame's timestamp while its length is not known yet: a WebCodecs codec other than Opus learns frame
   // lengths from the first output, and the next frame's `expectedUs` follows from it once it has.
   let unmeasuredFromUs: number | undefined;
@@ -888,6 +897,9 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
     const opened = epoch;
     const mapping: DecoderTimeline = {
       started: false,
+      firstUs: 0,
+      sentUs: 0,
+      sentFrames: 0,
       shiftUs: 0,
       shifts: [{ fromUs: Number.NEGATIVE_INFINITY, shiftUs: 0 }],
     };
@@ -897,6 +909,9 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
         try {
           if (removed || opened !== epoch) return;
           if (data.duration > 0) lastDurationUs = data.duration;
+          if (data.numberOfFrames > 0 && data.sampleRate > 0) {
+            exactDurationUs = (data.numberOfFrames * MICROSECONDS_PER_SECOND) / data.sampleRate;
+          }
           // Outputs come in order: the shifts before this one's are done with.
           const { shifts } = mapping;
           while ((shifts[1]?.fromUs ?? Number.POSITIVE_INFINITY) <= data.timestamp + TIMESTAMP_TOLERANCE_US)
@@ -968,11 +983,19 @@ function createInput(context: AudioPlayerContext, options: AudioInputOptions, ho
     try {
       const current = decoder ?? openDecoder();
       const mapping = timeline as DecoderTimeline;
-      if (mapping.started && frame.gapUs > TIMESTAMP_TOLERANCE_US) {
-        mapping.shiftUs += frame.gapUs;
-        mapping.shifts.push({ fromUs: frame.timestampUs - mapping.shiftUs, shiftUs: mapping.shiftUs });
+      if (!mapping.started) mapping.firstUs = frame.timestampUs;
+      else if (frame.gapUs > TIMESTAMP_TOLERANCE_US) {
+        // The frame goes where the decoder's count has reached, from the exact lengths sent: shifts summed from gaps
+        // measured against rounded lengths drift a rounding per frame, and in time map outputs past pending cuts.
+        const frameUs = exactDurationUs ?? lastDurationUs ?? 0;
+        const decoderUs = Math.round(mapping.firstUs + mapping.sentUs + mapping.sentFrames * frameUs);
+        mapping.shiftUs = frame.timestampUs - decoderUs;
+        mapping.shifts.push({ fromUs: decoderUs, shiftUs: mapping.shiftUs });
       }
       mapping.started = true;
+      const sentUs = decoderConfig.codec === 'opus' ? opusPacketDurationUs(frame.payload) : undefined;
+      if (sentUs === undefined) mapping.sentFrames++;
+      else mapping.sentUs += sentUs;
       current.decode(
         new EncodedAudioChunk({ type: 'key', timestamp: frame.timestampUs - mapping.shiftUs, data: frame.payload })
       );

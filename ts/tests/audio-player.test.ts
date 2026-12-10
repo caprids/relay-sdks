@@ -969,6 +969,8 @@ describe('codecs without loss concealment (AAC)', () => {
     static instances: FakeAacDecoder[] = [];
     /** Hold output until `release()`, as a decoder still busy with it. */
     static hold = false;
+    /** Stamp output with its input's timestamp, as a decoder that keeps them does, rather than count on. */
+    static keepsTimestamps = false;
     held: (() => void)[] = [];
     state = 'unconfigured';
     decoded = 0;
@@ -985,7 +987,8 @@ describe('codecs without loss concealment (AAC)', () => {
       if (this.state !== 'configured') throw new Error('Not configured');
       const index = new DataView(chunk.data.buffer, chunk.data.byteOffset).getUint32(0);
       this.firstUs ??= chunk.timestamp;
-      const timestamp = this.firstUs + Math.round(this.decoded++ * AAC_FRAME_US);
+      const counted = this.firstUs + Math.round(this.decoded++ * AAC_FRAME_US);
+      const timestamp = FakeAacDecoder.keepsTimestamps ? chunk.timestamp : counted;
       const output = () =>
         this.init.output({
           timestamp,
@@ -1018,8 +1021,35 @@ describe('codecs without loss concealment (AAC)', () => {
   beforeEach(() => {
     FakeAacDecoder.instances = [];
     FakeAacDecoder.hold = false;
+    FakeAacDecoder.keepsTimestamps = false;
     vi.stubGlobal('AudioDecoder', FakeAacDecoder);
   });
+
+  // Every other frame lost, 4,000 times over: each gap is measured against a rounded frame length (21,333 us for
+  // 21,333 1/3), and a shift summed from them would drift 1/3 us a frame, past the tolerance a pending cut allows.
+  for (const keepsTimestamps of [false, true]) {
+    const decoderKind = keepsTimestamps ? 'a decoder that keeps timestamps' : 'a counting decoder';
+    it(`keeps output at its timestamp across many gaps, so a pending cut still finds it (${decoderKind})`, async () => {
+      FakeAacDecoder.keepsTimestamps = keepsTimestamps;
+      const { context, player } = await setUp();
+      const input = player.addInput({ decoderConfig: AAC });
+      const seen: number[] = [];
+      nodeOf(context).port.postMessage = (message: unknown) => {
+        const pcm = message as { type: string; timestampUs: number };
+        if (pcm.type === 'pcm') seen.push(pcm.timestampUs);
+      };
+      for (let n = 0; n < 4000; n++) input.push(aacFrame(n * 2));
+      expect(seen).toHaveLength(4000);
+      expect(Math.max(...seen.map((stamp, n) => Math.abs(stamp - aacUs(n * 2))))).toBeLessThanOrEqual(1);
+      expect(input.stats.decoderResets).toBe(0);
+      FakeAacDecoder.hold = true;
+      input.push(aacFrame(8000));
+      input.cut({ fromUs: aacUs(8000), untilUs: aacUs(8001) });
+      for (const decoder of FakeAacDecoder.instances) decoder.release();
+      expect(input.stats.cutUs).toBe(Math.round(AAC_FRAME_US));
+      expect(seen).toHaveLength(4000);
+    });
+  }
 
   it('takes its codec’s defaults for each option the application leaves unset', async () => {
     expect(audioPlayoutDefaults('opus')).toEqual({
