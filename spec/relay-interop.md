@@ -1068,8 +1068,12 @@ in the same pull request that changes both cores.
 These are limits of the browser's QUIC stack, not of moq-relay, recorded here with the other
 transport findings. The
 [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits) guide gives the application-facing
-rules. Observed in Chromium 147 (2026-09); they may change between versions, and other browsers are
-untested.
+rules.
+
+### Chromium 147 (2026-09)
+
+Observed in Chromium 147 (2026-09); they may change between versions, and other browsers are
+untested for these limits.
 
 - **Handshake idle timeout, about 4 s.** The effective connect deadline is the smaller of
   `connectTimeoutMs` and about 4 s of silence, so a longer `connectTimeoutMs` never fires on a
@@ -1084,6 +1088,45 @@ untested.
 The Python SDK's aioquic transport behaves differently: it survives outages until the relay's idle
 timeout (10 s from moq-relay 0.17.0, 30 s before), waits out the full connect deadline, and sends
 1200-byte Initials.
+
+### Mac Safari 27.2 (2026-12-09)
+
+- **Frozen incoming unidirectional stream limit (`MAX_STREAMS`).** A tester on Mac Safari 27.2 saw a
+  WebTransport subscriber stop receiving after about 2,800 streams (about 61 s with one group per
+  AAC frame), with the connection staying open and no error, close, or restart; WebSocket never
+  stalled.
+- **Bench reproduction.** Reproduced on Mac Safari 27.2 with no relay and no SDK, using a bare
+  `aioquic` WebTransport server opening 350-byte unidirectional streams on a timer and a page
+  accepting them:
+  - Safari grants 100 incoming unidirectional streams initially (`initial_max_streams_uni = 100`),
+    raises its `MAX_STREAMS` limit only while roughly the 50th to 100th streams of the connection
+    close, and never raises it again for the life of the connection.
+  - Across runs at 1, 10, 47, and 200 streams/s, the limit froze between 6,080 and 7,444 streams
+    (7,393 in orderly runs at 1, 10, and 47 streams/s; 7,384–7,386 at 200 streams/s): a lifetime
+    stream count, not a rate or duration limit.
+  - Server-reset streams and streams held open among the first 100 lowered the frozen limit (down to
+    6,080 when 1 in 10 streams was reset).
+  - Once the limit is spent, the server blocks on stream credit while the page's `WebTransport`
+    stays `ready` with no error; watched blocked for two minutes without recovering.
+  - Client-side stream handling did not move the limit: reading every stream to completion,
+    cancelling every stream, and never reading them all froze at 7,393. There is no client-side
+    workaround on WebTransport and no API exposing the limit.
+- **Effect on MoQ subscriptions.** moq-relay sends each group on its own unidirectional stream, so
+  the budget is spent per group across every track on the connection:
+
+  | Streams per second | Lasts, at 2,800 | Lasts, at 7,400 |
+  | --- | --- | --- |
+  | 47 (one group per AAC frame, `grouping: 'frame'`) | about 1 min | about 2.6 min |
+  | 1 (1 s audio groups, audio only) | about 47 min | about 2 h |
+
+  Longer groups postpone the stall without removing it, and the publisher chooses the grouping, not
+  the subscriber. Because WebTransport connects and completes SETUP before stalling,
+  `withWebSocketFallback()` keeps it; Safari applications must pass `createWebSocketTransport()`
+  directly ([Safari](../docs/guides/connecting.md#safari)).
+- **Limits of the evidence.** Only Mac Safari 27.2 was measured; iOS Safari and other Safari
+  versions were not tested. The bench never froze as low as the tester's 2,800; that relay traffic
+  at join freezes the limit lower is an inference, not measured against a relay. No Apple or WebKit
+  bug has been filed yet, so there is no bug link to cite.
 
 ## QMux over WebSocket
 

@@ -77,6 +77,8 @@ Objects on different group streams can arrive out of order after packet loss. Co
 
 Always pass `mediaSubscribeParameters('audio' | 'video')` on media subscriptions so the relay prioritizes audio (`16`) ahead of video (`96`) on a congested downlink.
 
+If your page supports Safari, pass `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport` rather than `withWebSocketFallback()`: each group travels on its own unidirectional stream, so one-group-per-frame audio (`grouping: 'frame'`, about 47 streams/s for AAC) hits Safari's fixed WebTransport incoming stream limit in roughly a minute or two and stalls silently ([Safari](connecting.md#safari)).
+
 ```ts
 import { createFrameSequencer, createPlayoutClock } from '@caprid/moq-media';
 import { createFrameReader, mediaSubscribeParameters } from '@caprid/relay/media';
