@@ -16,12 +16,19 @@ players ([browser audio & video](https://www.caprid.com/docs/media/browser/)).
   (verified in Chromium and Firefox 155+).
 - **Node 24+**: import from `@caprid/relay/node`, which connects over native QUIC through
   `@caprid/relay-quic` ([Node](#node)).
-- **Networks without UDP / Safari**: pass
+- **Networks without UDP**: pass
   [`@caprid/relay-websocket`](https://github.com/caprids/relay-sdks/blob/main/ts/packages/relay-websocket/README.md)'s
-  `withWebSocketFallback()` or `createWebSocketTransport()` as `createTransport` to run QMux over
-  WebSocket on TCP 443 ([networks without UDP](https://www.caprid.com/docs/relay/connecting/#networks-without-udp-typescript)).
+  `withWebSocketFallback()` as `createTransport` to fall back to QMux over WebSocket on TCP 443
+  ([networks without UDP](https://www.caprid.com/docs/relay/connecting/#networks-without-udp-typescript)).
+- **Safari**: the SDK uses WebTransport there by default, and on Mac Safari 27.2 that connects and
+  then stalls silently once Safari's fixed incoming stream limit is spent. The SDK does not switch
+  for you: configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport`
+  for Safari in your application. `withWebSocketFallback()` does not catch the stall
+  ([Safari](https://github.com/caprids/relay-sdks/blob/main/ts/GUIDE.md#safari)).
 - **Credentials**: a short-lived Relay JWT authorized for the namespace you use (and an explicit
   `url` only for a relay other than the hosted one). The SDK consumes tokens; it does not issue them.
+- **TypeScript 5.2+**: the type declarations reference `lib="esnext.disposable"` for `await using`. Your own `lib`
+  setting does not need to include it. Older TypeScript versions require `skipLibCheck: true`.
 
 ## Install
 
@@ -34,7 +41,7 @@ Optional companion packages (install matching versions):
 | Package | When to add it |
 | --- | --- |
 | `@caprid/relay-quic` | Node 24+ native QUIC transport (`@caprid/relay/node`) |
-| `@caprid/relay-websocket` | Fallback over TCP 443 for Safari or UDP-blocked networks |
+| `@caprid/relay-websocket` | Opt-in QMux over WebSocket on TCP 443, for UDP-blocked networks or Safari |
 | `@caprid/moq-media` | Live browser audio/video players, LOC framing, MSF catalogs |
 | `@caprid/moq-mediabunny` | Publish existing media files with Mediabunny |
 
@@ -62,6 +69,14 @@ await ticker.writeText('hello from @caprid/relay');
 console.log(await arrived);
 subscriber.close();
 await publisher.close();
+```
+
+In Node and current Chromium and Firefox, `await using` replaces the two `close()` calls and closes each connection
+when the block exits, including when it throws (not every Safari version supports explicit resource management yet):
+
+```ts
+await using publisher = await connectSupervisedPublisher({ namespace, getToken });
+await using subscriber = await connectSupervisedSubscriber({ getToken });
 ```
 
 With no `url`, each connection dials the hosted Relay (`https://relay.mux.global`) rooted at the
@@ -142,7 +157,7 @@ groups; its [README](https://github.com/caprids/relay-sdks/blob/main/ts/examples
 relay does with it. The behavior contract is in
 [served namespaces](https://github.com/caprids/relay-sdks/blob/main/spec/behavior.md#served-namespaces).
 
-The relay keeps a request stream open for each track it holds (30 s on moq-relay 0.17.9), more than QUIC's usual 100
+The relay keeps a request stream open for each track it holds while caching it, which exceeds QUIC's usual 100
 once a mapper is busy. `serveNamespace` raises the connection's stream credit to match, with no option, on
 `@caprid/relay-quic` (Node's default transport). Over WebSocket the credit stays 100, so serve from Node over native
 QUIC. See
@@ -254,8 +269,7 @@ install matching versions. A release supports:
 
 - browsers with WebTransport, and Node 24 or later on the platforms `@caprid/relay-quic` ships
   binaries for (Linux x64 and arm64 with glibc or musl, macOS arm64 and x64, Windows x64).
-- MOQT draft 22 (`moqt-22`), with draft 20 (`moqt-20`) as an offered fallback, against moq-relay
-  0.15.4 or later.
+- MOQT draft 22 (`moqt-22`), with draft 20 (`moqt-20`) as an offered fallback.
 
 ## Documentation
 

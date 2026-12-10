@@ -20,7 +20,7 @@ import {
   createPlayoutClock,
   createVideoPlayer,
   LOC_VIDEO_CONFIG,
-  type MsfCatalogTrack,
+  type MsfVideoCatalogTrack,
   type PlayoutClock,
   parseMsfCatalog,
   type SequencedFrame,
@@ -78,7 +78,7 @@ const rgb = ([red, green, blue]: number[]) => `rgb(${red}, ${green}, ${blue})`;
 async function readVideoTrack(subscriber: RelaySubscriber, namespace: readonly string[]) {
   let subscription: RelaySubscription | undefined;
   try {
-    return await new Promise<MsfCatalogTrack>((resolve, reject) => {
+    return await new Promise<MsfVideoCatalogTrack>((resolve, reject) => {
       subscription = subscriber.subscribe(
         { namespace: [...namespace], track: CATALOG_TRACK },
         {
@@ -86,7 +86,7 @@ async function readVideoTrack(subscriber: RelaySubscriber, namespace: readonly s
             if (object.status !== 'normal') return;
             const { tracks } = parseMsfCatalog(object.payload, { catalogNamespace: namespace });
             const track = tracks.find((candidate) => candidate.name === VIDEO_TRACK);
-            if (track) resolve(track);
+            if (track?.kind === 'video') resolve(track);
             else reject(new Error('The catalog lists no video track'));
           },
           onError: reject,

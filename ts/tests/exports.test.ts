@@ -26,18 +26,27 @@ describe('public vocabulary', () => {
   it('exports one entry point per connection kind', () => {
     expect(Object.keys(relay).sort()).toEqual([
       'DEFAULT_ENDPOINT',
+      'DEFAULT_PUBLISHER_PRIORITY',
+      'OBJECT_DELIVERY_TIMEOUT',
       'RelayError',
       'SNAPSHOT_LIMIT_MS',
       'SNAPSHOT_QUIET_MS',
+      'SUBGROUP_DELIVERY_TIMEOUT',
       'SubscriptionConnectionClosedError',
       'SubscriptionOverflowError',
       'SubscriptionRequestError',
+      'bytesProperty',
       'connectRelay',
       'connectRelayPublisher',
       'connectRelaySubscriber',
       'connectSupervisedPublisher',
       'connectSupervisedRelay',
       'connectSupervisedSubscriber',
+      'defineTrack',
+      'intProperty',
+      'jsonCodec',
+      'prop',
+      'publisherPriorityOf',
       'readJSON',
       'readText',
       'roomEndpoint',
@@ -74,6 +83,7 @@ describe('public vocabulary', () => {
       framing: true,
       maxAgeSupported: true,
       close: true,
+      [Symbol.dispose]: true,
     } satisfies Record<keyof RelaySubscriber, true>;
     const publisher = {
       registerTrack: true,
@@ -84,6 +94,7 @@ describe('public vocabulary', () => {
       expiresAt: true,
       framing: true,
       close: true,
+      [Symbol.asyncDispose]: true,
     } satisfies Record<keyof RelayPublisher, true>;
     const writer = {
       hasDemand: true,
@@ -94,6 +105,7 @@ describe('public vocabulary', () => {
       writeText: true,
       writeJSON: true,
       close: true,
+      abort: true,
     } satisfies Record<keyof RelayTrackWriter, true>;
     expect(subscriber).not.toHaveProperty('tracks');
     expect(publisher).not.toHaveProperty('publish');

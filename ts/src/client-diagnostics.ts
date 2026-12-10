@@ -5,7 +5,7 @@ import { OBJECT_DELIVERY_TIMEOUT } from './delivery-timeouts.js';
 import { createFrameWriter, type Frame, type FrameWriter } from './frame-writer.js';
 import { encodeJSON, readJSON } from './payload.js';
 import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
-import type { SupervisedSubscriber } from './supervised-subscriber.js';
+import type { SupervisedSubscriber, WantHandlers, WantOptions } from './supervised-subscriber.js';
 import { DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY } from './validation.js';
 import { SDK_VERSION } from './version.js';
 
@@ -467,7 +467,9 @@ const SEEN_LIMIT = 4 * DEFAULT_KEEP_EVENTS;
  * ```
  */
 export function followDiagnostics(
-  subscriber: Pick<SupervisedSubscriber, 'want' | 'unwant'>,
+  subscriber: Pick<SupervisedSubscriber, 'unwant'> & {
+    want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  },
   options: FollowDiagnosticsOptions,
   handlers: FollowDiagnosticsHandlers,
 ): () => void {

@@ -1,6 +1,8 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * The supervised publisher: one publisher connection at a time, replaced with backoff whenever it ends, each serving
- * the application's root namespace plus a fresh generation field. Track writers outlive the connections: the
+ * the application's root namespace plus a fresh generation field, or with `generations: false` the root itself on
+ * every connection. Track writers outlive the connections: the
  * application registers a track once and keeps writing to the same writer, which binds to each generation's track in
  * turn. Nothing written is replayed onto a new generation; a write made while no generation is up fails at once with
  * `RECONNECTING`. See spec/behavior.md, "Supervised connections".
@@ -8,10 +10,12 @@
 import type { Diagnostics } from './client-diagnostics.js';
 import type { ConnectRelayOptions, RelaySessionHooks, TransportFraming } from './connect-session.js';
 import { diagnosticsOption } from './diagnostics-report.js';
+import { asyncDisposable } from './disposal.js';
 import {
   type ConnectRelayPublisherOptions,
   connectRelayPublisher,
   type RegisterTrackOptions,
+  type RegisterTypedTrackOptions,
   type RelayPublisher,
   type RelayTrackWriter,
 } from './publish.js';
@@ -25,15 +29,31 @@ import {
   type SupervisionBackoff,
 } from './supervision.js';
 import { createSupervisor } from './supervisor.js';
+import type { TypedTrackWriter } from './typed-track.js';
 import { namespaceFields } from './validation.js';
 
 /** Options for `connectSupervisedPublisher`: the shared connection options, the root namespace and the policy. */
 export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
   /**
    * The root namespace. Each connection serves the root followed by one generation field the SDK chooses, so the
-   * token must grant the root, not just one namespace under it.
+   * token must grant the root, not just one namespace under it. With `generations: false`, every connection serves the
+   * root itself.
    */
   namespace: readonly string[];
+  /**
+   * Whether each connection serves the root followed by its generation field (`true`, the default), or every
+   * connection serves the root itself (`false`).
+   *
+   * Keep the default when viewers are SDK wants with `generations: true`: rotations cut over make-before-break, and a
+   * reconnect never serves a dead connection's cached objects. Set `false` for viewers that subscribe to the root
+   * directly (such as Rust or `@moq/watch` clients, or SDK wants with `generations` off). On a rotation, the
+   * replacement announces the root while the old connection still serves, and the old connection closes once every track
+   * has moved. Each track's Group IDs continue across connections instead of restarting at 0. If you self-host your
+   * relay, it must prefer the newest announcer when two publishers share a namespace. Viewers on the old connection get `PUBLISH_DONE` when it closes
+   * and must resubscribe, so they see a brief gap instead of a make-before-break cutover. See spec/behavior.md,
+   * "Supervised publisher". Default `true`.
+   */
+  generations?: boolean;
   /** Backoff between connection attempts. Default from 500 ms, doubling up to 10 s, with jitter. */
   reconnect?: SupervisionBackoff;
   /**
@@ -71,7 +91,7 @@ export interface ConnectSupervisedPublisherOptions extends ConnectRelayOptions {
 export interface PublisherGeneration {
   /** The generation field: start time in fixed-width base 36, then four random characters, so it sorts by age. */
   generation: string;
-  /** The namespace this generation serves: the root followed by `generation`. */
+  /** The namespace this generation serves: the root followed by `generation`, or with `generations: false` the root. */
   namespace: string[];
 }
 
@@ -100,6 +120,8 @@ export interface SupervisedPublisher {
    * a frame writer treats it as an interruption and resumes at the next keyframe.
    */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /** With a typed track (see `defineTrack`), the writer also takes its values: `writeValue`, on it and on its groups. */
+  registerTrack<T>(options: RegisterTypedTrackOptions<T>): TypedTrackWriter<T>;
   /** Resolves once the supervisor stops: `close()`, the signal, or a failure it does not retry. Never rejects. */
   readonly closed: Promise<{
     /** The failure that stopped the supervisor, or the signal's reason; absent after `close()`. */
@@ -114,6 +136,11 @@ export interface SupervisedPublisher {
   rotate(): void;
   /** Stop reconnecting and close the live generation as `RelayPublisher.close()` does. Idempotent. */
   close(): Promise<void>;
+  /**
+   * Calls `close()` when an `await using` block exits, including when the block throws. Installed only where the
+   * runtime defines `Symbol.asyncDispose`.
+   */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -143,6 +170,7 @@ export async function superviseRelayPublisher(
   }
   const {
     namespace: given,
+    generations = true,
     reconnect,
     rotateBeforeMs: rotateBefore,
     allowGoawayHostChange,
@@ -154,8 +182,11 @@ export async function superviseRelayPublisher(
   } = options;
   const reporting = diagnosticsOption(diagnostics)?.scope('publisher');
   const root = namespaceFields(given);
+  if (typeof generations !== 'boolean') throw new TypeError('generations must be a boolean');
   // A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
-  namespaceFields([...root, newGeneration()]);
+  if (generations) namespaceFields([...root, newGeneration()]);
+  /** The namespace a connection with `generation` serves. */
+  const served = (generation: string) => (generations ? [...root, generation] : [...root]);
   const backoff = backoffOptions('reconnect', reconnect, RECONNECT_BACKOFF);
   const rotateBeforeMs = rotateBeforeOption(rotateBefore);
   goawayHostOption(allowGoawayHostChange);
@@ -163,8 +194,8 @@ export async function superviseRelayPublisher(
 
   const supervisor = createSupervisor<ConnectRelayOptions>(
     async (attempt, generation) => {
-      // A publisher connection announces one namespace, chosen as it connects: this generation's.
-      const namespace = [...root, generation];
+      // A publisher connection announces one namespace, chosen as it connects: this generation's, or the root.
+      const namespace = served(generation);
       const publisher = await connect({ ...attempt, namespace });
       return {
         publish(announced) {
@@ -172,7 +203,8 @@ export async function superviseRelayPublisher(
             throw new RangeError('A publisher connection serves only the namespace it connected with');
           }
           return {
-            registerTrack: (trackOptions) => publisher.registerTrack(trackOptions),
+            // Supervised tracks register by name on each generation.
+            registerTrack: (trackOptions: RegisterTrackOptions) => publisher.registerTrack(trackOptions),
             closed: publisher.closed,
             close: () => publisher.close(),
           };
@@ -194,18 +226,18 @@ export async function superviseRelayPublisher(
       allowGoawayHostChange,
       onStatus,
       onGeneration: onGeneration
-        ? (generation) => onGeneration({ generation, namespace: [...root, generation] })
+        ? (generation) => onGeneration({ generation, namespace: served(generation) })
         : undefined,
       diagnostics: reporting,
     },
   );
-  const publication = supervisor.publish(root);
+  const publication = supervisor.publish(root, generations);
   await supervisor.start();
 
-  return {
+  return asyncDisposable<SupervisedPublisher>({
     get generation() {
       const generation = supervisor.generation;
-      return generation === undefined ? undefined : { generation, namespace: [...root, generation] };
+      return generation === undefined ? undefined : { generation, namespace: served(generation) };
     },
     get framing() {
       return supervisor.framing;
@@ -214,9 +246,9 @@ export async function superviseRelayPublisher(
       return supervisor.status;
     },
     closed: supervisor.closed,
-    registerTrack: (trackOptions: RegisterTrackOptions): RelayTrackWriter => publication.registerTrack(trackOptions),
+    registerTrack: publication.registerTrack,
     rotate: () => supervisor.rotate(),
     // A throwing onStatus reporting `closed` rejects the promise rather than throwing from the call.
     close: async () => supervisor.stop({}),
-  };
+  });
 }

@@ -114,6 +114,12 @@ depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:conformance:websocket:browsers"
 
+[tasks."ts:bench:websocket-audio"]
+description = "Opt-in bench of a Chromium publisher's audio behind its video over QMux on WebSocket, through a shaped link (WS_AUDIO_* settings; WS_AUDIO_NETNS needs sudo)"
+depends = ["ts:install"]
+dir = "ts"
+run = "pnpm bench:websocket-audio"
+
 # Only @caprid/relay-quic's native addon needs Rust, so the tasks that build or lint it (these two, the live smoke test
 # and the mux-global example) bring their own toolchain and nothing else installs one: `pnpm check` builds no Rust.
 [tasks."ts:test:conformance:node"]

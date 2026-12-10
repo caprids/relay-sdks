@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
-from moq_core import KeyValuePair, MoqtObject, PublishDone, SubgroupEnd, SubgroupReset, SubscribeOk
+from moq_core import KeyValuePair, MoqtObject, PublishDone, SubgroupEnd, SubgroupReset, SubscribeOk, int_property
 
 from .cancellation import CancellationToken
 from .errors import RelayError
@@ -447,24 +447,17 @@ _LOC_TIMESTAMP = 0x10
 _LOC_TIMESCALE = 0x08
 
 
-def _integer_property(properties: Sequence[KeyValuePair] | None, kind: int) -> int | None:
-    for prop in properties or ():
-        if prop.type == kind and isinstance(prop.value, int) and not isinstance(prop.value, bool):
-            return prop.value
-    return None
-
-
 def media_time_ms(
     properties: Sequence[KeyValuePair] | None, track_properties: Sequence[KeyValuePair] | None = None
 ) -> float | None:
     """An object's media time in milliseconds: its LOC Timestamp (0x10) in the Timescale (0x08) its own properties
     declare, else the track's, else microseconds (LOC's default). ``None`` without a Timestamp."""
-    timestamp = _integer_property(properties, _LOC_TIMESTAMP)
+    timestamp = int_property(properties or (), _LOC_TIMESTAMP)
     if timestamp is None:
         return None
-    timescale = _integer_property(properties, _LOC_TIMESCALE)
+    timescale = int_property(properties or (), _LOC_TIMESCALE)
     if timescale is None:
-        timescale = _integer_property(track_properties, _LOC_TIMESCALE)
+        timescale = int_property(track_properties or (), _LOC_TIMESCALE)
     return timestamp * 1000 / (timescale if timescale and timescale > 0 else 1_000_000)
 
 

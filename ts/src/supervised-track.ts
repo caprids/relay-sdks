@@ -6,7 +6,15 @@ import { RelayError } from './errors.js';
 import type { PublishProperty, RegisterTrackOptions, RelayGroupWriter, RelayTrackWriter } from './publish.js';
 import { CLOSURE_GRACE_MS } from './subscription.js';
 import { objectPropertyPairs, payloadBytes } from './validation.js';
-import { CALL_STARTED_AT, type CallStarted, type MaybeMovedOff, MOVED_OFF, now } from './write-slot.js';
+import {
+  CALL_STARTED_AT,
+  type CallStarted,
+  continueGroups,
+  type GroupSequence,
+  type MaybeMovedOff,
+  MOVED_OFF,
+  now,
+} from './write-slot.js';
 
 /** One publication on one connection, as the tracks it serves see it. */
 export interface TrackGeneration {
@@ -106,9 +114,16 @@ export class SupervisedTrack {
   #demandListeners = new Set<(value: boolean | undefined) => void>();
 
   readonly options: RegisterTrackOptions;
+  /**
+   * The track's Group IDs across generations, when every generation serves the same namespace: each generation's
+   * writer numbers on from where the last one stopped, since to a subscriber it is one track. `undefined` when each
+   * generation is a namespace of its own, numbered from 0.
+   */
+  readonly #groups: GroupSequence | undefined;
 
-  constructor(options: RegisterTrackOptions, release: () => void) {
+  constructor(options: RegisterTrackOptions, release: () => void, continuous = false) {
     this.options = options;
+    this.#groups = continuous ? { next: 0 } : undefined;
     const track = this;
     /** Run `operation` on the live generation's writer, mapping an interruption by the connection's end. */
     const onLive = async <T>(
@@ -196,20 +211,26 @@ export class SupervisedTrack {
       },
       writeText: (text, options?: WriteOptions) => onLive((writer) => writer.writeText(text, options)),
       writeJSON: (value, options?: WriteOptions) => onLive((writer) => writer.writeJSON(value, options)),
-      close: () => {
-        if (track.#closed) return;
-        track.#closed = true;
-        release();
-        track.#binding?.writer.close();
-        track.#binding = undefined;
-        for (const retired of track.#retired.values()) retired.close();
-        track.#retired.clear();
-        // Closing the writers ended their groups: none holds a rotating generation open any more.
-        for (const release of [...track.#groupHolds]) release();
-        track.#dropPending(true);
-        track.#endDemand();
-      },
+      close: () => track.#end(release, (writer) => writer.close()),
+      abort: (reason) => track.#end(release, (writer) => writer.abort(reason)),
     };
+  }
+
+  /** The application ended the track: end every generation's writer with `end`, then the track. */
+  #end(release: () => void, end: (writer: RelayTrackWriter) => void): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    release();
+    if (this.#binding) end(this.#binding.writer);
+    this.#binding = undefined;
+    for (const retired of this.#retired.values()) end(retired);
+    this.#retired.clear();
+    // Ending the writers ended their groups: none holds a rotating generation open any more.
+    for (const hold of [...this.#groupHolds]) hold();
+    const pending = this.#pending;
+    if (pending) end(pending.writer);
+    this.#dropPending();
+    this.#endDemand();
   }
 
   /** Register this track on a new generation. A registration the new connection refuses leaves it unbound. */
@@ -217,7 +238,7 @@ export class SupervisedTrack {
     if (this.#closed) return;
     let writer: RelayTrackWriter;
     try {
-      writer = generation.publisher.registerTrack(this.options);
+      writer = this.#register(generation);
     } catch {
       // Its arguments were checked when the application registered it, so only the connection's end lands here.
       return;
@@ -238,7 +259,7 @@ export class SupervisedTrack {
     }
     let writer: RelayTrackWriter;
     try {
-      writer = generation.publisher.registerTrack(this.options);
+      writer = this.#register(generation);
     } catch {
       // As in `bind`: only the new connection's end lands here.
       return Promise.resolve();
@@ -248,6 +269,13 @@ export class SupervisedTrack {
       void this.#follow(generation, writer);
       this.#maybeMove();
     });
+  }
+
+  /** Register the track on `generation`, numbering its groups on from the last generation's when they share one. */
+  #register(generation: TrackGeneration): RelayTrackWriter {
+    const writer = generation.publisher.registerTrack(this.options);
+    if (this.#groups) continueGroups(writer, this.#groups);
+    return writer;
   }
 
   /** The rotation closed `generation`: nothing on it is left to close with the track. */
@@ -265,7 +293,7 @@ export class SupervisedTrack {
     const pending = this.#pending;
     if (!pending) return;
     if (pending.generation.ended) {
-      this.#dropPending(false);
+      this.#dropPending();
       return;
     }
     const binding = this.#binding;
@@ -283,18 +311,17 @@ export class SupervisedTrack {
     pending.moved();
   }
 
-  /** Give up the pending generation, closing its writer when the track itself closed. */
-  #dropPending(close: boolean): void {
+  /** Give up the pending generation; a writer the track itself ended was ended by then. */
+  #dropPending(): void {
     const pending = this.#pending;
     if (!pending) return;
     this.#pending = undefined;
-    if (close) pending.writer.close();
     pending.moved();
   }
 
   /** The generation ended: writes fail with RECONNECTING until the next one binds. */
   unbind(generation: TrackGeneration): void {
-    if (this.#pending?.generation === generation) this.#dropPending(false);
+    if (this.#pending?.generation === generation) this.#dropPending();
     if (this.#binding?.generation !== generation) return;
     this.#binding = undefined;
     this.#emitDemand(false);
@@ -306,7 +333,7 @@ export class SupervisedTrack {
     if (this.#closed) return;
     this.#closed = true;
     this.#binding = undefined;
-    this.#dropPending(false);
+    this.#dropPending();
     this.#endDemand();
   }
 

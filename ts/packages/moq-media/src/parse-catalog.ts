@@ -12,8 +12,8 @@ function pruneUndefined<T extends object>(value: T): { [K in keyof T]?: Exclude<
   };
 }
 
-/** One track object of an independent MSF catalog (msf-01 §5.2), as `parseMsfCatalog` reads it. */
-export interface MsfCatalogTrack {
+/** The fields every track object of an independent MSF catalog (msf-01 §5.2) has, whatever its {@link MsfCatalogTrack.kind}. */
+interface MsfCatalogTrackFields {
   /** Namespace tuple: the track's own slash-joined `namespace` split into fields, else the catalog track's. */
   namespace: string[];
   /** Track name, as declared. */
@@ -22,10 +22,22 @@ export interface MsfCatalogTrack {
   packaging: string;
   /** `false` when absent. */
   isLive: boolean;
-  /** MSF role (§5.2.6), e.g. `'video'`, `'audio'` or `'data'`. */
-  role?: string;
-  /** WebCodecs registry codec string. */
-  codec?: string;
+  /** Bits per second; integral values only. */
+  bitrate?: number;
+  /** Render group (§5.2.11): tracks sharing one are meant to play together; integral values only. */
+  renderGroup?: number;
+  /** Alternate group (§5.2.12): tracks sharing one are alternate versions of one content; integral values only. */
+  altGroup?: number;
+  /** MIME type (§5.2.19), e.g. `'application/json'` on a media timeline track. */
+  mimetype?: string;
+  /** Names of the tracks this one depends on (§5.2.14), its string items only. */
+  depends?: string[];
+  /** Decoder init data, resolved from `initRef` through the catalog's inline `initDataList`. */
+  initData?: Uint8Array;
+}
+
+/** The video fields of a catalog track, as `parseMsfCatalog` reads them. */
+interface MsfVideoFields {
   /** Width in pixels; integral values only. */
   width?: number;
   /** Height in pixels; integral values only. */
@@ -43,23 +55,59 @@ export interface MsfCatalogTrack {
    * when it is a boolean. Absent means false.
    */
   flip?: boolean;
+}
+
+/** The audio fields of a catalog track, as `parseMsfCatalog` reads them. */
+interface MsfAudioFields {
   /** Audio sample rate in hertz; integral values only. */
   samplerate?: number;
   /** Channel config string, e.g. `'2'` or `'5.1'`. */
   channelConfig?: string;
-  /** Bits per second; integral values only. */
-  bitrate?: number;
-  /** Render group (§5.2.11): tracks sharing one are meant to play together; integral values only. */
-  renderGroup?: number;
-  /** Alternate group (§5.2.12): tracks sharing one are alternate versions of one content; integral values only. */
-  altGroup?: number;
-  /** MIME type (§5.2.19), e.g. `'application/json'` on a media timeline track. */
-  mimetype?: string;
-  /** Names of the tracks this one depends on (§5.2.14), its string items only. */
-  depends?: string[];
-  /** Decoder init data, resolved from `initRef` through the catalog's inline `initDataList`. */
-  initData?: Uint8Array;
 }
+
+/** The other role's fields, never set on a media track, so they can be read without narrowing first. */
+type Absent<T> = { [K in keyof T]?: undefined };
+
+/** A catalog track with role `'video'` and a codec: one a player can build a video decoder for. */
+export interface MsfVideoCatalogTrack extends MsfCatalogTrackFields, MsfVideoFields, Absent<MsfAudioFields> {
+  /** Which arm of {@link MsfCatalogTrack} this is. */
+  kind: 'video';
+  /** MSF role (§5.2.6). */
+  role: 'video';
+  /** WebCodecs registry codec string; never empty. */
+  codec: string;
+}
+
+/** A catalog track with role `'audio'` and a codec: one a player can build an audio decoder for. */
+export interface MsfAudioCatalogTrack extends MsfCatalogTrackFields, MsfAudioFields, Absent<MsfVideoFields> {
+  /** Which arm of {@link MsfCatalogTrack} this is. */
+  kind: 'audio';
+  /** MSF role (§5.2.6). */
+  role: 'audio';
+  /** WebCodecs registry codec string; never empty. */
+  codec: string;
+}
+
+/**
+ * Any other catalog track: a data track, a track with another role or none, or a `'video'` or `'audio'` track that
+ * declares no codec (or an empty one), which no decoder can be built for. Every field the reader understands is kept.
+ */
+export interface MsfOtherCatalogTrack extends MsfCatalogTrackFields, MsfVideoFields, MsfAudioFields {
+  /** Which arm of {@link MsfCatalogTrack} this is. */
+  kind: 'other';
+  /** MSF role (§5.2.6) as declared, e.g. `'data'`; may be `'video'` or `'audio'` on a track without a codec. */
+  role?: string;
+  /** Codec string as declared. */
+  codec?: string;
+}
+
+/**
+ * One track object of an independent MSF catalog (msf-01 §5.2), as `parseMsfCatalog` reads it. Narrow on `kind`, not
+ * `role`: a `'video'` or `'audio'` track that declares a codec is an {@link MsfVideoCatalogTrack} or
+ * {@link MsfAudioCatalogTrack}, with the codec typed as present; every other track, including a media track without a
+ * codec, is an {@link MsfOtherCatalogTrack} with its declared `role`.
+ */
+export type MsfCatalogTrack = MsfVideoCatalogTrack | MsfAudioCatalogTrack | MsfOtherCatalogTrack;
 
 /** An independent MSF catalog (msf-01 §5.1), as `parseMsfCatalog` reads it. */
 export interface MsfCatalog {
@@ -134,22 +182,12 @@ function parseCatalogTrack(
   if (!isString(name)) return null;
 
   const initRef = string(raw['initRef']);
-
-  return {
+  const fields: MsfCatalogTrackFields = {
     namespace: isString(raw['namespace']) ? parseNamespaceString(raw['namespace']) : [...catalogNamespace],
     name,
     packaging: string(raw['packaging']) ?? '',
     isLive: raw['isLive'] === true,
     ...pruneUndefined({
-      role: string(raw['role']),
-      codec: string(raw['codec']),
-      width: integer(raw['width']),
-      height: integer(raw['height']),
-      framerate: number(raw['framerate']),
-      rotation: rotation(raw['rotation']),
-      flip: boolean(raw['flip']),
-      samplerate: integer(raw['samplerate']),
-      channelConfig: string(raw['channelConfig']),
       bitrate: integer(raw['bitrate']),
       renderGroup: integer(raw['renderGroup']),
       altGroup: integer(raw['altGroup']),
@@ -158,6 +196,26 @@ function parseCatalogTrack(
       initData: initRef === undefined ? undefined : initDataList.get(initRef),
     }),
   };
+  const video: MsfVideoFields = pruneUndefined({
+    width: integer(raw['width']),
+    height: integer(raw['height']),
+    framerate: number(raw['framerate']),
+    rotation: rotation(raw['rotation']),
+    flip: boolean(raw['flip']),
+  });
+  const audio: MsfAudioFields = pruneUndefined({
+    samplerate: integer(raw['samplerate']),
+    channelConfig: string(raw['channelConfig']),
+  });
+  const role = string(raw['role']);
+  const codec = string(raw['codec']);
+
+  // A media track is typed as one only when a decoder can be built for it; without a codec it is kept as 'other'.
+  if (codec) {
+    if (role === 'video') return { kind: 'video', ...fields, role, codec, ...video };
+    if (role === 'audio') return { kind: 'audio', ...fields, role, codec, ...audio };
+  }
+  return { kind: 'other', ...fields, ...pruneUndefined({ role, codec }), ...video, ...audio };
 }
 
 // §5.1.1: a subscriber MUST NOT parse a catalog version it does not understand. Versions follow the 'draft-XX'

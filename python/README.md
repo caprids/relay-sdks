@@ -45,7 +45,8 @@ A connect call with no `url` dials the hosted Relay, `https://relay.mux.global`,
 root as the path. A token rooted at `acme/rooms/42` connects to
 `https://relay.mux.global/acme/rooms/42`. The SDK reads the root from the token without verifying
 it, and the relay verifies the token. Name namespaces relative to the root: `["p", "a"]`, not
-`["acme", "rooms", "42", "p", "a"]`. The connection cannot reach outside that root. A token that is
+`["acme", "rooms", "42", "p", "a"]`. A namespace is a list or tuple of fields (the `Namespace` type), never a
+slash path: a type checker refuses `"p/a"`, and at run time it raises `TypeError`. The connection cannot reach outside that root. A token that is
 not a JWT, or has no `root` claim, raises `TypeError` before anything connects and tells you to pass
 `url` ([token-rooted endpoint](../spec/behavior.md#token-rooted-endpoint)).
 
@@ -177,7 +178,7 @@ mise run python:install
 
 The combined demo starts both sides in one process. Its subscriber is the same
 [supervised subscriber](#stay-connected-supervised-connections) `want`, which retries request error
-16 `unroutable` (`404 Broadcast not found` on relays before 0.15.8) with capped backoff. The
+16 `unroutable` with capped backoff. The
 publisher retries a write only when the write deadline expired before any bytes were sent. Once
 a write starts sending, a failure stops the run. The demo never replays bytes the relay may already
 hold.
@@ -590,19 +591,31 @@ subscriber.want(
 
 The supervised publisher reconnects with backoff, from 0.5 s up to 10 s, whenever its connection
 ends. Each connection is a new **generation** with its own namespace: the root plus a field that sorts
-by start time. Each generation gets a fresh namespace because moq-relay 0.17.0 never hands existing
+by start time. Each generation gets a fresh namespace because the relay never hands existing
 subscriptions to a reconnected publisher, and can keep serving a dead one's cached objects
-([publisher recovery](../spec/publisher-recovery.md)). The publisher registers every track again on
-each generation. It never replays writes. While no generation is up, a write raises `RECONNECTING` at
-once, and so does an operation that the connection's end interrupted. Write the next object, or the
-next keyframe, when the publisher is live again. A `caprid_relay.media.FrameWriter` on a supervised
-track treats `RECONNECTING` as an interruption and resumes at the next keyframe.
+([publisher recovery](../spec/publisher-recovery.md)). Only the SDKs' wants follow generations,
+though. For viewers that subscribe to one namespace directly, such as a Rust or `@moq/watch` player,
+pass `generations=False`. Every connection then announces the root itself, and each track's group
+IDs continue across connections instead of restarting at 0. On a rotation, the replacement announces
+the root while the old connection still serves; once tracks move, the old connection closes, viewers
+get `PUBLISH_DONE`, and they resubscribe (a `want` without `generations=True` does that at once).
+If you self-host your relay, it must prefer the newest announcer when two publishers share a
+namespace ([duplicate announce](../spec/relay-interop.md#duplicate-announce)). The trade-off is that viewers
+no longer get a make-before-break cutover (expect a brief gap and `on_restarted` instead of
+`on_switched`), and SDK wants must leave `generations` off (the default). The publisher registers
+every track again on each generation. It never replays writes. While no generation is up, a write
+raises `RECONNECTING` at once, and so does an operation that the connection's end interrupted. Write
+the next object, or the next keyframe, when the publisher is live again. A
+`caprid_relay.media.FrameWriter` on a supervised track treats `RECONNECTING` as an interruption and
+resumes at the next keyframe.
 
 `want(key, namespace, track, handlers, ...)` keeps one track subscribed until `unwant(key)`. It
-retries the announce race, and resubscribes after `PUBLISH_DONE` or after a rejection that waiting may
-fix, with backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again (after
-`TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up within about
-a round trip of its announcement. It also moves to the replacement connection. With
+retries the announce race. Without `generations=True`, it resubscribes at once when `PUBLISH_DONE`
+ends a subscription that was making progress, which is what a publisher replaced on the same
+namespace looks like. It resubscribes after any other `PUBLISH_DONE` or after a rejection that
+waiting may fix, with backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again
+(after `TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up
+within about a round trip of its announcement. It also moves to the replacement connection. With
 `stale_after` in seconds, it resubscribes a track that went silent. Set that only for tracks that are
 never silent while live. With `generations=True`, it discovers the publisher's root and stays on the
 newest generation, moving as soon as a newer one is announced, with no application channel. A
@@ -716,7 +729,10 @@ room/standup/ada                 a root: one live party, named by its last field
 room/standup/ada/0mwmoh58v0da3   a generation: one connection of ada's supervised publisher
 ```
 
-- The **prefix** is any namespace the subscriber's token allows it to discover.
+- The **prefix** is any namespace the subscriber's token allows it to discover, or `()` for the
+  connection's whole scope. On a [room-rooted endpoint](#endpoint-and-credentials), `()` makes each
+  participant a root directly under the room. Use a subspace such as `("p",)` instead when the room
+  also holds namespaces that are not participants.
 - Each namespace one field below the prefix is a **root**. A root is one entry in the list, and its
   last field is its `id`.
 - A [supervised publisher](#stay-connected-supervised-connections) on `[*prefix, id]` announces each
@@ -996,7 +1012,7 @@ loads empty, because every generation is three fields below it.
 - **Views and wants can overlap.** One connection can hold a view on a prefix, more views on
   prefixes under it, and wants on the roots, all at once. They share one discovery request. Only
   `namespace_events`, on an unsupervised subscriber, refuses an overlapping prefix with
-  `PREFIX_OVERLAP`.
+  `PREFIX_OVERLAP`, and `()` overlaps every other prefix.
 - **A publisher's own reconnect can look like a leave.** A rotation opens the new connection before
   it closes the old one, so it reports nothing. A reconnect after a lost connection has no old
   connection to overlap with. If the relay sees the old connection close before the new one
@@ -1041,18 +1057,18 @@ changes.
 The publisher announces its namespace when you register the first track. `publisher.announced`
 settles when that announce has reached the wire. The relay acknowledges nothing more, and it routes
 subscribes to the namespace about a round trip later. It rejects a subscribe that arrives before then
-with request error 16 (`DOES_NOT_EXIST`), reason `unroutable`, on moq-relay 0.15.8 and later. Relays
-through 0.15.1 answered `404 Broadcast not found`. A subscriber on another relay of the cluster waits
+with request error 16 (`DOES_NOT_EXIST`), reason `unroutable`. A subscriber on another relay of the cluster waits
 longer, until its relay learns the route.
 
 The SDK does not retry a subscribe. A subscriber can wait for `subscriber.namespace_events(prefix)`
-to report the namespace `announced`, which avoids the race. It can instead retry that rejection within
+to report the namespace `announced`, which avoids the race. The prefix matches whole fields, and
+a namespace equal to the prefix is reported as the prefix itself, so `("program",)` discovers a
+publisher on `("program",)`. The empty prefix `()` discovers the connection's whole scope: every
+namespace in the room on a room-rooted endpoint, and nothing from other rooms. It can instead retry that rejection within
 its own budget, as a supervised subscriber's [want](#stay-connected-supervised-connections) does. A
 process that owns both sides awaits `announced` before subscribing, which narrows the race but does
-not close it. On moq-relay 0.17.0, a subscribe sent on the discovering connection once `announced`
-arrived was never rejected `unroutable` (0 of 160 trials on 2026-10-06). A subscribe sent as soon as
-the publisher's `announced` settled was rejected 6 to 14 times in 40 on the publisher's relay, and
-every time on another relay ([measurements](../spec/relay-interop.md#announce-propagation)). With
+not close it: subscribing as soon as the publisher's `announced` settles can still fail with
+`unroutable`, especially across relays ([measurements](../spec/relay-interop.md#announce-propagation)). With
 discovery, a later `unroutable` means the namespace has gone since. Wait for its next `announced`
 instead of retrying on a timer ([discovery contract](../spec/behavior.md#discovery)). `announced`
 stays pending while no solicitation covers the namespace, and the connection's closure ends it if
@@ -1082,10 +1098,22 @@ The SDK measures the encoding with the core's own encoder, so an oversized prope
 stream. The SDK adds no default timescale, timestamp, or LOC media packaging. An object's payload is
 limited to 16 MiB.
 
-The SDK encodes properties as supplied, but subscribers see the relay's output. moq-relay 0.17.5 and
-earlier strip object properties (fixed upstream in moq #5494, not yet released). Only the object
-Timestamp (`0x10`, or the older `0x06`) survives, rescaled to microseconds by the declared Timescale
-(`0x08`). Every other object property, including Video Config, is dropped. Tracks without a declared
+`prop_int` and `prop_bytes` build a property in the form its type requires, and check it when it is made
+rather than at the write. `prop_int` raises `TypeError` for an odd type, and `prop_bytes` for an even one.
+On the way back, `int_property`, `bytes_property` and `publisher_priority_of` return the value already
+narrowed, or `None` when there is none. `moq_media` adds `loc_timescale` and `loc_video_config`:
+
+```python
+from caprid_relay import OBJECT_DELIVERY_TIMEOUT, int_property, prop_int
+
+track_properties = [prop_int(OBJECT_DELIVERY_TIMEOUT, 500)]
+timeout_ms = int_property(track_properties, OBJECT_DELIVERY_TIMEOUT)  # int | None
+```
+
+The SDK encodes properties as supplied, but subscribers see the relay's output. The relay strips
+most object properties: only the object Timestamp (`0x10`, or the older `0x06`) survives, rescaled
+to microseconds by the declared Timescale (`0x08`). Every other object property, including Video
+Config, is dropped. Tracks without a declared
 Timescale, and objects without a Timestamp, get relay-clock timestamps. Declaring
 `track_properties=[KeyValuePair(0x08, 1_000_000)]` keeps supplied Timestamp values unchanged.
 
@@ -1116,11 +1144,15 @@ waits for demand fails at whichever of `write_timeout` and the object timeout co
 The subgroup timeout starts when the publisher hands a group's FIN to the transport. If the relay has
 not acknowledged the FIN by then, the publisher resets that settling group (code `DELIVERY_TIMEOUT`,
 0x2). The track hears nothing of it, and the group frees its place under the settling-group limit.
-moq-relay 0.17.0 neither sends these values upstream nor forwards the properties, so against it only
+The relay neither sends these values upstream nor forwards the properties, so only
 the publisher's own properties take effect. Because `0x06` is now a timeout, do not send the older
 LOC Timestamp ID `0x06`. Use `0x10`.
 
 `track.close()` cancels an outstanding write and ends that track. Other tracks keep running.
+`track.abort(error)` (or `track.abort()`) ends the track as failed instead: viewers receive status
+0 (`internal error`) in `on_publisher_done` rather than 2 (`track ended`). The relay forwards only
+that status, not `error`; locally, any in-flight write or open group fails with `error` (or a
+`CLOSED` `RelayError`) and is reset.
 `await publisher.close()` ends all tracks, retracts the namespace, and waits for transport shutdown.
 That includes QUIC's closing period after CONNECTION_CLOSE (RFC 9000 §10.2), about three probe
 timeouts, roughly 0.3 s against a relay 50 ms away. Because `close()` waits for it, a process that
@@ -1164,9 +1196,10 @@ must grant every namespace the connection publishes and every one it subscribes 
   `RelayPublisher.close()` does. A `RelaySession` has every `RelaySubscriber` method and property, but
   it is not a `RelaySubscriber` instance.
 
-`connect_supervised_relay` does the same and reconnects. Each connection is one generation. The
-supervisor serves every root you publish as the root followed by that generation's field, so all of
-a client's namespaces move to a new connection together:
+`connect_supervised_relay` does the same and reconnects. Each connection is one generation. By
+default the supervisor serves every root you publish as the root followed by that generation's
+field, so all of a client's namespaces move to a new connection together (pass `generations=False`
+to `relay.publish` to keep a root's namespace across connections instead):
 
 ```python
 from caprid_relay import PublishingRootsHandlers, WantHandlers, connect_supervised_relay
@@ -1246,7 +1279,7 @@ async for demanded in catalog.demand_changes():
 
 Demand is the relay's own subscription, not a viewer count and not a liveness signal. The relay fans
 one upstream subscription out to every downstream viewer, so a second viewer produces no new `True`
-and gets the relay's cached copy. moq-relay 0.15 and later cancel the subscription about one round
+and gets the relay's cached copy. The relay cancels the subscription about one round
 trip after the last viewer leaves. The next viewer then brings a new `True` and a re-send. A viewer
 that resubscribes on the same connection within about 30 seconds can receive the relay's cached copy
 before the re-sent one. `True` does not prove that anyone is watching, so write only state that is
@@ -1319,6 +1352,70 @@ JSON writing uses compact `json.dumps` with `ensure_ascii=False` and `allow_nan=
 values, cycles, non-finite numbers, and unpaired surrogates fail locally. Reading also rejects `NaN`
 and `Infinity`. Other conversions follow Python's standard JSON behavior. Text writing uses strict
 UTF-8 encoding. Raw byte `write()` and plain subscriptions remain available.
+
+### Typed tracks
+
+Define a track once, with its name and a codec for its payloads, and use the definition on both
+ends. The type checker then knows what the writer takes and what the reader gets:
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+from caprid_relay import MoqtObject, TypedSubscriptionHandlers, define_track, json_codec
+
+
+@dataclass
+class ChatMessage:
+    text: str
+    sender: str
+
+
+def parse_chat(value: Any) -> ChatMessage:
+    return ChatMessage(text=value["text"], sender=value["sender"])
+
+
+Chat = define_track("chat", json_codec(parse_chat))  # with pydantic: json_codec(ChatMessage.model_validate)
+
+writer = publisher.register_track(Chat)
+await writer.write_value(ChatMessage(text="hi", sender="ada"))
+
+
+def show(message: ChatMessage, obj: MoqtObject) -> None:
+    print(message.sender, message.text)
+
+
+subscriber.subscribe(["room", "42"], Chat, TypedSubscriptionHandlers(on_value=show, on_decode_error=log))
+```
+
+- A typed track is a track name, not a namespace: pass the namespace as before. `register_track`,
+  `subscribe`, `subscribe_switchable` and `want` accept one, on every connection kind, including the
+  supervised ones. The plain-name and bytes calls are unchanged.
+- `register_track(Chat)` returns a `TypedTrackWriter`: the usual writer plus
+  `write_value(value, properties=...)`, and its `open_group()` groups have `write_value` too. The value
+  is encoded before anything is sent, so an encoding error leaves the writer usable.
+- `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and `TypedWantHandlers` add
+  `on_value(value, obj)` and `on_decode_error(error, obj)` (a switchable's also get the track name
+  last). `on_object` still sees every object, first. Passing `on_value` or `on_decode_error` with a
+  plain track name raises `TypeError`.
+- Status-only objects (end of group or track) never reach the codec. When the codec raises, the
+  object is skipped and the subscription carries on; without `on_decode_error`, a warning goes to
+  the `caprid_relay` logger.
+- `json_codec(parse)` encodes as `write_json` does, and also writes a pydantic model as its JSON-mode
+  `model_dump()` and a dataclass as its fields. It decodes as `read_json` does, then calls `parse`,
+  which returns the value or raises. Without `parse`, values are the decoded JSON, typed `Any`. Any
+  object with `encode(value) -> bytes` and `decode(payload) -> value` methods is a codec too.
+- Where you read objects yourself, such as `subscribe_events()`, `Chat.read(obj)` decodes one
+  (check `obj.status == "normal"` first).
+- `LatestValueReader(on_value, codec=Telemetry.codec, late=...)` hands `on_value` and `late` the decoded
+  value, and its `subscription_handlers()` and `want_handlers()` work directly with a typed track. An
+  object that does not decode is still judged, so it supersedes older ones, and is counted in
+  `stats.undecodable`.
+- `caprid_relay.media.TypedDocumentService(writer, value)` is a document service for a typed writer:
+  `update(value)` takes a value and encodes it with the writer's codec.
+
+With ty, pass a named, annotated callback (as `show` above) to the handler dataclass; ty does not yet
+infer the parameter types of a `lambda` there.
 
 ## Control and telemetry
 
@@ -1395,18 +1492,15 @@ relay's latest group ([late subscribers](../spec/relay-interop.md#late-subscribe
 and the viewer drops values that arrive superseded.
 
 **Under congestion, the relay drops nothing.** When the viewer's downlink is too slow for the track,
-moq-relay 0.17 keeps sending every group, however late, and you cannot ask it to drop superseded
-ones. A relay that declares the MoQ Timestamp extension's max age (`RelaySubscriber.max_age_supported`)
-skips groups that a newer one has superseded for longer than the
+the relay keeps sending every group, however late, and you cannot ask it to drop superseded
+ones unless the relay declares the MoQ Timestamp extension's max age (`RelaySubscriber.max_age_supported`).
+A supporting relay skips groups that a newer one has superseded for longer than the
 `MessageParameters(max_age=...)` (milliseconds) you subscribe with. The SDK sends it only to such a
-relay, so it is safe to set ([subscriber max age](../spec/relay-interop.md#subscriber-max-age-max_age)). In
-a run against production on 2026-11-04, a viewer limited to 300 kbit/s received 700 of 700
-one-object groups from a 400 kbit/s track. The p50 was 2.7 s late and the latest 15.6 s late. About
-600 of them arrived before an older group, because each group travels on a stream of its own. The
-same happened with 100 ms subscriber delivery timeouts and with group order descending
-([measurements](../spec/relay-interop.md#voice-delivery-on-0175-deadlines-fetch-and-group-order)).
-Delivery timeouts do not change this. The relay ignores the subscriber's, and the publisher's only
-bound the publisher's own link to the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)).
+relay, so it is safe to set ([subscriber max age](../spec/relay-interop.md#subscriber-max-age-max_age)).
+Delivery timeouts and descending group order do not change this: the relay ignores the subscriber's
+timeouts, and the publisher's only bound the publisher's own link to the relay
+([delivery timeouts](../spec/behavior.md#delivery-timeouts),
+[measurements](../spec/relay-interop.md#voice-delivery-on-0175-deadlines-fetch-and-group-order)).
 So the viewer does the dropping:
 
 - `caprid_relay.media.LatestValueReader` drops any value older than the newest one it has seen, as
@@ -1446,8 +1540,8 @@ The publisher and the viewer set different things, under similar names:
 | Resync | viewer, automatic | When no frame has arrived within the budget for a whole target latency and the lateness is steady (a growing stall or a draining backlog restarts the wait), or the next keyframe is more than one target latency ahead, the `FrameSequencer` re-anchors the clock and marks the frame `resync`. A lasting increase in delay then costs about one target latency, not a stall ([media subscribing](../spec/behavior.md#media-subscribing)). |
 | `late` with `on_catch_up` on `LatestValueReader` | viewer | Drops values your predicate calls late, and on the first one calls `on_catch_up`, where `catch_up(key)` replaces the subscription at the live edge. The want restarts with reason `"catch-up"` ([latest-wins values](#latest-wins-values)). |
 | `stale_after` on `want` | viewer | Resubscribes a track that has been silent that many seconds. The want restarts with reason `"stale"`. Use it only for tracks that are never silent while live. |
-| `media_track_properties(kind, target_latency_us=...)` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. |
-| Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). On moq-relay 0.17.7 and earlier they have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
+| `media_track_properties("video", keyframe_interval_us=..., target_latency_us=...)` | publisher | Sizes only the publisher's subgroup delivery timeout for video: the target latency less the keyframe interval, never less than the interval. It does not set the viewer's latency. Video requires the keyframe interval; if you don't know it up front, as with live WebRTC ingest, pass the longest your source is expected to use, or `2_000_000` (2 s). |
+| Delivery timeouts (`0x02`, `0x06`) | publisher | The publisher fails an object that waited too long to reach its transport (`0x02`), and resets a group whose end the relay has not acknowledged in time (`0x06`). They bound the publisher's own link and have no effect past the relay ([delivery timeouts](../spec/behavior.md#delivery-timeouts)). |
 
 The TypeScript sequencer can also ask to catch up when frames keep arriving late
 (`catchUpAfterUs` with `catchUp(key)`). The Python sequencer cannot yet, but `catch_up(key)` on a
@@ -1588,7 +1682,7 @@ Branch on `code` and `phase`, not on message wording. SDK errors use these stabl
 | `RECONNECTING` | A supervised publisher or relay had no generation up, or the connection ended under the operation. Nothing was replayed. Write the next object, or the next keyframe, once the publisher is live. |
 | `TRANSPORT_ERROR` | Inspect the original cause and the connection state before deciding whether to reconnect or publish again. |
 | `TRANSPORT_UNAVAILABLE` | No transport is available in this runtime. In TypeScript, supply a transport where browser WebTransport is missing. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed. |
-| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. TypeScript reports it too, in browsers only against moq-relay 0.17.0 or later. Older relays' refusals reach a browser as `TRANSPORT_ERROR`. |
+| `UNAUTHORIZED` | The relay refused the connection's credentials: no token, a bad, malformed, or expired one, or an endpoint path the token does not grant. Supply a valid token before connecting again. TypeScript reports it in browsers and over native QUIC too. |
 
 Each error also has a `phase`:
 
@@ -1620,8 +1714,7 @@ viewer acknowledged it. The plain connections do not retry or reconnect, and the
 session with MOQT session termination code `UNAUTHORIZED` (0x2). `MALFORMED_AUTH_TOKEN` (0x16) and
 `EXPIRED_AUTH_TOKEN` (0x18) map to it too. It can come in any phase. In phase `connection` it means
 the credential of a live session expired or its grant was revoked ([token expiry](#token-expiry)).
-TypeScript reports it too, though in a browser only against moq-relay 0.17.0 or later. Older relays'
-close never reached the page, so a refusal arrived as `TRANSPORT_ERROR`. No other connection
+TypeScript reports it in browsers and over native QUIC too. No other connection
 failure, and no uncovered namespace, proves that authentication was denied. A subscription outside
 the token's grant is refused per request through `onError` or `on_error` (MOQT `UNAUTHORIZED`, 0x1),
 and the connection stays open.

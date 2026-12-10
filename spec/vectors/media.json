@@ -1,5 +1,5 @@
 {
-  "source": "LOC draft-04, MSF draft-01; derived from the Python Video.js example and Video.js media/moq. Boundary cases derived from encoding rules. Numeric inputs and LOC integer values are decimal strings; catalog json is the exact expected UTF-8 document. parsed is what both catalog readers return for a json document: camelCase fields, namespaces as tuples, init data as hex, absent optional fields omitted. Every catalogs document must read back as its parsed value with the input namespace as the catalog namespace; endCatalogs are msf-01 \u00a711.3 end-of-broadcast documents, read back the same way; catalogReads are parse-only documents from other producers or edge cases, and where one has groups, groupMsfTracks / group_msf_tracks must return those sets (render group, alternate group, member names) in that order; catalog media entries name their role, and their renderGroup and altGroup are decimal strings (issue #351); catalogReadErrors must be rejected by both readers. Media Timeline vectors (msf-01 \u00a77, issue #291): timelineEntries map a broadcast-timeline timestamp, a location and an optional wall-clock time that defaults to the timestamp (decimal strings) to one record; timelines are records in, exact json out, read back as the same records; timelineReads are parse-only payloads; timelineEntryErrors, timelineErrors and timelineReadErrors must be rejected by both languages. Records are written as msf-01 writes them, [mediaTimeMs, [group, object], wallclockMs], with plain JSON numbers. locTimestamps (issue #290) read an object's LOC Timestamp in microseconds from its properties ([type, decimal value] pairs) and optional track properties (never the catalog's timescale, which MSF does not tie to the LOC Timestamp); timestampUs null means no usable Timestamp. Transcript vectors (issue #320): transcriptSegments build one segment from decimal-string inputs into exact json; transcriptSegmentReads are parse-only payloads, parsed with decimal strings; transcriptSegmentErrors and transcriptSegmentReadErrors must be rejected by both languages. transcripts run steps against an empty Transcript: apply a segment (and whether it changed anything) or cut an interrupt's range at an optional playout position, then compare every line held and the seqs shown at each position (null: idle); transcriptCutErrors must be rejected.",
+  "source": "LOC draft-04, MSF draft-01; derived from the Python Video.js example and Video.js media/moq. Boundary cases derived from encoding rules. Numeric inputs and LOC integer values are decimal strings; catalog json is the exact expected UTF-8 document. parsed is what both catalog readers return for a json document: camelCase fields, a kind on every track ('video' or 'audio' only for that role with a non-empty codec, else 'other'), namespaces as tuples, init data as hex, absent optional fields omitted. Every catalogs document must read back as its parsed value with the input namespace as the catalog namespace; endCatalogs are msf-01 \u00a711.3 end-of-broadcast documents, read back the same way; catalogReads are parse-only documents from other producers or edge cases, and where one has groups, groupMsfTracks / group_msf_tracks must return those sets (render group, alternate group, member names) in that order; catalog media entries name their role, and their renderGroup and altGroup are decimal strings (issue #351); catalogReadErrors must be rejected by both readers. Media Timeline vectors (msf-01 \u00a77, issue #291): timelineEntries map a broadcast-timeline timestamp, a location and an optional wall-clock time that defaults to the timestamp (decimal strings) to one record; timelines are records in, exact json out, read back as the same records; timelineReads are parse-only payloads; timelineEntryErrors, timelineErrors and timelineReadErrors must be rejected by both languages. Records are written as msf-01 writes them, [mediaTimeMs, [group, object], wallclockMs], with plain JSON numbers. locTimestamps (issue #290) read an object's LOC Timestamp in microseconds from its properties ([type, decimal value] pairs) and optional track properties (never the catalog's timescale, which MSF does not tie to the LOC Timestamp); timestampUs null means no usable Timestamp. Transcript vectors (issue #320): transcriptSegments build one segment from decimal-string inputs into exact json; transcriptSegmentReads are parse-only payloads, parsed with decimal strings; transcriptSegmentErrors and transcriptSegmentReadErrors must be rejected by both languages. transcripts run steps against an empty Transcript: apply a segment (and whether it changed anything) or cut an interrupt's range at an optional playout position, then compare every line held and the seqs shown at each position (null: idle); transcriptCutErrors must be rejected.",
   "catalogs": [
     {
       "name": "h264-opus",
@@ -29,6 +29,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -46,6 +47,7 @@
             "initData": "0142c014ffe1000a6742c014da05067e784001000468ce3c80"
           },
           {
+            "kind": "audio",
             "namespace": [
               "room",
               "live"
@@ -61,61 +63,6 @@
             "bitrate": 96000
           }
         ]
-      }
-    },
-    {
-      "name": "h264-awaiting-init",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc1.42E01F",
-          "width": "640",
-          "height": "360"
-        },
-        "audio": {}
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/live\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"audio\",\"role\":\"audio\",\"renderGroup\":1,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\"}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "audio",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "audio",
-            "renderGroup": 1,
-            "codec": "opus",
-            "samplerate": 48000,
-            "channelConfig": "2"
-          }
-        ]
-      }
-    },
-    {
-      "name": "avc3-awaiting-init",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc3.42E01F",
-          "initData": ""
-        }
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": []
       }
     },
     {
@@ -136,6 +83,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -168,6 +116,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -200,6 +149,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -238,6 +188,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -248,6 +199,7 @@
             "role": "metadata"
           },
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -279,6 +231,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "audio",
             "namespace": [
               "room",
               "live"
@@ -329,6 +282,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -362,6 +316,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -398,6 +353,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room"
             ],
@@ -409,6 +365,7 @@
             "codec": "vp8"
           },
           {
+            "kind": "audio",
             "namespace": [
               "room"
             ],
@@ -443,6 +400,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -479,6 +437,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -492,6 +451,7 @@
             "initData": "0142c014ffe1000a6742c014da05067e784001000468ce3c80"
           },
           {
+            "kind": "audio",
             "namespace": [
               "room",
               "live"
@@ -506,6 +466,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -521,6 +482,7 @@
             ]
           },
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -548,6 +510,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "audio",
             "namespace": [
               "room",
               "live"
@@ -562,6 +525,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -607,6 +571,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -620,6 +585,7 @@
             "initData": "0142c014ffe1000a6742c014da05067e784001000468ce3c80"
           },
           {
+            "kind": "audio",
             "namespace": [
               "room",
               "live"
@@ -634,6 +600,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -646,99 +613,6 @@
             "depends": [
               "mic",
               "cam"
-            ]
-          }
-        ]
-      }
-    },
-    {
-      "name": "media-timeline-withheld-with-video",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc1.42E01F"
-        },
-        "audio": {},
-        "mediaTimeline": {
-          "depends": [
-            "video"
-          ]
-        }
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/live\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"audio\",\"role\":\"audio\",\"renderGroup\":1,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\"}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "audio",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "audio",
-            "codec": "opus",
-            "samplerate": 48000,
-            "channelConfig": "2",
-            "renderGroup": 1
-          }
-        ]
-      }
-    },
-    {
-      "name": "media-timeline-drops-withheld-dependency",
-      "input": {
-        "namespace": [
-          "room",
-          "live"
-        ],
-        "video": {
-          "codec": "avc1.42E01F"
-        },
-        "audio": {},
-        "mediaTimeline": {
-          "depends": [
-            "video",
-            "audio"
-          ]
-        }
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/live\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"audio\",\"role\":\"audio\",\"renderGroup\":1,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\"},{\"namespace\":\"room/live\",\"packaging\":\"mediatimeline\",\"isLive\":true,\"name\":\"timeline\",\"role\":\"mediatimeline\",\"mimetype\":\"application/json\",\"depends\":[\"audio\"]}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "audio",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "audio",
-            "codec": "opus",
-            "samplerate": 48000,
-            "channelConfig": "2",
-            "renderGroup": 1
-          },
-          {
-            "namespace": [
-              "room",
-              "live"
-            ],
-            "name": "timeline",
-            "packaging": "mediatimeline",
-            "isLive": true,
-            "role": "mediatimeline",
-            "mimetype": "application/json",
-            "depends": [
-              "audio"
             ]
           }
         ]
@@ -797,6 +671,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -814,6 +689,7 @@
             "altGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -831,6 +707,7 @@
             "altGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -848,6 +725,7 @@
             "altGroup": 1
           },
           {
+            "kind": "audio",
             "namespace": [
               "room",
               "live"
@@ -927,6 +805,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "huddle",
               "alice"
@@ -943,6 +822,7 @@
             "initData": "0142c014ffe1000a6742c014da05067e784001000468ce3c80"
           },
           {
+            "kind": "video",
             "namespace": [
               "huddle",
               "alice"
@@ -958,6 +838,7 @@
             "altGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "huddle",
               "alice"
@@ -973,6 +854,7 @@
             "altGroup": 1
           },
           {
+            "kind": "audio",
             "namespace": [
               "huddle",
               "alice"
@@ -987,6 +869,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "huddle",
               "alice"
@@ -999,6 +882,7 @@
             "renderGroup": 2
           },
           {
+            "kind": "audio",
             "namespace": [
               "huddle",
               "alice"
@@ -1013,6 +897,7 @@
             "renderGroup": 2
           },
           {
+            "kind": "other",
             "namespace": [
               "huddle",
               "alice"
@@ -1051,6 +936,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room"
             ],
@@ -1063,6 +949,7 @@
             "altGroup": 3
           },
           {
+            "kind": "audio",
             "namespace": [
               "room"
             ],
@@ -1076,6 +963,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "room"
             ],
@@ -1087,47 +975,6 @@
             "width": 320,
             "renderGroup": 1,
             "altGroup": 3
-          }
-        ]
-      }
-    },
-    {
-      "name": "h264-alternate-awaiting-init",
-      "input": {
-        "namespace": [
-          "room"
-        ],
-        "media": [
-          {
-            "role": "video",
-            "name": "hi",
-            "codec": "avc1.42E01F",
-            "altGroup": "0"
-          },
-          {
-            "role": "video",
-            "name": "lo",
-            "codec": "vp8",
-            "altGroup": "0"
-          }
-        ]
-      },
-      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"lo\",\"role\":\"video\",\"renderGroup\":1,\"altGroup\":0,\"codec\":\"vp8\"}]}",
-      "parsed": {
-        "version": "draft-01",
-        "isComplete": false,
-        "tracks": [
-          {
-            "namespace": [
-              "room"
-            ],
-            "name": "lo",
-            "packaging": "loc",
-            "isLive": true,
-            "role": "video",
-            "codec": "vp8",
-            "renderGroup": 1,
-            "altGroup": 0
           }
         ]
       }
@@ -1169,6 +1016,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "audio",
             "namespace": [
               "room"
             ],
@@ -1182,6 +1030,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "room"
             ],
@@ -1194,6 +1043,7 @@
             "altGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "room"
             ],
@@ -1206,6 +1056,7 @@
             "altGroup": 1
           },
           {
+            "kind": "audio",
             "namespace": [
               "room"
             ],
@@ -1219,6 +1070,7 @@
             "renderGroup": 2
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -1346,6 +1198,96 @@
           "codec": "avc1.42E01F",
           "initData": "0042c014"
         }
+      }
+    },
+    {
+      "name": "h264-without-init",
+      "input": {
+        "namespace": [
+          "room",
+          "live"
+        ],
+        "video": {
+          "codec": "avc1.42E01F",
+          "width": "640",
+          "height": "360"
+        },
+        "audio": {}
+      }
+    },
+    {
+      "name": "avc3-empty-init",
+      "input": {
+        "namespace": [
+          "room",
+          "live"
+        ],
+        "video": {
+          "codec": "avc3.42E01F",
+          "initData": ""
+        }
+      }
+    },
+    {
+      "name": "h264-alternate-without-init",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "media": [
+          {
+            "role": "video",
+            "name": "hi",
+            "codec": "avc1.42E01F",
+            "altGroup": "0"
+          },
+          {
+            "role": "video",
+            "name": "lo",
+            "codec": "vp8",
+            "altGroup": "0"
+          }
+        ]
+      }
+    },
+    {
+      "name": "aac-without-samplerate",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "audio": {
+          "codec": "mp4a.40.2",
+          "channelConfig": "2"
+        }
+      }
+    },
+    {
+      "name": "aac-without-channel-config",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "audio": {
+          "codec": "mp4a.40.2",
+          "samplerate": "44100"
+        }
+      }
+    },
+    {
+      "name": "aac-in-media-without-samplerate",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "media": [
+          {
+            "role": "audio",
+            "name": "aac",
+            "codec": "mp4a.40.2",
+            "channelConfig": "1"
+          }
+        ]
       }
     },
     {
@@ -1706,6 +1648,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "moq-rs",
               "fmp4"
@@ -1722,6 +1665,7 @@
             "initData": "0000001c6674797069736f6d0000020069736f6d69736f366d703431000002bf6d6f6f76000000786d7668640100000000000000000000000000000000000000000003e800000000000000000001000001000000000000000000000000010000000000000000000000000000000100000000000000000000000000004000000000000000000000000000000000000000000000000000000000000002000000286d7665780000002074726578000000000000000100000001000000000000000000000000000002177472616b00000068746b6864010000070000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000010000000000000000000000000000400000000140000000f00000000001a76d6469610000002c6d646864010000000000000000000000000000000000000000003c00000000000000000055c400000000002d68646c72000000000000000076696465000000000000000000000000566964656f48616e646c657200000001466d696e660000002464696e660000001c6472656600000000000000010000000c75726c2000000001000001067374626c000000ba737473640000000000000001000000aa61766331000000000000000100000000000000000000000000000000014000f0004800000048000000000000000100000000000000000000000000000000000000000000000000000000000000000018ffff00000030617663430142c00dffe100186742c00dd90141fb0110000003001000000303c0f142a48001000568cb83cb2000000014627472740000000000014ae000014ae0000000107061737000000001000000010000001073747473000000000000000000000010737473630000000000000000000000147374737a000000000000000000000000000000107374636f000000000000000000000014766d6864000000010000000000000000"
           },
           {
+            "kind": "audio",
             "namespace": [
               "moq-rs",
               "fmp4"
@@ -1753,6 +1697,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "moq-rs",
               "ts"
@@ -1767,6 +1712,7 @@
             "height": 240
           },
           {
+            "kind": "audio",
             "namespace": [
               "moq-rs",
               "ts"
@@ -1797,6 +1743,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "other",
             "namespace": [
               "a",
               "b"
@@ -1808,6 +1755,7 @@
             "framerate": 25
           },
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -1820,6 +1768,7 @@
             "initData": "1210"
           },
           {
+            "kind": "other",
             "namespace": [
               "room",
               "live"
@@ -1843,6 +1792,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "other",
             "namespace": [
               "conference.example.com",
               "conference123",
@@ -1858,6 +1808,7 @@
             ]
           },
           {
+            "kind": "other",
             "namespace": [
               "conference"
             ],
@@ -1882,6 +1833,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -1899,6 +1851,7 @@
             "altGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -1916,6 +1869,7 @@
             "altGroup": 1
           },
           {
+            "kind": "video",
             "namespace": [
               "room",
               "live"
@@ -1933,6 +1887,7 @@
             "altGroup": 1
           },
           {
+            "kind": "audio",
             "namespace": [
               "room",
               "live"
@@ -1979,6 +1934,7 @@
         "isComplete": false,
         "tracks": [
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -1990,6 +1946,7 @@
             "altGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2000,6 +1957,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2011,6 +1969,7 @@
             "altGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2022,6 +1981,7 @@
             "altGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2033,6 +1993,7 @@
             "altGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2043,6 +2004,7 @@
             "altGroup": 7
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2053,6 +2015,7 @@
             "altGroup": 7
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2063,6 +2026,7 @@
             "renderGroup": 1
           },
           {
+            "kind": "other",
             "namespace": [
               "room"
             ],
@@ -2114,6 +2078,101 @@
           ]
         }
       ]
+    },
+    {
+      "name": "track-kinds",
+      "source": "Synthetic: a track is kind video or audio only when its role is 'video' or 'audio' and it declares a non-empty string codec, and then carries only its own role's fields. Every other track, including a media-role track without a usable codec, is kind other and keeps its declared role, codec and every field the reader understands.",
+      "catalogNamespace": [
+        "room"
+      ],
+      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"name\":\"v\",\"role\":\"video\",\"codec\":\"avc1.42C01E\",\"width\":640,\"height\":360,\"samplerate\":48000},{\"name\":\"a\",\"role\":\"audio\",\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\",\"width\":640},{\"name\":\"v-uncoded\",\"role\":\"video\",\"width\":640,\"height\":360},{\"name\":\"a-empty\",\"role\":\"audio\",\"codec\":\"\",\"samplerate\":48000},{\"name\":\"a-wrong\",\"role\":\"audio\",\"codec\":7},{\"name\":\"d\",\"role\":\"data\",\"codec\":\"json\"},{\"name\":\"none\",\"codec\":\"opus\"}]}",
+      "parsed": {
+        "version": "draft-01",
+        "isComplete": false,
+        "tracks": [
+          {
+            "kind": "video",
+            "namespace": [
+              "room"
+            ],
+            "name": "v",
+            "packaging": "",
+            "isLive": false,
+            "role": "video",
+            "codec": "avc1.42C01E",
+            "width": 640,
+            "height": 360
+          },
+          {
+            "kind": "audio",
+            "namespace": [
+              "room"
+            ],
+            "name": "a",
+            "packaging": "",
+            "isLive": false,
+            "role": "audio",
+            "codec": "opus",
+            "samplerate": 48000,
+            "channelConfig": "2"
+          },
+          {
+            "kind": "other",
+            "namespace": [
+              "room"
+            ],
+            "name": "v-uncoded",
+            "packaging": "",
+            "isLive": false,
+            "role": "video",
+            "width": 640,
+            "height": 360
+          },
+          {
+            "kind": "other",
+            "namespace": [
+              "room"
+            ],
+            "name": "a-empty",
+            "packaging": "",
+            "isLive": false,
+            "role": "audio",
+            "codec": "",
+            "samplerate": 48000
+          },
+          {
+            "kind": "other",
+            "namespace": [
+              "room"
+            ],
+            "name": "a-wrong",
+            "packaging": "",
+            "isLive": false,
+            "role": "audio"
+          },
+          {
+            "kind": "other",
+            "namespace": [
+              "room"
+            ],
+            "name": "d",
+            "packaging": "",
+            "isLive": false,
+            "role": "data",
+            "codec": "json"
+          },
+          {
+            "kind": "other",
+            "namespace": [
+              "room"
+            ],
+            "name": "none",
+            "packaging": "",
+            "isLive": false,
+            "codec": "opus"
+          }
+        ]
+      }
     }
   ],
   "catalogReadErrors": [

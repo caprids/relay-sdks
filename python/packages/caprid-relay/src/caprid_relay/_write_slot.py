@@ -40,7 +40,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, TypeVar
 
-from moq_core import KeyValuePair, ObjectStatus
+from moq_core import KeyValuePair, ObjectStatus, int_property
 from moq_core.control_messages import STREAM_RESET_CODE
 
 from ._settling_groups import SettlingGroups
@@ -78,20 +78,10 @@ class _Timeouts:
 _NO_TIMEOUTS = _Timeouts()
 
 
-def _property_timeout(properties: Sequence[KeyValuePair], kind: int) -> int | None:
-    """The first ``kind`` property as a timeout, or ``None``: absent, or not an integer (ignored for timing)."""
-    for pair in properties:
-        if pair.type == kind:
-            value = pair.value
-            return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-    return None
-
-
 def _publisher_timeouts(properties: Sequence[KeyValuePair], fallback: _Timeouts) -> _Timeouts:
     """The publisher's values for a group: its first object's properties, else ``fallback`` (the track's)."""
-    object_timeout = _property_timeout(properties, OBJECT_DELIVERY_TIMEOUT)
-    subgroup_timeout = _property_timeout(properties, SUBGROUP_DELIVERY_TIMEOUT)
+    object_timeout = int_property(properties, OBJECT_DELIVERY_TIMEOUT)
+    subgroup_timeout = int_property(properties, SUBGROUP_DELIVERY_TIMEOUT)
     return _Timeouts(
         object=fallback.object if object_timeout is None else object_timeout,
         subgroup=fallback.subgroup if subgroup_timeout is None else subgroup_timeout,
@@ -183,8 +173,11 @@ class WriteSlotDependencies:
     """Whether a current relay solicitation covers the namespace; ``None`` before any arrived."""
     assert_open: Callable[[], None]
     """Raise the connection's closing error once the connection has ended."""
-    end_track: Callable[[], None]
-    """Tell the core the track is done, so it FINs any live subscription stream."""
+    end_track: Callable[[bool], None]
+    """Tell the core the track is done, so it FINs any live subscription stream after PUBLISH_DONE.
+
+    The argument is ``failed``: the status is ``INTERNAL_ERROR`` when it is true, ``TRACK_ENDED`` otherwise.
+    """
     write_timeout: float
     """Deadline in seconds for waiting for demand and for each stream step."""
     track_properties: Sequence[KeyValuePair] = ()
@@ -610,6 +603,28 @@ class RelayGroupWriter:
         )
 
 
+class GroupSequence:
+    """A track's group numbering: the next Group ID to use.
+
+    A supervised publisher that keeps one namespace across connections hands one sequence to the writer
+    of each connection, so the track's Group IDs keep increasing across a rotation or a reconnect instead
+    of starting again at 0: to its subscribers it is the same track (draft-22 section 2.5).
+    """
+
+    __slots__ = ("next",)
+
+    def __init__(self) -> None:
+        self.next = 0
+
+
+def continue_groups(writer: object, sequence: GroupSequence) -> None:
+    """Number ``writer``'s groups from ``sequence`` from now on, which continues from the larger of the two
+    counts. For a writer a publisher connection registered; any other is left alone."""
+    if type(writer) is RelayTrackWriter:
+        sequence.next = max(sequence.next, writer._groups.next)
+        writer._groups = sequence
+
+
 class RelayTrackWriter:
     """One registered track on a publisher connection. Create one with :meth:`RelayPublisher.register_track`.
 
@@ -624,7 +639,7 @@ class RelayTrackWriter:
         "_clock",
         "_deps",
         "_ended",
-        "_next_group_id",
+        "_groups",
         "_subscriber_timeouts",
         "_track_timeouts",
         "_watchers",
@@ -642,7 +657,8 @@ class RelayTrackWriter:
         """The current relay subscription's delivery timeouts; none while there is no binding."""
         self._alias: int | None = None
         self._ended = False
-        self._next_group_id = 0
+        self._groups = GroupSequence()
+        """This track's numbering: its own, until a supervised publisher shares one across connections."""
         self._active: _Operation | None = None
         self._watchers: set[asyncio.Queue[bool | None]] = set()
 
@@ -661,7 +677,7 @@ class RelayTrackWriter:
 
     @property
     def closed(self) -> bool:
-        """True once the application closed the track or the publisher connection ended.
+        """True once the application closed or aborted the track, or the publisher connection ended.
 
         Individual write failures reset their stream and leave the track open.
         """
@@ -746,10 +762,36 @@ class RelayTrackWriter:
     # ------------------------------------------------------------------ public API
 
     def close(self) -> None:
-        """End the track and cancel an outstanding write or group. The publisher connection stays open."""
+        """End the track and cancel an outstanding write or open group. The publisher connection stays open.
+
+        The relay's subscription ends with PUBLISH_DONE ``TRACK_ENDED``: the track is complete. Idempotent.
+        """
         self._close(None, STREAM_RESET_CODE.CANCELLED)
 
-    def _close(self, error: BaseException | None, code: int) -> None:
+    def abort(self, reason: BaseException | None = None) -> None:
+        """End the track as failed so subscribers can tell a partial track from a complete one.
+
+        Like :meth:`close`, except the subscription ends with PUBLISH_DONE ``INTERNAL_ERROR`` (status 0,
+        ``internal error``) instead of ``TRACK_ENDED``, and any in-flight write or open group fails with
+        ``reason`` (or a ``CLOSED`` :class:`RelayError` if omitted) and is reset. The relay forwards only
+        the failed status, not ``reason``. Only the first call to ``close()`` or ``abort()`` takes effect.
+        """
+        if self._ended:
+            return
+
+        self._close(
+            reason
+            if reason is not None
+            else RelayError(
+                "Published track was aborted",
+                code="CLOSED",
+                phase=self._active.phase if self._active is not None else "waiting-for-demand",
+            ),
+            STREAM_RESET_CODE.CANCELLED,
+            failed=True,
+        )
+
+    def _close(self, error: BaseException | None, code: int, *, failed: bool = False) -> None:
         if self._ended:
             return
 
@@ -761,9 +803,9 @@ class RelayTrackWriter:
                 code,
             )
 
-        self._end_track()
+        self._end_track(failed=failed)
 
-    def _end_track(self) -> None:
+    def _end_track(self, *, failed: bool = False) -> None:
         """Retire the track once: refuse later writes, end the registration, and tell the watchers.
 
         Every path that ends a track goes through here, so a ``demand_changes()`` consumer always learns
@@ -773,7 +815,7 @@ class RelayTrackWriter:
             return
 
         self._ended = True
-        self._deps.end_track()
+        self._deps.end_track(failed)
         self._notify_watchers(None)
 
     def _assert_writable(self) -> None:
@@ -912,8 +954,8 @@ class RelayTrackWriter:
     async def _open_stream(self, operation: _Operation) -> SubgroupStream:
         alias = await self._await_demand(operation)
         operation.alias = alias
-        group_id = self._next_group_id
-        self._next_group_id += 1
+        group_id = self._groups.next
+        self._groups.next += 1
         operation.phase = "opening-stream"
         settling_groups = self._deps.settling_groups
 

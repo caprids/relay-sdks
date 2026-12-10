@@ -2,8 +2,9 @@
 ends, and one supervisor per wanted track that keeps a subscription to it open across connections,
 publisher restarts and generations.
 
-Each want retries the announce race, backs off after a publisher's done or a rejection (cut short
-when its namespace is announced again), resubscribes a subscription that went stale, and follows a
+Each want retries the announce race, resubscribes at once after a publisher's done on a fixed
+namespace that had made progress, backs off after any other done or a rejection (cut short when its
+namespace is announced again), resubscribes a subscription that went stale, and follows a
 supervised publisher's newest generation through namespace discovery. Objects are never fetched to
 fill a gap: a replacement subscription starts live, and ``on_restarted`` tells the application to
 drop state that assumed continuity. A move to a newer generation, or to another track or parameters
@@ -27,7 +28,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, Self, TypeAlias
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, TypeVar, overload
 
 from moq_core import (
     PUBLISH_DONE_STATUS,
@@ -75,7 +76,7 @@ from ._supervision import (
     wait_any,
 )
 from ._supervisor import SupervisedConnection, Supervisor, _Connection
-from ._validation import namespace_fields, track_name
+from ._validation import Namespace, namespace_fields, prefix_fields, track_name
 from ._write_slot import _observe
 from .cancellation import CancellationToken
 from .connect import RelaySubscriber, RelaySubscriptionHandlers, connect_relay_subscriber
@@ -89,6 +90,9 @@ from .connect_session import (
 )
 from .publishing_roots import PublishingRoots, PublishingRootsHandlers
 from .switchable import Until, _check_drain, _held_after, _HeldEvent, _hold, _until_predicate
+from .typed_track import TypedTrack, _value_delivery
+
+T = TypeVar("T")
 
 _log = logging.getLogger("caprid_relay")
 
@@ -143,7 +147,9 @@ class WantHandlers:
     on_publisher_done: Callable[[PublishDone], None] | None = None
     """The relay sent PUBLISH_DONE on the current subscription.
 
-    The want resubscribes after its backoff, or as soon as its namespace is announced again (after
+    Without ``generations=True``, a want whose subscription had made progress resubscribes at once,
+    picking up a publisher replaced on the same namespace with no backoff. Otherwise the want
+    resubscribes after its backoff, or as soon as its namespace is announced again (after
     TRACK_ENDED, announced again after a withdrawal).
     """
     on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None
@@ -159,6 +165,35 @@ class WantHandlers:
     """A failure the want does not retry, after which it stops and is removed: a REQUEST_ERROR no
     wait fixes (credentials, an unsupported or malformed request) as a
     :class:`SubscriptionRequestError`, or discovery refusing the root."""
+
+
+@dataclass(slots=True, kw_only=True)
+class TypedWantHandlers(WantHandlers, Generic[T]):
+    """:class:`WantHandlers` for a :class:`~caprid_relay.TypedTrack`, plus its decoded values.
+
+    Pass it with the typed track to ``want``; with a plain track name it is a ``TypeError``. ``on_object`` still sees
+    every object, and runs first. Status-only objects never reach the codec or ``on_value``.
+    """
+
+    on_value: Callable[[T, MoqtObject], None] | None = None
+    """One normal object's payload, from whichever subscription is current, decoded by the track's codec."""
+    on_decode_error: Callable[[Exception, MoqtObject], None] | None = None
+    """The codec raised on a normal object, which is skipped; the want carries on. Without this callback the failure
+    is logged as a warning on the ``caprid_relay`` logger."""
+
+
+def _plain_want_handlers(handlers: WantHandlers, typed: TypedTrack[Any] | None) -> WantHandlers:
+    """Typed handlers folded into plain ones whose ``on_object`` also decodes; other handlers as they are."""
+    if not isinstance(handlers, TypedWantHandlers):
+        return handlers
+    if handlers.on_value is None and handlers.on_decode_error is None:
+        # No value callbacks: as plain handlers, with a track name too (a latest-value reader's handlers are typed).
+        return handlers
+    if typed is None:
+        raise TypeError("on_value and on_decode_error need a TypedTrack, not a track name")
+    plain = {handler_field.name: getattr(handlers, handler_field.name) for handler_field in fields(WantHandlers)}
+    plain["on_object"] = _value_delivery(typed, handlers.on_object, handlers.on_value, handlers.on_decode_error)
+    return WantHandlers(**plain)
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,8 +312,8 @@ class _WantSurface:
     def want(
         self,
         key: str,
-        namespace: Sequence[str],
-        track: str,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         handlers: WantHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,
@@ -294,13 +329,14 @@ class _WantSurface:
             handlers = WantHandlers()
         if not isinstance(handlers, WantHandlers):
             raise TypeError("want handlers must be WantHandlers")
-        safe_handlers = _guarded(handlers)
+        typed = track if isinstance(track, TypedTrack) else None
+        safe_handlers = _guarded(_plain_want_handlers(handlers, typed))
         fields_ = namespace_fields(namespace)
         if not isinstance(generations, bool):
             raise TypeError("generations must be a bool")
         if generations:
             namespace_fields((*fields_, "x"))
-        name = track_name(track)
+        name = track_name(track) if typed is None else typed.name
         if parameters is not None and not isinstance(parameters, MessageParameters):
             raise TypeError("parameters must be MessageParameters")
         if stale_after is not None:
@@ -352,14 +388,14 @@ class _WantSurface:
         if want is not None and want.catch_up is not None:
             want.catch_up()
 
-    def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
+    def publishing_roots(self, prefix: Namespace, handlers: PublishingRootsHandlers) -> PublishingRoots:
         if not isinstance(handlers, PublishingRootsHandlers):
             raise TypeError("publishing_roots handlers must be PublishingRootsHandlers")
         guarded = _guarded(handlers)
         on_changed = guarded.get("on_changed")
         if on_changed is None:
             raise TypeError("on_changed must be callable")
-        fields_ = namespace_fields(prefix)
+        fields_ = prefix_fields(prefix)
         namespace_fields((*fields_, "x", "x"))
         supervisor = self._supervisor
         if supervisor.stopped:
@@ -436,11 +472,41 @@ class SupervisedSubscriber:
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
         return self._closed
 
+    @overload
     def want(
         self,
         key: str,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
+        handlers: WantHandlers | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    @overload
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: TypedTrack[T],
+        handlers: TypedWantHandlers[T] | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         handlers: WantHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,
@@ -470,6 +536,9 @@ class SupervisedSubscriber:
         the handlers, ``retry``, ``stale_after``, ``until`` and ``drain`` are swapped, and another
         track or parameters moves the subscription. Another namespace or ``generations`` replaces the
         want. Arguments are checked at once.
+
+        With a :class:`~caprid_relay.TypedTrack`, :class:`TypedWantHandlers` also receive each normal object's
+        decoded value in ``on_value``.
         """
         self._wants.want(
             key,
@@ -512,7 +581,7 @@ class SupervisedSubscriber:
         """
         self._supervisor.rotate()
 
-    def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
+    def publishing_roots(self, prefix: Namespace, handlers: PublishingRootsHandlers) -> PublishingRoots:
         """Follow the roots that are publishing now under ``prefix``, across reconnects and rotations, with no
         roster server.
 
@@ -522,7 +591,9 @@ class SupervisedSubscriber:
         timeout after a crash). The layout is a contract: a namespace one field below a root, two below the
         prefix, is read as that root's generation, so a supervised publisher's generations count as one
         root, and anything deeper is ignored. The prefix follows the namespace rules with room for the two
-        fields under it (1 to 30 fields), and the subscriber's token must allow discovering it. Shares the
+        fields under it (0 to 30 fields): ``()`` follows the roots directly under the connection's scope,
+        such as every participant directly under a room-rooted endpoint. The subscriber's token must allow
+        discovering it. Shares the
         connection's discovery with every want and view under the same prefix tree. Arguments are checked
         at once; handlers run from a later turn on. Raises :class:`RelayError` with code ``CLOSED`` when the
         subscriber is already closed. See ``spec/behavior.md``, "Publishing roots".
@@ -769,6 +840,13 @@ async def _supervise_want(
             # Cached objects followed by a done are not progress: only a later group resets the backoff.
             if outcome.progressed:
                 failures = 0
+            # A publisher that ended a subscription which was making progress, on a fixed namespace, is most often
+            # one replaced by another on the same namespace (a handover, or a relay retiring its route), which
+            # serves a new subscription at once: resubscribe now. Once per progress: a replay of the cached last
+            # group and another done is no progress, so it waits out the backoff, and so does a refusal (the
+            # namespace withdrawn), which the namespace being announced again wakes early.
+            if outcome.reason == "publisher-done" and outcome.progressed and not want.options.generations:
+                continue
             delay = backoff_delay(failures, want.retry)
             failures += 1
             # After TRACK_ENDED the namespace may still be announced for the publisher that ended the track: only its
@@ -940,6 +1018,13 @@ def _any_cancelled(tokens: Sequence[CancellationToken]) -> CancellationToken:
 _REMEMBERED_ENDS = 256
 """How many subgroup ends a slot remembers reporting: far more than a replacement repeats from the latest group."""
 
+_RENUMBERED_AFTER = 1.0
+"""How long after a cutover, in seconds, a replacement's objects at or before what the old subscription delivered
+may still be repeats. A replacement repeats the relay's latest group at once, and a relay further behind only by its
+lag on the mesh: objects that still come in order below that line after this long are a publisher that numbers its
+groups lower than the one before, restarted on the same namespace, and skipping them would stall the want until its
+Group IDs caught up with the old ones."""
+
 
 @dataclass(slots=True, eq=False)
 class _Slot:
@@ -962,6 +1047,12 @@ class _Slot:
     """After a rotation's silent cutover, the latest object its predecessors delivered: the replacement repeats
     the latest group from its start, and an earlier object arriving late on another stream was delivered
     already. Both are skipped."""
+    repeats_since: float | None = None
+    """After a cutover on an object its predecessors had delivered, while it has delivered nothing new: when the
+    cutover was, on the loop's clock. Repeats that keep moving on past ``_RENUMBERED_AFTER`` are not repeats but a
+    publisher that numbers lower than the one before it, restarted on the same namespace."""
+    repeats_latest: tuple[int, int] | None = None
+    """The latest of the repeats it skipped since ``repeats_since``."""
     ends: dict[tuple[int, int], None] = field(default_factory=dict)
     """The subgroup ends it reported, as (group, subgroup), newest last. A rotation's replacement takes them
     over and does not report them again."""
@@ -1259,6 +1350,12 @@ async def _follow(
             # A replacement that starts behind the old subscription still drains through what that one delivered.
             slot.largest_group = max(obj.group_id, slot.skip_through[0] if slot.skip_through else obj.group_id)
         last_object_at = loop.time()
+        # Cut over on a repeat: watch the repeats for a publisher that numbers lower than the old one.
+        if obj is not None and repeated and slot.skip_through is not None:
+            slot.repeats_since = last_object_at
+            slot.repeats_latest = (obj.group_id, obj.object_id)
+        else:
+            slot.repeats_since = slot.repeats_latest = None
         if not silent:
             want.switch_ms = js_round(monotonic_ms() - slot.opened_at)
             # A subscription that delivered an object was accepted.
@@ -1305,8 +1402,16 @@ async def _follow(
         if over():
             return
         if slot is active:
-            if slot.ended is not None or _at_or_before(obj, slot.skip_through):
+            if slot.ended is not None:
                 return
+            if _at_or_before(obj, slot.skip_through):
+                if not renumbered(slot, obj):
+                    return
+                restart_numbering(slot, obj)
+                if over() or active is not slot:
+                    return
+            # Something new: what is skipped from here on is an earlier object arriving late.
+            slot.repeats_since = slot.repeats_latest = None
             last_object_at = loop.time()
             if slot.first_group is None:
                 slot.first_group = obj.group_id
@@ -1355,6 +1460,39 @@ async def _follow(
             _hold(slot.held, ObjectEvent(obj))
         elif not over() and pending is slot:
             cutover(slot, obj)
+
+    def renumbered(slot: _Slot, obj: MoqtObject) -> bool:
+        """Whether ``obj``, at or before what ``slot``'s predecessors delivered, shows a publisher numbering lower
+        than the one before it: past ``_RENUMBERED_AFTER`` since the cutover, the repeats still move on, in order.
+        An object from before the latest repeat is one arriving late, as a repeat may."""
+        if slot.repeats_since is None or _at_or_before(obj, slot.repeats_latest):
+            return False
+        slot.repeats_latest = (obj.group_id, obj.object_id)
+        return loop.time() - slot.repeats_since >= _RENUMBERED_AFTER
+
+    def restart_numbering(slot: _Slot, obj: MoqtObject) -> None:
+        """The active subscription's publisher numbers lower than the one before it: a publisher restarted on the
+        same namespace, with no PUBLISH_DONE seen. Nothing is skipped any more, and the want restarts there, as
+        after any restart: ``on_restarted`` with ``publisher-done``, then ``on_subscribed``, then ``obj`` and what
+        follows it."""
+        slot.skip_through = None
+        slot.repeats_since = slot.repeats_latest = None
+        slot.latest = None
+        slot.ends = {}
+        slot.first_group = obj.group_id
+        slot.largest_group = obj.group_id
+        slot.progressed = False
+        try:
+            want.call("on_restarted", "publisher-done", slot.namespace)
+        except Exception:
+            _log.exception("on_restarted raised; the want delivers regardless")
+        if over() or active is not slot:
+            return
+        assert slot.accepted is not None
+        try:
+            want.call("on_subscribed", slot.accepted, slot.namespace, slot.track)
+        except Exception:
+            _log.exception("on_subscribed raised; the want delivers regardless")
 
     def on_subscribed(slot: _Slot, info: SubscribeOk) -> None:
         nonlocal last_object_at
@@ -1914,4 +2052,11 @@ def _namespace_wake(connection: _Connection, namespace: tuple[str, ...]) -> tupl
     return watch, release
 
 
-__all__ = ["RestartReason", "SupervisedSubscriber", "WantHandlers", "WantSwitchedInfo", "connect_supervised_subscriber"]
+__all__ = [
+    "RestartReason",
+    "SupervisedSubscriber",
+    "TypedWantHandlers",
+    "WantHandlers",
+    "WantSwitchedInfo",
+    "connect_supervised_subscriber",
+]

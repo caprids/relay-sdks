@@ -1,8 +1,10 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * The supervised subscriber: one subscriber connection at a time, replaced with backoff whenever it ends, and one
  * supervisor per wanted track that keeps a subscription to it open across connections, publisher restarts and
- * generations. Each want retries the announce race, backs off after a publisher's done or a rejection (cut short when
- * its namespace is announced again), resubscribes a subscription that went stale, and follows a supervised publisher's
+ * generations. Each want retries the announce race, resubscribes at once after a publisher's done on a fixed namespace
+ * that had made progress, backs off after any other done or a rejection (cut short when its namespace is announced
+ * again), resubscribes a subscription that went stale, and follows a supervised publisher's
  * newest generation through namespace discovery. Objects are never fetched to fill a gap on their own: a replacement
  * subscription starts live, and `onRestarted` tells the application to drop state that assumed continuity; the
  * application asks for a gap with `fill(key, range)`. A catch-up (`catchUp(key)`) opens its replacement before it
@@ -26,6 +28,7 @@ import { type ConnectRelaySubscriberOptions, connectRelaySubscriber, type RelayS
 import { assertTimeoutMs, type RelaySessionHooks, type TransportFraming } from './connect-session.js';
 import { diagnosticsOption, wantDiagnostics } from './diagnostics-report.js';
 import { DISCOVERY_LINGER_MS, type DiscoveryIndex, discoveryEnding, refusedForGood } from './discovery.js';
+import { disposable } from './disposal.js';
 import { RelayError } from './errors.js';
 import { type FillOptions, type FillRange, fillRequest, type RelayFill } from './fill.js';
 import {
@@ -59,7 +62,8 @@ import {
   type SwitchOptions,
   untilPredicate,
 } from './switchable.js';
-import { namespaceFields, trackName } from './validation.js';
+import { type TypedTrack, trackNameOf, valueHandlers } from './typed-track.js';
+import { namespaceFields, prefixFields } from './validation.js';
 
 /** Options for `connectSupervisedSubscriber`: the subscriber connection options and the reconnection policy. */
 export interface ConnectSupervisedSubscriberOptions extends ConnectRelaySubscriberOptions {
@@ -129,6 +133,12 @@ export interface WantOptions {
   drainMs?: number;
 }
 
+/** {@link WantOptions} naming a {@link TypedTrack} instead of a track name, so the handlers receive its values. */
+export interface TypedWantOptions<T> extends Omit<WantOptions, 'track'> {
+  /** The typed track, whose name is the track name within the namespace. */
+  track: TypedTrack<T>;
+}
+
 /** Why a want replaced its subscription. */
 export type RestartReason =
   /** The relay sent PUBLISH_DONE: the publisher ended the track or went away. */
@@ -181,8 +191,10 @@ export interface WantHandlers {
   /** A subgroup stream was reset. */
   onSubgroupReset?(info: { groupId: number; error: unknown }): void;
   /**
-   * The relay sent PUBLISH_DONE on the current subscription. The want resubscribes after its backoff, or as soon as its
-   * namespace is announced again (after TRACK_ENDED, announced again after a withdrawal).
+   * The relay sent PUBLISH_DONE on the current subscription. Without `generations: true`, a want whose subscription
+   * had made progress resubscribes at once, picking up a publisher replaced on the same namespace with no backoff.
+   * Otherwise the want resubscribes after its backoff, or as soon as its namespace is announced again (after
+   * TRACK_ENDED, announced again after a withdrawal).
    */
   onPublisherDone?(info: PublishDone): void;
   /**
@@ -203,6 +215,17 @@ export interface WantHandlers {
   onError?(error: unknown): void;
 }
 
+/** The handlers of a want of a {@link TypedTrack}: every {@link WantHandlers} callback, plus the decoded values. */
+export interface TypedWantHandlers<T> extends WantHandlers {
+  /**
+   * One object's payload decoded with the track's codec, after `onObject`, from whichever subscription is current.
+   * Status-only objects are never decoded. Fill objects are not decoded: read them with the track's `read()`.
+   */
+  onValue?: (value: T, object: MoqtObject) => void;
+  /** The codec refused an object's payload; it is skipped. Without this callback the refusal goes to `console.error`. */
+  onDecodeError?: (error: unknown, object: MoqtObject) => void;
+}
+
 /**
  * A subscriber that reconnects and keeps wanted tracks subscribed. Create one with
  * {@link connectSupervisedSubscriber}.
@@ -214,7 +237,9 @@ export interface SupervisedSubscriber {
    * and another track or parameters moves the subscription make-before-break. Another namespace or `generations`
    * replaces the want. Arguments are checked at once.
    */
-  want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  want(key: string, options: WantOptions, handlers?: WantHandlers & { onValue?: never; onDecodeError?: never }): void;
+  /** With a typed track (see `defineTrack`), the handlers also receive its decoded values: `onValue` and `onDecodeError`. */
+  want<T>(key: string, options: TypedWantOptions<T>, handlers?: TypedWantHandlers<T>): void;
   /** Cancel a want's subscription and forget it. Unknown keys are ignored. */
   unwant(key: string): void;
   /**
@@ -279,6 +304,11 @@ export interface SupervisedSubscriber {
   publishingRoots(options: PublishingRootsOptions, handlers?: PublishingRootsHandlers): PublishingRoots;
   /** Stop reconnecting, cancel every want, close every publishing-roots view and close the connection. Idempotent. */
   close(): void;
+  /**
+   * Calls `close()` when a `using` or `await using` block exits, including when the block throws. Installed only
+   * where the runtime defines `Symbol.dispose`.
+   */
+  [Symbol.dispose](): void;
 }
 
 /**
@@ -430,7 +460,7 @@ export async function superviseRelaySubscriber(
   const wants = createWantSurface(supervisor, reporting);
   await supervisor.start();
 
-  return {
+  return disposable<SupervisedSubscriber>({
     get status() {
       return supervisor.status;
     },
@@ -445,7 +475,7 @@ export async function superviseRelaySubscriber(
     close() {
       void supervisor.stop({});
     },
-  };
+  });
 }
 
 /** The wants, their catch-ups and fills, and the publishing-roots views a supervisor's connections carry. */
@@ -489,16 +519,16 @@ export function createWantSurface(
   };
 
   return {
-    want(key, wantOptions, handlers = {}) {
+    want(key: string, wantOptions: WantOptions | TypedWantOptions<unknown>, handlers: TypedWantHandlers<unknown> = {}) {
       if (typeof key !== 'string') throw new TypeError('want key must be a string');
       if (typeof wantOptions !== 'object' || wantOptions === null) {
         throw new TypeError('want takes an options object');
       }
-      const safeHandlers = guard(handlers, 'want');
+      const safeHandlers = guard(valueHandlers(wantOptions.track, handlers) ?? handlers, 'want');
       const { parameters, generations = false, staleAfterMs, retry, until, drainMs = 0 } = wantOptions;
       const namespace = namespaceFields(wantOptions.namespace);
       if (generations) namespaceFields([...namespace, 'x']);
-      const track = trackName(wantOptions.track);
+      const track = trackNameOf(wantOptions.track);
       if (staleAfterMs !== undefined) assertTimeoutMs('staleAfterMs', staleAfterMs);
       const retryBackoff = backoffOptions('retry', retry, RESUBSCRIBE_BACKOFF);
       const predicate = untilPredicate(until);
@@ -556,7 +586,7 @@ export function createWantSurface(
         throw new TypeError('publishingRoots takes an options object');
       }
       const safeHandlers = guard(handlers, 'publishingRoots');
-      const prefix = namespaceFields(rootsOptions.prefix);
+      const prefix = prefixFields(rootsOptions.prefix);
       namespaceFields([...prefix, 'x', 'x']);
       if (supervisor.stopped) throw supervisor.closedError();
       const view: PublishingRoots = openPublishingRoots(
@@ -687,6 +717,12 @@ async function superviseWant(
       if (outcome.kind !== 'retry' || want.target !== asked) continue;
       // Cached objects followed by a done are not progress: only a later group resets the backoff.
       if (outcome.progressed) failures = 0;
+      // A publisher that ended a subscription which was making progress, on a fixed namespace, is most often one
+      // replaced by another on the same namespace (a handover, or a relay retiring its route), which serves a new
+      // subscription at once: resubscribe now. Once per progress: a replay of the cached last group and another done
+      // is no progress, so it waits out the backoff, and so does a refusal (the namespace withdrawn), which the
+      // namespace being announced again wakes early.
+      if (outcome.reason === 'publisher-done' && outcome.progressed && !want.options.generations) continue;
       // After TRACK_ENDED the namespace may still be announced for the publisher that ended the track: only its being
       // announced again wakes the wait early, and the backoff is the slow fallback.
       const trackEnded = outcome.reason === 'publisher-done' && want.doneStatus === PUBLISH_DONE_STATUS.TRACK_ENDED;
@@ -869,6 +905,12 @@ interface Slot {
    */
   skipThrough?: Location | undefined;
   /**
+   * After a cutover on an object its predecessors had delivered, while it has delivered nothing new: when the cutover
+   * was, and the latest of the repeats it skipped. Repeats that keep moving on past {@link RENUMBERED_AFTER_MS} are not
+   * repeats but a publisher numbering lower than the one before it, restarted on the same namespace.
+   */
+  repeats?: { since: number; latest: Location } | undefined;
+  /**
    * The subgroup ends it reported, as `group:subgroup`, newest last. A rotation's replacement takes the set over and
    * does not report them again.
    */
@@ -909,6 +951,14 @@ function atOrBefore(object: MoqtObject, latest: Location | undefined): boolean {
 type Location = { groupId: number; objectId: number };
 /** How many subgroup ends a slot remembers reporting: far more than a replacement repeats from the latest group. */
 const REMEMBERED_ENDS = 256;
+/**
+ * How long after a cutover a replacement's objects at or before what the old subscription delivered may still be
+ * repeats. A replacement repeats the relay's latest group at once, and a relay further behind only by its lag on the
+ * mesh: objects that still come in order below that line after this long are a publisher that numbers its groups lower
+ * than the one before, restarted on the same namespace, and skipping them would stall the want until its Group IDs
+ * caught up with the old ones.
+ */
+export const RENUMBERED_AFTER_MS = 1_000;
 
 /** The later of two locations, either of which may be unknown. */
 function later(a: Location | undefined, b: Location | undefined): Location | undefined {
@@ -1173,6 +1223,11 @@ async function follow(
       slot.largestGroup = Math.max(object.groupId, slot.skipThrough?.groupId ?? object.groupId);
     }
     lastObjectAt = performance.now();
+    // Cut over on a repeat: watch the repeats for a publisher that numbers lower than the old one.
+    slot.repeats =
+      object && repeated && slot.skipThrough
+        ? { since: lastObjectAt, latest: { groupId: object.groupId, objectId: object.objectId } }
+        : undefined;
     if (catchingUp) {
       // As a restart: the gap the catch-up skipped is never filled on its own. Each handler runs whatever the other did,
       // so a failing onRestarted cannot keep the replacement's acceptance from the application.
@@ -1246,7 +1301,13 @@ async function follow(
     if (!slot || over()) return;
     if (slot === active) {
       if (slot.ended) return;
-      if (atOrBefore(object, slot.skipThrough)) return;
+      if (atOrBefore(object, slot.skipThrough)) {
+        if (!renumbered(slot, object)) return;
+        restartNumbering(slot, object);
+        if (over() || active !== slot) return;
+      }
+      // Something new: what is skipped from here on is an earlier object arriving late.
+      slot.repeats = undefined;
       lastObjectAt = performance.now();
       if (slot.firstGroup === undefined) slot.firstGroup = object.groupId;
       else if (isProgress(object, slot.firstGroup)) slot.progressed = true;
@@ -1312,6 +1373,46 @@ async function follow(
     // The predicate is application code: it may have moved the want again or cancelled it.
     if (!passed) holdEvent(slot.held, { type: 'object', value: object });
     else if (!over() && pending === slot) cutover(slot, object);
+  };
+
+  /**
+   * Whether `object`, at or before what `slot`'s predecessors delivered, shows a publisher numbering lower than the
+   * one before it: past {@link RENUMBERED_AFTER_MS} since the cutover, the repeats still move on, in order. An object
+   * from before the latest repeat is one arriving late, as a repeat may.
+   */
+  const renumbered = (slot: Slot, object: MoqtObject): boolean => {
+    const repeats = slot.repeats;
+    if (!repeats || atOrBefore(object, repeats.latest)) return false;
+    repeats.latest = { groupId: object.groupId, objectId: object.objectId };
+    return performance.now() - repeats.since >= RENUMBERED_AFTER_MS;
+  };
+
+  /**
+   * The active subscription's publisher numbers lower than the one before it: a publisher restarted on the same
+   * namespace, with no PUBLISH_DONE seen. Nothing is skipped any more, and the want restarts there, as after any
+   * restart: `onRestarted` with `publisher-done`, then `onSubscribed`, then `object` and what follows it.
+   */
+  const restartNumbering = (slot: Slot, object: MoqtObject) => {
+    slot.skipThrough = undefined;
+    slot.repeats = undefined;
+    delete slot.latest;
+    slot.ends = new Set();
+    slot.firstGroup = object.groupId;
+    slot.largestGroup = object.groupId;
+    slot.progressed = false;
+    try {
+      handlers().onRestarted?.({ reason: 'publisher-done', namespace: [...slot.namespace] });
+    } catch (error) {
+      // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
+      console.error(new Error('onRestarted threw; the want delivers regardless', { cause: error }));
+    }
+    if (over() || active !== slot) return;
+    try {
+      handlers().onSubscribed?.(slot.accepted as SubscribeOk, { namespace: [...slot.namespace], track: slot.track });
+    } catch (error) {
+      // biome-ignore lint/suspicious/noConsole: the application's callback failed and has no caller to report to
+      console.error(new Error('onSubscribed threw; the want delivers regardless', { cause: error }));
+    }
   };
 
   /** A catch-up's replacement is not needed: the late subscription reached the live edge by itself. */

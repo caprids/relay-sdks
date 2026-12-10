@@ -11,9 +11,11 @@ export type {
   TrackNamespace,
 } from './protocol/control-messages.js';
 export {
+  bytesProperty,
   compareLocations,
   encodeKeyValuePairs,
   encodeRequestUpdate,
+  intProperty,
   isEmptyFetchRange,
   isRetryablePublishDoneStatus,
   isRetryableRequestErrorCode,

@@ -48,7 +48,7 @@ except RelayError as error:
 
 | Code | What happened and how to respond |
 | --- | --- |
-| `UNAUTHORIZED` | The relay rejected credentials (missing, malformed, expired, revoked, or path outside the token's grant). In `connecting`, the handshake was refused; in `connection`, a live session's token expired or was revoked. Fetch a fresh Client token before reconnecting. *(Browsers see `TRANSPORT_ERROR` instead against relays older than `moq-relay` 0.17.0.)* |
+| `UNAUTHORIZED` | The relay rejected credentials (missing, malformed, expired, revoked, or path outside the token's grant). In `connecting`, the handshake was refused; in `connection`, a live session's token expired or was revoked. Fetch a fresh Client token before reconnecting. |
 | `CONNECTION_TIMEOUT` | Connecting exceeded `connectTimeoutMs` / `connect_timeout`. Retry with backoff (supervised connections do this automatically). |
 | `TRANSPORT_ERROR` | Underlying QUIC/WebTransport/WebSocket failure. Inspect `error.cause` / `error.__cause__` and connection state. In browsers, a `connecting`-phase `TRANSPORT_ERROR` usually means the browser abandoned the handshake; treat it like `CONNECTION_TIMEOUT`. |
 | `TRANSPORT_UNAVAILABLE` | No usable transport in this runtime. In Node, import from `@caprid/relay/node` with `@caprid/relay-quic` installed; in browsers without WebTransport protocol negotiation, use `@caprid/relay-websocket`. |
@@ -94,7 +94,8 @@ Browser WebTransport stacks are owned by the browser, and applications cannot co
 
 - **Short idle/outage timeout**: Chromium closes a QUIC connection that receives no response for ~5 s while data is outstanding, even if the network recovers afterward. Supervised connections open a fresh generation automatically.
 - **Opaque handshake failures**: when a handshake fails or times out, browsers often surface a generic `WebTransportError` without the server's close code, which maps to `connecting`-phase `TRANSPORT_ERROR`.
-- **No UDP / Safari**: pass `withWebSocketFallback()` from `@caprid/relay-websocket` as `createTransport` to fall back to QMux over WebSocket on TCP 443.
+- **Safari incoming stream limit**: on Mac Safari 27.2 (measured 2026-12-09), Safari's QUIC stack stops raising its incoming unidirectional stream limit (`MAX_STREAMS`) early in a connection, so a WebTransport subscriber stalls silently with no error or close once the lifetime stream count runs out (about 1–2.6 min for one-group-per-frame AAC audio; longer groups postpone the stall without removing it, and iOS Safari and other Safari versions were not measured). `withWebSocketFallback()` does not protect against this because WebTransport connects and completes SETUP before stalling. The SDK does not switch transports for Safari: configure `createWebSocketTransport()` from `@caprid/relay-websocket` there yourself ([Safari](connecting.md#safari), [Browser QUIC limits](../../spec/relay-interop.md#browser-quic-limits)).
+- **No UDP**: pass `withWebSocketFallback()` from `@caprid/relay-websocket` as `createTransport` to fall back to QMux over WebSocket on TCP 443 ([Networks without UDP](connecting.md#networks-without-udp-typescript)).
 
 For loss, congestion, prioritization, FEC, and bitrate adaptation, see [Unreliable networks](../networks.md).
 

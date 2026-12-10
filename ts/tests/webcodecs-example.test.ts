@@ -11,6 +11,7 @@ import type { MicrophoneCapture } from '../examples/webcodecs/capture-microphone
 import { publishCanvas } from '../examples/webcodecs/publish-canvas.js';
 import { NO_DELIVERY_TIMEOUTS } from '../src/delivery-timeouts.js';
 import { createSettlingGroups } from '../src/settling-groups.js';
+import { typedRegister } from '../src/typed-track.js';
 import { createWriteSlot } from '../src/write-slot.js';
 
 vi.mock('@caprid/relay', async () => import('../src/index.js'));
@@ -163,13 +164,14 @@ function recordingPublisher(
     framing: 'webtransport',
     closed,
     close: vi.fn(async () => {}),
+    [Symbol.asyncDispose]: () => publisher.close(),
     registerStoredTrack() {
       throw new Error('the example fakes serve no stored tracks');
     },
     serveNamespace() {
       throw new Error('the example fakes serve no namespaces');
     },
-    registerTrack({ track }) {
+    registerTrack: typedRegister(({ track }) => {
       const objects: RecordedObject[][] = [];
       let alias = 1;
       const slot = createWriteSlot({
@@ -226,7 +228,7 @@ function recordingPublisher(
       if (track !== 'video' || options.initialDemand !== false) slot.bind(alias);
       tracks.set(track, record);
       return slot.writer;
-    },
+    }),
   };
   return { publisher, tracks, disconnect };
 }

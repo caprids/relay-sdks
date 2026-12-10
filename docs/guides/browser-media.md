@@ -45,7 +45,7 @@ void writer.write(chunkToLocFrame(chunk, { videoConfig })).then((outcome) => {
 
 Viewers subscribe to the catalog first, read the track list, and only then subscribe to `video`—which is what creates demand on `video`. If your catalog waits for the encoder's first decoder config, and your encoder waits for `videoTrack.hasDemand`, neither ever starts.
 
-Either build the catalog up front from known encoder settings, or encode unconditionally until the first decoder config arrives and publish the catalog before gating on demand:
+For H.264, `buildMsfCatalog` needs the avcC from the first decoder config and throws without it, so encode unconditionally until that config arrives and publish the catalog before gating on demand. (A codec whose catalog entry needs no init data, such as VP8, can instead build the catalog up front from known encoder settings.)
 
 ```ts
 // Encode until the catalog has been published, then encode only while someone is watching.
@@ -76,6 +76,8 @@ Objects on different group streams can arrive out of order after packet loss. Co
 - **`createFrameReader(sequencer, { onFrame })`** (`@caprid/relay/media`): returns subscription handlers you spread straight into `subscriber.want(...)` or `subscriber.subscribe(...)` (keep `drainMs` at `0`).
 
 Always pass `mediaSubscribeParameters('audio' | 'video')` on media subscriptions so the relay prioritizes audio (`16`) ahead of video (`96`) on a congested downlink.
+
+The SDK uses WebTransport in every browser unless you configure otherwise. If your page supports Safari, configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport` for Safari, not `withWebSocketFallback()`: each group travels on its own unidirectional stream, so one-group-per-frame audio (`grouping: 'frame'`, about 47 streams/s for AAC) hits Safari's fixed WebTransport incoming stream limit in roughly a minute or two and stalls silently ([Safari](connecting.md#safari)).
 
 ```ts
 import { createFrameSequencer, createPlayoutClock } from '@caprid/moq-media';

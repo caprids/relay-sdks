@@ -1,7 +1,8 @@
 /**
  * The one supervision loop every supervised connection runs: one connection at a time, replaced with backoff whenever
  * it ends, and replaced make-before-break before its credential expires. Each connection is a generation. What it
- * carries moves with it: every publication's tracks (registered once, rebound to each generation's namespace) and, on
+ * carries moves with it: every publication's tracks (registered once, rebound to each generation's namespace, or to
+ * the same namespace on every connection for a publication that keeps its root) and, on
  * a connection that subscribes, every want and publishing-roots view. `connectSupervisedRelay`,
  * `connectSupervisedPublisher` and `connectSupervisedSubscriber` are views over this loop that differ only in the
  * connection they open. See spec/behavior.md, "Supervised connections".
@@ -36,14 +37,20 @@ import {
   type SupervisedStatus,
   sleep,
 } from './supervision.js';
+import { type RegisterTrack, typedRegister } from './typed-track.js';
 import { trackName, trackPropertyPairs } from './validation.js';
 
 /** One connection as a supervisor sees it, whatever opened it. */
+/** A publication on one connection, as supervised tracks use it: they register by name on each generation. */
+type GenerationPublication = Pick<RelayPublication, 'closed' | 'close'> & {
+  registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+};
+
 export interface SupervisedConnection {
   /** The subscribing side; absent on a connection that only publishes. */
   readonly subscriber?: RelaySubscriber | undefined;
   /** Announce `namespace` on this connection; absent on a connection that only subscribes. */
-  publish?(namespace: string[]): Pick<RelayPublication, 'registerTrack' | 'closed' | 'close'>;
+  publish?(namespace: string[]): GenerationPublication;
   readonly closed: Promise<{ error?: unknown }>;
   readonly expiresAt: Date | undefined;
   /** Which transport carries the connection: the connection's own `framing`. */
@@ -98,7 +105,7 @@ export interface SupervisedPublicationState {
   readonly root: readonly string[];
   /** The namespace this publication serves on the live generation, or `undefined` between connections. */
   readonly namespace: string[] | undefined;
-  registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  readonly registerTrack: RegisterTrack;
   /** End the publication's tracks and withdraw it from every connection, draining as a publication's close does. */
   close(): Promise<void>;
 }
@@ -117,12 +124,15 @@ export interface Supervisor {
   current(): Connection | undefined;
   /** The live connection, waiting for one while reconnecting; `undefined` once `scope` aborts or the loop stops. */
   liveConnection(scope: AbortSignal): Promise<Connection | undefined>;
-  /** Serve `root` plus each generation's field on every connection. Throws once stopped. */
-  publish(root: string[]): SupervisedPublicationState;
+  /**
+   * Serve `root` plus each generation's field on every connection, or with `generations` false the root itself on
+   * every connection. Throws once stopped.
+   */
+  publish(root: string[], generations?: boolean): SupervisedPublicationState;
   rotate(): void;
   /** Stop reconnecting and close every connection; settles once their publications drained. */
   stop(result: { error?: unknown }): Promise<void>;
-  /** Whether `namespace` lies under a root this supervisor publishes, or ever did. */
+  /** Whether `namespace` is published here, or ever was: under a root, or a root kept across connections. */
   ownsNamespace(namespace: readonly string[]): boolean;
   /** Whether the loop has stopped. */
   readonly stopped: boolean;
@@ -175,11 +185,17 @@ interface Live extends Connection {
 
 interface PublicationGeneration extends TrackGeneration {
   namespace: string[];
-  publisher: Pick<RelayPublication, 'registerTrack' | 'closed' | 'close'>;
+  publisher: GenerationPublication;
 }
 
 interface Publication {
   root: string[];
+  /**
+   * Whether each connection serves the root followed by its generation field (the default), or the root itself: then
+   * every connection announces the same namespace, a rotation's replacement announces it beside the connection it
+   * replaces (draft-22 §7.6.1), and each track numbers its groups on across connections.
+   */
+  generations: boolean;
   tracks: Map<string, SupervisedTrack>;
   /** Every name ever registered: a closed track's name stays taken, as on a single connection. */
   names: Set<string>;
@@ -200,7 +216,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
   const publications = new Set<Publication>();
   /** Every root ever published, by key and as given: a closed publication's root stays taken. */
   const roots = new Set<string>();
-  const published: string[][] = [];
+  const published: { root: string[]; generations: boolean }[] = [];
   const stopListeners: (() => void)[] = [];
   let current: Live | undefined;
   /** The connection a rotation is replacing, while what it carries moves off it. */
@@ -573,7 +589,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
    */
   const attach = (live: Live, publication: Publication, handOver: boolean): Promise<void>[] => {
     if (!live.session.publish) return [];
-    const namespace = [...publication.root, live.generation];
+    const namespace = publication.generations ? [...publication.root, live.generation] : [...publication.root];
     let publisher: PublicationGeneration['publisher'];
     try {
       publisher = live.session.publish(namespace);
@@ -887,13 +903,13 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     if (stopped) throw signal?.reason ?? closedError();
   };
 
-  const publish = (root: string[]): SupervisedPublicationState => {
+  const publish = (root: string[], generations = true): SupervisedPublicationState => {
     if (stopped) throw closedError();
     const key = JSON.stringify(root);
     if (roots.has(key)) throw new RangeError('Namespace is already published on this supervised connection');
     roots.add(key);
-    published.push(root);
-    const publication: Publication = { root, tracks: new Map(), names: new Set(), closed: false };
+    published.push({ root, generations });
+    const publication: Publication = { root, generations, tracks: new Map(), names: new Set(), closed: false };
     publications.add(publication);
     linkReport?.publication(root, 'published');
     if (current) attach(current, publication, false);
@@ -904,7 +920,7 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         const state = current?.publications.get(publication);
         return state ? [...state.namespace] : undefined;
       },
-      registerTrack(trackOptions) {
+      registerTrack: typedRegister((trackOptions) => {
         if (typeof trackOptions !== 'object' || trackOptions === null) {
           throw new TypeError('registerTrack takes an options object');
         }
@@ -927,13 +943,15 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         const supervised = new SupervisedTrack(
           { track: name, writeTimeoutMs, ...(properties ? { trackProperties: properties } : {}) },
           () => publication.tracks.delete(name),
+          // One namespace across connections is one track to its subscribers: its Group IDs carry on.
+          !publication.generations,
         );
         publication.tracks.set(name, supervised);
         publication.names.add(name);
         const state = current?.publications.get(publication);
         if (state) supervised.bind(state);
         return supervised.writer;
-      },
+      }),
       close() {
         closing ??= (async () => {
           publication.closed = true;
@@ -985,8 +1003,11 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     },
     closedError,
     ownsNamespace(namespace) {
+      // A root kept across connections is announced itself; a root with generations only one field below.
       return published.some(
-        (root) => root.length < namespace.length && root.every((field, i) => namespace[i] === field),
+        ({ root, generations }) =>
+          (generations ? root.length < namespace.length : root.length <= namespace.length) &&
+          root.every((field, i) => namespace[i] === field),
       );
     },
     onStop(listener) {

@@ -13,6 +13,7 @@ errors, raised before any connection state is consulted.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from typing import TypeAlias, TypeGuard
 
 from moq_core import MAX_NAMESPACE_FIELDS, MAX_OBJECT_PAYLOAD_LENGTH, MAX_TRACK_PROPERTIES_LENGTH, KeyValuePair
 from moq_core.bytes import ByteWriter
@@ -43,6 +44,13 @@ DEFAULT_PUBLISHER_GROUP_ORDERS = (1, 2)
 
 _NOT_A_SEQUENCE_OF_FIELDS = (str, bytes, bytearray, memoryview)
 
+Namespace: TypeAlias = tuple[str, ...] | list[str]
+"""A namespace, a root or a prefix as its fields in order: ``("acme", "room")`` or ``["acme", "room"]``.
+
+Not ``Sequence[str]``: a ``str`` is itself a sequence of strings, so ``"acme/room"`` would pass the type
+checker and raise ``TypeError`` at run time. Fields are sent verbatim, never split or joined on slashes.
+"""
+
 
 def namespace_fields(namespace: object) -> tuple[str, ...]:
     """Check a namespace in its original container and return a fresh, immutable copy of its fields."""
@@ -53,6 +61,22 @@ def namespace_fields(namespace: object) -> tuple[str, ...]:
         raise TypeError("A namespace must be a sequence of non-empty string fields")
     if len(fields) > MAX_NAMESPACE_FIELDS:
         raise ValueError(f"A namespace must contain at most {MAX_NAMESPACE_FIELDS} fields")
+    return fields
+
+
+def prefix_fields(prefix: object) -> tuple[str, ...]:
+    """Check a discovery prefix and return an immutable copy of its fields.
+
+    A prefix follows the namespace rules, except that it may be empty: ``()`` is the connection's whole
+    scope, which on a room-rooted endpoint is the room.
+    """
+    if isinstance(prefix, _NOT_A_SEQUENCE_OF_FIELDS) or not isinstance(prefix, Sequence):
+        raise TypeError("A namespace prefix must be a sequence of non-empty string fields; () is the whole scope")
+    fields = tuple(prefix)
+    if any(not isinstance(field, str) or not field for field in fields):
+        raise TypeError("A namespace prefix must be a sequence of non-empty string fields; () is the whole scope")
+    if len(fields) > MAX_NAMESPACE_FIELDS:
+        raise ValueError(f"A namespace prefix must contain at most {MAX_NAMESPACE_FIELDS} fields")
     return fields
 
 
@@ -129,6 +153,28 @@ def object_property_pairs(properties: object) -> list[KeyValuePair]:
     return pairs
 
 
+def property_pair(kind: object, value: object, label: str) -> KeyValuePair:
+    """Check one property and copy its byte value; ``label`` starts each error message.
+
+    An even type takes a non-negative integer, an odd type a bytes-like value of at most 65535 bytes.
+    """
+    if not _is_varint(kind):
+        raise TypeError(f"{label} type must be a non-negative integer")
+    if kind % 2 == 0:
+        if not _is_varint(value):
+            raise TypeError(f"{label} value must be a non-negative integer for an even type")
+        return KeyValuePair(kind, value)
+    if isinstance(value, int):
+        raise TypeError(f"{label} value must be bytes-like for an odd type")
+    try:
+        view = memoryview(value)  # ty: ignore[invalid-argument-type]
+    except TypeError as error:
+        raise TypeError(f"{label} value must be bytes-like for an odd type") from error
+    if view.nbytes > MAX_PROPERTY_VALUE_LENGTH:
+        raise ValueError(f"{label} value exceeds the {MAX_PROPERTY_VALUE_LENGTH}-byte limit")
+    return KeyValuePair(kind, view.tobytes())
+
+
 def _measured_pairs(properties: object) -> tuple[list[KeyValuePair], int]:
     """Check and copy a property list, returning it with its encoded length."""
     if properties is None:
@@ -141,22 +187,7 @@ def _measured_pairs(properties: object) -> tuple[list[KeyValuePair], int]:
             kind, value = prop.type, prop.value
         except AttributeError:
             raise TypeError(f"Property {index} must be a KeyValuePair") from None
-        if not _is_varint(kind):
-            raise TypeError(f"Property {index} type must be a non-negative integer")
-        if kind % 2 == 0:
-            if not _is_varint(value):
-                raise TypeError(f"Property {index} value must be a non-negative integer for an even type")
-            pairs.append(KeyValuePair(kind, value))
-            continue
-        if isinstance(value, int):
-            raise TypeError(f"Property {index} value must be bytes-like for an odd type")
-        try:
-            view = memoryview(value)
-        except TypeError as error:
-            raise TypeError(f"Property {index} value must be bytes-like for an odd type") from error
-        if view.nbytes > MAX_PROPERTY_VALUE_LENGTH:
-            raise ValueError(f"Property {index} value exceeds the {MAX_PROPERTY_VALUE_LENGTH}-byte limit")
-        pairs.append(KeyValuePair(kind, view.tobytes()))
+        pairs.append(property_pair(kind, value, f"Property {index}"))
     if not pairs:
         return pairs, 0
     encoded = ByteWriter()
@@ -164,5 +195,5 @@ def _measured_pairs(properties: object) -> tuple[list[KeyValuePair], int]:
     return pairs, encoded.length
 
 
-def _is_varint(value: object) -> bool:
+def _is_varint(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_VARINT_VALUE

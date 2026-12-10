@@ -1,10 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RelayError } from '../src/errors.js';
 import { createFrameWriter } from '../src/frame-writer.js';
+import {
+  connectRelaySubscriber,
+  connectSupervisedPublisher,
+  type MoqtTransport,
+  type RelayTransportFactory,
+} from '../src/index.js';
 import type { ConnectRelayPublisherOptions } from '../src/publish.js';
 import { SubscriptionConnectionClosedError } from '../src/subscription.js';
 import { type SupervisedPublisher, superviseRelayPublisher } from '../src/supervised-publisher.js';
 import {
+  RENUMBERED_AFTER_MS,
   type SupervisedSubscriber,
   superviseRelaySubscriber,
   type WantHandlers,
@@ -12,6 +19,7 @@ import {
   type WantSwitchedInfo,
 } from '../src/supervised-subscriber.js';
 import { backoffDelay, newGeneration } from '../src/supervision.js';
+import { createRelayHub } from './helpers/relay-hub.js';
 import {
   deferred,
   type FakePublisher,
@@ -2438,6 +2446,26 @@ describe('rotation before the credential expires (#261)', () => {
       await expect(group.write(new Uint8Array([1]))).rejects.toMatchObject({ code: 'CLOSED' });
     });
 
+    it('aborts every generation the track is on when the track aborts, and closes nothing cleanly', async () => {
+      const { publisher, connections } = await publishers([]);
+      const writer = publisher.registerTrack({ track: 'video' });
+      connections[0]!.tracks.get('video')!.setDemand(true);
+      await until(() => writer.hasDemand, 'demand');
+      const group = await writer.openGroup();
+      publisher.rotate();
+      await until(() => connections[1]?.tracks.has('video') === true, 'next generation');
+      connections[1]!.tracks.get('video')!.setDemand(true);
+      await writer.write(new Uint8Array([7]));
+      const failure = new Error('source failed');
+      writer.abort(failure);
+      writer.close();
+      expect(writer.closed).toBe(true);
+      expect(connections[0]!.tracks.get('video')!.aborted).toBe(failure);
+      expect(connections[1]!.tracks.get('video')!.aborted).toBe(failure);
+      await expect(group.write(new Uint8Array([1]))).rejects.toMatchObject({ code: 'CLOSED' });
+      await expect(writer.write(new Uint8Array([2]))).rejects.toMatchObject({ code: 'CLOSED' });
+    });
+
     it('keeps the cutoff when a replacement ends before taking over', async () => {
       const { subscriber, connections } = await subscribers();
       const seen: number[] = [];
@@ -3906,5 +3934,320 @@ describe('SupervisedSubscriber.fill', () => {
     expect(second.fills).toHaveLength(1);
     second.fills[0]!.object(3);
     expect(seen).toEqual(['object 1', 'object 2', 'restarted catch-up', 'object 8', 'filled 3']);
+  });
+});
+
+describe('a supervised publisher that keeps its root across connections (generations: false)', () => {
+  async function start() {
+    const connections: FakePublisher[] = [];
+    const generations: string[][] = [];
+    const publisher = await superviseRelayPublisher(
+      async (connection) => {
+        const fake = fakePublisher([...connection.namespace]);
+        connections.push(fake);
+        return fake;
+      },
+      {
+        url: 'https://relay.example.com/moq',
+        namespace: ['room', 'alice'],
+        generations: false,
+        reconnect: fast,
+        onGeneration: ({ namespace }) => generations.push(namespace),
+      },
+    );
+    cleanup.push(() => publisher.close());
+    return { publisher, connections, generations };
+  }
+
+  it('serves the root itself on every connection, a reconnect included, and reports it', async () => {
+    const { publisher, connections, generations } = await start();
+    expect(connections[0]!.namespace).toEqual(['room', 'alice']);
+    expect(publisher.generation?.namespace).toEqual(['room', 'alice']);
+    const writer = publisher.registerTrack({ track: 'video' });
+    await writer.write(new Uint8Array([1]));
+
+    connections[0]!.end(new RelayError('TRANSPORT_ERROR', 'gone', 'connection'));
+    await until(() => connections.length === 2 && publisher.status === 'live', 'second connection');
+    expect(connections[1]!.namespace).toEqual(['room', 'alice']);
+    expect(generations).toEqual([
+      ['room', 'alice'],
+      ['room', 'alice'],
+    ]);
+    await writer.write(new Uint8Array([2]));
+    expect(connections[1]!.tracks.get('video')!.writes).toEqual([new Uint8Array([2])]);
+  });
+
+  it('announces the root on the replacement beside the connection it replaces, and closes the old one once moved', async () => {
+    const { publisher, connections } = await start();
+    const writer = publisher.registerTrack({ track: 'video' });
+    connections[0]!.tracks.get('video')!.setDemand(true);
+    await until(() => writer.hasDemand, 'demand');
+
+    publisher.rotate();
+    await until(() => connections[1]?.tracks.has('video') === true, 'replacement registered the track');
+    expect(connections[1]!.namespace).toEqual(['room', 'alice']);
+    // Both serve: the old connection keeps its viewers until the track has demand on the replacement.
+    await writer.write(new Uint8Array([1]));
+    expect(connections[0]!.tracks.get('video')!.writes).toEqual([new Uint8Array([1])]);
+    expect(connections[0]!.closeCalls).toBe(0);
+    connections[1]!.tracks.get('video')!.setDemand(true);
+    await writer.write(new Uint8Array([2]));
+    expect(connections[1]!.tracks.get('video')!.writes).toEqual([new Uint8Array([2])]);
+    await until(() => connections[0]!.closeCalls === 1, 'old connection closed');
+  });
+
+  it('checks generations at once', async () => {
+    await expect(
+      superviseRelayPublisher(async () => fakePublisher(['room']), {
+        url: 'https://relay.example.com/moq',
+        namespace: ['room'],
+        generations: 'no' as never,
+      }),
+    ).rejects.toThrow(TypeError);
+  });
+});
+
+describe('a fixed-namespace want after PUBLISH_DONE', () => {
+  const slow = { initialDelayMs: 10_000, maxDelayMs: 10_000 };
+
+  async function start() {
+    const connections: FakeSubscriber[] = [];
+    const subscriber = await superviseRelaySubscriber(
+      async () => {
+        const fake = fakeSubscriber();
+        connections.push(fake);
+        return fake;
+      },
+      { url: 'https://relay.example.com/moq', reconnect: fast },
+    );
+    cleanup.push(() => subscriber.close());
+    const seen: string[] = [];
+    const handlers: WantHandlers = {
+      onSubscribed: () => seen.push('subscribed'),
+      onObject: (object) => seen.push(`object ${object.groupId}`),
+      onPublisherDone: () => seen.push('done'),
+      onRestarted: ({ reason }) => seen.push(`restarted ${reason}`),
+    };
+    return { subscriber, connections, seen, handlers, fake: () => connections[0]! };
+  }
+
+  it('resubscribes at once, with no backoff, when the subscription had made progress', async () => {
+    // The trap: a handover's old publisher ending its subscriptions with TRACK_ENDED, while the namespace stays
+    // announced by the new one, used to wait out the retry backoff before the new one was asked.
+    const { subscriber, seen, handlers, fake } = await start();
+    subscriber.want('v', { namespace: ['room'], track: 'v', retry: slow }, handlers);
+    await until(() => fake().subscriptions.length === 1, 'subscribed');
+    const first = fake().subscriptions[0]!;
+    first.accept();
+    first.object(7);
+    first.object(8);
+    first.done(); // TRACK_ENDED, as a publisher's clean close sends it
+    await until(() => fake().subscriptions.length === 2, 'resubscribed at once', 200);
+    fake().subscriptions[1]!.accept();
+    fake().subscriptions[1]!.object(9);
+    expect(seen).toEqual([
+      'subscribed',
+      'object 7',
+      'object 8',
+      'done',
+      'restarted publisher-done',
+      'subscribed',
+      'object 9',
+    ]);
+  });
+
+  it('backs off after a resubscribe that only replays the cached group and another done: no spin', async () => {
+    const { subscriber, fake } = await start();
+    subscriber.want('v', { namespace: ['room'], track: 'v', retry: slow });
+    await until(() => fake().subscriptions.length === 1, 'subscribed');
+    fake().subscriptions[0]!.accept();
+    fake().subscriptions[0]!.object(1);
+    fake().subscriptions[0]!.object(2);
+    fake().subscriptions[0]!.done();
+    await until(() => fake().subscriptions.length === 2, 'resubscribed at once', 200);
+    // A finished track still announced: the relay replays its last group, then another done.
+    fake().subscriptions[1]!.accept();
+    fake().subscriptions[1]!.object(2);
+    fake().subscriptions[1]!.done();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fake().subscriptions).toHaveLength(2);
+  });
+
+  it('backs off after a done on a subscription that made no progress', async () => {
+    const { subscriber, fake } = await start();
+    subscriber.want('v', { namespace: ['room'], track: 'v', retry: slow });
+    await until(() => fake().subscriptions.length === 1, 'subscribed');
+    fake().subscriptions[0]!.accept();
+    fake().subscriptions[0]!.object(4);
+    fake().subscriptions[0]!.done();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fake().subscriptions).toHaveLength(1);
+  });
+
+  it('resubscribes at once when the namespace is withdrawn and announced again after the immediate attempt is refused', async () => {
+    const { subscriber, fake } = await start();
+    subscriber.want('v', { namespace: ['room'], track: 'v', retry: slow });
+    await until(() => fake().subscriptions.length === 1, 'subscribed');
+    fake().subscriptions[0]!.accept();
+    fake().subscriptions[0]!.object(1);
+    fake().subscriptions[0]!.object(2);
+    fake().subscriptions[0]!.done();
+    await until(() => fake().subscriptions.length === 2, 'resubscribed at once', 200);
+    // The route is being retired: withdrawn for a moment.
+    fake().subscriptions[1]!.reject(UNROUTABLE);
+    await until(() => fake().discoveries.length === 1, 'watching the namespace');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fake().subscriptions).toHaveLength(2);
+    fake().discoveries[0]!.push({ type: 'announced', namespace: ['room'] });
+    await until(() => fake().subscriptions.length === 3, 'resubscribed on the announcement', 200);
+  });
+
+  it('keeps the backoff for a want following generations', async () => {
+    const { subscriber, fake } = await start();
+    subscriber.want('v', { namespace: ['room'], track: 'v', generations: true, retry: slow });
+    await until(() => fake().discoveries.length === 1, 'discovering');
+    fake().discoveries[0]!.push({ type: 'announced', namespace: ['room', 'g1'] });
+    await until(() => fake().subscriptions.length === 1, 'subscribed');
+    fake().subscriptions[0]!.accept();
+    fake().subscriptions[0]!.object(1);
+    fake().subscriptions[0]!.object(2);
+    fake().subscriptions[0]!.done();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fake().subscriptions).toHaveLength(1);
+  });
+});
+
+describe('a rotation whose replacement numbers lower than the old subscription', () => {
+  async function subscribers() {
+    const connections: FakeSubscriber[] = [];
+    const subscriber = await superviseRelaySubscriber(
+      async () => {
+        const fake = fakeSubscriber();
+        connections.push(fake);
+        return fake;
+      },
+      { url: 'https://relay.example.com/moq', reconnect: fast },
+    );
+    cleanup.push(() => subscriber.close());
+    const seen: string[] = [];
+    subscriber.want(
+      'video',
+      { namespace: ['room'], track: 'video', retry: fast },
+      {
+        onSubscribed: () => seen.push('subscribed'),
+        onObject: (object) => seen.push(`object ${object.groupId}:${object.objectId}`),
+        onRestarted: ({ reason }) => seen.push(`restarted ${reason}`),
+        onSwitched: () => seen.push('switched'),
+      },
+    );
+    await until(() => connections[0]!.subscriptions.length === 1, 'subscribe');
+    const old = connections[0]!.subscriptions[0]!;
+    old.accept();
+    old.object(100);
+    old.object(101);
+    subscriber.rotate();
+    await until(() => connections[1]?.subscriptions.length === 1, 'resubscribe on the new connection');
+    const replacement = connections[1]!.subscriptions[0]!;
+    replacement.accept();
+    return { seen, old, replacement };
+  }
+
+  const realNow = performance.now.bind(performance);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Move `performance.now()` on by `ms`, as that much time passing would. */
+  function skew(ms: number) {
+    vi.spyOn(performance, 'now').mockImplementation(() => realNow() + ms);
+  }
+
+  it('restarts on the replacement once its lower groups keep moving on past the window, instead of stalling', async () => {
+    // The trap: the replacement's objects are all at or before what the old subscription delivered, so they were
+    // skipped as repeats until its Group IDs passed 101: an hour-old stream stalled for an hour.
+    const { seen, old, replacement } = await subscribers();
+    replacement.object(0);
+    expect(old.cancelled).toBe(true);
+    replacement.object(1);
+    expect(seen).toEqual(['subscribed', 'object 100:0', 'object 101:0']);
+    skew(RENUMBERED_AFTER_MS);
+    replacement.object(2);
+    replacement.object(2, 1);
+    replacement.object(3);
+    expect(seen).toEqual([
+      'subscribed',
+      'object 100:0',
+      'object 101:0',
+      'restarted publisher-done',
+      'subscribed',
+      'object 2:0',
+      'object 2:1',
+      'object 3:0',
+    ]);
+  });
+
+  it('skips a late earlier object past the window: it is not the publisher moving on', async () => {
+    const { seen, replacement } = await subscribers();
+    replacement.object(101);
+    skew(RENUMBERED_AFTER_MS);
+    replacement.object(100);
+    replacement.object(102);
+    expect(seen).toEqual(['subscribed', 'object 100:0', 'object 101:0', 'object 102:0']);
+  });
+
+  it('keeps skipping repeats from a relay a group behind, within the window, and goes on with no restart', async () => {
+    const { seen, replacement } = await subscribers();
+    replacement.object(100);
+    replacement.object(101);
+    replacement.object(102);
+    skew(RENUMBERED_AFTER_MS);
+    // Past the window, but something new was delivered already: an earlier object now is a late one.
+    replacement.object(100, 1);
+    replacement.object(103);
+    expect(seen).toEqual(['subscribed', 'object 100:0', 'object 101:0', 'object 102:0', 'object 103:0']);
+  });
+});
+
+describe('group numbering of a publisher that keeps its root, through the in-memory relay', () => {
+  it('numbers on across a reconnect, so a viewer subscribed to the root sees Group IDs keep increasing', async () => {
+    const relay = createRelayHub();
+    cleanup.push(() => relay.destroy());
+    const open = new Set<MoqtTransport>();
+    const createTransport: RelayTransportFactory = (url, protocols) => {
+      const connection = relay.connectPublisher(url, protocols);
+      open.add(connection.transport);
+      return connection;
+    };
+    const publisher = await connectSupervisedPublisher({
+      url: 'https://relay.example.com/moq',
+      namespace: ['room', 'alice'],
+      generations: false,
+      createTransport,
+      reconnect: fast,
+    });
+    cleanup.push(() => publisher.close());
+    const events = publisher.registerTrack({ track: 'events' });
+
+    const viewer = await connectRelaySubscriber({
+      url: 'https://relay.example.com/moq',
+      createTransport: relay.connectSubscriber as never,
+    });
+    cleanup.push(() => viewer.close());
+    const groups: number[] = [];
+    const subscription = viewer.subscribe(
+      { namespace: ['room', 'alice'], track: 'events' },
+      { onObject: (object) => groups.push(object.groupId) },
+    );
+    await subscription.subscribed;
+    await vi.waitFor(() => expect(events.hasDemand).toBe(true));
+    await events.write(new Uint8Array([1]));
+    await events.write(new Uint8Array([2]));
+    await vi.waitFor(() => expect(groups).toEqual([0, 1]));
+
+    for (const transport of open) transport.close({ closeCode: 0, reason: 'dropped' });
+    await vi.waitFor(() => expect(relay.publisherConnections()).toBe(2));
+    await vi.waitFor(() => expect(events.hasDemand).toBe(true));
+    await events.write(new Uint8Array([3]));
+    await vi.waitFor(() => expect(groups).toEqual([0, 1, 2]));
   });
 });

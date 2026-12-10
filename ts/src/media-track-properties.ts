@@ -7,16 +7,9 @@ import { DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY } from './va
 /** What a media track carries, which decides its default delivery timeout and priorities. */
 export type MediaKind = 'audio' | 'video';
 
-/** Options for {@link mediaTrackProperties}. Every duration is a positive integer number of microseconds. */
-export interface MediaTrackPropertiesOptions {
-  /** The encoder's keyframe interval. Required for video; audio ignores it. */
-  keyframeIntervalUs?: number;
-  /**
-   * How far behind live a viewer plays (see `CONTEXT.md`); at least the keyframe interval. Default twice the keyframe
-   * interval, the default the frame reader takes too (#303). Audio ignores it.
-   */
-  targetLatencyUs?: number;
-  /** The subgroup timeout itself, replacing the default for either kind. */
+/** The options {@link mediaTrackProperties} takes for either kind. */
+export interface MediaTrackPropertiesBaseOptions {
+  /** The subgroup timeout in microseconds, a positive integer, replacing the default for either kind. */
   subgroupTimeoutUs?: number;
   /**
    * The track's Default Publisher Priority (0x0E), an integer from 0 to 255 where lower is more urgent, replacing the
@@ -24,6 +17,33 @@ export interface MediaTrackPropertiesOptions {
    */
   publisherPriority?: number;
 }
+
+/** Options for {@link mediaTrackProperties} on an audio track. */
+export interface AudioTrackPropertiesOptions extends MediaTrackPropertiesBaseOptions {
+  /** Video only: audio takes no keyframe interval. */
+  keyframeIntervalUs?: never;
+  /** Video only: audio takes no target latency. */
+  targetLatencyUs?: never;
+}
+
+/** Options for {@link mediaTrackProperties} on a video track. Every duration is a positive integer number of microseconds. */
+export interface VideoTrackPropertiesOptions extends MediaTrackPropertiesBaseOptions {
+  /**
+   * The encoder's keyframe interval. If it is not known up front, as with live WebRTC ingest, pass the longest interval
+   * the source is expected to use, or 2,000,000 (2 s), the interval live platforms usually ask encoders for. It sizes
+   * only the default subgroup timeout: too short drops frames sooner in a stall, too long lets a stall cost more
+   * latency.
+   */
+  keyframeIntervalUs: number;
+  /**
+   * How far behind live a viewer plays (see `CONTEXT.md`); at least the keyframe interval. Default twice the keyframe
+   * interval, the default the frame reader takes too.
+   */
+  targetLatencyUs?: number;
+}
+
+/** Options for {@link mediaTrackProperties}, of either kind. */
+export type MediaTrackPropertiesOptions = VideoTrackPropertiesOptions | AudioTrackPropertiesOptions;
 
 /** Audio's default subgroup timeout: measured under a 2 s uplink stall to sjc. */
 const AUDIO_SUBGROUP_TIMEOUT_US = 500_000;
@@ -48,16 +68,23 @@ const MAX_TIMEOUT_US = MAX_TIMEOUT_MS * 1000;
  * });
  * ```
  *
+ * Video needs the encoder's keyframe interval ({@link VideoTrackPropertiesOptions.keyframeIntervalUs} says what to pass
+ * when it is not known); audio takes neither it nor a target latency.
+ *
  * The result is a SUBGROUP_DELIVERY_TIMEOUT (0x06) in whole milliseconds, rounded up: 500 ms for audio, and for
  * video the target latency less the keyframe interval, but never less than the interval. Then a Default Publisher
- * Priority (0x0E) that puts audio ahead of video: 16 for audio, 96 for video. moq-relay 0.17 passes it on to viewers
- * in SUBSCRIBE_OK but orders delivery by subscriber priority alone, so on that relay it changes nothing yet. No object
- * timeout is set:
+ * Priority (0x0E) that puts audio ahead of video: 16 for audio, 96 for video. The relay passes it on to viewers
+ * in SUBSCRIBE_OK, and orders delivery by subscriber priority alone. No object timeout is set:
  * through a frame writer it would count only a group's wait for settling room, because the writer opens each group
  * with its first frame and, once the stream is open, a browser's transport takes each object at once even during a
  * stall. Whether the defaults should add one is undecided.
  */
-export function mediaTrackProperties(kind: MediaKind, options: MediaTrackPropertiesOptions = {}): PublishProperty[] {
+export function mediaTrackProperties(kind: 'video', options: VideoTrackPropertiesOptions): PublishProperty[];
+export function mediaTrackProperties(kind: 'audio', options?: AudioTrackPropertiesOptions): PublishProperty[];
+export function mediaTrackProperties(
+  kind: MediaKind,
+  options: Partial<VideoTrackPropertiesOptions> = {},
+): PublishProperty[] {
   if (typeof kind !== 'string') throw new TypeError("kind must be 'audio' or 'video'");
   if (kind !== 'audio' && kind !== 'video') throw new RangeError("kind must be 'audio' or 'video'");
   const keyframeIntervalUs = optionalMicroseconds(options.keyframeIntervalUs, 'keyframeIntervalUs');
@@ -93,9 +120,9 @@ export function mediaTrackProperties(kind: MediaKind, options: MediaTrackPropert
  * ```
  *
  * The result is a SUBSCRIBER_PRIORITY of 16 for audio and 96 for video, lower being more urgent: the same values
- * `mediaTrackProperties` gives as publisher priorities. moq-relay 0.17 orders what it sends a viewer by subscriber
- * priority alone and ignores the publisher's, so this is the priority that decides delivery there. It cannot be
- * changed later: on that relay any `update()` ends the subscription. `overrides` are copied onto the result, such as a
+ * `mediaTrackProperties` gives as publisher priorities. The relay orders what it sends a viewer by subscriber
+ * priority alone and ignores the publisher's, so this is the priority that decides delivery. It cannot be
+ * changed later: any `update()` ends the subscription. `overrides` are copied onto the result, such as a
  * `locationFilter`; an explicit `subscriberPriority`, an integer from 0 to 255, replaces the default.
  */
 export function mediaSubscribeParameters(kind: MediaKind, overrides: MessageParameters = {}): MessageParameters {

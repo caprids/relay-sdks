@@ -3,7 +3,8 @@ backoff whenever it ends and make-before-break before its credential expires.
 
 Each connection is a generation. The supervisor serves every published root as the root followed by that
 connection's generation field, so all of a client's namespaces change generation together, and every want and
-publishing-roots view moves with them. It is a view over the one supervision loop (``_supervisor.py``) whose
+publishing-roots view moves with them. A root published with ``generations=False`` is served as itself on
+every connection instead. It is a view over the one supervision loop (``_supervisor.py``) whose
 connections both publish and subscribe. See ``spec/behavior.md``, "Supervised relay". The counterpart of
 ``ts/src/supervised-relay.ts``.
 """
@@ -11,9 +12,9 @@ connections both publish and subscribe. See ``spec/behavior.md``, "Supervised re
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self, TypeVar, overload
 
 from moq_core import Closed, MessageParameters
 
@@ -29,7 +30,7 @@ from ._supervision import (
     rotate_before_option,
 )
 from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
-from ._validation import namespace_fields
+from ._validation import Namespace, namespace_fields
 from .cancellation import CancellationToken
 from .connect_session import (
     DEFAULT_CONNECT_TIMEOUT,
@@ -40,11 +41,14 @@ from .connect_session import (
 )
 from .publishing_roots import PublishingRoots, PublishingRootsHandlers
 from .relay_session import RelaySession, connect_relay
-from .supervised_subscriber import WantHandlers, _WantSurface
+from .supervised_subscriber import TypedWantHandlers, WantHandlers, _WantSurface
 from .switchable import Until
+from .typed_track import TypedTrack
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
+
+T = TypeVar("T")
 
 
 class SupervisedRelay:
@@ -90,25 +94,60 @@ class SupervisedRelay:
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
         return self._closed
 
-    def publish(self, root: Sequence[str]) -> SupervisedPublication:
-        """Publish ``root`` on every connection, as the root followed by the connection's generation field.
+    def publish(self, root: Namespace, *, generations: bool = True) -> SupervisedPublication:
+        """Publish ``root`` on every connection, as the root followed by the connection's generation field,
+        or with ``generations=False`` as the root itself, as :func:`connect_supervised_publisher` describes.
 
-        This call checks the root at once. The root plus one field must satisfy the namespace rules. The
-        token must grant publishing under it. A root published once stays taken, also after its publication
-        closes, so publishing it again raises ``ValueError``. When the relay stops soliciting one of the roots
+        This call checks the root at once. The root plus one field must satisfy the namespace rules, or with
+        ``generations=False`` the root itself. The token must grant publishing under it. A root published
+        once stays taken, also after its publication closes, so publishing it again raises ``ValueError``.
+        When the relay stops soliciting one of the roots
         while the connection is open, the supervisor replaces the connection, and every root changes
         generation together. Raises :class:`RelayError` with code ``CLOSED`` once the relay is closed.
         """
         fields = namespace_fields(root)
+        if not isinstance(generations, bool):
+            raise TypeError("generations must be a bool")
         # A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
-        namespace_fields((*fields, new_generation()))
-        return self._supervisor.publish(fields)
+        if generations:
+            namespace_fields((*fields, new_generation()))
+        return self._supervisor.publish(fields, generations=generations)
 
+    @overload
     def want(
         self,
         key: str,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
+        handlers: WantHandlers | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    @overload
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: TypedTrack[T],
+        handlers: TypedWantHandlers[T] | None = None,
+        *,
+        parameters: MessageParameters | None = None,
+        generations: bool = False,
+        stale_after: float | None = None,
+        retry: SupervisionBackoff | None = None,
+        until: Until = "first-object",
+        drain: float = 0.0,
+    ) -> None: ...
+    def want(
+        self,
+        key: str,
+        namespace: Namespace,
+        track: str | TypedTrack[Any],
         handlers: WantHandlers | None = None,
         *,
         parameters: MessageParameters | None = None,
@@ -143,7 +182,7 @@ class SupervisedRelay:
         """Replace a want's accepted subscription at once, as :meth:`SupervisedSubscriber.catch_up` does."""
         self._wants.catch_up(key)
 
-    def publishing_roots(self, prefix: Sequence[str], handlers: PublishingRootsHandlers) -> PublishingRoots:
+    def publishing_roots(self, prefix: Namespace, handlers: PublishingRootsHandlers) -> PublishingRoots:
         """Follow the roots publishing now under ``prefix``, as :meth:`SupervisedSubscriber.publishing_roots` does.
 
         It never reports a namespace under one of this supervised relay's own roots, also when the

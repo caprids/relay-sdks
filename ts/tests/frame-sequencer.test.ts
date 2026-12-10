@@ -3,6 +3,7 @@ import type { MoqtObject } from '@caprid/moq-core';
 import {
   createFrameSequencer,
   createPlayoutClock,
+  type FrameSequencerOptions,
   LOC_TIMESCALE,
   LOC_TIMESTAMP,
   type SequencedFrame,
@@ -233,8 +234,13 @@ const harness = (options: Partial<Parameters<typeof createFrameSequencer>[0]> = 
   const sequencer = createFrameSequencer({ clock, ...options });
   const put = (groupId: number, timestampUs: number, objectId = 0) =>
     sequencer.object(object(groupId, objectId, [{ type: LOC_TIMESTAMP, value: timestampUs }]));
+  // A group of one frame, as a frame writer sends it: the group's stream ends with its frame.
+  const send = (groupId: number, timestampUs: number) => {
+    put(groupId, timestampUs);
+    sequencer.groupEnded(groupId);
+  };
   const groupIds = (frames: { groupId: number }[]) => frames.map((frame) => frame.groupId);
-  return { state, clock, sequencer, put, groupIds };
+  return { state, clock, sequencer, put, send, groupIds };
 };
 
 describe('createFrameSequencer: lateDropUs', () => {
@@ -294,7 +300,9 @@ describe('createFrameSequencer: lateDropUs', () => {
 
   it('refuses it with keyframe grouping, the default or named', () => {
     const clock = createPlayoutClock({ now: () => 0 });
+    // @ts-expect-error lateDropUs is frame grouping only.
     expect(() => createFrameSequencer({ clock, lateDropUs: 10_000 })).toThrow(RangeError);
+    // @ts-expect-error lateDropUs is frame grouping only.
     expect(() => createFrameSequencer({ clock, grouping: 'keyframe', lateDropUs: Number.POSITIVE_INFINITY })).toThrow(
       RangeError,
     );
@@ -313,10 +321,19 @@ describe('createFrameSequencer: reorderWindowUs', () => {
 
   it('refuses a window above zero with keyframe grouping, and allows zero', () => {
     const clock = createPlayoutClock({ now: () => 0 });
+    // @ts-expect-error a reorder window above zero is frame grouping only.
     expect(() => createFrameSequencer({ clock, reorderWindowUs: 1 })).toThrow(RangeError);
+    // @ts-expect-error a reorder window above zero is frame grouping only.
     expect(() => createFrameSequencer({ clock, grouping: 'keyframe', reorderWindowUs: 100_000 })).toThrow(RangeError);
     expect(() => createFrameSequencer({ clock, reorderWindowUs: 0 })).not.toThrow();
     expect(() => createFrameSequencer({ clock, grouping: 'frame', reorderWindowUs: 0 })).not.toThrow();
+  });
+
+  it('takes a grouping chosen at runtime with the options both groupings share', () => {
+    const clock = createPlayoutClock({ now: () => 0 });
+    const make = (grouping: 'keyframe' | 'frame') => createFrameSequencer({ clock, grouping, catchUpAfterUs: 1_000 });
+    expect(() => make('keyframe')).not.toThrow();
+    expect(() => make('frame')).not.toThrow();
   });
 
   it('keeps today’s behaviour by default: a later group goes out at once and an earlier one that follows is behind', () => {
@@ -337,16 +354,16 @@ describe('createFrameSequencer: reorderWindowUs', () => {
   });
 
   it('holds a frame for the missing group and delivers both in order, with no gap, when it arrives in time', () => {
-    const { state, sequencer, put, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    const { state, sequencer, send, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
     state.now = 1_000_000;
-    put(0, 1_000_000);
+    send(0, 1_000_000);
     expect(groupIds(sequencer.poll().frames)).toEqual([0]);
     state.now = 1_010_000;
-    put(2, 1_500_000);
-    put(3, 1_520_000);
+    send(2, 1_500_000);
+    send(3, 1_520_000);
     expect(sequencer.poll()).toEqual({ frames: [], waitUs: 100_000 });
     state.now = 1_060_000;
-    put(1, 1_400_000);
+    send(1, 1_400_000);
     const { frames } = sequencer.poll();
     expect(groupIds(frames)).toEqual([1, 2, 3]);
     for (const frame of frames) {
@@ -398,25 +415,25 @@ describe('createFrameSequencer: reorderWindowUs', () => {
     expect(sequencer.stats).toMatchObject({ late: 0, behind: 2 });
   });
 
-  it('does not hold the frame that follows the last delivered group', () => {
-    const { state, sequencer, put, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+  it('does not hold the frame that follows the last delivered group once that group ended', () => {
+    const { state, sequencer, send, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
     state.now = 1_000_000;
-    put(7, 1_000_000);
-    put(8, 1_020_000);
+    send(7, 1_000_000);
+    send(8, 1_020_000);
     // The first group has no earlier one to wait for.
     expect(groupIds(sequencer.poll().frames)).toEqual([7, 8]);
-    put(9, 1_040_000);
+    send(9, 1_040_000);
     expect(sequencer.poll()).toMatchObject({ waitUs: undefined });
   });
 
   it('ends the wait at once when the group missing ended or was reset with nothing in it', () => {
     for (const end of ['groupEnded', 'groupReset'] as const) {
-      const { state, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+      const { state, sequencer, send } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
       state.now = 1_000_000;
-      put(0, 1_000_000);
+      send(0, 1_000_000);
       sequencer.poll();
       state.now = 1_010_000;
-      put(2, 1_500_000);
+      send(2, 1_500_000);
       expect(sequencer.poll()).toEqual({ frames: [], waitUs: 100_000 });
       sequencer[end](1);
       const { frames } = sequencer.poll();
@@ -432,22 +449,22 @@ describe('createFrameSequencer: reorderWindowUs', () => {
   });
 
   it('remembers a missing group that ended before the group in front of it arrived', () => {
-    const { state, sequencer, put, groupIds } = harness({
+    const { state, sequencer, send, groupIds } = harness({
       grouping: 'frame',
       reorderWindowUs: 2_000_000,
       lateDropUs: Number.POSITIVE_INFINITY,
     });
     state.now = 1_000_000;
-    put(0, 1_000_000);
+    send(0, 1_000_000);
     expect(groupIds(sequencer.poll().frames)).toEqual([0]);
     state.now = 1_060_000;
-    put(3, 1_060_000);
+    send(3, 1_060_000);
     expect(sequencer.poll().frames).toEqual([]);
     // Group 2 is over while group 1 is still missing: when 1 comes, 3 does not wait out the window for 2.
     sequencer.groupReset(2);
     expect(sequencer.poll().frames).toEqual([]);
     state.now = 1_070_000;
-    put(1, 1_020_000);
+    send(1, 1_020_000);
     const { frames } = sequencer.poll();
     expect(groupIds(frames)).toEqual([1, 3]);
     expect(frames[1]).toMatchObject({ discontinuity: 'gap', missingGroups: { firstGroupId: 2, lastGroupId: 2 } });
@@ -455,7 +472,7 @@ describe('createFrameSequencer: reorderWindowUs', () => {
 
   it('remembers a group that ended before anything was delivered, and again after a restart', () => {
     for (const end of ['groupEnded', 'groupReset'] as const) {
-      const { state, sequencer, put, groupIds } = harness({
+      const { state, sequencer, send, groupIds } = harness({
         grouping: 'frame',
         reorderWindowUs: 2_000_000,
         lateDropUs: Number.POSITIVE_INFINITY,
@@ -467,10 +484,10 @@ describe('createFrameSequencer: reorderWindowUs', () => {
         // Concurrent group streams: group 1's empty end lands before group 0's frame, and before any floor exists.
         sequencer[end](1);
         expect(sequencer.poll().frames).toEqual([]);
-        put(0, base);
+        send(0, base);
         expect(groupIds(sequencer.poll().frames)).toEqual([0]);
         state.now = base + 40_000;
-        put(2, base + 40_000);
+        send(2, base + 40_000);
         const { frames, waitUs } = sequencer.poll();
         expect(waitUs).toBeUndefined();
         expect(groupIds(frames)).toEqual([2]);
@@ -499,23 +516,92 @@ describe('createFrameSequencer: reorderWindowUs', () => {
     expect(taken()).toEqual([]);
     put(0, 1_040_000, 2);
     expect(taken()).toEqual([[0, 2]]);
+    sequencer.groupEnded(0);
     put(1, 1_050_000, 0);
+    sequencer.groupEnded(1);
     expect(taken()).toEqual([
       [1, 0],
       [2, 0],
     ]);
-    // After a group of several frames, the next group goes out at once.
+    // After a group of several frames that ended, the next group goes out at once.
+    sequencer.groupEnded(2);
     put(3, 1_080_000, 0);
     expect(taken()).toEqual([[3, 0]]);
   });
 
-  it('ends the wait for an empty group reset before the later one arrives', () => {
-    const { state, sequencer, put, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+  it('holds the next group while the group taken before it is open, and delivers a straggler of that group first', () => {
+    const { state, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    const taken = () => sequencer.poll().frames.map((frame) => [frame.groupId, frame.objectId, frame.discontinuity]);
     state.now = 1_000_000;
-    put(0, 1_000_000);
+    put(0, 1_100_000, 0);
+    put(0, 1_120_000, 1);
+    expect(taken()).toEqual([
+      [0, 0, undefined],
+      [0, 1, undefined],
+    ]);
+    // Group 1's first frame arrives before group 0's last, which was sent before it on a stream of its own.
+    state.now = 1_030_000;
+    put(1, 1_160_000, 0);
+    expect(sequencer.poll()).toEqual({ frames: [], waitUs: 100_000 });
+    state.now = 1_045_000;
+    put(1, 1_180_000, 1);
+    expect(sequencer.poll()).toEqual({ frames: [], waitUs: 85_000 });
+    state.now = 1_060_000;
+    put(0, 1_140_000, 2);
+    // The straggler goes out at once; the next group waits on for group 0's end, which comes with it.
+    expect(taken()).toEqual([[0, 2, undefined]]);
+    sequencer.groupEnded(0);
+    expect(taken()).toEqual([
+      [1, 0, undefined],
+      [1, 1, undefined],
+    ]);
+    expect(sequencer.stats).toMatchObject({ delivered: 5, late: 0, behind: 0 });
+  });
+
+  it('ends the hold for an open group at once when that group is reset, or when it ended while its frames were held', () => {
+    const reset = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    reset.state.now = 1_000_000;
+    reset.put(0, 1_100_000);
+    expect(reset.groupIds(reset.sequencer.poll().frames)).toEqual([0]);
+    reset.put(1, 1_120_000);
+    expect(reset.sequencer.poll().frames).toEqual([]);
+    reset.sequencer.groupReset(0);
+    expect(reset.groupIds(reset.sequencer.poll().frames)).toEqual([1]);
+
+    // The end arrives before the group's frames are taken: the record of it outlives them.
+    const ended = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    ended.state.now = 1_000_000;
+    ended.put(0, 1_100_000);
+    ended.sequencer.groupEnded(0);
+    ended.put(1, 1_120_000);
+    expect(ended.groupIds(ended.sequencer.poll().frames)).toEqual([0, 1]);
+    ended.put(2, 1_140_000);
+    expect(ended.sequencer.poll()).toEqual({ frames: [], waitUs: 100_000 });
+  });
+
+  it('delivers the next group when the window ends with the group before it still open, and drops its straggler', () => {
+    const { state, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    state.now = 1_000_000;
+    put(0, 1_200_000, 0);
+    sequencer.poll();
+    state.now = 1_010_000;
+    put(1, 1_240_000, 0);
+    expect(sequencer.poll()).toEqual({ frames: [], waitUs: 100_000 });
+    state.now = 1_110_000;
+    // Nothing was seen missing, so no gap.
+    expect(sequencer.poll().frames).toEqual([expect.not.objectContaining({ discontinuity: expect.anything() })]);
+    put(0, 1_220_000, 1);
+    expect(sequencer.poll().frames).toEqual([]);
+    expect(sequencer.stats).toMatchObject({ delivered: 2, behind: 1 });
+  });
+
+  it('ends the wait for an empty group reset before the later one arrives', () => {
+    const { state, sequencer, send, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    state.now = 1_000_000;
+    send(0, 1_000_000);
     sequencer.poll();
     sequencer.groupReset(1);
-    put(2, 1_500_000);
+    send(2, 1_500_000);
     expect(groupIds(sequencer.poll().frames)).toEqual([2]);
   });
 
@@ -530,17 +616,17 @@ describe('createFrameSequencer: reorderWindowUs', () => {
   });
 
   it('drops a held frame that is late by the time its wait ends', () => {
-    const { state, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 500_000 });
+    const { state, sequencer, send } = harness({ grouping: 'frame', reorderWindowUs: 500_000 });
     state.now = 1_000_000;
-    put(0, 1_000_000);
+    send(0, 1_000_000);
     sequencer.poll();
     state.now = 1_010_000;
-    put(2, 1_050_000);
+    send(2, 1_050_000);
     expect(sequencer.poll()).toEqual({ frames: [], waitUs: 500_000 });
     state.now = 1_510_000;
     expect(sequencer.poll().frames).toEqual([]);
     expect(sequencer.stats.late).toBe(1);
-    put(3, 1_520_000);
+    send(3, 1_520_000);
     const { frames } = sequencer.poll();
     expect(frames).toEqual([
       expect.objectContaining({ groupId: 3, discontinuity: 'gap', missingGroups: { firstGroupId: 1, lastGroupId: 2 } }),
@@ -576,6 +662,144 @@ describe('createFrameSequencer: reorderWindowUs', () => {
     put(40, 1_000_000);
     expect(sequencer.poll().frames).toEqual([expect.objectContaining({ groupId: 40, discontinuity: 'restart' })]);
     expect(groupIds(sequencer.poll().frames)).toEqual([]);
+  });
+});
+
+// Groups of several audio frames, as a publisher opening one group a second sends them (a customer's AAC test: 47 AAC-LC
+// frames of 1024 samples at 48 kHz to a group). Each frame arrives 100 ms before its timestamp and its group's end with
+// its last frame, except that group 0's last frame arrives `lateByUs` after group 1's first. The sequencer is polled
+// after every event and whenever a wait it reported ends, as a frame reader does.
+const straggler = (reorderWindowUs: number, lateByUs: number) => {
+  const { state, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs });
+  const frameUs = 21_333;
+  const perGroup = 47;
+  const startUs = 1_000_000;
+  const timestamp = (groupId: number, objectId: number) => startUs + (groupId * perGroup + objectId) * frameUs;
+  type Event = { at: number; run: () => void };
+  const events: Event[] = [];
+  for (const groupId of [0, 1, 2]) {
+    for (let objectId = 0; objectId < perGroup; objectId++) {
+      const last = objectId === perGroup - 1;
+      const at = groupId === 0 && last ? timestamp(1, 0) - 100_000 + lateByUs : timestamp(groupId, objectId) - 100_000;
+      events.push({ at, run: () => put(groupId, timestamp(groupId, objectId), objectId) });
+      if (last) events.push({ at, run: () => sequencer.groupEnded(groupId) });
+    }
+  }
+  events.sort((a, b) => a.at - b.at);
+  const taken: [number, number][] = [];
+  let pollAt: number | undefined;
+  const poll = () => {
+    const { frames, waitUs } = sequencer.poll();
+    for (const frame of frames) taken.push([frame.groupId, frame.objectId]);
+    pollAt = waitUs === undefined ? undefined : state.now + waitUs;
+  };
+  for (const event of events) {
+    while (pollAt !== undefined && pollAt < event.at) {
+      state.now = pollAt;
+      poll();
+    }
+    state.now = event.at;
+    event.run();
+    poll();
+  }
+  return { taken, stats: sequencer.stats, timestamp };
+};
+
+describe('createFrameSequencer: reorderWindowUs, a straggler from the group before', () => {
+  const inOrder = [0, 1, 2].flatMap((groupId) => Array.from({ length: 47 }, (_, objectId) => [groupId, objectId]));
+
+  it.each([
+    [150_000, 20_000],
+    [150_000, 45_000],
+    [300_000, 21_000],
+    [300_000, 43_000],
+  ])(
+    'with a %i µs window, keeps a frame of the previous group arriving %i µs after the next group’s first, in order',
+    (windowUs, lateByUs) => {
+      const { taken, stats } = straggler(windowUs, lateByUs);
+      expect(taken).toEqual(inOrder);
+      expect(stats).toMatchObject({ delivered: 141, late: 0, behind: 0 });
+    },
+  );
+
+  it('drops it as behind without a window, as before', () => {
+    const { taken, stats } = straggler(0, 30_000);
+    expect(taken).toEqual(inOrder.filter(([groupId, objectId]) => !(groupId === 0 && objectId === 46)));
+    expect(stats).toMatchObject({ delivered: 140, late: 0, behind: 1 });
+  });
+
+  it('holds for a group whose late frame is delivered after all, once another track resets the clock', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    const taken = () => sequencer.poll().frames.map((frame) => [frame.groupId, frame.objectId]);
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(taken()).toEqual([]);
+    expect(sequencer.stats.late).toBe(1);
+    clock.reset();
+    expect(taken()).toEqual([[0, 0]]);
+    // Group 0 never ended: group 1 waits for its next frame.
+    put(1, 1_000_000, 0);
+    expect(taken()).toEqual([]);
+    put(0, 920_000, 1);
+    expect(taken()).toEqual([[0, 1]]);
+    sequencer.groupEnded(0);
+    expect(taken()).toEqual([[1, 0]]);
+    expect(sequencer.stats).toMatchObject({ late: 0, behind: 0 });
+  });
+
+  it('holds for a group whose late frame a resync delivers', () => {
+    const { state, clock, sequencer, put } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    const taken = () => sequencer.poll().frames.map((frame) => [frame.groupId, frame.objectId, frame.discontinuity]);
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(taken()).toEqual([]);
+    state.now = 1_000_000 + clock.targetLatencyUs;
+    expect(taken()).toEqual([[0, 0, 'resync']]);
+    put(1, 1_000_000, 0);
+    expect(taken()).toEqual([]);
+    put(0, 920_000, 1);
+    sequencer.groupEnded(0);
+    expect(taken()).toEqual([
+      [0, 1, undefined],
+      [1, 0, undefined],
+    ]);
+  });
+
+  it('keeps the end of a group that came while its late frame and a later one were held apart', () => {
+    const { state, clock, sequencer, put, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(sequencer.poll().frames).toEqual([]);
+    put(0, 920_000, 1);
+    sequencer.groupEnded(0);
+    clock.reset();
+    expect(groupIds(sequencer.poll().frames)).toEqual([0, 0]);
+    // Group 0 is over, so group 1 is not held.
+    put(1, 1_000_000, 0);
+    expect(groupIds(sequencer.poll().frames)).toEqual([1]);
+  });
+
+  it('keeps the end of a group that came while its late frame was the candidate, once a later frame of it takes over', () => {
+    const { state, clock, sequencer, put, groupIds } = harness({ grouping: 'frame', reorderWindowUs: 100_000 });
+    state.now = 1_000_000;
+    put(0, 900_000, 0);
+    expect(sequencer.poll().frames).toEqual([]);
+    put(0, 905_000, 1);
+    sequencer.groupEnded(0);
+    // Object 1 is late too, and becomes the candidate in object 0's place.
+    expect(sequencer.poll().frames).toEqual([]);
+    expect(sequencer.stats.late).toBe(2);
+    clock.reset();
+    expect(groupIds(sequencer.poll().frames)).toEqual([0]);
+    // Group 0 is over, so group 1 is not held.
+    put(1, 1_000_000, 0);
+    expect(groupIds(sequencer.poll().frames)).toEqual([1]);
+  });
+
+  it('drops it as behind once the window has passed, and the next group went out', () => {
+    const { taken, stats } = straggler(20_000, 45_000);
+    expect(taken).toEqual(inOrder.filter(([groupId, objectId]) => !(groupId === 0 && objectId === 46)));
+    expect(stats).toMatchObject({ delivered: 140, behind: 1 });
   });
 });
 
@@ -1110,8 +1334,12 @@ describe('createFrameSequencer: timestampPlayout', () => {
     const make =
       (timestampPlayout: unknown, grouping: 'frame' | 'keyframe' = 'frame') =>
       () =>
-        createFrameSequencer({ clock, grouping, timestampPlayout: timestampPlayout as boolean });
+        createFrameSequencer({ clock, grouping, timestampPlayout } as FrameSequencerOptions);
     expect(make(true, 'keyframe')).toThrow(RangeError);
+    // @ts-expect-error timestampPlayout is frame grouping only.
+    expect(() => createFrameSequencer({ clock, grouping: 'keyframe', timestampPlayout: true })).toThrow(RangeError);
+    // @ts-expect-error timestampPlayout is frame grouping only, and keyframe grouping is the default.
+    expect(() => createFrameSequencer({ clock, timestampPlayout: {} })).toThrow(RangeError);
     expect(make({ horizonUs: 0 })).toThrow(RangeError);
     expect(make({ horizonUs: Number.POSITIVE_INFINITY })).toThrow(RangeError);
     expect(make({ leadUs: -1 })).toThrow(RangeError);

@@ -1,8 +1,10 @@
 import { createDocumentService } from './document-service.js';
+import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
 import type { PublishingRoot, PublishingRootsChange } from './publishing-roots.js';
 import { synchronousCallback } from './subscription.js';
 import type { SupervisedPublisher } from './supervised-publisher.js';
-import type { RestartReason, SupervisedSubscriber } from './supervised-subscriber.js';
+import type { RestartReason, SupervisedSubscriber, WantHandlers, WantOptions } from './supervised-subscriber.js';
+import { type TypedTrack, typedTrackOf } from './typed-track.js';
 import { DEFAULT_PUBLISHER_PRIORITY, payloadBytes, trackName } from './validation.js';
 
 /** The presence track's default name. */
@@ -39,6 +41,15 @@ export interface PublishPresenceOptions {
   heartbeatMs?: number;
 }
 
+/**
+ * {@link PublishPresenceOptions} naming a typed track, whose codec encodes the document in place of JSON. Listeners
+ * pass the same typed track to {@link createPresenceView}, so the document type is checked at both ends.
+ */
+export interface PublishTypedPresenceOptions<T> extends Omit<PublishPresenceOptions, 'track'> {
+  /** The typed track: its name is the track name, and its codec encodes each document. */
+  track: TypedTrack<T>;
+}
+
 /** This participant's presence document, served on its supervised publisher. It lasts as long as the publisher. */
 export interface PresencePublisher<T> {
   /** The latest document given. */
@@ -47,7 +58,7 @@ export interface PresencePublisher<T> {
    * Replace the document. It is encoded at once, and a `TypeError` or `RangeError` leaves the current one in place;
    * it is sent only if its JSON differs. Returns at once.
    */
-  update(document: T): void;
+  update: (document: T) => void;
 }
 
 /**
@@ -63,15 +74,27 @@ export interface PresencePublisher<T> {
  * ```
  */
 export function publishPresence<T>(
-  publisher: Pick<SupervisedPublisher, 'registerTrack' | 'closed'>,
+  publisher: Pick<SupervisedPublisher, 'closed'> & { registerTrack(options: RegisterTrackOptions): RelayTrackWriter },
   document: T,
-  options: PublishPresenceOptions = {},
+  options: PublishTypedPresenceOptions<T>,
+): PresencePublisher<T>;
+export function publishPresence<T>(
+  publisher: Pick<SupervisedPublisher, 'closed'> & { registerTrack(options: RegisterTrackOptions): RelayTrackWriter },
+  document: T,
+  options?: PublishPresenceOptions,
+): PresencePublisher<T>;
+export function publishPresence<T>(
+  publisher: Pick<SupervisedPublisher, 'closed'> & { registerTrack(options: RegisterTrackOptions): RelayTrackWriter },
+  document: T,
+  options: PublishPresenceOptions | PublishTypedPresenceOptions<T> = {},
 ): PresencePublisher<T> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
-  const track = trackName(options.track ?? PRESENCE_TRACK);
+  const typed = typedTrackOf(options.track);
+  const track = typed ? typed.name : trackName(options.track ?? PRESENCE_TRACK);
   const heartbeatMs = heartbeatOption(options.heartbeatMs);
+  const encode = (next: T) => (typed ? payloadBytes(typed.codec.encode(next)) : presenceBytes(next));
   let current = document;
-  let bytes = presenceBytes(document);
+  let bytes = encode(document);
   const service = createDocumentService(
     publisher.registerTrack({
       track,
@@ -101,7 +124,7 @@ export function publishPresence<T>(
       return current;
     },
     update(next) {
-      const encoded = presenceBytes(next);
+      const encoded = encode(next);
       current = next;
       if (sameBytes(encoded, bytes)) return;
       bytes = encoded;
@@ -174,6 +197,17 @@ export interface PresenceViewOptions<T> {
   parse?(value: unknown): T;
 }
 
+/**
+ * {@link PresenceViewOptions} naming a typed track, whose codec decodes each document in place of JSON and `parse`. A
+ * document the codec refuses is skipped, as one `parse` refuses is.
+ */
+export interface TypedPresenceViewOptions<T> extends Omit<PresenceViewOptions<T>, 'track' | 'parse'> {
+  /** The typed track the members publish with `publishPresence`. */
+  track: TypedTrack<T>;
+  /** Not with a typed track: its codec does the checking. */
+  parse?: undefined;
+}
+
 /** The callbacks a presence view delivers to. Like `PublishingRootsHandlers`, they must be synchronous. */
 export interface PresenceViewHandlers<T> {
   /**
@@ -183,7 +217,7 @@ export interface PresenceViewHandlers<T> {
    * member's publisher rotating with the same document, the relay repeating a document, and the subscriber's
    * reconnects and rotations call nothing.
    */
-  onChanged?(change: PresenceChange<T>): void;
+  onChanged?: (change: PresenceChange<T>) => void;
   /**
    * The publishing-roots view failed in a way no wait fixes, as `PublishingRootsHandlers.onError` describes. The view
    * is closed. A prefix outside the token's grant is not one: the roster loads empty and this is never called.
@@ -220,31 +254,53 @@ export interface PresenceView<T> {
  * });
  * ```
  */
+export function createPresenceView<T>(
+  subscriber: Pick<SupervisedSubscriber, 'publishingRoots' | 'unwant' | 'status' | 'closed'> & {
+    want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  },
+  options: TypedPresenceViewOptions<T>,
+  handlers?: PresenceViewHandlers<T>,
+): PresenceView<T>;
 export function createPresenceView(
-  subscriber: Pick<SupervisedSubscriber, 'publishingRoots' | 'want' | 'unwant' | 'status' | 'closed'>,
+  subscriber: Pick<SupervisedSubscriber, 'publishingRoots' | 'unwant' | 'status' | 'closed'> & {
+    want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  },
   options: PresenceViewOptions<unknown> & { parse?: undefined },
   handlers?: PresenceViewHandlers<unknown>,
 ): PresenceView<unknown>;
 export function createPresenceView<T>(
-  subscriber: Pick<SupervisedSubscriber, 'publishingRoots' | 'want' | 'unwant' | 'status' | 'closed'>,
+  subscriber: Pick<SupervisedSubscriber, 'publishingRoots' | 'unwant' | 'status' | 'closed'> & {
+    want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  },
   options: PresenceViewOptions<T> & { parse(value: unknown): T },
   handlers?: PresenceViewHandlers<T>,
 ): PresenceView<T>;
 export function createPresenceView<T>(
-  subscriber: Pick<SupervisedSubscriber, 'publishingRoots' | 'want' | 'unwant' | 'status' | 'closed'>,
-  options: PresenceViewOptions<T>,
+  subscriber: Pick<SupervisedSubscriber, 'publishingRoots' | 'unwant' | 'status' | 'closed'> & {
+    want(key: string, options: WantOptions, handlers?: WantHandlers): void;
+  },
+  options: PresenceViewOptions<T> | TypedPresenceViewOptions<T>,
   handlers: PresenceViewHandlers<T> = {},
 ): PresenceView<T> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
-  const track = trackName(options.track ?? PRESENCE_TRACK);
+  const typed = typedTrackOf(options.track) as TypedTrack<T> | undefined;
+  const track = typed ? typed.name : trackName(options.track ?? PRESENCE_TRACK);
   const heartbeatMs = heartbeatOption(options.heartbeatMs);
   const { parse } = options;
   if (parse !== undefined && typeof parse !== 'function') throw new TypeError('parse must be a function');
+  if (parse !== undefined && typed) throw new TypeError('parse and a typed track cannot be combined; the codec parses');
   if (typeof handlers !== 'object' || handlers === null)
     throw new TypeError('presence view handlers must be an object');
   const onChanged = handler('onChanged', handlers.onChanged, handlers);
   const onError = handler('onError', handlers.onError, handlers);
-  const ctx: PresenceContext<T> = { staleAfterMs: STALE_HEARTBEATS * heartbeatMs, decode: decoder(parse) };
+  const ctx: PresenceContext<T> = {
+    staleAfterMs: STALE_HEARTBEATS * heartbeatMs,
+    decode: decoder(
+      typed
+        ? (payload) => typed.codec.decode(payload)
+        : parse && ((payload) => parse(JSON.parse(DECODER.decode(payload)))),
+    ),
+  };
 
   const view = ++views;
   let joins = 0;
@@ -426,11 +482,11 @@ function presenceBytes(document: unknown): Uint8Array {
   return payloadBytes(ENCODER.encode(json));
 }
 
-function decoder<T>(parse: ((value: unknown) => T) | undefined): PresenceContext<T>['decode'] {
+/** Decode a document with `decode`, or as JSON without one; a throw skips the document. */
+function decoder<T>(decode: ((payload: Uint8Array) => T) | undefined): PresenceContext<T>['decode'] {
   return (payload) => {
     try {
-      const value: unknown = JSON.parse(DECODER.decode(payload));
-      return { document: parse ? parse(value) : (value as T) };
+      return { document: decode ? decode(payload) : (JSON.parse(DECODER.decode(payload)) as T) };
     } catch {
       return undefined;
     }

@@ -15,6 +15,7 @@ without a row here is a bug.
 | Open a connection that can only subscribe | `connectRelaySubscriber(options)` returns `RelaySubscriber` | `connect_relay_subscriber(url, ...)` returns `RelaySubscriber` |
 | Open a connection that can only publish one namespace | `connectRelayPublisher(options)` returns `RelayPublisher` | `connect_relay_publisher(url, namespace=...)` returns `RelayPublisher` |
 | Open one connection that publishes and subscribes | `connectRelay(options)` (`ConnectRelaySessionOptions`) returns `RelaySession`, a `RelaySubscriber` with `publish()` | `connect_relay(url, ...)` returns `RelaySession`, with every `RelaySubscriber` method, `publish()`, and an awaitable `close()` |
+| A namespace, root or prefix an application passes in: its fields in order | `readonly string[]` (a `string` is not assignable) | `Namespace`, `tuple[str, ...] \| list[str]`; not `Sequence[str]`, which a `str` satisfies |
 | Announce a namespace on that connection and serve its tracks | `session.publish(namespace)` returns `RelayPublication` (`namespace`, `registerTrack()`, `announced`, `closed`, `close()`) | `session.publish(namespace)` returns `RelayPublication` (`namespace`, `register_track()`, `announced`, `closed`, `close()`) |
 | Ask the relay for a track's objects | `subscriber.subscribe(options, handlers)` returns `RelaySubscription` | `subscriber.subscribe(namespace, track, handlers, parameters=...)` returns `RelaySubscription` |
 | Await the relay's answer to a subscription | `subscription.subscribed` resolves `SubscribeOk` | `await subscription.subscribed` returns `SubscribeOk` |
@@ -32,6 +33,9 @@ without a row here is a bug.
 | A fill in progress, and how it ended | `RelayFill` (`via`, `range`, `ended` resolving `FillEnd`, `cancel()`); `FillEnd` (`kind` `complete` \| `failed` \| `cancelled`, `cause` `groups` \| `subscription-ended` on `failed`, `end` or `error`, `objects`, `failedGroups`) | not yet (TypeScript only) |
 | A group of a fill that failed | `FillGroupFailure` (`group`, `cause` `request-error` \| `reset` \| `not-sent`, `error`), listed in `FillEnd.failedGroups` | not yet (TypeScript only) |
 | An object a fill delivered | `onFillObject(object)`; the `fillObject` event | not yet (TypeScript only) |
+| A track name with the codec its payloads use, shared by writer and reader | `defineTrack(name, codec)` returns `TypedTrack<T>` (`name`, `codec`, `read(object)`); `PayloadCodec<T>` (`encode`, `decode`); `jsonCodec(parse?)` | `define_track(name, codec)` returns `TypedTrack[T]` (`name`, `codec`, `read(obj)`); `PayloadCodec[T]` (`encode`, `decode`); `json_codec(parse=None)` |
+| Write one value of a typed track | `registerTrack({ track: Chat })` returns `TypedTrackWriter<T>`; `writer.writeValue(value)`; groups are `TypedGroupWriter<T>` | `register_track(Chat)` returns `TypedTrackWriter[T]`; `await writer.write_value(value)`; groups are `TypedGroupWriter[T]` |
+| Receive a typed track's values | `subscribe({ namespace, track: Chat }, TypedSubscriptionHandlers)` (`onValue(value, object)`, `onDecodeError(error, object)`); `TypedSwitchableHandlers`, `TypedWantHandlers` | `subscribe(namespace, Chat, TypedSubscriptionHandlers(...))` (`on_value(value, obj)`, `on_decode_error(error, obj)`); `TypedSwitchableHandlers`, `TypedWantHandlers` |
 | Subscribe through a handle that can move to another track make-before-break | `subscriber.subscribeSwitchable(options, SwitchableHandlers)` returns `SwitchableSubscription` | `subscriber.subscribe_switchable(namespace, track, SwitchableHandlers, parameters=...)` returns `SwitchableSubscription` |
 | Move it, and learn of the cutover | `switchable.switchTo(track, SwitchOptions)` (`parameters`, `until`, `drainMs`, `signal`) resolves `SwitchedInfo` (`from`, `to`, `subscribed`); `onSwitched(info)`; `switchable.track`, `switchable.pending` | `switchable.switch_to(track, parameters=..., until=..., drain=..., cancellation=...)` returns `RelayAwaitable[SwitchedInfo]` (`from_track`, `to_track`, `subscribed`); `on_switched(info)`; `switchable.track`, `switchable.pending` |
 | Learn which namespaces under a prefix are announced | `subscriber.namespaceEvents({ prefix })` (`NamespaceEventOptions`) returns `NamespaceEvents`, yielding `NamespaceEvent` | `subscriber.namespace_events(prefix)` returns `NamespaceEvents`, yielding `NamespaceEvent` |
@@ -47,10 +51,16 @@ without a row here is a bug.
 | Send one UTF-8 text object | `writer.writeText(text, options)` | `await writer.write_text(text, properties=...)` |
 | Send one JSON object | `writer.writeJSON(value, options)` | `await writer.write_json(value, properties=...)` |
 | Read an object as UTF-8 text or JSON | `readText(object)`, `readJSON(object)` | `read_text(obj)`, `read_json(obj)` |
+| Build a property in the form its type requires (even: integer, odd: bytes) | `prop.int(type, value)`, `prop.bytes(type, value)` return a `KeyValuePair` | `prop_int(type, value)`, `prop_bytes(type, value)` return a `KeyValuePair` |
+| Read the first integer or byte value of a property type | `intProperty(properties, type)`, `bytesProperty(properties, type)` (from the core, re-exported) | `int_property(properties, type)`, `bytes_property(properties, type)` (from the core, re-exported) |
+| A track's Default Publisher Priority (0x0E) | `publisherPriorityOf(properties)` | `publisher_priority_of(properties)` |
+| Property types the SDK uses by name | `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT`, `SUBGROUP_DELIVERY_TIMEOUT` | the same names |
 | SDK failure with a stable code and operation phase | `RelayError`, `RelayErrorCode`, `RelayErrorPhase` | `RelayError`, `RelayErrorCode`, `RelayErrorPhase` |
 | Send several objects in one group | `writer.openGroup()` returns `RelayGroupWriter`; `openGroup({ payload, properties })` opens it with object 0 | `await writer.open_group()` returns `RelayGroupWriter`; `open_group(payload, properties=...)` opens it with object 0 |
 | Does the relay currently want this track | `writer.hasDemand` | `writer.has_demand` |
 | Follow every change in relay demand | `writer.demandChanges()` | `writer.demand_changes()` |
+| End a track that is complete (PUBLISH_DONE `TRACK_ENDED`) | `writer.close()` | `writer.close()` |
+| End a track because publishing it failed (PUBLISH_DONE `INTERNAL_ERROR`) | `writer.abort(reason?)` | `writer.abort(reason=None)` |
 | The track ended and cannot be written again | `writer.closed` | `writer.closed` |
 | Borrowed protocol-level track access for integrations | `subscriber.trackSource` (a `MoqTrackSource`) | `subscriber.track_source` (a `MoqTrackSource`) |
 | The connection ended, and why | `connection.closed` resolves `{ error? }` | `await connection.closed` returns `Closed(error=...)` |
@@ -78,7 +88,8 @@ without a row here is a bug.
 | Open a publisher that reconnects, one generation per connection | `connectSupervisedPublisher(options)` (`ConnectSupervisedPublisherOptions`) returns `SupervisedPublisher` | `connect_supervised_publisher(url, namespace=...)` returns `SupervisedPublisher` |
 | Open a subscriber that reconnects and keeps tracks subscribed | `connectSupervisedSubscriber(options)` (`ConnectSupervisedSubscriberOptions`) returns `SupervisedSubscriber` | `connect_supervised_subscriber(url, ...)` returns `SupervisedSubscriber` |
 | Open one connection that publishes, subscribes and reconnects, one generation per connection | `connectSupervisedRelay(options)` (`ConnectSupervisedRelayOptions`) returns `SupervisedRelay`: the supervised subscriber's wants and views, `publish()`, `generation`, `onGeneration({ generation })` | `connect_supervised_relay(url, ...)` returns `SupervisedRelay`, with the supervised subscriber's wants and views, `publish()`, `generation` and an awaitable `close()`. `on_generation(generation)` receives the field itself |
-| Publish a root on every connection of a supervised relay | `relay.publish(root)` returns `SupervisedPublication` (`root`, `namespace`, `registerTrack()`, `close()`) | `relay.publish(root)` returns `SupervisedPublication` (`root`, `namespace`, `register_track()`, `close()`) |
+| Publish a root on every connection of a supervised relay | `relay.publish(root, SupervisedPublishOptions?)` returns `SupervisedPublication` (`root`, `namespace`, `registerTrack()`, `close()`) | `relay.publish(root, generations=...)` returns `SupervisedPublication` (`root`, `namespace`, `register_track()`, `close()`) |
+| Keep a supervised publication's root across connections instead of a generation per connection | `generations: false` on `ConnectSupervisedPublisherOptions` and `SupervisedPublishOptions` | `generations=False` on `connect_supervised_publisher` and `relay.publish` |
 | One supervised publisher connection and the namespace it serves | `publisher.generation` is a `PublisherGeneration` (`generation`, `namespace`); `onGeneration(info)` | `publisher.generation` is a `PublisherGeneration` (`generation`, `namespace`); `on_generation(info)` |
 | Where a supervisor stands | `SupervisedStatus`: `'connecting' \| 'live' \| 'reconnecting' \| 'closed'`, reported to `onStatus(status, error)` | `SupervisedStatus`, the same strings, to `on_status(status, error)` |
 | Keep a track subscribed until told otherwise | `subscriber.want(key, WantOptions, WantHandlers)`, `subscriber.unwant(key)` | `subscriber.want(key, namespace, track, WantHandlers, ...)`, `subscriber.unwant(key)` |
@@ -173,6 +184,21 @@ The TypeScript options type follows the method: `RegisterTrackOptions` (track na
 properties, write deadline). The generic core has a type of the same name for the same step one
 level down, where the namespace is an explicit field; the product type omits it because the
 publisher connection already fixes the namespace.
+
+## Typed properties: `prop.int`, `prop.bytes`, `intProperty`, `publisherPriorityOf`
+
+A property's form follows its type's parity, so the constructor is named after the form, not the id:
+`prop.int` and `prop.bytes`. In TypeScript `prop` is a frozen object so the pair reads as one family at the call
+site. Python has no such namespace convention, so the same names are `prop_int` and `prop_bytes`. The readers say what
+they return, `intProperty` and `bytesProperty`. They sit in the core beside `KeyValuePair`, because the media
+package reads properties too and depends only on the core. A reader for one well-known id is named after the
+property with `Of` (`publisherPriorityOf`), or after the LOC field in the media package (`locTimescale`,
+`locVideoConfig`), as `locTimestampUs` already was. The constants keep the draft's names (`DEFAULT_PUBLISHER_PRIORITY`,
+`OBJECT_DELIVERY_TIMEOUT`, `SUBGROUP_DELIVERY_TIMEOUT`).
+
+Not adopted: `timescaleOf` (the first sketch; it drops the `loc` prefix every other LOC helper carries);
+`property.int` (shadows a common variable name); and a union type keyed on known ids, because the raw pair has to
+stay open to any id and a union would not narrow a received list.
 
 ## Stored tracks: `registerStoredTrack`, `readObjects`, `largestObject`, `endOfTrack`
 
@@ -488,7 +514,11 @@ They live in `@caprid/relay` and `caprid_relay` themselves, not in a separate pa
 **Generation** names one supervised publisher connection and the namespace field it serves. Each
 reconnect is a new publisher to the relay, and the word says so: it is not a session, an epoch, or a
 reconnect count. On a supervised relay a generation is still one connection, and every root it
-publishes carries the same field.
+publishes carries the same field. A publication that keeps its root has no generation field, and
+the option that asks for it is `generations: false`, the publisher's side of a want's
+`generations: true`: one names the mechanism the other follows. Not adopted: `handover` (both
+mechanisms hand over), `fixedNamespace` and `sameNamespace` (they say what is kept, not what is
+given up, and read as the want's fixed namespace), `mode` (a string where a flag does).
 
 `connectSupervisedRelay` is `connectRelay` supervised, as the other two are their primitives
 supervised; its result is a `SupervisedRelay`, not a `SupervisedSession`, because "session" is the
@@ -658,6 +688,40 @@ reads `generation`. Not adopted: `transport` (the connection's `MoqtTransport` o
 does not expose), `carrier`, and a `RelayFraming` alias beside `TransportFraming` (a second name for
 the same type).
 
+## Typed tracks: `defineTrack`, `TypedTrack`, `PayloadCodec`, `writeValue`, `onValue`
+
+A typed track is a track name with the codec its payloads use, defined once and shared by the publisher and its
+subscribers, so the value type follows the track from the writer to the handlers:
+`defineTrack(name, codec)` / `define_track(name, codec)` returns a `TypedTrack<T>` / `TypedTrack[T]`. It names a
+track, not a namespace: wherever a track name goes on a live track (`registerTrack` / `register_track`, `subscribe`,
+`subscribeSwitchable` / `subscribe_switchable`, `want`), a typed track goes instead, and the namespace is given beside
+it as before. The track name and bytes forms are unchanged.
+
+- `PayloadCodec<T>` / `PayloadCodec[T]` is the pair `encode(value) -> bytes` and `decode(bytes) -> value`.
+  `jsonCodec(parse?)` / `json_codec(parse=None)` is the codec for UTF-8 JSON, encoded and parsed as the
+  [text and JSON helpers](behavior.md#text-and-json-helpers) are, with each parsed value passed through `parse`, which
+  is where a schema validator goes.
+- A typed track's writer is a `TypedTrackWriter`, the track writer plus `writeValue` / `write_value`; its open groups
+  are `TypedGroupWriter`s with the same method.
+- The handlers of a typed subscription, switchable subscription or want are `TypedSubscriptionHandlers`,
+  `TypedSwitchableHandlers` and `TypedWantHandlers`: the plain handlers plus `onValue` / `on_value` and
+  `onDecodeError` / `on_decode_error`. `TypedTrack.read(object)` is the typed read everywhere else
+  (`subscribeEvents` events, fill objects).
+- `createDocumentService` given a `TypedTrackWriter` returns a `TypedDocumentService` (Python:
+  `TypedDocumentService(writer, value)`), whose `update` takes values. `createLatestValueReader` /
+  `LatestValueReader` take a `codec`. The presence helpers take a typed track as `track`.
+
+"Typed track", not "track definition": `StoredTrackDefinition` already names a stored track's options, and a typed
+track adds a type to a name rather than defining anything on the relay. "Payload codec", not "track codec": in this
+SDK a codec is otherwise the media codec string a catalog carries (`avc1.…`, `opus`). `writeValue` is a method of
+its own, not an overload of `write`, because a codec whose values are bytes would make `write(bytes | value)`
+ambiguous. `onValue` runs after `onObject`, which keeps seeing every object.
+
+Not adopted: `TrackDef` / `TrackCodec` (the abbreviation, and the clash above); typing the plain handlers with a
+default type parameter (a value callback on a track name would compile and never run); new `subscribeEvents` event
+kinds (`read()` covers them); a codec on stored tracks and served namespaces, whose objects are bytes the application
+already holds.
+
 ## Names considered and left alone
 
 - `RelayTrackOptions`, the subscribe request shape (`namespace`, `track`, `parameters`), and
@@ -682,23 +746,28 @@ language-specific names of the original examples, and the table maps them.
 | Concept | TypeScript | Python |
 | --- | --- | --- |
 | Video description | `VideoTrackInfo` | `VideoTrackInfo` |
-| Audio description | `AudioTrackInfo` | `AudioTrackInfo` |
+| Audio description | `AudioTrackInfo`: `OpusAudioTrackInfo` (every field defaults) or `OtherAudioTrackInfo` (`codec`, `samplerate` and `channelConfig` required) | `AudioTrackInfo` (raises unless Opus or given `samplerate` and `channel_config`) |
 | Data description | `DataTrackInfo` | `DataTrackInfo` |
 | Video or audio entry of the catalog's media list | `MediaTrackInfo` (`{ role: 'video' \| 'audio', ... }`), `MsfCatalogInput.media` | `VideoTrackInfo \| AudioTrackInfo`, `build_msf_catalog(media=...)` |
 | Render group / alternate group of a media track (msf-01 §5.2.11, §5.2.12) | `renderGroup`, `altGroup` | `render_group`, `alt_group` |
-| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfCatalogTrack.rotation`, `.flip` | — (not yet) |
+| How a video track is displayed: clockwise quarter turns, then a horizontal mirror (custom catalog fields, [media-layer.md](media-layer.md#video-orientation)) | `VideoTrackInfo.rotation`, `.flip`; `MsfVideoCatalogTrack.rotation`, `.flip` | — (not yet) |
 | Catalog input | `MsfCatalogInput` | `build_msf_catalog` keyword arguments |
 | Build independent catalog bytes | `buildMsfCatalog` | `build_msf_catalog` |
 | Build the end-of-broadcast catalog (msf-01 §11.3) | `buildMsfEndCatalog` / `MsfEndCatalogInput` | `build_msf_end_catalog` keyword arguments |
 | Read an independent catalog object's payload | `parseMsfCatalog(payload, { catalogNamespace })` | `parse_msf_catalog(payload, catalog_namespace=...)` |
 | Catalog as read | `MsfCatalog` | `MsfCatalog` |
-| Track description as read | `MsfCatalogTrack` | `MsfCatalogTrack` |
+| Track description as read: one of three kinds, narrowed on `kind` | `MsfCatalogTrack` | `MsfCatalogTrack` |
+| A track description as read with role `video` and a codec (`kind: 'video'`) | `MsfVideoCatalogTrack` | `MsfVideoCatalogTrack` |
+| A track description as read with role `audio` and a codec (`kind: 'audio'`) | `MsfAudioCatalogTrack` | `MsfAudioCatalogTrack` |
+| Any other track description as read, including a media track without a codec (`kind: 'other'`) | `MsfOtherCatalogTrack` | `MsfOtherCatalogTrack` |
 | Sets of tracks a viewer picks one of | `groupMsfTracks` / `MsfTrackGroup` | `group_msf_tracks` / `MsfTrackGroup` |
 | The track a newer catalog lists in place of one playing (a track replacement) | `findReplacementTrack(current, tracks)` → `MsfCatalogTrack \| undefined` | `find_replacement_track(current, tracks)` → `MsfCatalogTrack \| None` |
 | Reader options | `ParseMsfCatalogOptions` | `parse_msf_catalog` keyword arguments |
 | LOC track properties | `locTrackProperties` | `loc_track_properties` |
 | LOC object properties from microseconds | `locProperties` / `LocPropertiesOptions` | `loc_properties` keyword arguments |
 | An object's LOC Timestamp in microseconds | `locTimestampUs(properties, { trackProperties? })` (`LocTimestampOptions`) | `loc_timestamp_us(properties, *, track_properties=())` |
+| The first usable LOC Timescale in a property list | `locTimescale(properties)` | `loc_timescale(properties)` |
+| An object's LOC Video Config bytes | `locVideoConfig(properties)` | `loc_video_config(properties)` |
 | Compose source URL | `composeMoqSource` / `ComposeMoqSourceOptions` | `compose_player_url` keyword arguments |
 | Escape UTF-8 component | `encodeNameComponent` | `encode_name_component` |
 | Encode namespace plus track name | `encodeNamespaceName` | `encode_namespace_name` |
@@ -825,15 +894,15 @@ sequencer as an argument.
 
 | Concept | TypeScript | Python |
 | --- | --- | --- |
-| One track's ordering and deadlines | `createFrameSequencer({ clock, grouping?, trackProperties? })` → `FrameSequencer` (`FrameSequencerOptions`) | `FrameSequencer(clock, grouping="keyframe", track_properties=())` |
+| One track's ordering and deadlines | `createFrameSequencer({ clock, grouping?, trackProperties? })` → `FrameSequencer` (`FrameSequencerOptions`: `KeyframeGroupingSequencerOptions`, the default, or `FrameGroupingSequencerOptions` with `grouping: 'frame'`; both extend `FrameSequencerBaseOptions`) | `FrameSequencer(clock, grouping="keyframe", track_properties=())` |
 | Feed it a subscription's events | `object(o)`, `groupEnded(id)`, `groupReset(id)`, `restart()`, `trackProperties` | `object(o)`, `group_ended(id)`, `group_reset(id)`, `restart()`, `track_properties` |
 | Take the ready frames and the next wait | `poll(maxFrames?)` → `SequencerPoll { frames, waitUs }` | `poll(max_frames=None)` → `SequencerPoll(frames, wait_us)` |
 | One frame in decode order | `SequencedFrame { groupId, objectId, timestampUs, key, payload, properties, discontinuity?, missingGroups? }` | `SequencedFrame(group_id, object_id, timestamp_us, key, payload, properties, discontinuity)` |
 | Groups of which nothing was delivered before this frame | `missingGroups`: `MissingGroups { firstGroupId, lastGroupId }`, inclusive | not yet (TypeScript only) |
-| One track's delivery policy | `lateDropUs`, `reorderWindowUs`, `catchUpAfterUs` on `FrameSequencerOptions` | not yet (TypeScript only) |
-| Hold early frames and release each at its timestamp, off unless used | `timestampPlayout: true` or `TimestampPlayoutOptions { horizonUs?, leadUs? }` on `FrameSequencerOptions` (frame grouping; `leadUs` a number or a function read at every poll) | — |
+| One track's delivery policy | `catchUpAfterUs` on either grouping's options; `lateDropUs` and `reorderWindowUs` on `FrameGroupingSequencerOptions` only | not yet (TypeScript only) |
+| Hold early frames and release each at its timestamp, off unless used | `timestampPlayout: true` or `TimestampPlayoutOptions { horizonUs?, leadUs? }` on `FrameGroupingSequencerOptions` (frame grouping only; `leadUs` a number or a function read at every poll) | — |
 | The sequencer asks for its subscription to be replaced | `SequencerPoll.catchUp`; the reader's `onCatchUp()` on `FrameReaderOptions` | not yet (TypeScript only) |
-| Why a decoder resets before this frame | `FrameDiscontinuity`: `'gap'`, `'resync'`, `'restart'` | `FrameDiscontinuity`: `"gap"`, `"resync"`, `"restart"` |
+| Why this frame does not follow the last one decoded (video decodes again from a keyframe; the audio player keeps its decoder through a gap of up to 1 s) | `FrameDiscontinuity`: `'gap'`, `'resync'`, `'restart'` | `FrameDiscontinuity`: `"gap"`, `"resync"`, `"restart"` |
 | Counters | `stats`: `FrameSequencerStats { delivered, late, behind, skippedGroups, resyncs, untimed, early }` | `stats`: `FrameSequencerStats(delivered, late, behind, skipped_groups, resyncs, untimed)` |
 | A media track's subscriber priority, as subscription parameters | `mediaSubscribeParameters(kind, overrides?)` → `MessageParameters` (`MediaKind`) | `media_subscribe_parameters(kind, overrides=None)` → `MessageParameters` (`MediaKind`) |
 | A subscription's or a want's handlers that read frames | `createFrameReader(sequencer, { onFrame })` → `FrameReader` (`FrameReaderOptions`); spread into `subscribe` or `want` handlers | `FrameReader(sequencer)`; `subscription_handlers(on_error=, on_publisher_done=)`, `want_handlers(...)`; `async for frame in reader` |
@@ -881,7 +950,7 @@ the format package still does not depend on the product package.
 | Frames kept for a consumer not ready yet, passed on in order | `createFrameHold()` → `FrameHold { push(frame), release(consumer), clear(), isReleased, stats }` (`FrameHoldStats { held, maxHeld, released }`) | — |
 | The mix, which the application routes | `player.output` (the context's own gain node type) | — |
 | Delay after the output that the context does not report | `player.outputDelayUs` (settable) | — |
-| One track's playback, usually one speaker | `player.addInput({ clock, decoderConfig, gain, playbackRate, jitterTargetUs, minJitterTargetUs, maxJitterTargetUs, onError, onCutHeard })` → `AudioPlayerInput` (`AudioInputOptions`); `player.inputs` | — |
+| One track's playback, usually one speaker | `player.addInput({ clock, decoderConfig, gain, playbackRate, jitterTargetUs, minJitterTargetUs, maxJitterTargetUs, trimLatency, onError, onCutHeard })` → `AudioPlayerInput` (`AudioInputOptions`); `player.inputs` | — |
 | What an input calls on its clock; a `PlayoutClock` qualifies | `AudioInputClock { targetLatencyUs, localNow(), reportAudio(timestampUs, atUs, stats), stopAudio() }` | — |
 | Hand it a frame in decode order | `input.push(frame)` (`AudioPlayerFrame`: `timestampUs`, `payload`, `discontinuity?`; a `SequencedFrame` qualifies) | — |
 | Drop received audio in a timeline range | `input.cut({ fromUs?, untilUs? })` (`AudioCutRange`, which a parsed `Interrupt` is); `cut()` drops everything held | — |
@@ -892,6 +961,8 @@ the format package still does not depend on the product package.
 | Counters and buffer state | `input.stats`: `AudioInputStats { decoded, late, decoderResets, errors, underruns, playing, playStarts, heldUntilUs, dryAtUs, bufferedUs, jitterTargetUs, trimmedUs, concealedUs, synthesizedUs, recoveredUs, cutUs, cutHeardAtUs, reports }` | — |
 | What the player needs of Web Audio | `AudioPlayerContext`, `AudioPlayerNode`, `AudioPlayerGainNode` | — |
 | A catalog audio track's decoder config | `audioDecoderConfigFromTrack(track)` | — |
+| Whether the jitter buffer drops held audio to shed latency, or holds it (default by codec) | `trimLatency` on `AudioInputOptions` | — |
+| A codec's playout defaults: the jitter buffer's, and the frame sequencer's reorder window | `audioPlayoutDefaults(codec)` → `AudioPlayoutDefaults { jitterTargetUs, minJitterTargetUs, maxJitterTargetUs, trimLatency, reorderWindowUs }` | — |
 | An Opus packet's duration from its TOC byte | `opusPacketDurationUs(packet)` | `opus_packet_duration_us(packet)` (`moq_media`; see below) |
 | The target latency for a broadcast with no video | `AUDIO_ONLY_TARGET_LATENCY_US` (500,000) | `AUDIO_ONLY_TARGET_LATENCY_US` (500,000; `moq_media`), passed as `PlayoutClock(target_latency_us=...)` |
 | Play a node where Chromium's echo canceller hears it | `await createEchoCancellationLoopback(context, node, { sinkId, timeoutMs })` → `EchoCancellationLoopback { setSinkId, close }` (`EchoCancellationContext`, `EchoCancellationLoopbackOptions`) | — |
@@ -1028,7 +1099,7 @@ The text of a talker's audio, placed on its timeline. Its design is in
 | --- | --- | --- |
 | The transcript track's default name | `TRANSCRIPT_TRACK` (`'transcript'`) | `TRANSCRIPT_TRACK` (`"transcript"`) |
 | One version of a segment | `TranscriptSegment { seq, track, fromUs, untilUs?, text, final }` | `TranscriptSegment(seq=, track=, from_us=, until_us=None, text=, final=False)` |
-| Build a segment object's payload | `buildTranscriptSegment({ seq, track?, fromUs, untilUs?, text, final? })` (`TranscriptSegmentInput`) | `build_transcript_segment(*, seq, from_us, text, until_us=None, final=False, track=AUDIO_TRACK)` |
+| Build a segment object's payload | `buildTranscriptSegment({ seq, track?, fromUs, untilUs?, text, final? })` (`TranscriptSegmentInput`: `InterimTranscriptSegmentInput`, or `EndedTranscriptSegmentInput` with `untilUs`, which a final segment needs; both extend `TranscriptSegmentInputBase`) | `build_transcript_segment(*, seq, from_us, text, until_us=None, final=False, track=AUDIO_TRACK)` (overloaded: `until_us` required when `final` may be `True`) |
 | Read one | `parseTranscriptSegment(payload)` | `parse_transcript_segment(payload)` |
 | A listener's transcript of one audio track | `createTranscript()` → `Transcript` | `Transcript()` |
 | Keep a segment's version | `transcript.apply(segment)` → `boolean` | `transcript.apply(segment)` → `bool` |
@@ -1101,7 +1172,7 @@ TypeScript package's export test. TypeScript uses factories that return interfac
 | FIN the open group and refuse further frames | `await writer.close()` | `await writer.close()` |
 | A subscription's or a want's handlers that deliver only the newest value of a latest-wins track | `createLatestValueReader({ onValue, late?, onCatchUp? })` → `LatestValueReader` (`LatestValueReaderOptions`); spread into `subscribe` or `want` handlers | `LatestValueReader(on_value, *, late=None, on_catch_up=None)`; `subscription_handlers(on_error=, on_publisher_done=)`, `want_handlers(...)` |
 | What a latest-value reader dropped and delivered | `reader.stats`: `LatestValueStats { delivered, superseded, late, catchUps }` | `reader.stats`: `LatestValueStats(delivered, superseded, late, catch_ups)` |
-| A media track's default delivery timeout and publisher priority, as track properties | `mediaTrackProperties(kind, { keyframeIntervalUs, targetLatencyUs, subgroupTimeoutUs, publisherPriority })` (`MediaKind`: `'audio'`, `'video'`; `MediaTrackPropertiesOptions`) | `media_track_properties(kind, *, keyframe_interval_us=None, target_latency_us=None, subgroup_timeout_us=None, publisher_priority=None)` (`MediaKind`) |
+| A media track's default delivery timeout and publisher priority, as track properties | `mediaTrackProperties('video', { keyframeIntervalUs, targetLatencyUs?, subgroupTimeoutUs?, publisherPriority? })` (`VideoTrackPropertiesOptions`), `mediaTrackProperties('audio', { subgroupTimeoutUs?, publisherPriority? })` (`AudioTrackPropertiesOptions`); `MediaKind`: `'audio'`, `'video'`; `MediaTrackPropertiesOptions`, either options type, both extending `MediaTrackPropertiesBaseOptions` | `media_track_properties("video", *, keyframe_interval_us, target_latency_us=None, subgroup_timeout_us=None, publisher_priority=None)`, `media_track_properties("audio", *, subgroup_timeout_us=None, publisher_priority=None)` (overloads; `MediaKind`) |
 | The writer ended, and how | `writer.closed`, `writer.ended` | `writer.closed`, `writer.ended` |
 | Groups opened and objects accepted | `writer.groups`, `writer.objects` | `writer.groups`, `writer.objects` |
 

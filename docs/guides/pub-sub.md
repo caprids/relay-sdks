@@ -270,8 +270,41 @@ await enqueue(lambda: ops.write_json({"kind": "clear"}))
 
 Keep any application write queue bounded (just as `createFrameWriter` / `FrameWriter` bounds waiting frames with `maxBacklog` / `max_backlog`) if producers can outpace delivery.
 
+## Ending a track
+
+Call `close()` when a track finishes normally: viewers receive status `2` (`track ended`) in `onPublisherDone` / `on_publisher_done`. If publishing fails part-way (the source disconnected, a transcode errored), call `abort(error)` instead so viewers know the track is incomplete. They receive status `0` (`internal error`), just as when a publisher drops its connection.
+
+The relay forwards only that failed status, not your error. Locally, `abort()` fails any in-flight write or open group with `error` (or a `CLOSED` `RelayError` if omitted) and resets its stream. Only the first call to `close()` or `abort()` takes effect.
+
+<!-- tabs -->
+<!-- tab: TypeScript -->
+
+```ts
+try {
+  for await (const chunk of source) await track.write(chunk);
+  track.close();
+} catch (error) {
+  track.abort(error);
+  throw error;
+}
+```
+
+<!-- tab: Python -->
+
+```python
+try:
+    async for chunk in source:
+        await track.write(chunk)
+    track.close()
+except BaseException as error:
+    track.abort(error)
+    raise
+```
+
+<!-- /tabs -->
+
 ## Location filters, properties, and delivery timeouts
 
 - **Location filters**: Without a `locationFilter`, subscriptions start at the live edge. To fetch recent cached groups from the relay, pass `parameters: { locationFilter: { type: 'relative-group', groupsBeforeNext: N } }` (TS) or `MessageParameters(location_filter=RelativeGroupLocationFilter(groups_before_next=N))` (Python), or an `absolute` start. See [late subscribers](../../spec/relay-interop.md#late-subscribers-and-location-filters).
 - **Staleness**: Set `staleAfterMs` / `stale_after` on `want()` to automatically resubscribe a track that goes silent for that duration (triggers `onRestarted` with reason `'stale'`). Use it only for continuously active tracks, not sparse event tracks.
-- **Properties & delivery timeouts**: Pass `trackProperties` / `track_properties` on `registerTrack()` and `properties` on `write()`. Properties `0x02` (`OBJECT_DELIVERY_TIMEOUT`) and `0x06` (`SUBGROUP_DELIVERY_TIMEOUT`) bound object age and FIN acknowledgement in milliseconds on the publisher's link. Note that `moq-relay` 0.17.5 and earlier strip most object properties other than Timestamp (`0x10`, scaled by Timescale `0x08`); keep application metadata that must survive intact inside the payload. See [Relay property handling](../../spec/behavior.md#relay-property-handling) and [Delivery timeouts](../../spec/behavior.md#delivery-timeouts).
+- **Properties & delivery timeouts**: Pass `trackProperties` / `track_properties` on `registerTrack()` and `properties` on `write()`. Properties `0x02` (`OBJECT_DELIVERY_TIMEOUT`) and `0x06` (`SUBGROUP_DELIVERY_TIMEOUT`) bound object age and FIN acknowledgement in milliseconds on the publisher's link. The relay strips most object properties other than Timestamp (`0x10`, scaled by Timescale `0x08`); keep application metadata that must survive intact inside the payload. See [Relay property handling](../../spec/behavior.md#relay-property-handling) and [Delivery timeouts](../../spec/behavior.md#delivery-timeouts).

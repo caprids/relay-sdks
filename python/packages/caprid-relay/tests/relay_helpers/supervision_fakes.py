@@ -47,6 +47,8 @@ class FakeTrack:
         """When each supervised write or open_group said the application made its call."""
         self.fail_next: BaseException | None = None
         self.closed = False
+        self.aborted: list[BaseException | None] = []
+        """The reason of each abort that ended the writer: empty when it was closed instead."""
         self._demand = False
         self._queues: set[asyncio.Queue[bool | None]] = set()
         self.groups: list[FakeGroup] = []
@@ -129,6 +131,12 @@ class _FakeWriter:
         return group
 
     def close(self) -> None:
+        self._track.end()
+
+    def abort(self, reason: BaseException | None = None) -> None:
+        if self._track.closed:
+            return
+        self._track.aborted.append(reason)
         self._track.end()
 
 

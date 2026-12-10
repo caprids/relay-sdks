@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 
-from moq_core import KeyValuePair
+from moq_core import KeyValuePair, bytes_property, int_property
 
 LOC_TIMESTAMP = 0x10
 LOC_TIMESCALE = 0x08
@@ -69,6 +69,22 @@ def _positive_timescale(value: object) -> int | None:
     return value
 
 
+def loc_timescale(properties: Iterable[KeyValuePair]) -> int | None:
+    """Return the first usable LOC Timescale (a positive safe integer) in an object's or a track's properties.
+
+    ``None`` when none declares one.
+    """
+    return next(
+        (t for t in (_positive_timescale(p.value) for p in properties if p.type == LOC_TIMESCALE) if t is not None),
+        None,
+    )
+
+
+def loc_video_config(properties: Iterable[KeyValuePair]) -> bytes | None:
+    """Return an object's LOC Video Config, the codec configuration a keyframe carries, or ``None`` without one."""
+    return bytes_property(properties, LOC_VIDEO_CONFIG)
+
+
 def loc_timestamp_us(
     properties: Iterable[KeyValuePair],
     *,
@@ -82,14 +98,12 @@ def loc_timestamp_us(
     epoch (LOC §2.3.1.1). Ties round upward; a result past 2^53 - 1 is ``None``.
     """
     properties = list(properties)
-    timestamp = next((p.value for p in properties if p.type == LOC_TIMESTAMP), None)
-    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or not 0 <= timestamp <= _SAFE_INTEGER:
+    timestamp = int_property(properties, LOC_TIMESTAMP)
+    if timestamp is None or not 0 <= timestamp <= _SAFE_INTEGER:
         return None
-    candidates = [
-        *(p.value for p in properties if p.type == LOC_TIMESCALE),
-        *(p.value for p in track_properties if p.type == LOC_TIMESCALE),
-    ]
-    timescale = next((t for t in map(_positive_timescale, candidates) if t is not None), None)
+    timescale = loc_timescale(properties)
+    if timescale is None:
+        timescale = loc_timescale(track_properties)
     if timescale is None:
         return timestamp
     result = (2 * timestamp * MICROSECONDS_PER_SECOND + timescale) // (2 * timescale)

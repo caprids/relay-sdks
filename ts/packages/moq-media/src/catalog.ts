@@ -5,8 +5,9 @@ import { AUDIO_TRACK, MEDIA_TIMELINE_TRACK, VIDEO_TRACK } from './loc.js';
 export const MSF_CATALOG_VERSION = 'draft-01';
 
 /**
- * The video track {@link buildMsfCatalog} advertises. An H.264 (`avc1`/`avc3`) track without `initData` is left out
- * of the catalog, since its codec string is derived from the avcC record.
+ * The video track {@link buildMsfCatalog} advertises. An H.264 (`avc1`/`avc3`) track needs `initData`: its codec
+ * string is derived from the avcC record, and the builder throws without it. Build the catalog once the encoder or
+ * demuxer has produced the decoder config, not before.
  */
 export interface VideoTrackInfo {
   /** Track name. Default {@link VIDEO_TRACK}. */
@@ -35,7 +36,8 @@ export interface VideoTrackInfo {
   flip?: boolean;
   /**
    * Decoder init data (WebCodecs `decoderConfig.description`, e.g. avcC for `avc`-format H.264, hvcC for HEVC) —
-   * emitted as an inline `initDataList` entry referenced by the track's `initRef`.
+   * emitted as an inline `initDataList` entry referenced by the track's `initRef`. Required, and non-empty, for
+   * `avc1` and `avc3`.
    */
   initData?: Uint8Array;
   /**
@@ -50,15 +52,15 @@ export interface VideoTrackInfo {
   altGroup?: number;
 }
 
-/** The audio track {@link buildMsfCatalog} advertises. Unset fields default to Opus, 48 kHz, stereo. */
-export interface AudioTrackInfo {
+/** An Opus audio track {@link buildMsfCatalog} advertises: every field has a default. */
+export interface OpusAudioTrackInfo {
   /** Track name. Default {@link AUDIO_TRACK}. */
   name?: string;
-  /** WebCodecs registry codec string, e.g. `'opus'` or `'mp4a.40.2'` (AAC-LC). */
-  codec?: string;
-  /** Output sample rate (§5.2.20). Always 48000 for Opus. */
+  /** `'opus'`, the default. */
+  codec?: 'opus';
+  /** Ignored: Opus always declares 48000, the rate it decodes at. */
   samplerate?: number;
-  /** Channel config string (§5.2.21), e.g. `'2'` or `'5.1'`. */
+  /** Channel config string (§5.2.21). Default `'2'`. */
   channelConfig?: string;
   /** Bits per second. */
   bitrate?: number;
@@ -75,6 +77,25 @@ export interface AudioTrackInfo {
    */
   altGroup?: number;
 }
+
+/**
+ * An audio track in any codec but Opus, such as AAC (`'mp4a.40.2'`). Opus's 48 kHz stereo would be wrong for it, so
+ * it names its sample rate and channel config, and the builder throws when either is missing.
+ */
+export interface OtherAudioTrackInfo extends Omit<OpusAudioTrackInfo, 'codec' | 'samplerate' | 'channelConfig'> {
+  /** WebCodecs registry codec string, e.g. `'mp4a.40.2'` (AAC-LC). */
+  codec: string;
+  /** Output sample rate (§5.2.20) in Hz. */
+  samplerate: number;
+  /** Channel config string (§5.2.21), e.g. `'1'`, `'2'` or `'5.1'`. */
+  channelConfig: string;
+}
+
+/**
+ * The audio track {@link buildMsfCatalog} advertises: Opus, which needs no fields at all, or another codec, which must
+ * give its sample rate and channel config.
+ */
+export type AudioTrackInfo = OpusAudioTrackInfo | OtherAudioTrackInfo;
 
 /** One entry of {@link MsfCatalogInput.media}: a video or audio track, tagged with its MSF role. */
 export type MediaTrackInfo =
@@ -100,8 +121,8 @@ export interface DataTrackInfo {
 }
 
 /**
- * The Media Timeline track (msf-01 §7) {@link buildMsfCatalog} announces. The entry is listed only while a track it
- * depends on is listed; see spec/media-layer.md, "Media Timeline track".
+ * The Media Timeline track (msf-01 §7) {@link buildMsfCatalog} announces; see spec/media-layer.md, "Media Timeline
+ * track".
  */
 export interface MediaTimelineTrackInfo {
   /** Track name. Default {@link MEDIA_TIMELINE_TRACK}. */
@@ -200,11 +221,16 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
     ...(input.video ? [{ ...input.video, role: 'video' as const }] : []),
     ...(input.audio ? [{ ...input.audio, role: 'audio' as const }] : []),
     ...(input.media ?? []),
-  ].map((track) =>
-    track.role === 'video'
-      ? { ...track, name: track.name ?? VIDEO_TRACK }
-      : { codec: 'opus', samplerate: 48000, channelConfig: '2', ...track, name: track.name ?? AUDIO_TRACK }
-  );
+  ].map((track) => {
+    if (track.role === 'video') return { ...track, name: track.name ?? VIDEO_TRACK };
+    const codec = track.codec ?? 'opus';
+    if (codec === 'opus')
+      return { ...track, codec, channelConfig: track.channelConfig ?? '2', name: track.name ?? AUDIO_TRACK };
+    // Opus's 48 kHz stereo would misconfigure another codec's decoder, so nothing defaults for it.
+    if (typeof track.samplerate !== 'number' || typeof track.channelConfig !== 'string' || !track.channelConfig)
+      throw new TypeError(`${codec} audio needs samplerate and channelConfig; only Opus has defaults`);
+    return { ...track, codec, name: track.name ?? AUDIO_TRACK };
+  });
   const timeline = input.mediaTimeline
     ? { ...input.mediaTimeline, name: input.mediaTimeline.name ?? MEDIA_TIMELINE_TRACK }
     : undefined;
@@ -256,7 +282,8 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
     const groups = { renderGroup: track.renderGroup ?? MEDIA_RENDER_GROUP, altGroup: track.altGroup };
     if (track.role === 'video') {
       const h264 = /^(avc1|avc3)(\.|$)/.test(track.codec);
-      if (h264 && (track.initData === undefined || track.initData.length === 0)) continue;
+      if (h264 && (track.initData === undefined || track.initData.length === 0))
+        throw new TypeError(`${track.codec} video needs initData (its avcC): the codec string is derived from it`);
       const codec =
         h264 && track.initData ? track.codec.slice(0, 4) + avcCodecString(track.initData).slice(4) : track.codec;
       tracks.push(
@@ -293,16 +320,14 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
     }
   }
 
-  const listed = new Set(tracks.map(({ name }) => name));
-  const indexed = depends.filter((name) => listed.has(name));
-  if (timeline && indexed.length > 0) {
+  if (timeline) {
     tracks.push({
       ...shared,
       packaging: 'mediatimeline',
       name: timeline.name,
       role: 'mediatimeline',
       mimetype: 'application/json',
-      depends: indexed,
+      depends,
     });
   }
 

@@ -110,9 +110,26 @@ export type ObservedTrackEnd =
   | { kind: 'subscribe-fin'; trackName: string }
   | { kind: 'namespace-done'; namespace: TrackNamespace };
 
+/**
+ * The accepting end of a publisher's transport, as the hub serves it: an in-memory pair's server half, or a QMux session
+ * a WebSocket server accepted (`@moq/qmux`'s `Session.accept`).
+ */
+export type PublisherServerTransport = Pick<
+  MoqtTransport,
+  | 'incomingUnidirectionalStreams'
+  | 'incomingBidirectionalStreams'
+  | 'createUnidirectionalStream'
+  | 'createBidirectionalStream'
+> & { readonly closed: Promise<unknown>; close(): void };
+
 export interface RelayHub {
   /** Transport seam for the publish engine's `connectTransport`. */
   connectPublisher: ConnectPublishTransport;
+  /**
+   * Serve a publisher that dialed a real transport, given its accepting end and the MOQT protocol it negotiated (without
+   * any `qmux-01.` prefix), as `connectPublisher` serves an in-memory one.
+   */
+  acceptPublisher(server: PublisherServerTransport, protocol: string): void;
   /** Transport seam for the playback engine's `createMoqTransport`. */
   connectSubscriber: (url?: string, protocols?: string[]) => { transport: MoqtTransport; ready: Promise<void> };
   /** Upstream track SUBSCRIBEs sent to the publisher, in order (a retry appends again). */
@@ -288,11 +305,12 @@ export function createRelayHub({
   // Publisher side — announce-and-serve, mirroring moq-relay 0.14.17
   // ---------------------------------------------------------------------------
 
-  const connectPublisher: ConnectPublishTransport = (_url, offered) => {
+  /**
+   * The hub's side of one publisher connection over `server`, the accepting end of a transport the publisher dialed and
+   * that negotiated `protocol`: announce-and-serve ingest until it closes.
+   */
+  const servePublisher = (server: PublisherServerTransport, protocol: MoqtProtocolId): void => {
     publisherConnections++;
-    const protocol = select(offered);
-    const pair = createTransportPair({ protocol });
-    const server = pair.server;
     // Aliases are publisher-assigned in SUBSCRIBE_OK and scoped to one session.
     const aliasToTrack = new Map<number, TrackRecord>();
     /** Odd server-side request ids; 1 goes to the namespace solicitation. */
@@ -363,6 +381,8 @@ export function createRelayHub({
         nextRequestId += 2;
         const track = trackFor(trackName);
         let accepted = false;
+        // The publisher's PUBLISH_DONE status, when one came before the FIN.
+        let doneStatus: number | undefined;
 
         try {
           await writer.write(
@@ -393,6 +413,8 @@ export function createRelayHub({
             if (message.kind === 'subscribe-ok') {
               accepted = true;
               aliasToTrack.set(message.trackAlias, track);
+            } else if (message.kind === 'publish-done') {
+              doneStatus = message.statusCode;
             } else if (message.kind === 'request-error') {
               // DOES_NOT_EXIST usually means the demand raced the
               // publisher's registerTrack — retry while the demand stands
@@ -408,7 +430,13 @@ export function createRelayHub({
           if (accepted) {
             trackEnds.push({ kind: 'subscribe-fin', trackName });
 
-            for (const subscriber of [...track.subscribers]) subscriber.end(PUBLISH_DONE_STATUS.TRACK_ENDED);
+            // As moq-relay does, a publisher's status other than TRACK_ENDED reaches viewers as INTERNAL_ERROR.
+            const status =
+              doneStatus === undefined || doneStatus === PUBLISH_DONE_STATUS.TRACK_ENDED
+                ? PUBLISH_DONE_STATUS.TRACK_ENDED
+                : PUBLISH_DONE_STATUS.INTERNAL_ERROR;
+
+            for (const subscriber of [...track.subscribers]) subscriber.end(status);
 
             track.subscribers.clear();
           }
@@ -570,9 +598,22 @@ export function createRelayHub({
     };
 
     void server.closed.then(markClosed, markClosed);
+  };
 
+  const connectPublisher: ConnectPublishTransport = (_url, offered) => {
+    const protocol = select(offered);
+    const pair = createTransportPair({ protocol });
+    servePublisher(pair.server, protocol);
     closers.add(() => pair.client.close());
     return { transport: pair.client, ready: Promise.resolve() };
+  };
+
+  const acceptPublisher = (server: PublisherServerTransport, protocol: string): void => {
+    const known = protocols.find((candidate) => candidate === protocol);
+    if (known === undefined) throw new Error(`the hub does not speak ${protocol}`);
+    negotiated.push(known);
+    servePublisher(server, known);
+    closers.add(() => server.close());
   };
 
   // ---------------------------------------------------------------------------
@@ -779,6 +820,7 @@ export function createRelayHub({
 
   return {
     connectPublisher,
+    acceptPublisher,
     connectSubscriber,
     subscribes,
     negotiated,

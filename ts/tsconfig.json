@@ -19,6 +19,9 @@
     "scripts/audio-player/**/*.ts",
     "scripts/audio-processing/**/*.ts",
     "scripts/watch-video/**/*.ts",
-    "scripts/video-player/**/*.ts"
-  ]
+    "scripts/video-player/**/*.ts",
+    "scripts/websocket-audio/**/*.ts"
+  ],
+  // Compiled on its own, against the built declarations, by `pnpm check:consumer-types`.
+  "exclude": ["tests/fixtures/consumer-types"]
 }

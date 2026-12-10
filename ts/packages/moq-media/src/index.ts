@@ -13,6 +13,8 @@ export {
   type AudioPlayerJoinPhases,
   type AudioPlayerNode,
   type AudioPlayerOptions,
+  type AudioPlayoutDefaults,
+  audioPlayoutDefaults,
   createAudioPlayer,
   opusPacketDurationUs,
   type WarmAudioPlayerOptions,
@@ -49,6 +51,8 @@ export {
   MSF_CATALOG_VERSION,
   type MsfCatalogInput,
   type MsfEndCatalogInput,
+  type OpusAudioTrackInfo,
+  type OtherAudioTrackInfo,
   type VideoTrackInfo,
 } from './catalog.js';
 export {
@@ -92,8 +96,10 @@ export {
   type LocPropertiesOptions,
   type LocTimestampOptions,
   locProperties,
+  locTimescale,
   locTimestampUs,
   locTrackProperties,
+  locVideoConfig,
   MEDIA_TIMELINE_TRACK,
   MICROSECONDS_PER_SECOND,
   MSF_DOCUMENT,
@@ -102,9 +108,12 @@ export {
 export {
   findReplacementTrack,
   groupMsfTracks,
+  type MsfAudioCatalogTrack,
   type MsfCatalog,
   type MsfCatalogTrack,
+  type MsfOtherCatalogTrack,
   type MsfTrackGroup,
+  type MsfVideoCatalogTrack,
   type ParseMsfCatalogOptions,
   parseMsfCatalog,
 } from './parse-catalog.js';
@@ -117,9 +126,12 @@ export {
 export {
   createFrameSequencer,
   type FrameDiscontinuity,
+  type FrameGroupingSequencerOptions,
   type FrameSequencer,
+  type FrameSequencerBaseOptions,
   type FrameSequencerOptions,
   type FrameSequencerStats,
+  type KeyframeGroupingSequencerOptions,
   type MissingGroups,
   type SequencedFrame,
   type SequencerPoll,
@@ -140,6 +152,8 @@ export {
 export {
   buildTranscriptSegment,
   createTranscript,
+  type EndedTranscriptSegmentInput,
+  type InterimTranscriptSegmentInput,
   parseTranscriptSegment,
   TRANSCRIPT_TRACK,
   type Transcript,
@@ -147,6 +161,7 @@ export {
   type TranscriptLine,
   type TranscriptSegment,
   type TranscriptSegmentInput,
+  type TranscriptSegmentInputBase,
 } from './transcript.js';
 export {
   canvasRenderer,

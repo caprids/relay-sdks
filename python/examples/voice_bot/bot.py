@@ -32,6 +32,7 @@ import numpy as np
 
 from caprid_relay import (
     DEFAULT_ENDPOINT,
+    Namespace,
     PublisherGeneration,
     RelayError,
     RelayTrackWriter,
@@ -323,8 +324,10 @@ class Speaker:
             self._publish_segment(seq, from_us, text, until_us=self._sent_until_us)
 
     def _publish_segment(self, seq: int, from_us: int, text: str, *, until_us: int | None = None) -> None:
-        payload = build_transcript_segment(
-            seq=seq, from_us=from_us, text=text, until_us=until_us, final=until_us is not None
+        payload = (
+            build_transcript_segment(seq=seq, from_us=from_us, text=text)
+            if until_us is None
+            else build_transcript_segment(seq=seq, from_us=from_us, text=text, until_us=until_us, final=True)
         )
         self._segments.put_nowait(payload)
         if self._publishing is None or self._publishing.done():
@@ -428,7 +431,7 @@ async def run_bot(
     publisher: SupervisedPublisher,
     subscriber: SupervisedSubscriber,
     *,
-    user_namespace: Sequence[str],
+    user_namespace: Namespace,
     respond: Respond = parrot,
     gate: EnergyGate | None = None,
     log: Log,

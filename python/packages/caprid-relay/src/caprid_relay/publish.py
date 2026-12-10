@@ -17,7 +17,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, TypeVar, overload
 
 from moq_core import (
     Closed,
@@ -39,7 +39,7 @@ from moq_core import (
 
 from ._awaitable import RelayAwaitable
 from ._settling_groups import SettlingGroups
-from ._validation import namespace_fields, track_name, track_property_pairs
+from ._validation import Namespace, namespace_fields, track_property_pairs
 from ._write_slot import RelayGroupWriter, RelayTrackWriter, WriteSlotDependencies, _observe, no_publish_grant_error
 from .cancellation import CancellationToken
 from .connect_session import (
@@ -54,6 +54,9 @@ from .connect_session import (
     validate_timeout,
 )
 from .errors import RelayError
+from .typed_track import TypedTrack, TypedTrackWriter, _typed_name
+
+T = TypeVar("T")
 
 IMPLEMENTATION_NAME = "caprid-relay (Python) publisher"
 DEFAULT_WRITE_TIMEOUT = 10.0
@@ -141,16 +144,32 @@ class RelayPublication:
         """
         return self._closed_awaitable
 
+    @overload
     def register_track(
         self,
         track: str,
         *,
         track_properties: Sequence[KeyValuePair] | None = None,
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
-    ) -> RelayTrackWriter:
+    ) -> RelayTrackWriter: ...
+    @overload
+    def register_track(
+        self,
+        track: TypedTrack[T],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> TypedTrackWriter[T]: ...
+    def register_track(
+        self,
+        track: str | TypedTrack[Any],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> RelayTrackWriter | TypedTrackWriter[Any]:
         """Register a track in this namespace and return its writer, as :meth:`RelayPublisher.register_track` does."""
         # Arguments first, then connection state, then the registry.
-        name = track_name(track)
+        name, typed = _typed_name(track)
         properties = track_property_pairs(track_properties)
 
         validate_timeout("write_timeout", write_timeout)
@@ -181,7 +200,7 @@ class RelayPublication:
                 settling_groups=self._groups,
                 namespace_solicited=lambda: session.is_solicited(namespace),
                 assert_open=self._assert_published,
-                end_track=registered.end,
+                end_track=lambda failed: registered.abort() if failed else registered.end(),
                 write_timeout=write_timeout,
                 track_properties=properties,
                 no_publish_grant=self._lifetime.no_publish_grant,
@@ -189,7 +208,7 @@ class RelayPublication:
         )
         self._tracks[name] = writer
         self._drain_timeout = max(self._drain_timeout, write_timeout)
-        return writer
+        return writer if typed is None else TypedTrackWriter(writer, typed)
 
     async def close(self) -> None:
         """End this namespace's tracks, wait for their groups, then withdraw the namespace. Idempotent.
@@ -465,7 +484,7 @@ class RelayPublisher:
         That is no earlier than the first :meth:`register_track`, and it is the strongest fact the
         publisher has: the relay acknowledges an announce with nothing and routes subscribes for the
         namespace about a round trip later, so a subscribe that races it is rejected (request error
-        16 ``unroutable`` on moq-relay 0.15.8 and later; see ``spec/behavior.md``). It stays pending while no
+        16 ``unroutable``; see ``spec/behavior.md``). It stays pending while no
         solicitation covers the namespace. A write waiting for demand then reports
         ``NAMESPACE_NOT_SOLICITED`` at its deadline if solicitations arrived and none covers it, or
         ``WRITE_TIMEOUT`` if none arrived at all. One exception: when the token grants no publishing at all
@@ -486,13 +505,29 @@ class RelayPublisher:
         """
         return self._closed_awaitable
 
+    @overload
     def register_track(
         self,
         track: str,
         *,
         track_properties: Sequence[KeyValuePair] | None = None,
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
-    ) -> RelayTrackWriter:
+    ) -> RelayTrackWriter: ...
+    @overload
+    def register_track(
+        self,
+        track: TypedTrack[T],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> TypedTrackWriter[T]: ...
+    def register_track(
+        self,
+        track: str | TypedTrack[Any],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> RelayTrackWriter | TypedTrackWriter[Any]:
         """Register a track this publisher will serve and return its writer.
 
         Nothing is sent: the relay learns of the track when a subscriber asks for it, and bytes move
@@ -508,7 +543,13 @@ class RelayPublisher:
         milliseconds, are also the publisher's delivery timeouts (draft-ietf-moq-transport-22
         section 5.2), which the writer enforces; 0 means none, and values above 2147483647 are clamped.
         ``write_timeout`` (seconds) bounds relay demand and the transport write together.
+        A :class:`~caprid_relay.TypedTrack` registers its name and returns a :class:`~caprid_relay.TypedTrackWriter`,
+        which also writes values with ``write_value``.
         """
+        if isinstance(track, TypedTrack):
+            return self._publication.register_track(
+                track, track_properties=track_properties, write_timeout=write_timeout
+            )
         return self._publication.register_track(track, track_properties=track_properties, write_timeout=write_timeout)
 
     async def close(self) -> None:
@@ -582,7 +623,7 @@ def _namespace_ended(cause: BaseException | None) -> RelayError:
 async def connect_relay_publisher(
     url: str | None = None,
     *,
-    namespace: Sequence[str],
+    namespace: Namespace,
     get_token: TokenProvider | None = None,
     cancellation: CancellationToken | None = None,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,

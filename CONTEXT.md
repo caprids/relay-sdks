@@ -13,14 +13,16 @@ internal, relay-side and test vocabulary that the code, its tests and its review
 The ordered tuple of non-empty string fields that scopes a publisher connection and every track
 under it. The application supplies it in full and it travels verbatim: a slash inside a field is part
 of that field, and the SDK never splits, joins or prefixes. The one exception is a supervised
-publisher, which appends one generation field to the application's root. It is never a single string.
+publisher, which appends one generation field to the application's root, unless the publication
+keeps its root. It is never a single string.
 _Avoid_: path, prefix, channel, broadcast
 
 **Root**:
 The namespace one field below a prefix that a publisher announces at or under: a supervised
 publisher's own namespace, which it never announces itself, with its generations one field below
 it, or an unsupervised publisher's namespace with no generation field (depth 1), which it announces
-as is. A root is publishing while anything at or one field below it is announced, whether or not it
+as is. A supervised publication that keeps its root (`generations: false`) announces the root itself
+on every connection. A root is publishing while anything at or one field below it is announced, whether or not it
 sends objects. It is not the token's `root` claim, which is the prefix
 the token grants and the endpoint's path.
 _Avoid_: member (room-coupled, and the presence helper's member is a root with a document),
@@ -111,7 +113,10 @@ _Avoid_: auto-reconnect (the primitives have no such mode), manager, hub, client
 
 **Generation**:
 One supervised publisher connection, and the namespace it serves: the root plus one field that sorts
-by start time. Each reconnect is a new generation, which the relay treats as a new publisher.
+by start time. Each reconnect is a new generation, which the relay treats as a new publisher. A
+publication that keeps its root serves the root itself on every generation instead: the generation
+still names the connection, but not its namespace, and each track's Group IDs carry on across
+generations.
 _Avoid_: session, epoch, incarnation, reconnect count
 
 **Rotation**:
@@ -297,7 +302,9 @@ _Avoid_: caption (a rendering), utterance (what the user said, in the example bo
 
 **Discontinuity** (reading):
 Why a frame the reader delivers is not the one decoded after the frame before it: a gap (frames
-were skipped), a resync, or a restart. A decoder resets there. On the writing side it is the frame's
+were skipped), a resync, or a restart. The video player decodes again from the next
+keyframe there; the audio player keeps its decoder through a gap of up to 1 s, and starts a new one
+on a resync or a restart. On the writing side it is the frame's
 flag that frames before it were dropped.
 _Avoid_: break, seek, reset (that is the decoder's response)
 
@@ -320,8 +327,8 @@ timeout it still clears what that relay sends late.
 _Avoid_: resync (that keeps the delay), skip, flush, fast-forward
 
 **Reorder window**:
-How long a frame reader holds newer audio for an earlier group that has not arrived, before going on
-with a gap. For a reader that wants every word it is at least the publisher's delivery timeout.
+How long a frame reader holds newer audio for an earlier group that has not arrived, or that has not
+ended and may still bring a frame, before going on. For a reader that wants every word it is at least the publisher's delivery timeout.
 _Avoid_: jitter buffer (the audio path's smoothing), deadline (one frame's), reorder buffer
 
 ### Subscribing internals

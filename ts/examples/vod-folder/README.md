@@ -26,8 +26,8 @@ node examples/vod-folder/serve-dir.mjs /srv/videos --prefix vod/library --print-
 
 Options: `--prefix` (required, relative to the endpoint's path), `--url`, `--room` (as in the
 [vod example](../vod/README.md)), `--duration <s>`, `--log <file>` (every event as JSON lines), `--max-files <n>` (opened
-files kept, default 256), `--print-addresses`. The relay keeps one request stream open per track it holds, for 30 s
-on moq-relay 0.17.9, more than QUIC's usual limit of 100; `serveNamespace` raises the connection's limit itself, so the
+files kept, default 256), `--print-addresses`. The relay keeps one request stream open per track it holds while
+caching it, which exceeds QUIC's usual limit of 100; `serveNamespace` raises the connection's limit itself, so the
 example sets no option. It runs until Ctrl-C and exits if the connection ends; it does not reconnect.
 
 ## Addresses
@@ -71,8 +71,8 @@ Each file is a broadcast of four stored tracks, all ending with End of Track:
   group numbers; the decoder config rides on each group's first frame. For another codec, such as AC-3, the catalog
   leaves audio out. When an AAC track's priming starts before zero, every track is shifted by the same offset, as for
   Opus pre-skip, and the index's `offsetUs` records it (21333 µs for the FFmpeg test files: 1024 samples at 48 kHz).
-- `index`: maps time to groups and carries every frame's presentation timestamp, which a FETCH through moq-relay 0.17.9
-  drops with the object properties. Layout `caprid-vod-index/1`, described in
+- `index`: maps time to groups and carries every frame's presentation timestamp, which FETCH drops
+  with the object properties. Layout `caprid-vod-index/1`, described in
   [the media layer notes](../../../spec/media-layer.md#vod-index-track-folder-mapper): group 0 is a summary of every
   group (start, duration, frames, bytes), and group 1 + N holds group N's frame timestamps. `groupsForRange` in
   [mapper.js](mapper.js) maps a time range to groups.
@@ -89,7 +89,7 @@ read, across tracks, and opened files are kept (`--max-files`, and 120 s after l
 
 ## What the relay does
 
-On relay.mux.global (moq-relay 0.17.9), measured on 2026-10-30; the details are in
+Details and measurements are in
 [the relay interop notes](../../../spec/relay-interop.md#served-namespaces-on-0179).
 
 - The relay routes a request for any name beneath the announced prefix to the mapper, in one region and across

@@ -6,6 +6,67 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: `namespace_events(())` and `publishing_roots((), ...)` accept the empty prefix, which discovers the
+  connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing from other rooms. Both
+  used to raise `TypeError`. The empty prefix overlaps every other prefix, so `namespace_events` refuses another
+  discovery on the same connection with `PREFIX_OVERLAP` while it is open. A prefix that is not a sequence of non-empty
+  strings now raises a `TypeError` that names the prefix. Nothing to change in an application.
+- `caprid-relay`: typed tracks (#616), as in the TypeScript SDK. `define_track(name, codec)` pairs a track name with a
+  `PayloadCodec` (`encode(value) -> bytes`, `decode(payload) -> value`), and `json_codec(parse)` makes one for JSON
+  (`json_codec(Model.model_validate)` with pydantic, or a plain function). Pass the `TypedTrack` wherever a live track
+  name goes: `register_track` returns a `TypedTrackWriter` with `write_value` (its groups are `TypedGroupWriter`s),
+  and `subscribe`, `subscribe_switchable` and `want` take `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and
+  `TypedWantHandlers`, which add `on_value` and `on_decode_error`. Status-only objects never reach the codec, and a
+  decode error skips the object. `TypedTrack.read(obj)` decodes one object by hand. `caprid_relay.media` adds
+  `LatestValueReader(..., codec=...)`, whose `on_value` and `late` get decoded values, with a new
+  `LatestValueStats.undecodable` counter, and `TypedDocumentService` for a typed writer. Additive: track names and
+  bytes work as before.
+- **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617), so checking
+  the kind types `codec` as present. `MsfCatalogTrack` is now the union `MsfVideoCatalogTrack | MsfAudioCatalogTrack |
+  MsfOtherCatalogTrack` of frozen dataclasses, and it is no longer a class you can construct. A track has `kind ==
+  "video"` or `"audio"` only when it declares that role and a non-empty codec, and then `codec` is a `str` and the other
+  role's fields are always `None`. Every other track, including a `video` or `audio` track without a codec, is an
+  `MsfOtherCatalogTrack` with its declared `role` and codec. Narrow with `track.kind == "video"` or `isinstance(track,
+  MsfVideoCatalogTrack)`, not `track.role`. Code that constructs `MsfCatalogTrack(...)` constructs one of the three
+  classes instead. Code that only reads fields keeps working.
+- **Breaking**, `caprid-moq-media`: `build_msf_catalog` no longer publishes a wrong catalog without saying so
+  (#618). Both cases used to succeed and break playback far from the call.
+  - An H.264 (`avc1`/`avc3`) `VideoTrackInfo` without non-empty `init_data` raises `ValueError`. It used to be left
+    out of the catalog, so viewers got no video and nothing said why. Build the catalog once you have the avcC
+    (`H264Config.avcc`), as the examples already do. With every track listed, a media timeline's `depends` is now
+    always emitted as given, and an alternate group lists every member you pass.
+  - Audio defaults (48 kHz, stereo) apply only to Opus. `AudioTrackInfo(codec=...)` for any other codec, such as AAC
+    (`mp4a.40.2`), raises `ValueError` unless it gives `samplerate` and `channel_config`; the catalog used to carry
+    `samplerate: 48000, channelConfig: "2"`, which misconfigures the decoder of 44.1 kHz or mono AAC. Types:
+    `AudioTrackInfo.samplerate` is now `int | None` and `channel_config` `str | None`, both defaulting to `None`
+    (Opus still declares 48000 and `"2"` in the catalog).
+- **Breaking** (types only), `caprid-relay`, `caprid-moq-media`: calls the type hints allowed but the code refused at
+  runtime are now type errors under a type checker (#466). Only calls that already raised are refused, plus the two
+  noted below (audio's ignored arguments, and a computed transcript `final`); nothing changes at runtime.
+  - `media_track_properties` is overloaded on its kind: `"video"` requires `keyframe_interval_us`, and `"audio"` takes
+    neither `keyframe_interval_us` nor `target_latency_us`, which it always ignored: such a call never raised but is now
+    refused; drop them. If the keyframe interval is not known up front, as with live WebRTC ingest, pass the longest
+    interval the source is expected to use, or `2_000_000` (2 s).
+  - `build_transcript_segment` requires `until_us` when `final` may be `True`. A call that passes `final=until_us is not
+    None` with an optional `until_us` is now refused, though it never raised; branch on `until_us` instead, as the voice
+    bot example now does.
+- **Breaking** (types only), `caprid-relay`: every namespace, root and prefix parameter is now typed `Namespace`
+  (`tuple[str, ...] | list[str]`, exported from `caprid_relay`) instead of `Sequence[str]`. A `str` is itself a
+  `Sequence[str]`, so a slash path such as `subscribe("acme/room", "video")` or `room_endpoint("acme")` passed the type
+  checker and raised `TypeError` at run time; now the type checker refuses it. Run-time checks are unchanged: another
+  sequence of strings, such as a `deque`, still works, but wrap it in `tuple(...)` to satisfy the type checker.
+- `caprid-relay`, `caprid-moq-core`, `caprid-moq-media`: typed constructors and readers for track and object
+  properties (#620), as in the TypeScript SDK. `prop_int(type, value)`
+  and `prop_bytes(type, value)` build a `KeyValuePair` in the form its type requires and raise `TypeError` on the wrong
+  parity (an even type carries an integer, an odd one bytes) as soon as the property is made.
+  `int_property(properties, type)` and `bytes_property(properties, type)` (in `caprid-moq-core`, re-exported by
+  `caprid-relay`) and `publisher_priority_of(properties)` return `int | None` or `bytes | None`, so a type checker needs
+  no `isinstance` narrowing. `moq_media` adds `loc_timescale` and `loc_video_config`. `caprid_relay` now also exports
+  `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT` and `SUBGROUP_DELIVERY_TIMEOUT`. A hand-built `KeyValuePair`
+  is still accepted everywhere. Nothing to change in an application.
+
+## 0.7.2
+
 - `caprid-relay`: `namespace_events` no longer ends with `SubscriptionOverflowError` on a large snapshot. The relay can
   deliver its snapshot in one stream read, and the SDK queued all of it before the reader ran, so at the default
   capacity of 64 a prefix with more than about 65 namespaces announced overflowed even a reader that was already
@@ -13,6 +74,27 @@ is in [docs/releasing.md](../docs/releasing.md).
   `capacity`; the snapshot, `loaded` and a clean end's withdrawals take none, and the relay bounds them. A reader that
   falls more than `capacity` changes behind still overflows, as in the TypeScript SDK. Nothing to change in an
   application.
+- `caprid-relay`, `caprid-moq-core`: added `RelayTrackWriter.abort(reason=None)` (and `RegisteredTrack.abort()` in
+  `caprid-moq-core`) to end a track as failed instead of complete. Viewers see status `0` (`internal error`) rather than
+  `2` (`track ended`), so a stream that stopped part-way, like a transcode whose source failed, no longer looks
+  finished. The relay forwards only the failed status, not `reason`; locally, any in-flight write or open group fails
+  with `reason` and is reset. On a supervised track, `abort()` aborts every generation's writer, and only the first call
+  to `close()` or `abort()` takes effect. Nothing to change in an application.
+- `caprid-relay`: a supervised publisher, or a supervised relay's publication, can keep its root across connections
+  with `generations=False` (on `connect_supervised_publisher` and `relay.publish`), as in the TypeScript SDK. Every
+  connection, including reconnects, then announces the root itself rather than the root plus a generation field, so
+  viewers subscribed to the root directly survive publisher rotations. On a rotation, the replacement announces the
+  same namespace while the old connection still serves, and the old connection closes once every track has moved. Each
+  track's Group IDs continue across connections instead of restarting at 0. If you self-host your relay, this requires
+  moq-relay 0.17.16 or later. Generations remain the default; nothing to change if you keep them.
+- `caprid-relay`: a supervised subscriber's want without `generations=True` now resubscribes at once, with no backoff,
+  when `PUBLISH_DONE` ends a subscription that had made progress, as in the TypeScript SDK. A resubscribe that only
+  replays the finished track's cached group, or is refused, still backs off. Wants with `generations=True` are
+  unchanged.
+- `caprid-relay`: a want no longer stalls when a rotation's replacement subscription is served by a publisher that
+  numbers its groups lower than the old subscription's, as in the TypeScript SDK. If for 1 second after the cutover
+  the replacement keeps sending objects the want has already passed, the want restarts there: it calls `on_restarted`
+  with `"publisher-done"`, then `on_subscribed`, then delivers the object.
 - `caprid-relay`: a latest-value reader (`LatestValueReader`) starts over when a later subscription is accepted after it
   judged a value (its handlers now carry `on_subscribed`), as it already did at a want's Restart and Move, as in the
   TypeScript SDK. An application that keeps one reader across wants or subscriptions had the new track's values judged

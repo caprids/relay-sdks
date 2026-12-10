@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import * as media from '@caprid/moq-media';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 
 interface RawTrack {
   name?: string;
@@ -349,6 +349,16 @@ describe('shared media vectors', () => {
     it(`rejects transcript payload ${vector.name}`, () =>
       expect(() => media.parseTranscriptSegment(utf8(vector.json))).toThrow());
   }
+  it('refuses a final transcript segment without untilUs in its type, as at runtime', () => {
+    // @ts-expect-error a final segment needs untilUs.
+    expect(() => media.buildTranscriptSegment({ seq: 0, fromUs: 0, text: 'hi', final: true })).toThrow(RangeError);
+  });
+  it('takes an interim transcript segment without untilUs, and a computed final flag with untilUs', () => {
+    const build = (final: boolean, untilUs: number) =>
+      media.buildTranscriptSegment({ seq: 0, fromUs: 0, untilUs, text: 'hi', final });
+    expect(media.buildTranscriptSegment({ seq: 0, fromUs: 0, text: 'hi', final: false })).toBeInstanceOf(Uint8Array);
+    expect(build(true, 10)).toBeInstanceOf(Uint8Array);
+  });
   const cutRange = (raw: { fromUs?: string; untilUs: string }) => ({
     ...(raw.fromUs === undefined ? {} : { fromUs: Number(raw.fromUs) }),
     untilUs: Number(raw.untilUs),
@@ -446,8 +456,55 @@ it('pins every media constant', () => {
   });
 });
 
+describe('MsfCatalogTrack', () => {
+  const catalog = new TextEncoder().encode(
+    JSON.stringify({
+      version: 'draft-01',
+      tracks: [
+        { name: 'video', role: 'video', codec: 'vp8', width: 640 },
+        { name: 'audio', role: 'audio', codec: 'opus', samplerate: 48_000 },
+        { name: 'uncoded', role: 'video' },
+      ],
+    }),
+  );
+  const { tracks } = media.parseMsfCatalog(catalog, { catalogNamespace: ['room'] });
+
+  it('narrows on kind to a track that has a codec', () => {
+    expect(tracks.map(({ kind, role }) => [kind, role])).toEqual([
+      ['video', 'video'],
+      ['audio', 'audio'],
+      ['other', 'video'],
+    ]);
+    const [track] = tracks;
+    if (track?.kind === 'video') {
+      expectTypeOf(track).toEqualTypeOf<media.MsfVideoCatalogTrack>();
+      expectTypeOf(track.codec).toEqualTypeOf<string>();
+    }
+    if (track?.kind === 'audio') expectTypeOf(track.codec).toEqualTypeOf<string>();
+    if (track?.kind === 'other') expectTypeOf(track.codec).toEqualTypeOf<string | undefined>();
+    expectTypeOf(tracks.find((candidate) => candidate.kind === 'video')).toEqualTypeOf<
+      media.MsfVideoCatalogTrack | undefined
+    >();
+  });
+
+  it('does not narrow on role, which a track without a codec may also declare', () => {
+    const [track] = tracks;
+    if (track?.role === 'video') {
+      // @ts-expect-error role 'video' includes an 'other' track without a codec.
+      expectTypeOf(track.codec).toEqualTypeOf<string>();
+    }
+  });
+
+  it("reads a field of any role's without narrowing", () => {
+    expectTypeOf<media.MsfCatalogTrack['width']>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<media.MsfCatalogTrack['samplerate']>().toEqualTypeOf<number | undefined>();
+    expectTypeOf<media.MsfCatalogTrack['codec']>().toEqualTypeOf<string | undefined>();
+  });
+});
+
 describe('findReplacementTrack', () => {
-  const track = (name: string, extra: Partial<media.MsfCatalogTrack> = {}): media.MsfCatalogTrack => ({
+  const track = (name: string, extra: Partial<media.MsfOtherCatalogTrack> = {}): media.MsfOtherCatalogTrack => ({
+    kind: 'other',
     namespace: ['room'],
     name,
     packaging: 'loc',
@@ -456,7 +513,8 @@ describe('findReplacementTrack', () => {
     renderGroup: 1,
     ...extra,
   });
-  const ungrouped = (name: string): media.MsfCatalogTrack => ({
+  const ungrouped = (name: string): media.MsfOtherCatalogTrack => ({
+    kind: 'other',
     namespace: ['room'],
     name,
     packaging: 'loc',
@@ -520,9 +578,7 @@ describe('video orientation in the catalog', () => {
       (entry) => entry.role === 'video',
     ) as VideoEntry;
   const parsedVideo = (bytes: Uint8Array) =>
-    media.parseMsfCatalog(bytes, { catalogNamespace: namespace }).tracks.find((entry) => entry.role === 'video') as
-      | media.MsfCatalogTrack
-      | undefined;
+    media.parseMsfCatalog(bytes, { catalogNamespace: namespace }).tracks.find((entry) => entry.kind === 'video');
   const builders = { video: build, media: buildViaMedia } as const;
 
   describe.each(Object.entries(builders))('through %s', (_, builder) => {
@@ -628,7 +684,7 @@ describe('video orientation in the catalog', () => {
     const read = (fields: Record<string, unknown>) => {
       const parsed = parsedVideo(catalogWith(fields));
       expect(parsed).toBeDefined();
-      return parsed as media.MsfCatalogTrack;
+      return parsed as media.MsfVideoCatalogTrack;
     };
 
     it.each([0, 90, 180, 270])('reads rotation %i', (rotation) => {
@@ -668,5 +724,49 @@ describe('video orientation in the catalog', () => {
       expect('rotation' in track && track.rotation !== undefined).toBe(false);
       expect('flip' in track && track.flip !== undefined).toBe(false);
     });
+  });
+});
+
+describe('catalog inputs that would publish a wrong catalog', () => {
+  const namespace = ['test'];
+  const tracksOf = (bytes: Uint8Array) =>
+    (JSON.parse(new TextDecoder().decode(bytes)) as { tracks: Record<string, unknown>[] }).tracks;
+
+  it('throws for H.264 without initData instead of leaving the track out', () => {
+    expect(() =>
+      media.buildMsfCatalog({ namespace, video: { codec: 'avc1.42E01F', width: 640, height: 360 } }),
+    ).toThrow(TypeError);
+    expect(() =>
+      media.buildMsfCatalog({
+        namespace,
+        media: [{ role: 'video', codec: 'avc3.42E01F', initData: new Uint8Array() }],
+      }),
+    ).toThrow(TypeError);
+  });
+
+  it('gives only Opus the 48 kHz stereo defaults', () => {
+    expect(tracksOf(media.buildMsfCatalog({ namespace, audio: {} }))[0]).toMatchObject({
+      codec: 'opus',
+      samplerate: 48000,
+      channelConfig: '2',
+    });
+    expect(
+      tracksOf(
+        media.buildMsfCatalog({ namespace, audio: { codec: 'mp4a.40.2', samplerate: 44100, channelConfig: '1' } }),
+      )[0],
+    ).toMatchObject({ codec: 'mp4a.40.2', samplerate: 44100, channelConfig: '1' });
+  });
+
+  it('requires samplerate and channelConfig for any other audio codec, in the type and at run time', () => {
+    // @ts-expect-error AAC has no defaults: samplerate and channelConfig are required.
+    expect(() => media.buildMsfCatalog({ namespace, audio: { codec: 'mp4a.40.2' } })).toThrow(TypeError);
+    // @ts-expect-error channelConfig is required for a codec other than Opus.
+    expect(() => media.buildMsfCatalog({ namespace, audio: { codec: 'mp4a.40.2', samplerate: 44100 } })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      // @ts-expect-error the same holds in the media list.
+      media.buildMsfCatalog({ namespace, media: [{ role: 'audio', codec: 'mp4a.40.2', channelConfig: '2' }] }),
+    ).toThrow(TypeError);
   });
 });

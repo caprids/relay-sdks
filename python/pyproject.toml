@@ -88,6 +88,10 @@ root = [
   "scripts",
 ]
 
+[tool.ty.rules]
+# A `ty: ignore[...]` in a test asserts that the call is a type error; an unused one is a failed assertion.
+unused-ignore-comment = "error"
+
 [tool.ty.src]
 include = ["packages", "scripts", "examples"]
 

@@ -83,9 +83,9 @@ namespace about 1 s after the first one ended.
 
 In every case the existing subscriptions are never moved to the replacement: they end with the old
 publisher, and only a new subscribe reaches the new one. Until the idle timeout the relay still
-holds the crashed publisher's announcement next to the replacement's, and from 0.17.0 it does not
-prefer the newer of two (see [duplicate announce](#duplicate-announce) below), so a new subscribe
-can land on the dead one. A crashed peer is noticed only at the QUIC idle timeout, 10 s from 0.17.0
+holds the crashed publisher's announcement next to the replacement's, and 0.17.0 does not prefer
+the newer of two (see [duplicate announce](#duplicate-announce) below; 0.17.16 and later do), so a
+new subscribe can land on the dead one. A crashed peer is noticed only at the QUIC idle timeout, 10 s from 0.17.0
 (`DEFAULT_IDLE_TIMEOUT` in `rs/moq-tokio/src/quic.rs:90` at tag `moq-relay-v0.17.0`, upstream
 `a834dfdea`; 30 s at 0.15.8).
 
@@ -229,6 +229,18 @@ went to the other one at once. When it crashed, new subscribes kept getting its 
 until the idle timeout, and its viewers then got done(0). A local moq-relay 0.15.8 gave every new
 subscribe to the newest announcer (6 of 6).
 
+From moq-relay 0.17.16 the relay prefers the newest announcer again. Measured on 0.17.16
+(2026-11-12, 24 runs) and rechecked on 0.17.18 (2026-11-25, 24 runs): new subscriptions went to the
+newest publisher; when the old publisher went first, existing subscriptions moved to the new one in
+0-8 ms; when the two overlapped, existing subscriptions got `PUBLISH_DONE` as the old one closed, and
+viewers on moq-transport-22 resubscribed in 142-280 ms with nothing lost, almost all of it the retry
+backoff, against 22-46 ms for a generations move. A supervised publisher that keeps its root relies
+on this ([behavior.md](behavior.md#supervised-publisher)), and a supervised subscriber now
+resubscribes at once after such a done. With the replacement numbering its groups from 0, a
+supervised viewer that rotated its own connection in the same moment stalled 13-14 s until the new
+Group IDs passed the old ones; with the numbering continued it lost about 1 s, most of it the
+publisher's own reconnect.
+
 ## Announce propagation
 
 The relay acknowledges a NAMESPACE entry with nothing, and it routes subscribes to the namespace
@@ -309,6 +321,21 @@ includes routes learned from cluster peers.
   the pushed PUBLISH_NAMESPACE with NOT_SUPPORTED and retry interval 0, which the relay reads as
   "never offer this again" (`refusal()` in `publisher.rs`) for the rest of the session.
 - A prefix outside the session's grant gets REQUEST_OK and no entries, not an error.
+- The prefix is scoped inside the session's own origin: the connection's path, filtered by its
+  token. The relay turns the prefix into the subtree pattern `<prefix>/**`, and the empty prefix into
+  `**`, so an empty prefix is the session's whole scope (`Pattern::subtree` and
+  `run_subscribe_namespace_stream` at `moq-relay-v0.17.18`; `NamespaceServe` scopes it the same way
+  at `moq-relay-v0.22.1`). A probe on 2026-12-08 against ord (0.17.18) used a room-rooted connection
+  to `<token root>/<room>` that published `[alice]`, `[bob]` and `[peers, carol]`, and a sibling room
+  `<room>-sib` that published `[eve]`. Results were the same in 3 of 3 runs:
+  - An empty prefix on the room's connection got the room's three namespaces, then live announces
+    and withdrawals in the room, and never `eve`.
+  - An empty prefix on a connection to the token root got both rooms, each namespace led by its
+    room.
+  - An empty prefix on a bare-host connection got the same namespaces led by the token root, and
+    nothing outside the token's grant.
+  - A prefix equal to a whole namespace, `[alice]` or `[peers, carol]`, got that namespace as the
+    empty suffix, which the SDKs report as the prefix itself.
 - It does not answer an overlapping SUBSCRIBE_NAMESPACE with PREFIX_OVERLAP, as draft-22 §9.15
   requires: a probe on 2026-10-06 held `[a, b, c]` and `[a, b, c, pre]` open on one session, and
   both received the namespace they share. The SDKs refuse an overlapping prefix before sending it, so
@@ -321,8 +348,8 @@ includes routes learned from cluster peers.
   within 0.13 ms of REQUEST_OK in 20 of 20 trials, and with 60 namespaces published on ord and the
   subscriber on fra, within 0.94 ms in 10 of 10
   ([measurement and probe](https://github.com/muxinc/relay-sdks/issues/422#issuecomment-6599550554)).
-  An empty prefix got REQUEST_OK and nothing. The SDK's quiet-window estimate of `loaded` rests on
-  this ([behavior.md](behavior.md#discovery)).
+  A prefix with nothing under it got REQUEST_OK and nothing. The SDK's quiet-window estimate of
+  `loaded` rests on this ([behavior.md](behavior.md#discovery)).
 - The relay also finishes a SUBSCRIBE_NAMESPACE stream on its own only when its origin goes away,
   and then it first sends NAMESPACE_DONE for every namespace (`withdraw_requests` in `publisher.rs`
   at `moq-relay-v0.17.7`).
@@ -696,7 +723,12 @@ application that must detect loss carries its own sequence numbers in payloads.
 
 The reset code does not carry the publisher's reason. moq-relay re-codes every subgroup reset it
 forwards as 1, whatever code the publisher sent, and a PUBLISH_DONE status other than 2
-`track ended` reaches viewers as 0 `internal error`. Over native QUIC (the Python SDK,
+`track ended` reaches viewers as 0 `internal error`. The publisher's reason phrase is dropped as
+well: the relay ends its own subscriptions with a phrase of its own, `track ended` or
+`internal error`. Read in moq-net's IETF publisher at `moq-relay-v0.17.0` through `v0.17.9`, and
+measured on ord.relay.mux.global on 2026-12-08: a track writer's `abort()` sending status 0 with the
+phrase `publisher said: internal error` reached the viewer as status 0 `internal error`, and a
+`close()` beside it as status 2 `track ended`. Over native QUIC (the Python SDK,
 and the TypeScript SDK in Node) the code also arrives in its WebTransport (HTTP/3) encoding, because
 the relay's raw-QUIC sessions still map codes as for WebTransport: code 1 arrives as
 `0x52E4A40FA8DC` (91141958510812) in `stream_error_code` / `streamErrorCode`. Measured on production 0.17.0 on
@@ -759,6 +791,30 @@ script's docstring lists them):
 ```sh
 RELAY_URL="$RELAY_URL" mise run python:probe:voice-delivery
 ```
+
+### Voice playout tuning on 0.17.9
+
+Measured on Chrome against moq-relay 0.17.9 (four rounds per setting on emulated network paths):
+
+- **Jitter buffer floor (`minJitterTargetUs`).** With no reorder window, an 80 ms floor
+  (`minJitterTargetUs: 80_000`) cut underruns from 12.5 to 5 per round on busy Wi-Fi and from 8.5 to
+  0.8 at 2% random loss, and audible drops from 4.1 to 2.9 per minute and from 5.7 to 5.1, for about
+  50 ms more mouth-to-ear delay (166 against 115 ms, 177 against 127 ms). In a two-browser call
+  through one relay on one machine (arrival delay spread 80 to 200 ms), a 20 ms floor underran 6.5
+  times a minute and trimmed 3 s in 15 minutes; `minJitterTargetUs: 80_000` underran 0.5 times a
+  minute and trimmed 0.5 s while holding about 40 ms more. Side by side on two other paths, a 60 ms
+  floor underran about 15% more often than 80 ms and held 15 to 20 ms less.
+- **Reorder window (`reorderWindowUs`).** Compared against none (the default, late drop 40 ms): at
+  2% random loss, a 60 ms window with `lateDropUs: 60_000` had 8.4 audible drops a minute at 195 ms
+  mouth-to-ear against 5.5 at 129 ms with defaults (21 underruns per round against 8, 108 ms final
+  buffer target against 38 ms, recovering only 25 of 272 discarded frames). On busy Wi-Fi, 60 ms
+  recovered swaps (12 frames discarded against 91, 4.1 drops a minute against 4.9) at 157 ms against
+  119 ms. On a clean, distant path it went from 0.1 to 1.0 drops a minute. In a separate run, 15 and
+  20 ms windows (40 ms late drop) had 4.4 and 6.4 drops a minute at 141 and 146 ms on busy Wi-Fi
+  (against 4.1 at 115 ms), and 7.1 and 7.6 at 154 and 157 ms at 2% loss (against 5.7 at 127 ms). On
+  a low-loss path (20-minute two-browser call through one relay on one machine), no window dropped
+  1.9% of audio frames as behind (nearly all within 5 ms) and synthesized 22 s of audio;
+  `reorderWindowUs: 60_000` dropped 0.01% and synthesized under 1 s.
 
 ## Stored tracks and FETCH on 0.17.9
 
@@ -1046,13 +1102,28 @@ choice, make the one-line change in a scratch build of either core:
 A change that passes can drop its deviation from [behavior.md](behavior.md#relay-interop-deviations)
 in the same pull request that changes both cores.
 
+## Keep-alive (PADDING streams)
+
+Chrome's own QUIC keep-alive does not fire before its 9 s idle timeout, so after a network or
+address change on a receive-only WebTransport session, moq-relay 0.17.x never learns the client's
+new address. The session dies at 9 s and a supervised subscriber reconnects about 0.4 s later (gaps
+of 9.4-9.6 s in voice benchmark R-45-01; a client with data to send migrates in about 48 ms).
+
+The TypeScript SDK sends unidirectional MoQT PADDING streams (`0x132B3E28`, draft-22 §11.5.1) when
+idle. moq-relay 0.17.9 and 0.17.10 read a padding stream to its end and drop it. The SDK never sends
+PADDING datagrams because moq-relay 0.17.x ends the session on any datagram that is not an OBJECT.
+
 ## Browser QUIC limits
 
 These are limits of the browser's QUIC stack, not of moq-relay, recorded here with the other
 transport findings. The
 [browser transport limits](../docs/guides/errors-and-recovery.md#browser-transport-limits) guide gives the application-facing
-rules. Observed in Chromium 147 (2026-09); they may change between versions, and other browsers are
-untested.
+rules.
+
+### Chromium 147 (2026-09)
+
+Observed in Chromium 147 (2026-09); they may change between versions, and other browsers are
+untested for these limits.
 
 - **Handshake idle timeout, about 4 s.** The effective connect deadline is the smaller of
   `connectTimeoutMs` and about 4 s of silence, so a longer `connectTimeoutMs` never fires on a
@@ -1067,6 +1138,45 @@ untested.
 The Python SDK's aioquic transport behaves differently: it survives outages until the relay's idle
 timeout (10 s from moq-relay 0.17.0, 30 s before), waits out the full connect deadline, and sends
 1200-byte Initials.
+
+### Mac Safari 27.2 (2026-12-09)
+
+- **Frozen incoming unidirectional stream limit (`MAX_STREAMS`).** A tester on Mac Safari 27.2 saw a
+  WebTransport subscriber stop receiving after about 2,800 streams (about 61 s with one group per
+  AAC frame), with the connection staying open and no error, close, or restart; WebSocket never
+  stalled.
+- **Bench reproduction.** Reproduced on Mac Safari 27.2 with no relay and no SDK, using a bare
+  `aioquic` WebTransport server opening 350-byte unidirectional streams on a timer and a page
+  accepting them:
+  - Safari grants 100 incoming unidirectional streams initially (`initial_max_streams_uni = 100`),
+    raises its `MAX_STREAMS` limit only while roughly the 50th to 100th streams of the connection
+    close, and never raises it again for the life of the connection.
+  - Across runs at 1, 10, 47, and 200 streams/s, the limit froze between 6,080 and 7,444 streams
+    (7,393 in orderly runs at 1, 10, and 47 streams/s; 7,384–7,386 at 200 streams/s): a lifetime
+    stream count, not a rate or duration limit.
+  - Server-reset streams and streams held open among the first 100 lowered the frozen limit (down to
+    6,080 when 1 in 10 streams was reset).
+  - Once the limit is spent, the server blocks on stream credit while the page's `WebTransport`
+    stays `ready` with no error; watched blocked for two minutes without recovering.
+  - Client-side stream handling did not move the limit: reading every stream to completion,
+    cancelling every stream, and never reading them all froze at 7,393. There is no client-side
+    workaround on WebTransport and no API exposing the limit.
+- **Effect on MoQ subscriptions.** moq-relay sends each group on its own unidirectional stream, so
+  the budget is spent per group across every track on the connection:
+
+  | Streams per second | Lasts, at 2,800 | Lasts, at 7,400 |
+  | --- | --- | --- |
+  | 47 (one group per AAC frame, `grouping: 'frame'`) | about 1 min | about 2.6 min |
+  | 1 (1 s audio groups, audio only) | about 47 min | about 2 h |
+
+  Longer groups postpone the stall without removing it, and the publisher chooses the grouping, not
+  the subscriber. Because WebTransport connects and completes SETUP before stalling,
+  `withWebSocketFallback()` keeps it; Safari applications must pass `createWebSocketTransport()`
+  directly ([Safari](../docs/guides/connecting.md#safari)).
+- **Limits of the evidence.** Only Mac Safari 27.2 was measured; iOS Safari and other Safari
+  versions were not tested. The bench never froze as low as the tester's 2,800; that relay traffic
+  at join freezes the limit lower is an inference, not measured against a relay. No Apple or WebKit
+  bug has been filed yet, so there is no bug link to cite.
 
 ## QMux over WebSocket
 

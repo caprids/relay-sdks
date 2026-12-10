@@ -1,5 +1,6 @@
 """The supervised publisher: one publisher connection at a time, replaced with backoff whenever it
-ends, each serving the application's root namespace plus a fresh generation field.
+ends, each serving the application's root namespace plus a fresh generation field, or with
+``generations=False`` the root itself on every connection.
 
 Track writers outlive the connections: the application registers a track once and keeps writing to
 the same writer, which binds to each generation's track in turn. Nothing written is replayed onto a
@@ -14,7 +15,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self, TypeVar, overload
 
 from moq_core import Closed, KeyValuePair
 
@@ -30,14 +31,17 @@ from ._supervision import (
     rotate_before_option,
 )
 from ._supervisor import SupervisedConnection, SupervisedPublication, Supervisor
-from ._validation import namespace_fields
+from ._validation import Namespace, namespace_fields
 from ._write_slot import RelayTrackWriter
 from .cancellation import CancellationToken
 from .connect_session import DEFAULT_CONNECT_TIMEOUT, Framing, RelayTransportFactory, TokenProvider
 from .publish import DEFAULT_WRITE_TIMEOUT, RelayPublisher, connect_relay_publisher
+from .typed_track import TypedTrack, TypedTrackWriter
 
 if TYPE_CHECKING:
     from .diagnostics import Diagnostics
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +51,8 @@ class PublisherGeneration:
     generation: str
     """The generation field: start time in fixed-width base 36, then four random characters, so it sorts by age."""
     namespace: tuple[str, ...]
-    """The namespace this generation serves: the root followed by ``generation``."""
+    """The namespace this generation serves: the root followed by ``generation``, or with ``generations=False``
+    the root."""
 
 
 ConnectPublisher = Callable[[tuple[str, ...], CancellationToken], Awaitable[RelayPublisher]]
@@ -72,7 +77,8 @@ class SupervisedPublisher:
     def generation(self) -> PublisherGeneration | None:
         """The live generation, or ``None`` between connections and after closing."""
         namespace = self._publication.namespace
-        return None if namespace is None else PublisherGeneration(namespace[-1], namespace)
+        generation = self._supervisor.generation
+        return None if namespace is None or generation is None else PublisherGeneration(generation, namespace)
 
     @property
     def framing(self) -> Framing | None:
@@ -96,13 +102,29 @@ class SupervisedPublisher:
         reason as ``error`` (``None`` after :meth:`close`). Never raises."""
         return self._closed
 
+    @overload
     def register_track(
         self,
         track: str,
         *,
         track_properties: Sequence[KeyValuePair] | None = None,
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
-    ) -> RelayTrackWriter:
+    ) -> RelayTrackWriter: ...
+    @overload
+    def register_track(
+        self,
+        track: TypedTrack[T],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> TypedTrackWriter[T]: ...
+    def register_track(
+        self,
+        track: str | TypedTrack[Any],
+        *,
+        track_properties: Sequence[KeyValuePair] | None = None,
+        write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+    ) -> RelayTrackWriter | TypedTrackWriter[Any]:
         """Register a track every generation serves, and return the writer that outlives the generations.
 
         The same rules as :meth:`RelayPublisher.register_track`, checked at once: track names are
@@ -111,6 +133,10 @@ class SupervisedPublisher:
         connection's end interrupts raises ``RECONNECTING`` too, never ``CLOSED``, so a frame writer
         treats it as an interruption and resumes at the next keyframe.
         """
+        if isinstance(track, TypedTrack):
+            return self._publication.register_track(
+                track, track_properties=track_properties, write_timeout=write_timeout
+            )
         return self._publication.register_track(track, track_properties=track_properties, write_timeout=write_timeout)
 
     def rotate(self) -> None:
@@ -140,7 +166,8 @@ class SupervisedPublisher:
 async def connect_supervised_publisher(
     url: str | None = None,
     *,
-    namespace: Sequence[str],
+    namespace: Namespace,
+    generations: bool = True,
     get_token: TokenProvider | None = None,
     cancellation: CancellationToken | None = None,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
@@ -158,9 +185,19 @@ async def connect_supervised_publisher(
     Returns once the first generation is up. A first attempt that fails on its arguments, or because
     the relay refused the credentials (``UNAUTHORIZED``), raises that failure; any other failure is
     retried with backoff (``reconnect``, from 0.5 s doubling up to 10 s), bounded only by
-    ``cancellation``, whose reason is raised. The token must grant ``namespace``, the root, since every
-    generation publishes one field below it. ``on_generation`` runs once each generation is up and
-    every track is bound to it; ``on_status`` on every status change, with what ended the previous
+    ``cancellation``, whose reason is raised. The token must grant ``namespace``, the root. By default
+    (``generations=True``), every connection serves the root followed by its generation field: SDK wants
+    with ``generations=True`` cut over make-before-break on rotations, and a reconnect never serves a
+    dead connection's cached objects. Pass ``generations=False`` for viewers that subscribe to the root
+    directly (such as Rust or ``@moq/watch`` clients, or SDK wants with ``generations=False``): every
+    connection then announces the root itself, and each track's Group IDs continue across connections
+    instead of restarting at 0. On a rotation, the replacement announces the root while the old
+    connection still serves, and the old connection closes once every track has moved. If you self-host
+    your relay, it must prefer the newest announcer when two publishers share a namespace. Viewers on
+    the old connection get ``PUBLISH_DONE`` when it closes and must resubscribe, so they see a brief
+    gap instead of a make-before-break cutover.
+    ``on_generation`` runs once each generation is up and every track is bound to it; ``on_status`` on
+    every status change, with what ended the previous
     connection or failed the last attempt. ``rotate_before`` (seconds, default 60) is how long before
     the connection's credential expires (:attr:`RelayPublisher.expires_at`) the next generation is
     brought up to replace it, make-before-break; never earlier than halfway through the time left.
@@ -194,6 +231,7 @@ async def connect_supervised_publisher(
     return await _supervise_relay_publisher(
         connect,
         namespace,
+        generations=generations,
         cancellation=cancellation,
         reconnect=reconnect,
         rotate_before=rotate_before,
@@ -206,8 +244,9 @@ async def connect_supervised_publisher(
 
 async def _supervise_relay_publisher(
     connect: ConnectPublisher,
-    namespace: Sequence[str],
+    namespace: Namespace,
     *,
+    generations: bool = True,
     cancellation: CancellationToken | None = None,
     reconnect: SupervisionBackoff | None = None,
     rotate_before: float | None = None,
@@ -219,8 +258,15 @@ async def _supervise_relay_publisher(
     """Open a supervised publisher with ``connect``; the tests drive it with scripted connections."""
     reporting = diagnostics_option(diagnostics)
     root = namespace_fields(namespace)
+    if not isinstance(generations, bool):
+        raise TypeError("generations must be a bool")
     # A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
-    namespace_fields((*root, new_generation()))
+    if generations:
+        namespace_fields((*root, new_generation()))
+
+    def served_namespace(generation: str) -> tuple[str, ...]:
+        return (*root, generation) if generations else root
+
     backoff = backoff_options("reconnect", reconnect, RECONNECT_BACKOFF)
     rotate_margin = rotate_before_option(rotate_before)
     allow_host_change = goaway_host_option(allow_goaway_host_change)
@@ -228,8 +274,8 @@ async def _supervise_relay_publisher(
         cancellation.throw_if_cancelled()
 
     async def connect_generation(attempt: CancellationToken, generation: str) -> SupervisedConnection:
-        # A publisher connection announces one namespace, chosen as it connects, so this generation's.
-        served = (*root, generation)
+        # A publisher connection announces one namespace, chosen as it connects: this generation's, or the root.
+        served = served_namespace(generation)
         publisher = await connect(served, attempt)
 
         def publish(announced: tuple[str, ...]) -> RelayPublisher:
@@ -247,7 +293,7 @@ async def _supervise_relay_publisher(
 
     def report(generation: str) -> None:
         if on_generation is not None:
-            on_generation(PublisherGeneration(generation, (*root, generation)))
+            on_generation(PublisherGeneration(generation, served_namespace(generation)))
 
     supervisor = Supervisor(
         connect_generation,
@@ -260,7 +306,7 @@ async def _supervise_relay_publisher(
         allow_goaway_host_change=allow_host_change,
         diagnostics=None if reporting is None else reporting.scope("publisher"),
     )
-    publication = supervisor.publish(root)
+    publication = supervisor.publish(root, generations=generations)
     await supervisor.start()
     return SupervisedPublisher(supervisor, publication)
 

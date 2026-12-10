@@ -60,6 +60,17 @@ export interface SwitchableHandlers {
   onSwitched?(info: SwitchedInfo): void;
 }
 
+/**
+ * The handlers of a switchable subscription to a typed track (see `defineTrack`): every {@link SwitchableHandlers} callback, plus
+ * the decoded values. The value type stays the same across `switchTo`, so switch only between tracks of one codec.
+ */
+export interface TypedSwitchableHandlers<T> extends SwitchableHandlers {
+  /** One object's payload decoded with the track's codec, after `onObject`; status-only objects are never decoded. */
+  onValue?: (value: T, object: MoqtObject, track: string) => void;
+  /** The codec refused an object's payload; it is skipped. Without this callback the refusal goes to `console.error`. */
+  onDecodeError?: (error: unknown, object: MoqtObject, track: string) => void;
+}
+
 /** What `onSwitched` receives and `switchTo` resolves with. */
 export interface SwitchedInfo {
   /** The track that was active before the cutover. */

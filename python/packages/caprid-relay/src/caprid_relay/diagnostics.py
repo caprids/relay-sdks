@@ -41,7 +41,7 @@ from typing import Any, NamedTuple, NotRequired, Protocol, TypeAlias, TypedDict
 from moq_core import KeyValuePair, MessageParameters, MoqtObject
 
 from ._cmcd import CmcdEventType, CmcdRecord, CmcdTrack, CmcdValue, publish_cmcd
-from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY
+from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY, Namespace
 from ._write_slot import OBJECT_DELIVERY_TIMEOUT, _observe
 from .connect_session import validate_timeout
 from .media import FrameWriter
@@ -523,7 +523,7 @@ class _Wanting(Protocol):
     def want(
         self,
         key: str,
-        namespace: Sequence[str],
+        namespace: Namespace,
         track: str,
         handlers: WantHandlers | None = None,
         *,
@@ -541,7 +541,7 @@ _MAX_SAFE_INTEGER = 2**53 - 1
 
 def follow_diagnostics(
     subscriber: _Wanting,
-    namespace: Sequence[str],
+    namespace: Namespace,
     handlers: FollowDiagnosticsHandlers,
     *,
     generations: bool = False,

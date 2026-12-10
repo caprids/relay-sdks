@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * Namespace discovery: one SUBSCRIBE_NAMESPACE request from creation to its end, read through the
  * bounded events iterator `subscribeEvents` uses. The relay answers with the namespaces under the
@@ -36,9 +37,7 @@ export type NamespaceEvent =
 
 /**
  * Without MoQ Active Count, how long the request's stream stays quiet after the relay accepts it before the relay's
- * snapshot counts as loaded. Each entry restarts it, so an empty prefix loads this long after acceptance. Provisional:
- * moq-relay 0.17.x wrote 60 entries within 0.94 ms of REQUEST_OK, cross-relay, a 50x margin (2026-11-03,
- * https://github.com/muxinc/relay-sdks/issues/422#issuecomment-6599550554).
+ * snapshot counts as loaded. Each entry restarts it, so a prefix with nothing under it loads this long after acceptance.
  */
 export const SNAPSHOT_QUIET_MS = 50;
 
@@ -73,7 +72,11 @@ type Snapshot =
 
 /** Options for `namespaceEvents`: the prefix, the iterator's queue bound and its own cancellation. */
 export interface NamespaceEventOptions extends SubscriptionEventOptions {
-  /** Namespace prefix to discover, matched field by field. Same rules as a namespace. */
+  /**
+   * Namespace prefix to discover, matched field by field. Same rules as a namespace, except that it may be empty: `[]`
+   * discovers the connection's whole scope, which on a room-rooted endpoint is every namespace in the room. A namespace
+   * equal to the prefix is reported as the prefix itself.
+   */
   prefix: readonly string[];
 }
 
@@ -81,6 +84,11 @@ export interface NamespaceEventOptions extends SubscriptionEventOptions {
 export interface NamespaceEvents extends AsyncIterableIterator<NamespaceEvent> {
   /** Discard queued events and settle pending reads as EOF. Idempotent. */
   close(): void;
+  /**
+   * Calls `close()` to release this iterator and its request when a `using` or `await using` block exits, including
+   * when the block throws. Installed only where the runtime defines `Symbol.dispose`.
+   */
+  [Symbol.dispose](): void;
   /** Called by `for await` on `break` or a throw: discards queued events, cancels the request, resolves done. */
   return(): Promise<IteratorResult<NamespaceEvent>>;
 }

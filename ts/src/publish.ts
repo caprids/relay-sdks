@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import {
   createMoqtPublishSession,
   createSubgroupWriter,
@@ -25,9 +26,11 @@ import {
   publisherTimeouts,
   subscriberTimeouts,
 } from './delivery-timeouts.js';
+import { asyncDisposable } from './disposal.js';
 import { RelayError } from './errors.js';
 import { trackSendOptions } from './send-order.js';
 import { createSettlingGroups, type SettlingGroups } from './settling-groups.js';
+import { type TypedTrack, type TypedTrackWriter, typedRegister } from './typed-track.js';
 import { namespaceFields, objectPropertyPairs, payloadBytes, trackName, trackPropertyPairs } from './validation.js';
 import { createWriteSlot, noPublishGrantError, type WriteSlot } from './write-slot.js';
 
@@ -81,7 +84,7 @@ export interface RegisterTrackOptions {
   track: string;
   /**
    * Track metadata sent to the relay. The SDK adds no default timescale; the relay may
-   * add, drop, or rewrite properties before delivery to subscribers. With moq-relay 0.17.0 every
+   * add, drop, or rewrite properties before delivery to subscribers. Every
    * SUBSCRIBE_OK carries the relay's track properties, not these, and a Timescale (`0x08`) here is
    * what keeps supplied object Timestamps unchanged. See "Relay property handling" in
    * spec/behavior.md. The list rides in every SUBSCRIBE_OK (and TRACK_STATUS_OK), so it must encode to at most 65525
@@ -99,6 +102,12 @@ export interface RegisterTrackOptions {
   trackProperties?: readonly PublishProperty[];
   /** Deadline for relay demand and stream writes. Default 10 seconds, maximum 2147483647. */
   writeTimeoutMs?: number;
+}
+
+/** {@link RegisterTrackOptions} naming a {@link TypedTrack} instead of a track name, so the writer takes its values. */
+export interface RegisterTypedTrackOptions<T> extends Omit<RegisterTrackOptions, 'track'> {
+  /** The typed track, whose name is the track name, unique within this publisher connection. */
+  track: TypedTrack<T>;
 }
 
 /**
@@ -157,7 +166,7 @@ export interface RelayTrackWriter {
    * and ended when the relay chooses: it is neither a viewer count nor a liveness signal. Always false once the track is closed.
    */
   readonly hasDemand: boolean;
-  /** True once the application closed the track, or its publication or connection ended. */
+  /** True once the application closed or aborted the track, or its publication or connection ended. */
   readonly closed: boolean;
   /**
    * The current demand state first, then one value per relay subscription change: `true` when the
@@ -196,8 +205,20 @@ export interface RelayTrackWriter {
     payload: ArrayBufferView,
     options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal },
   ): Promise<void>;
-  /** End the track and cancel an outstanding write. The publisher connection stays open. */
+  /**
+   * End the track and cancel an outstanding write or open group. The relay's subscription ends with PUBLISH_DONE
+   * `TRACK_ENDED`: the track is complete. The publisher connection stays open. Idempotent.
+   */
   close(): void;
+  /**
+   * End the track as failed so subscribers can tell a partial track from a complete one.
+   *
+   * Like `close()`, except the subscription ends with PUBLISH_DONE `INTERNAL_ERROR` (status 0, `internal error`)
+   * instead of `TRACK_ENDED`, and any in-flight write or open group fails with `reason` (or a `CLOSED` RelayError if
+   * omitted) and is reset. The relay forwards only the failed status, not `reason`. Only the first call to `close()` or
+   * `abort()` takes effect.
+   */
+  abort(reason?: unknown): void;
   /** Encode UTF-8 text and write one object with the same options and semantics as write(). */
   writeText(text: string, options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal }): Promise<void>;
   /** Serialize with JSON.stringify and write one object. Serialization errors leave the writer usable. */
@@ -286,7 +307,7 @@ export interface StoredTrackRequest {
   /** The requested track name. */
   track: string;
   /**
-   * The relay request that asked first. moq-relay 0.17.9 SUBSCRIBEs before its first FETCH of a track, and answers a
+   * The relay request that asked first. The relay SUBSCRIBEs before its first FETCH of a track, and answers a
    * viewer's TRACK_STATUS itself, so `subscribe` is what a first request usually is.
    */
   kind: StoredTrackRequestKind;
@@ -310,7 +331,7 @@ export interface ServeNamespaceOptions {
   prefix?: readonly string[];
   /**
    * Find the stored track a relay request names, or answer `null` (or `undefined`) for none, which the publisher refuses
-   * with `DOES_NOT_EXIST` (moq-relay 0.17.9 passes it on as request error 16 `not found`). It is called only for a track
+   * with `DOES_NOT_EXIST` (the relay passes it on as request error 16 `not found`). It is called only for a track
    * no registered track answers. Requests for the same track (path and name) that arrive while it is pending share one
    * call, and a track it found is kept for the requests after it (`maxTracks`, `idleTimeoutMs`); nothing else is kept,
    * so a track it did not find is asked about again next time. A throw or rejection refuses the waiting requests with
@@ -352,6 +373,8 @@ export interface RelayPublisher {
    * writer closes.
    */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /** With a typed track (see `defineTrack`), the writer also takes its values: `writeValue`, on it and on its groups. */
+  registerTrack<T>(options: RegisterTypedTrackOptions<T>): TypedTrackWriter<T>;
   /**
    * Register a stored track: one whose objects the application already holds and reads back on request, for video on
    * demand. Nothing is sent at registration. When the relay subscribes, the publisher answers with SUBSCRIBE_OK carrying
@@ -366,8 +389,8 @@ export interface RelayPublisher {
    * of recordings announces one namespace and serves any of them by name. A SUBSCRIBE, FETCH or TRACK_STATUS that no
    * registered track answers, for a namespace that starts with the publisher's namespace and `prefix`, is passed to
    * `resolve`, and the stored track it finds is served exactly as `registerStoredTrack` would serve it. Nothing is sent
-   * at the call, and nothing per track is ever announced: moq-relay 0.17.9 routes a request for any namespace beneath
-   * an announced one to its announcer (measured). Like a first registered track, it lets the announce go out. Two served
+   * at the call, and nothing per track is ever announced: the relay routes a request for any namespace beneath
+   * an announced one to its announcer. Like a first registered track, it lets the announce go out. Two served
    * prefixes may not overlap (either containing the other): a RangeError. See spec/behavior.md, "Served namespaces".
    */
   serveNamespace(options: ServeNamespaceOptions): RelayServedNamespace;
@@ -376,7 +399,7 @@ export interface RelayPublisher {
    * which is no earlier than the first registered track. It is the strongest fact the publisher
    * has: the relay acknowledges an announce with nothing and routes subscribes for the namespace
    * about a round trip later, so a subscribe that races it is rejected (request error 16
-   * `unroutable` on moq-relay 0.15.8 and later; see spec/behavior.md). It stays pending while no
+   * `unroutable`; see spec/behavior.md). It stays pending while no
    * solicitation covers the namespace. A write waiting for demand then reports
    * `NAMESPACE_NOT_SOLICITED` at its deadline if solicitations arrived and none covers it, or
    * `WRITE_TIMEOUT` if none arrived at all. One exception: when the token grants no publishing at
@@ -411,6 +434,11 @@ export interface RelayPublisher {
    * acknowledged; any still unacknowledged after that may be lost. Idempotent.
    */
   close(): Promise<void>;
+  /**
+   * Calls `close()` when an `await using` block exits, including when the block throws. Installed only where the
+   * runtime defines `Symbol.asyncDispose`.
+   */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -428,6 +456,8 @@ export interface RelayPublication {
   readonly announced: Promise<void>;
   /** Register a track in this namespace and return its writer, as {@link RelayPublisher.registerTrack} does. */
   registerTrack(options: RegisterTrackOptions): RelayTrackWriter;
+  /** With a typed track (see `defineTrack`), the writer also takes its values: `writeValue`, on it and on its groups. */
+  registerTrack<T>(options: RegisterTypedTrackOptions<T>): TypedTrackWriter<T>;
   /** Register a stored track in this namespace, as {@link RelayPublisher.registerStoredTrack} does. */
   registerStoredTrack(options: RegisterStoredTrackOptions): RelayStoredTrack;
   /**
@@ -600,7 +630,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
         namespace,
         announced,
         closed,
-        registerTrack({ track, trackProperties, writeTimeoutMs = 10_000 }) {
+        registerTrack: typedRegister(({ track, trackProperties, writeTimeoutMs = 10_000 }) => {
           // Arguments first, then connection state, then the registry.
           const name = trackName(track);
           const properties = trackPropertyPairs(trackProperties);
@@ -630,7 +660,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
             namespaceSolicited: () => session.isSolicited(namespace),
             noPublishGrant,
             assertOpen: assertPublished,
-            endTrack: () => registered.end(),
+            endTrack: (failed) => (failed ? registered.abort() : registered.end()),
             writeTimeoutMs,
             trackTimeouts: publisherTimeouts(properties),
             subscriberTimeouts: (trackAlias) => subscriptionTimeouts.get(trackAlias) ?? NO_DELIVERY_TIMEOUTS,
@@ -638,7 +668,7 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
           tracks.set(name, slot);
           drainMs = Math.max(drainMs, writeTimeoutMs);
           return slot.writer;
-        },
+        }),
         registerStoredTrack({ track, ...definition }) {
           // Arguments first, then connection state, then the registry.
           const name = trackName(track);
@@ -825,12 +855,12 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
     () => lifetime.closed,
   );
 
-  return {
+  return asyncDisposable<RelayPublisher>({
     announced: publication.announced,
     closed,
     expiresAt: lifetime.expiresAt === undefined ? undefined : new Date(lifetime.expiresAt.getTime()),
     framing: lifetime.framing,
-    registerTrack: (options) => publication.registerTrack(options),
+    registerTrack: publication.registerTrack,
     registerStoredTrack: (options) => publication.registerStoredTrack(options),
     serveNamespace: (options) => publication.serveNamespace(options),
     close() {
@@ -841,7 +871,7 @@ export async function connectRelayPublisher(options: ConnectRelayPublisherOption
       })();
       return shutdown;
     },
-  };
+  });
 }
 
 /**

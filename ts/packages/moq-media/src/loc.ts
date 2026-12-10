@@ -1,5 +1,5 @@
 /** LOC draft-04 property helpers, independent of transport and encoders. */
-import type { KeyValuePair } from '@caprid/moq-core';
+import { bytesProperty, intProperty, type KeyValuePair } from '@caprid/moq-core';
 
 /** The LOC draft these helpers implement. */
 export const LOC_DOCUMENT = 'draft-ietf-moq-loc-04';
@@ -80,11 +80,23 @@ export interface LocTimestampOptions {
 const usableTimescale = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
-function timescaleOf(properties: readonly KeyValuePair[] | undefined): number | undefined {
-  const value = properties?.find(
-    (property) => property.type === LOC_TIMESCALE && usableTimescale(property.value)
-  )?.value;
-  return value as number | undefined;
+/**
+ * The first usable LOC Timescale (a positive safe integer) among `properties`, an object's or a track's, or
+ * `undefined` when none declares one.
+ */
+export function locTimescale(properties: readonly KeyValuePair[]): number | undefined {
+  for (const property of properties) {
+    if (property.type === LOC_TIMESCALE && usableTimescale(property.value)) return property.value;
+  }
+  return undefined;
+}
+
+/**
+ * An object's LOC Video Config, the codec configuration bytes a keyframe carries (an avcC record, for example), or
+ * `undefined` when it has none. Returns the property's own bytes, not a copy.
+ */
+export function locVideoConfig(properties: readonly KeyValuePair[]): Uint8Array | undefined {
+  return bytesProperty(properties, LOC_VIDEO_CONFIG);
 }
 
 /**
@@ -96,9 +108,9 @@ export function locTimestampUs(
   properties: readonly KeyValuePair[],
   options: LocTimestampOptions = {}
 ): number | undefined {
-  const value = properties.find((property) => property.type === LOC_TIMESTAMP)?.value;
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined;
-  const timescale = timescaleOf(properties) ?? timescaleOf(options.trackProperties);
+  const value = intProperty(properties, LOC_TIMESTAMP);
+  if (value === undefined || !Number.isSafeInteger(value) || value < 0) return undefined;
+  const timescale = locTimescale(properties) ?? locTimescale(options.trackProperties ?? []);
   if (timescale === undefined || timescale === MICROSECONDS_PER_SECOND) return value;
   const scaled = Number((BigInt(value) * 2_000_000n + BigInt(timescale)) / (2n * BigInt(timescale)));
   return Number.isSafeInteger(scaled) ? scaled : undefined;

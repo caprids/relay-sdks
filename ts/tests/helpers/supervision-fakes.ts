@@ -3,7 +3,12 @@
  * `connectRelaySubscriber` result, and the test drives what the relay would do to it.
  */
 import type { MoqtObject, RequestError, SubscribeOk } from '../../packages/moq-core/src/index.js';
-import type { RelaySubscriber, RelaySubscriptionHandlers, RelayTrackOptions } from '../../src/connect.js';
+import type {
+  RelaySubscriber,
+  RelaySubscriptionHandlers,
+  RelayTrackOptions,
+  RelayTypedTrackOptions,
+} from '../../src/connect.js';
 import type { TransportFraming } from '../../src/connect-session.js';
 import { RelayError } from '../../src/errors.js';
 import type { NamespaceEvent } from '../../src/namespace-events.js';
@@ -13,6 +18,7 @@ import {
   SubscriptionConnectionClosedError,
   type SubscriptionEnd,
 } from '../../src/subscription.js';
+import { typedRegister } from '../../src/typed-track.js';
 import { CALL_STARTED_AT, type CallStarted } from '../../src/write-slot.js';
 
 export function deferred<T = void>() {
@@ -44,6 +50,8 @@ export interface FakeTrack {
   failNext?: unknown;
   setDemand(value: boolean): void;
   closed: boolean;
+  /** Set once the writer was aborted rather than closed: the reason it was given, or `null` without one. */
+  aborted?: unknown;
   /** Close every open group the way the primitive does when the relay resets demand: no wrapper method runs. */
   resetGroups(): void;
 }
@@ -91,7 +99,8 @@ export function fakePublisher(
       publisher.closeCalls += 1;
       publisher.end();
     },
-    registerTrack(options) {
+    [Symbol.asyncDispose]: () => publisher.close(),
+    registerTrack: typedRegister((options) => {
       if (isEnded) throw new RelayError('CLOSED', 'Relay publisher is closed', 'connection');
       if (tracks.has(options.track)) throw new RangeError('Track name is already registered');
       const listeners = new Set<(value: boolean | undefined) => void>();
@@ -207,11 +216,16 @@ export function fakePublisher(
             track.closed = true;
             for (const listener of listeners) listener(undefined);
           },
+          abort(reason?: unknown) {
+            if (track.closed) return;
+            track.aborted = reason ?? null;
+            track.writer.close();
+          },
         },
       };
       tracks.set(options.track, track);
       return track.writer;
-    },
+    }),
   };
   return publisher;
 }
@@ -270,7 +284,9 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
     close() {
       fake.end();
     },
-    subscribe(options, handlers = {}) {
+    [Symbol.dispose]: () => fake.close(),
+    // The supervisors subscribe by track name; a typed track's handlers are folded into plain ones before this.
+    subscribe(options: RelayTrackOptions | RelayTypedTrackOptions<unknown>, handlers: RelaySubscriptionHandlers = {}) {
       if (isEnded) throw new RelayError('CLOSED', 'Relay connection is closed', 'connection');
       const subscribed = deferred<SubscribeOk>();
       const endedSub = deferred<SubscriptionEnd>();
@@ -291,7 +307,7 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
       };
       closers.add(onClose);
       const record: FakeSubscription = {
-        options,
+        options: options as RelayTrackOptions,
         handlers,
         cancelled: false,
         fills: [],
@@ -418,6 +434,7 @@ export function fakeSubscriber(expiresAt?: Date, framing: TransportFraming = 'we
           void iterator.return();
         },
         [Symbol.asyncIterator]: () => iterator,
+        [Symbol.dispose]: () => iterator.close(),
       };
       return iterator;
     },
@@ -447,7 +464,7 @@ export function fakeSession(expiresAt?: Date, framing: TransportFraming = 'webtr
     return {
       namespace: [...namespace],
       announced: Promise.resolve(),
-      registerTrack: (options) => publisher.registerTrack(options),
+      registerTrack: publisher.registerTrack,
       registerStoredTrack: (options) => publisher.registerStoredTrack(options),
       serveNamespace: (options) => publisher.serveNamespace(options),
       closed: publisher.closed,

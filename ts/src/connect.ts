@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 import {
   createMoqtSession,
   type Goaway,
@@ -19,6 +20,7 @@ import {
   openRelaySession,
   type TransportFraming,
 } from './connect-session.js';
+import { disposable } from './disposal.js';
 import { createNamespaceEvents, type NamespaceEventOptions, type NamespaceEvents } from './namespace-events.js';
 import {
   createSubscription,
@@ -37,8 +39,10 @@ import {
   type SwitchableHandlers,
   type SwitchableSubscription,
   snapshotSwitchableHandlers,
+  type TypedSwitchableHandlers,
 } from './switchable.js';
-import { namespaceFields, trackName } from './validation.js';
+import { type TypedTrack, trackNameOf, valueHandlers } from './typed-track.js';
+import { namespaceFields, prefixFields, trackName } from './validation.js';
 
 export type {
   ConnectRelayOptions,
@@ -59,6 +63,12 @@ export interface RelayTrackOptions {
   track: string;
   /** Protocol subscription controls, including the location filter and priority. */
   parameters?: MessageParameters;
+}
+
+/** {@link RelayTrackOptions} naming a {@link TypedTrack} instead of a track name, so the handlers receive its values. */
+export interface RelayTypedTrackOptions<T> extends Omit<RelayTrackOptions, 'track'> {
+  /** The typed track, whose name is the track name within the namespace. */
+  track: TypedTrack<T>;
 }
 
 /**
@@ -89,7 +99,7 @@ export interface RelaySubscriptionHandlers {
   /**
    * One object a `fill()` of this subscription delivered, never also reported as `onObject`. It can repeat an object
    * `onObject` delivered. Each group's objects arrive in order, but groups fetched at the same time can interleave.
-   * Fetched objects carry no timestamp on moq-relay 0.17.x, so place them by group ID.
+   * Fetched objects carry no timestamp, so place them by group ID.
    */
   onFillObject?(object: MoqtObject): void;
   /** A subgroup stream finished cleanly (FIN). */
@@ -110,10 +120,9 @@ export interface RelaySubscriptionHandlers {
    * resubscribe to a track the publisher ended. A done that follows this subscription's own
    * `update()` is different: moq-relay ends the subscription on any update, the track is still live,
    * and resubscribing is how to apply the change. After a publisher crash the done arrives only at
-   * the relay's QUIC idle timeout, as status 0 about 11 s later (10.8-13.1 s through relay.mux.global,
-   * moq-relay 0.17.9); a clean close arrives as status 2 within about 0.1 s. To follow a publisher
-   * that restarts, use the supervised subscriber's `want()`. See spec/relay-interop.md, "Publisher
-   * restarts".
+   * the relay's QUIC idle timeout, as status 0 about 11 s later; a clean close arrives as status 2
+   * within about 0.1 s. To follow a publisher that restarts, use the supervised subscriber's
+   * `want()`. See spec/relay-interop.md, "Publisher restarts".
    */
   onPublisherDone?(info: PublishDone): void;
   /**
@@ -135,6 +144,23 @@ export interface RelaySubscriptionHandlers {
 }
 
 /**
+ * The handlers of a subscription to a {@link TypedTrack}: every {@link RelaySubscriptionHandlers} callback, plus the
+ * track's decoded values.
+ */
+export interface TypedSubscriptionHandlers<T> extends RelaySubscriptionHandlers {
+  /**
+   * One object's payload, decoded with the track's codec, after `onObject` saw the object. Status-only objects (an end
+   * of group or track) carry no value and are never decoded.
+   */
+  onValue?: (value: T, object: MoqtObject) => void;
+  /**
+   * The codec refused an object's payload; the object is skipped and the subscription carries on. Without this
+   * callback the refusal goes to `console.error`.
+   */
+  onDecodeError?: (error: unknown, object: MoqtObject) => void;
+}
+
+/**
  * A connection that can only subscribe. Create one with {@link connectRelaySubscriber}. Publishing
  * uses a separate connection and token; see `connectRelayPublisher`.
  */
@@ -145,7 +171,12 @@ export interface RelaySubscriber {
    * answers and whose `ended` settles once the subscription can no longer deliver;
    * `handlers.onSubscribed` and `handlers.onError` report the same answer as callbacks.
    */
-  subscribe(options: RelayTrackOptions, handlers?: RelaySubscriptionHandlers): RelaySubscription;
+  subscribe(
+    options: RelayTrackOptions,
+    handlers?: RelaySubscriptionHandlers & { onValue?: never; onDecodeError?: never },
+  ): RelaySubscription;
+  /** With a typed track (see `defineTrack`), the handlers also receive its decoded values: `onValue` and `onDecodeError`. */
+  subscribe<T>(options: RelayTypedTrackOptions<T>, handlers?: TypedSubscriptionHandlers<T>): RelaySubscription;
   /**
    * Subscribe to a track through a handle that can move to another track in the same namespace
    * make-before-break: `switchTo` opens the new subscription while this one keeps delivering, and
@@ -153,9 +184,20 @@ export interface RelaySubscriber {
    * to change a subscription's filter or priority, which `update()` cannot do against moq-relay.
    * Handlers see only the active subscription, with its track name.
    */
-  subscribeSwitchable(options: RelayTrackOptions, handlers?: SwitchableHandlers): SwitchableSubscription;
+  subscribeSwitchable(
+    options: RelayTrackOptions,
+    handlers?: SwitchableHandlers & { onValue?: never; onDecodeError?: never },
+  ): SwitchableSubscription;
+  /** With a typed track (see `defineTrack`), the handlers also receive its decoded values. `switchTo` keeps the codec, so switch between tracks of one codec. */
+  subscribeSwitchable<T>(
+    options: RelayTypedTrackOptions<T>,
+    handlers?: TypedSwitchableHandlers<T>,
+  ): SwitchableSubscription;
   /** Bounded async events. Owns its subscription; break/return cancels it. */
-  subscribeEvents(options: RelayTrackOptions, buffer?: SubscriptionEventOptions): SubscriptionEvents;
+  subscribeEvents<T>(
+    options: RelayTrackOptions | RelayTypedTrackOptions<T>,
+    buffer?: SubscriptionEventOptions,
+  ): SubscriptionEvents;
   /**
    * Discover which namespaces under a prefix are announced, as bounded async events with the same
    * ownership rules as `subscribeEvents`: the iterator owns one SUBSCRIBE_NAMESPACE request, and
@@ -198,12 +240,17 @@ export interface RelaySubscriber {
   /**
    * Whether the relay's SETUP declared subscriber max age (the MoQ Timestamp extension's MAX_AGE option, `0x915C4`), so
    * a `parameters.maxAge` on `subscribe`, `subscribeSwitchable`, `subscribeEvents`, `update()` or `trackSource.subscribe`
-   * reaches it. While false the SDK leaves `maxAge` off every request, as the extension requires. moq-dev main declares
-   * it; moq-relay 0.17.x does not. Fixed for the connection's life.
+   * reaches it. While false the SDK leaves `maxAge` off every request, as the extension requires. Fixed for the
+   * connection's life.
    */
   readonly maxAgeSupported: boolean;
   /** Close this connection and all requests on it. Idempotent. */
   close(): void;
+  /**
+   * Calls `close()` when a `using` or `await using` block exits, including when the block throws. Installed only
+   * where the runtime defines `Symbol.dispose`.
+   */
+  [Symbol.dispose](): void;
 }
 
 /**
@@ -278,9 +325,13 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
    * Admit the arguments of one public call: checked and copied first, then the connection state.
    * Both entry points do this synchronously, before anything (an iterator, a subscription) exists.
    */
-  const admit = ({ namespace, track, parameters }: RelayTrackOptions): MoqtSubscribeOptions => {
+  const admit = <T>({
+    namespace,
+    track,
+    parameters,
+  }: RelayTrackOptions | RelayTypedTrackOptions<T>): MoqtSubscribeOptions => {
     const trackNamespace = namespaceFields(namespace);
-    const name = trackName(track);
+    const name = trackNameOf(track);
     assertOpen();
     return { trackNamespace, trackName: name, parameters };
   };
@@ -303,21 +354,28 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
       consumers,
     );
 
-  return {
+  return disposable<RelaySubscriber>({
     closed,
     expiresAt: expiresAt === undefined ? undefined : new Date(expiresAt.getTime()),
     framing,
     // The relay's SETUP arrived before the connection was returned, so this never changes.
     maxAgeSupported: connected.maxAgeSupported,
     trackSource,
-    subscribe: (options, handlers) => {
+    subscribe: (
+      options: RelayTrackOptions | RelayTypedTrackOptions<unknown>,
+      handlers?: TypedSubscriptionHandlers<unknown>,
+    ) => {
       // Every argument (the handlers' shape included) before connection state.
-      const consumers = handlers ? [handlersConsumer(handlers)] : [];
+      const given = valueHandlers(trackOption(options), handlers);
+      const consumers = given ? [handlersConsumer(given)] : [];
       return subscription(admit(options), consumers);
     },
-    subscribeSwitchable: (options, handlers) => {
+    subscribeSwitchable: (
+      options: RelayTrackOptions | RelayTypedTrackOptions<unknown>,
+      handlers?: TypedSwitchableHandlers<unknown>,
+    ) => {
       // Every argument (the handlers' shape included) before connection state.
-      const snapshot = snapshotSwitchableHandlers(handlers);
+      const snapshot = snapshotSwitchableHandlers(valueHandlers(trackOption(options), handlers));
       const { trackNamespace, trackName: track, parameters } = admit(options);
       return createSwitchable(
         {
@@ -346,7 +404,7 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
       if (typeof options !== 'object' || options === null)
         throw new TypeError('namespaceEvents takes an options object');
       const { prefix: given, capacity, signal } = options;
-      const prefix = namespaceFields(given);
+      const prefix = prefixFields(given);
       assertOpen();
       return createNamespaceEvents(
         { subscribeNamespace: (...args) => connected.subscribeNamespace(...args), observeClosed, prefixes },
@@ -355,7 +413,7 @@ export function relaySubscriberOf(connection: SubscribingConnection): RelaySubsc
       );
     },
     close,
-  };
+  });
 }
 
 /** Which product handler each product event reaches. */
@@ -393,4 +451,9 @@ function handlersConsumer(handlers: RelaySubscriptionHandlers): SubscriptionCons
       if (end.cause === 'request-error') snapshot.get('onError')?.(end.error);
     },
   };
+}
+
+/** The `track` option of an options object, read without throwing so the options check stays where it was. */
+export function trackOption(options: unknown): unknown {
+  return typeof options === 'object' && options !== null ? (options as { track?: unknown }).track : undefined;
 }
