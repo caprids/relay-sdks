@@ -1406,7 +1406,7 @@ subscriber.subscribe(
   `decode(payload): T`.
 - `onObject` still sees every object, first. An object that only marks the end of a group or track
   has no value and never reaches `onValue`. A payload the codec refuses goes to `onDecodeError`, or
-  to `console.error` without it, and the subscription carries on.
+  to `console.error` without one, and the subscription carries on.
 - A typed track works everywhere a live track name does: `registerTrack` on every publisher kind,
   `subscribe`, `subscribeSwitchable` and a supervised subscriber's `want`. Elsewhere, such as
   `subscribeEvents` or fill objects, decode with `Chat.read(object)`.

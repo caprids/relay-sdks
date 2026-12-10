@@ -1390,13 +1390,13 @@ subscriber.subscribe(["room", "42"], Chat, TypedSubscriptionHandlers(on_value=sh
 - `register_track(Chat)` returns a `TypedTrackWriter`: the usual writer plus
   `write_value(value, properties=...)`, and its `open_group()` groups have `write_value` too. The value
   is encoded before anything is sent, so an encoding error leaves the writer usable.
-- `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and `TypedWantHandlers` are the usual handlers
-  plus `on_value(value, obj)` and `on_decode_error(error, obj)` (a switchable's also get the track name
-  last). `on_object` still sees every object, first. Objects that only mark an end of group or track
-  never reach the codec. When the codec raises, the object is skipped and the subscription carries on;
-  without `on_decode_error`, a warning goes to the `caprid_relay` logger. `on_value` or
-  `on_decode_error` with a plain track name is a `TypeError`. A latest-value reader's handlers go with
-  a typed track as they are.
+- `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and `TypedWantHandlers` add
+  `on_value(value, obj)` and `on_decode_error(error, obj)` (a switchable's also get the track name
+  last). `on_object` still sees every object, first. Passing `on_value` or `on_decode_error` with a
+  plain track name raises `TypeError`.
+- Status-only objects (end of group or track) never reach the codec. When the codec raises, the
+  object is skipped and the subscription carries on; without `on_decode_error`, a warning goes to
+  the `caprid_relay` logger.
 - `json_codec(parse)` encodes as `write_json` does, and also writes a pydantic model as its JSON-mode
   `model_dump()` and a dataclass as its fields. It decodes as `read_json` does, then calls `parse`,
   which returns the value or raises. Without `parse`, values are the decoded JSON, typed `Any`. Any
@@ -1404,8 +1404,9 @@ subscriber.subscribe(["room", "42"], Chat, TypedSubscriptionHandlers(on_value=sh
 - Where you read objects yourself, such as `subscribe_events()`, `Chat.read(obj)` decodes one
   (check `obj.status == "normal"` first).
 - `LatestValueReader(on_value, codec=Telemetry.codec, late=...)` hands `on_value` and `late` the decoded
-  value. An object that does not decode is still judged, so it supersedes older ones, and is counted
-  in `stats.undecodable`.
+  value, and its `subscription_handlers()` and `want_handlers()` work directly with a typed track. An
+  object that does not decode is still judged, so it supersedes older ones, and is counted in
+  `stats.undecodable`.
 - `caprid_relay.media.TypedDocumentService(writer, value)` is a document service for a typed writer:
   `update(value)` takes a value and encodes it with the writer's codec.
 
