@@ -6,26 +6,9 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
-- `caprid-moq-media`: under frame grouping, `FrameSequencer` anchors the clock on the frame a resync delivers, and
-  resyncs at once on a frame that ends a silence of at least the target latency and is late by less than a quarter of
-  the target latency, while no audio report paces the clock, as the TypeScript SDK does: audio that resumes after a mute,
-  judged against a position another track anchored meanwhile, is no longer dropped as late until a resync.
-- `caprid-relay`: `namespace_events(())` and `publishing_roots((), ...)` accept the empty prefix, which discovers the
-  connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing from other rooms. Both
-  used to raise `TypeError`. The empty prefix overlaps every other prefix, so `namespace_events` refuses another
-  discovery on the same connection with `PREFIX_OVERLAP` while it is open. A prefix that is not a sequence of non-empty
-  strings now raises a `TypeError` that names the prefix. Nothing to change in an application.
-- `caprid-relay`: typed tracks (#616), as in the TypeScript SDK. `define_track(name, codec)` pairs a track name with a
-  `PayloadCodec` (`encode(value) -> bytes`, `decode(payload) -> value`), and `json_codec(parse)` makes one for JSON
-  (`json_codec(Model.model_validate)` with pydantic, or a plain function). Pass the `TypedTrack` wherever a live track
-  name goes: `register_track` returns a `TypedTrackWriter` with `write_value` (its groups are `TypedGroupWriter`s),
-  and `subscribe`, `subscribe_switchable` and `want` take `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and
-  `TypedWantHandlers`, which add `on_value` and `on_decode_error`. Status-only objects never reach the codec, and a
-  decode error skips the object. `TypedTrack.read(obj)` decodes one object by hand. `caprid_relay.media` adds
-  `LatestValueReader(..., codec=...)`, whose `on_value` and `late` get decoded values, with a new
-  `LatestValueStats.undecodable` counter, and `TypedDocumentService` for a typed writer. Additive: track names and
-  bytes work as before.
-- **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617), so checking
+## 0.8.0
+
+- **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind`, so checking
   the kind types `codec` as present. `MsfCatalogTrack` is now the union `MsfVideoCatalogTrack | MsfAudioCatalogTrack |
   MsfOtherCatalogTrack` of frozen dataclasses, and it is no longer a class you can construct. A track has `kind ==
   "video"` or `"audio"` only when it declares that role and a non-empty codec, and then `codec` is a `str` and the other
@@ -34,7 +17,7 @@ is in [docs/releasing.md](../docs/releasing.md).
   MsfVideoCatalogTrack)`, not `track.role`. Code that constructs `MsfCatalogTrack(...)` constructs one of the three
   classes instead. Code that only reads fields keeps working.
 - **Breaking**, `caprid-moq-media`: `build_msf_catalog` no longer publishes a wrong catalog without saying so
-  (#618). Both cases used to succeed and break playback far from the call.
+ . Both cases used to succeed and break playback far from the call.
   - An H.264 (`avc1`/`avc3`) `VideoTrackInfo` without non-empty `init_data` raises `ValueError`. It used to be left
     out of the catalog, so viewers got no video and nothing said why. Build the catalog once you have the avcC
     (`H264Config.avcc`), as the examples already do. With every track listed, a media timeline's `depends` is now
@@ -45,7 +28,7 @@ is in [docs/releasing.md](../docs/releasing.md).
     `AudioTrackInfo.samplerate` is now `int | None` and `channel_config` `str | None`, both defaulting to `None`
     (Opus still declares 48000 and `"2"` in the catalog).
 - **Breaking** (types only), `caprid-relay`, `caprid-moq-media`: calls the type hints allowed but the code refused at
-  runtime are now type errors under a type checker (#466). Only calls that already raised are refused, plus the two
+  runtime are now type errors under a type checker. Only calls that already raised are refused, plus the two
   noted below (audio's ignored arguments, and a computed transcript `final`); nothing changes at runtime.
   - `media_track_properties` is overloaded on its kind: `"video"` requires `keyframe_interval_us`, and `"audio"` takes
     neither `keyframe_interval_us` nor `target_latency_us`, which it always ignored: such a call never raised but is now
@@ -59,8 +42,27 @@ is in [docs/releasing.md](../docs/releasing.md).
   `Sequence[str]`, so a slash path such as `subscribe("acme/room", "video")` or `room_endpoint("acme")` passed the type
   checker and raised `TypeError` at run time; now the type checker refuses it. Run-time checks are unchanged: another
   sequence of strings, such as a `deque`, still works, but wrap it in `tuple(...)` to satisfy the type checker.
+- `caprid-moq-media`: under frame grouping, `FrameSequencer` anchors the clock on the frame a resync delivers, and
+  resyncs at once on a frame that ends a silence of at least the target latency and is late by less than a quarter of
+  the target latency, while no audio report paces the clock, as the TypeScript SDK does: audio that resumes after a mute,
+  judged against a position another track anchored meanwhile, is no longer dropped as late until a resync.
+- `caprid-relay`: `namespace_events(())` and `publishing_roots((), ...)` accept the empty prefix, which discovers the
+  connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing from other rooms. Both
+  used to raise `TypeError`. The empty prefix overlaps every other prefix, so `namespace_events` refuses another
+  discovery on the same connection with `PREFIX_OVERLAP` while it is open. A prefix that is not a sequence of non-empty
+  strings now raises a `TypeError` that names the prefix. Nothing to change in an application.
+- `caprid-relay`: typed tracks, as in the TypeScript SDK. `define_track(name, codec)` pairs a track name with a
+  `PayloadCodec` (`encode(value) -> bytes`, `decode(payload) -> value`), and `json_codec(parse)` makes one for JSON
+  (`json_codec(Model.model_validate)` with pydantic, or a plain function). Pass the `TypedTrack` wherever a live track
+  name goes: `register_track` returns a `TypedTrackWriter` with `write_value` (its groups are `TypedGroupWriter`s),
+  and `subscribe`, `subscribe_switchable` and `want` take `TypedSubscriptionHandlers`, `TypedSwitchableHandlers` and
+  `TypedWantHandlers`, which add `on_value` and `on_decode_error`. Status-only objects never reach the codec, and a
+  decode error skips the object. `TypedTrack.read(obj)` decodes one object by hand. `caprid_relay.media` adds
+  `LatestValueReader(..., codec=...)`, whose `on_value` and `late` get decoded values, with a new
+  `LatestValueStats.undecodable` counter, and `TypedDocumentService` for a typed writer. Additive: track names and
+  bytes work as before.
 - `caprid-relay`, `caprid-moq-core`, `caprid-moq-media`: typed constructors and readers for track and object
-  properties (#620), as in the TypeScript SDK. `prop_int(type, value)`
+  properties, as in the TypeScript SDK. `prop_int(type, value)`
   and `prop_bytes(type, value)` build a `KeyValuePair` in the form its type requires and raise `TypeError` on the wrong
   parity (an even type carries an integer, an odd one bytes) as soon as the property is made.
   `int_property(properties, type)` and `bytes_property(properties, type)` (in `caprid-moq-core`, re-exported by
