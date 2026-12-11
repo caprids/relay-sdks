@@ -25,6 +25,18 @@ export async function startModuleServer({ modules, importMap, transpile = false,
       }).outputText;
     }
   };
+  // A module worker does not see the page's import map, so the served modules' own imports of its names are rewritten
+  // to the mapped paths: a built package that imports another (moq-media imports moq-core) then loads in a worker too.
+  const names = Object.keys(importMap).sort((a, b) => b.length - a.length);
+  const mapImports = (source) =>
+    names.reduce(
+      (text, name) =>
+        text.replace(
+          new RegExp(`((?:from|import)\\s*\\(?\\s*)(['"])${name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\\2`, 'g'),
+          `$1$2${importMap[name]}$2`,
+        ),
+      source,
+    );
   const page = `<!doctype html><script type="importmap">${JSON.stringify({ imports: importMap })}</script>${body}`;
   const server = createServer(async (request, response) => {
     try {
@@ -51,7 +63,7 @@ export async function startModuleServer({ modules, importMap, transpile = false,
         return;
       }
       response.setHeader('Content-Type', 'text/javascript');
-      response.end(await load(file));
+      response.end(mapImports(String(await load(file))));
     } catch {
       response.writeHead(404).end();
     }
