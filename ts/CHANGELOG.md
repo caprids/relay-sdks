@@ -7,46 +7,8 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
-- `@caprid/relay-websocket`: `withWebSocketFallback()` dials WebTransport again while the WebSocket dial is in
-  progress. A WebTransport handshake that failed used to leave the connection to the WebSocket dial alone: in a short
-  path blip, which fails the handshake at once and can stall the WebSocket's TCP connect too, a supervised reconnect
-  waited out the whole `connectTimeoutMs` (10 s) on the WebSocket before it tried WebTransport again, which then
-  connected in under 200 ms. Now a failed WebTransport handshake is dialed again 1 second later, then after 2, 4 and so
-  on, one at a time, racing the WebSocket as the first dial does: a retry that is ready keeps the session if the
-  relay's SETUP arrives on it before the WebSocket is ready. A network that
-  refuses UDP, where the WebSocket is ready within the second, sees no retry. When a WebTransport dial made again
-  carries the session, the connection's `fallback` still says `failed`, with the last WebTransport failure as its
-  `error`, and `onFallback` is not called. Nothing to change in an application.
-- `@caprid/moq-media`: audio resuming after a mute is heard at once instead of dropped as late while catch-ups loop.
-  On a clock audio shares with video, the camera could re-anchor the clock during the mute on its own
-  timeline, which leads the audio by its capture latency and framing; the resumed audio, 40–60 ms behind it, was dropped
-  before the player could report and take the clock back, and each catch-up's replacement was as late again. A
-  frame-grouped sequencer now: anchors the clock on the frame a resync delivers (not under
-  `timestampPlayout`); resyncs at once on a frame that ends a silence of at least the target latency and is late by less
-  than a quarter of the target latency, while no audio report paces the clock; and resyncs at once on a frame of the
-  live-edge replacement after its own catch-up that is late by less than that, without arming `catchUpAfterUs` again. A relay backlog after a stall is dropped
-  and caught up with as before.
-- `@caprid/relay`: `namespaceEvents({ prefix: [] })` and `publishingRoots({ prefix: [] })` accept the empty prefix,
-  which discovers the connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing
-  from other rooms. Both used to throw a `TypeError`, which an un-awaited roster loop could hide as a roster that never
-  filled. The empty prefix overlaps every other prefix, so `namespaceEvents` refuses another discovery on the same
-  connection with `PREFIX_OVERLAP` while it is open. A prefix that is not an array of non-empty strings now throws a
-  `TypeError` that names the prefix. Nothing to change in an application.
-- `@caprid/relay`: typed tracks (#616). `defineTrack(name, codec)` pairs a track name with a `PayloadCodec<T>`
-  (`encode`, `decode`), and `jsonCodec(parse?)` is the JSON one, so a schema validator's parse function fits as it is
-  (`defineTrack('chat', jsonCodec(ChatMessage.parse))`). Pass the typed track wherever a live track name goes and the
-  value type follows it from the writer to the handlers:
-  - `registerTrack({ track: Chat })` on every publisher kind returns a `TypedTrackWriter<T>` with `writeValue(value)`,
-    and its open groups have it too.
-  - `subscribe`, `subscribeSwitchable` and `want` take `onValue(value, object)` and `onDecodeError(error, object)`
-    (`TypedSubscriptionHandlers`, `TypedSwitchableHandlers`, `TypedWantHandlers`). Status-only objects are never
-    decoded, and a refused payload is skipped. `Chat.read(object)` decodes anywhere else, such as `subscribeEvents`.
-  - `@caprid/relay/media`: `createLatestValueReader({ codec, onValue(value), late(value) })`, with
-    `stats.undecodable`; `createDocumentService(typedWriter, value)` returns a `TypedDocumentService<T>` whose
-    `update()` takes values; and `publishPresence` / `createPresenceView` take a typed track as `track`, so the
-    publisher's and the view's document types must match.
+## 0.10.0
 
-  Track names and bytes work as before.
 - **Breaking** (types only), `@caprid/relay`, for code that implements the SDK's interfaces itself, such as a test
   double: `registerTrack` on `RelayPublisher`, `RelayPublication`, `SupervisedPublisher` and `SupervisedPublication`,
   `subscribe` and `subscribeSwitchable` on `RelaySubscriber`, and `want` on `SupervisedSubscriber` and
@@ -57,7 +19,7 @@ each section says what changed and what to do about it. How to cut a release is 
   `PresenceViewHandlers.onChanged` are checked strictly, so a publisher no longer widens to a document type it cannot
   encode, and an `onChanged` can no longer require fields the documents lack. Only code that was unsound stops
   compiling.
-- **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind` (#617),
+- **Breaking** (types only), `@caprid/moq-media`: a parsed catalog track is a union you narrow on its new `kind`,
   so checking the kind types the codec as present. `MsfCatalogTrack` is now `MsfVideoCatalogTrack | MsfAudioCatalogTrack
   | MsfOtherCatalogTrack`. A track has `kind: 'video'` or `'audio'` only when it declares that role and a non-empty
   codec, and then `codec` is a `string` and the other role's fields are always `undefined`. Every other track, including
@@ -68,18 +30,8 @@ each section says what changed and what to do about it. How to cut a release is 
   A track built by hand needs a `kind`. Reading a field without narrowing first still compiles. At runtime the only
   differences are the new `kind` field, and that a `'video'` or `'audio'` track drops the other role's fields if a
   catalog declares them.
-- `@caprid/relay`: connections, supervisors and event views support `await using`
-  ([#621](https://github.com/muxinc/relay-sdks/issues/621)), as Python's `async with` already does:
-  `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` at the end of the block, also when it
-  throws. Each disposer is exactly `close()`: `[Symbol.asyncDispose]` on `RelaySession`, `RelayPublisher`,
-  `SupervisedPublisher` and `SupervisedRelay`, `[Symbol.dispose]` on `RelaySubscriber`, `SupervisedSubscriber`,
-  `SubscriptionEvents` and `NamespaceEvents`. It is installed only where the runtime defines the symbol (current
-  Chromium, Firefox and Node, not every Safari), with no polyfill; elsewhere nothing changes. Writers and publications
-  are not disposable. Two type-checking notes: a hand-written implementation of one of these interfaces, such as a test
-  double, needs the new member, and a consumer that checks library types (`skipLibCheck: false`) needs TypeScript 5.2
-  or later.
 - **Breaking**, `@caprid/moq-media`: `buildMsfCatalog` no longer publishes a wrong catalog without saying so
-  (#618). Both cases used to succeed and break playback far from the call.
+ . Both cases used to succeed and break playback far from the call.
   - An H.264 (`avc1`/`avc3`) video track without non-empty `initData` throws a `TypeError`. It used to be left out of
     the catalog, so viewers got no video and nothing said why. Build the catalog once you have the avcC
     (`videoTrackFromDecoderConfig` on the encoder's or demuxer's first decoder config), as the examples already do.
@@ -90,21 +42,8 @@ each section says what changed and what to do about it. How to cut a release is 
     channelConfig: '2'`, which misconfigures the decoder of 44.1 kHz or mono AAC. The type says so too:
     `AudioTrackInfo` is now `OpusAudioTrackInfo | OtherAudioTrackInfo` (both exported), and a non-Opus entry without
     both fields no longer type-checks. `audioTrackFromDecoderConfig` already fills both for AAC.
-- `@caprid/relay-websocket`: `withWebSocketFallback()` no longer waits 2 seconds for the relay's SETUP on a
-  WebTransport session that is ready ([#543](https://github.com/muxinc/relay-sdks/issues/543)). WebTransport's head
-  start (`webSocketDelayMs`, default 250 ms) now ends when the relay's SETUP arrives, not when the handshake
-  completes: with no SETUP by then the WebSocket is dialed, and it takes the session if it is ready before the SETUP
-  arrives. Safari behind iCloud Private Relay, whose WebTransport session comes up but cannot carry a SETUP, now
-  reaches WebSocket after the head start plus the WebSocket connect on every connection, where it waited 2 seconds
-  more. Two things behave differently. A connection whose WebTransport handshake and SETUP together take longer than
-  the head start now starts a WebSocket dial, and goes to the WebSocket if that is ready first; raise
-  `webSocketDelayMs` where that happens on a healthy path. And a WebSocket that is ready while WebTransport waits for
-  its SETUP takes the session at once, so the `fallback` report's `error` names the head start, or says the WebSocket
-  was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did. A relay that ends the
-  WebTransport session before its SETUP still keeps the session on WebTransport when that is seen before a WebSocket
-  is ready; a WebSocket that is ready first has taken the session by then, and the relay's answer comes from it.
 - **Breaking** (types only), `@caprid/relay`, `@caprid/moq-media`: options the types allowed but the code refused at
-  runtime are now type errors (#466). Only calls that already threw stop compiling, plus the two noted below (audio's
+  runtime are now type errors. Only calls that already threw stop compiling, plus the two noted below (audio's
   ignored options, and a computed transcript `final`); the runtime checks are unchanged for JavaScript callers.
   - `mediaTrackProperties` is overloaded on its kind: `'video'` requires `keyframeIntervalUs`
     (`VideoTrackPropertiesOptions`), and `'audio'` takes neither `keyframeIntervalUs` nor `targetLatencyUs`
@@ -132,8 +71,61 @@ each section says what changed and what to do about it. How to cut a release is 
   back to its own, so this works whether the decoder counts output timestamps from its first input, as Chromium's
   does, or keeps the input's. A decoder is still replaced at a `resync` or `restart`, at a gap over 1 s, and after an
   error. To keep the old behavior for a non-Opus track, pass `jitterTargetUs: 60_000, minJitterTargetUs: 20_000,
-  trimLatency: true`. See the GUIDE's [playing music or AAC](GUIDE.md#playing-music-or-aac).
-- `@caprid/relay`: connections, supervisors, and event views support `await using` (#621), matching Python's
+  trimLatency: true`. See the GUIDE's [playing music or AAC](https://github.com/caprids/relay-sdks/blob/main/ts/GUIDE.md#playing-music-or-aac).
+- `@caprid/relay-websocket`: `withWebSocketFallback()` dials WebTransport again while the WebSocket dial is in
+  progress. A WebTransport handshake that failed used to leave the connection to the WebSocket dial alone: in a short
+  path blip, which fails the handshake at once and can stall the WebSocket's TCP connect too, a supervised reconnect
+  waited out the whole `connectTimeoutMs` (10 s) on the WebSocket before it tried WebTransport again, which then
+  connected in under 200 ms. Now a failed WebTransport handshake is dialed again 1 second later, then after 2, 4 and so
+  on, one at a time, racing the WebSocket as the first dial does: a retry that is ready keeps the session if the
+  relay's SETUP arrives on it before the WebSocket is ready. A network that
+  refuses UDP, where the WebSocket is ready within the second, sees no retry. When a WebTransport dial made again
+  carries the session, the connection's `fallback` still says `failed`, with the last WebTransport failure as its
+  `error`, and `onFallback` is not called. Nothing to change in an application.
+- `@caprid/moq-media`: audio resuming after a mute is heard at once instead of dropped as late while catch-ups loop.
+  On a clock audio shares with video, the camera could re-anchor the clock during the mute on its own
+  timeline, which leads the audio by its capture latency and framing; the resumed audio, 40–60 ms behind it, was dropped
+  before the player could report and take the clock back, and each catch-up's replacement was as late again. A
+  frame-grouped sequencer now: anchors the clock on the frame a resync delivers (not under
+  `timestampPlayout`); resyncs at once on a frame that ends a silence of at least the target latency and is late by less
+  than a quarter of the target latency, while no audio report paces the clock; and resyncs at once on a frame of the
+  live-edge replacement after its own catch-up that is late by less than that, without arming `catchUpAfterUs` again. A relay backlog after a stall is dropped
+  and caught up with as before.
+- `@caprid/relay`: `namespaceEvents({ prefix: [] })` and `publishingRoots({ prefix: [] })` accept the empty prefix,
+  which discovers the connection's whole scope: on a room-rooted endpoint, every namespace in the room, and nothing
+  from other rooms. Both used to throw a `TypeError`, which an un-awaited roster loop could hide as a roster that never
+  filled. The empty prefix overlaps every other prefix, so `namespaceEvents` refuses another discovery on the same
+  connection with `PREFIX_OVERLAP` while it is open. A prefix that is not an array of non-empty strings now throws a
+  `TypeError` that names the prefix. Nothing to change in an application.
+- `@caprid/relay`: typed tracks. `defineTrack(name, codec)` pairs a track name with a `PayloadCodec<T>`
+  (`encode`, `decode`), and `jsonCodec(parse?)` is the JSON one, so a schema validator's parse function fits as it is
+  (`defineTrack('chat', jsonCodec(ChatMessage.parse))`). Pass the typed track wherever a live track name goes and the
+  value type follows it from the writer to the handlers:
+  - `registerTrack({ track: Chat })` on every publisher kind returns a `TypedTrackWriter<T>` with `writeValue(value)`,
+    and its open groups have it too.
+  - `subscribe`, `subscribeSwitchable` and `want` take `onValue(value, object)` and `onDecodeError(error, object)`
+    (`TypedSubscriptionHandlers`, `TypedSwitchableHandlers`, `TypedWantHandlers`). Status-only objects are never
+    decoded, and a refused payload is skipped. `Chat.read(object)` decodes anywhere else, such as `subscribeEvents`.
+  - `@caprid/relay/media`: `createLatestValueReader({ codec, onValue(value), late(value) })`, with
+    `stats.undecodable`; `createDocumentService(typedWriter, value)` returns a `TypedDocumentService<T>` whose
+    `update()` takes values; and `publishPresence` / `createPresenceView` take a typed track as `track`, so the
+    publisher's and the view's document types must match.
+
+  Track names and bytes work as before.
+- `@caprid/relay-websocket`: `withWebSocketFallback()` no longer waits 2 seconds for the relay's SETUP on a
+  WebTransport session that is ready. WebTransport's head
+  start (`webSocketDelayMs`, default 250 ms) now ends when the relay's SETUP arrives, not when the handshake
+  completes: with no SETUP by then the WebSocket is dialed, and it takes the session if it is ready before the SETUP
+  arrives. Safari behind iCloud Private Relay, whose WebTransport session comes up but cannot carry a SETUP, now
+  reaches WebSocket after the head start plus the WebSocket connect on every connection, where it waited 2 seconds
+  more. Two things behave differently. A connection whose WebTransport handshake and SETUP together take longer than
+  the head start now starts a WebSocket dial, and goes to the WebSocket if that is ready first; raise
+  `webSocketDelayMs` where that happens on a healthy path. And a WebSocket that is ready while WebTransport waits for
+  its SETUP takes the session at once, so the `fallback` report's `error` names the head start, or says the WebSocket
+  was ready first, not a 2-second deadline. The reasons (`slow`, `failed`) mean what they did. A relay that ends the
+  WebTransport session before its SETUP still keeps the session on WebTransport when that is seen before a WebSocket
+  is ready; a WebSocket that is ready first has taken the session by then, and the relay's answer comes from it.
+- `@caprid/relay`: connections, supervisors, and event views support `await using`, matching Python's
   `async with`. Writing `await using relay = await connectSupervisedRelay({ getToken });` closes `relay` when the
   block exits, including when it throws. Each disposer is `close()`. `RelaySession`, `RelayPublisher`,
   `SupervisedPublisher`, and `SupervisedRelay` implement `[Symbol.asyncDispose]`; `RelaySubscriber`,
@@ -143,7 +135,7 @@ each section says what changed and what to do about it. How to cut a release is 
   Hand-written implementations of these interfaces, such as test doubles, must add the new member. Projects that
   check library types (`skipLibCheck: false`) need TypeScript 5.2 or later.
 - `@caprid/relay`, `@caprid/moq-core`, `@caprid/moq-media`: typed constructors and readers for track and object
-  properties (#620). `prop.int(type, value)` and
+  properties. `prop.int(type, value)` and
   `prop.bytes(type, value)` build a property in the form its type requires and throw a `TypeError` on the wrong parity
   (an even type carries an integer, an odd one bytes) as soon as the property is made. `intProperty(properties, type)`
   and `bytesProperty(properties, type)` (in `@caprid/moq-core`, re-exported by `@caprid/relay`) and
@@ -171,13 +163,17 @@ each section says what changed and what to do about it. How to cut a release is 
   that loads in a chunk of its own only when selected. It took an echo of the reference down by 32 to 42 dB in
   headless Chromium and 34 dB in Firefox, with no WebRTC loopback. Other engines, such as DeepFilterNet3, implement
   `AudioProcessingEngine`. With a suppression engine, open the microphone with `noiseSuppression: false`, and with an
-  echo canceller `echoCancellation: false`. Nothing changes for an application that does not call it.
+  echo canceller `echoCancellation: false`. Nothing changes for an application that does not call it. The embedded
+  sonora module adds about 680 KB (unpacked) to `@caprid/moq-media`; bundlers keep it out of the main chunk.
 - Docs only, no code change:
-  - Documented that the SDK still defaults to WebTransport in Safari, and that an application should configure
-    `createWebSocketTransport()` from `@caprid/relay-websocket` for Safari itself, not `withWebSocketFallback()`, (`ts/GUIDE.md`, `ts/README.md`, `ts/packages/relay-websocket/README.md`,
-    `docs/guides/connecting.md`, `docs/guides/errors-and-recovery.md`, `docs/networks.md`, `docs/guides/browser-media.md`),
-    and recorded the Mac Safari 27.2 (2026-12-09) incoming `MAX_STREAMS` measurement in
-    [Browser QUIC limits](../spec/relay-interop.md#browser-quic-limits).
+  - The GUIDE, the READMEs, and the connecting, errors and recovery, networks and browser media guides say that the
+    SDK still defaults to WebTransport in Safari, and that an application should configure `createWebSocketTransport()`
+    from `@caprid/relay-websocket` for Safari itself, not `withWebSocketFallback()`. The Mac Safari 27.2 incoming
+    `MAX_STREAMS` measurement is recorded in
+    [Browser QUIC limits](https://github.com/caprids/relay-sdks/blob/main/spec/relay-interop.md#browser-quic-limits).
+  - Guides, READMEs and API docs describe the relay's current behavior without citing `moq-relay` version
+    numbers, which a hosted Relay customer cannot see or change. Version-specific interop notes stay in
+    [Relay interop](https://github.com/caprids/relay-sdks/blob/main/spec/relay-interop.md).
 
 ## 0.9.0
 

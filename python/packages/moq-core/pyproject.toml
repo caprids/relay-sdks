@@ -1,6 +1,6 @@
 [project]
 name = "caprid-moq-core"
-version = "0.7.2"
+version = "0.8.0"
 description = "Transport-independent MOQT track primitives"
 readme = "README.md"
 license = "Apache-2.0"
