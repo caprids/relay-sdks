@@ -25,7 +25,10 @@ const publisher = await connectSupervisedPublisher({ namespace, getToken });
 const catalogTrack = publisher.registerTrack({ track: 'catalog' });
 const videoTrack = publisher.registerTrack({
   track: 'video',
-  trackProperties: [...locTrackProperties(), ...mediaTrackProperties('video')],
+  trackProperties: [
+    ...locTrackProperties(),
+    ...mediaTrackProperties('video', { keyframeIntervalUs: 2_000_000 }),
+  ],
 });
 
 let forceKeyframe = false;
@@ -154,6 +157,10 @@ const input = player.addInput({
 });
 hold.release(input.push);
 ```
+
+For non-Opus codecs such as AAC (`mp4a.40.2`) or FLAC, which have no packet-loss concealment, `createAudioPlayer` automatically starts with a 250 ms jitter buffer (`minJitterTargetUs: 250_000`) and disables latency trimming (`trimLatency: false`). Pass `audioPlayoutDefaults(audioTrack.codec).reorderWindowUs` (150 ms for non-Opus, 0 for Opus) to `createFrameSequencer` so out-of-order frames are held rather than dropped.
+
+For microphone echo cancellation and neural noise suppression before encoding, see [Audio processing](voice.md#audio-processing-echo-cancellation-and-noise-suppression).
 
 Check your [Content Security Policy](connecting.md#content-security-policy): `script-src` needs `blob:` (for the worklet) and `'wasm-unsafe-eval'` (for libopus Wasm). Without `'wasm-unsafe-eval'`, the player silently falls back to WebCodecs without loss concealment (`player.joinPhases.opusLoadedUs === null`).
 

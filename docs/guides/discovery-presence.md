@@ -101,6 +101,8 @@ Each `onChanged` / `on_changed` receives:
 
 The view handle also exposes `roots.loaded`, `roots.present`, and `roots.close()`.
 
+Pass an empty prefix (`[]` in TypeScript, `()` in Python) to discover every publishing root under the connection's scope—for example, every participant in a room on a room-rooted endpoint.
+
 ### Partitioning by role with a label
 
 Place a role label in the namespace **before** the ID so the relay filters server-side by prefix:
@@ -156,6 +158,8 @@ const room = createPresenceView(
 // Update your document (sent only when JSON changes).
 me.update({ ...me.document, handRaised: true });
 ```
+
+You can also pass a [typed track](pub-sub.md#typed-tracks) (`track: defineTrack('presence', jsonCodec(parseProfile))`) to both `publishPresence` and `createPresenceView` so the publisher and view enforce the same document type.
 
 Close the publisher (`await publisher.close()`) to leave cleanly; viewers receive `left` once the relay withdraws the namespace (~105 ms on the same relay).
 
