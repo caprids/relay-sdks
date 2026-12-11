@@ -85,7 +85,7 @@ await publisher.close()
 
 <!-- /tabs -->
 
-In Node and current Chromium and Firefox, TypeScript connections, supervisors, and event views also support `await using` (matching Python's `async with`) to call `close()` automatically when the block exits.
+In Node and current Chromium and Firefox, TypeScript connections, supervisors, and event views also support `await using` (matching Python's `async with`) to call `close()` automatically when the block exits—see [Closing and process lifetime](connecting.md#closing-and-process-lifetime).
 
 ### Why `generations: true` matters
 
