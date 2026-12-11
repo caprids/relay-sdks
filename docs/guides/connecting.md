@@ -247,5 +247,39 @@ worker-src 'self' blob:
 
 Always close connections when done: `await relay.close()` / `await publisher.close()` drains in-flight groups and withdraws announcements cleanly.
 
+Connections, supervisors, and event views (`subscribeEvents` / `namespaceEvents`) support automatic cleanup when the enclosing scope exits—including when an error is thrown—via `await using` in TypeScript and `async with` in Python:
+
+<!-- tabs -->
+<!-- tab: TypeScript -->
+
+```ts
+import { connectSupervisedRelay } from '@caprid/relay'; // or '@caprid/relay/node'
+
+async function run(getToken: () => Promise<string>) {
+  await using relay = await connectSupervisedRelay({ getToken });
+  const pub = relay.publish(['room', 'demo']);
+  const chat = pub.registerTrack({ track: 'chat' });
+  await chat.writeText('hello');
+} // calls await relay.close() automatically
+```
+
+`await using` works in Node and current Chromium and Firefox (requiring TypeScript 5.2+ if `skipLibCheck` is `false`). Not every Safari version implements `Symbol.asyncDispose` yet—when targeting Safari, call `close()` in a `try / finally` block instead. Writers and publications are not disposable.
+
+<!-- tab: Python -->
+
+```python
+from caprid_relay import connect_supervised_relay
+
+
+async def run(get_token) -> None:
+    async with await connect_supervised_relay(get_token=get_token) as relay:
+        pub = relay.publish(["room", "demo"])
+        chat = pub.register_track("chat")
+        await chat.write_text("hello")
+    # calls await relay.close() automatically
+```
+
+<!-- /tabs -->
+
 - In **Node**, an open connection keeps the event loop alive until closed.
 - In **Python**, `await publisher.close()` and `await relay.close()` wait through QUIC's closing period (~0.3 s on a 50 ms RTT) so exiting immediately leaves no open UDP sockets or `ResourceWarning`.
