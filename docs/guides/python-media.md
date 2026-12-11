@@ -26,7 +26,10 @@ publisher = await connect_supervised_publisher(namespace=namespace, get_token=ge
 catalog_track = publisher.register_track("catalog")
 video_track = publisher.register_track(
     "video",
-    track_properties=[*loc_track_properties(), *media_track_properties("video")],
+    track_properties=[
+        *loc_track_properties(),
+        *media_track_properties("video", keyframe_interval_us=2_000_000),
+    ],
 )
 
 catalog_bytes = build_msf_catalog(

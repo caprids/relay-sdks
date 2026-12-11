@@ -36,7 +36,7 @@ import asyncio
 
 from caprid_relay import (
     MoqtObject,
-    RelayWantHandlers,
+    WantHandlers,
     connect_supervised_publisher,
     connect_supervised_subscriber,
     read_text,
@@ -60,7 +60,7 @@ async def main(token: str) -> None:
             "ticker",
             namespace,
             "ticker",
-            RelayWantHandlers(on_object=on_object),
+            WantHandlers(on_object=on_object),
             generations=True,
         )
         await ticker.write_text("hello from caprid-relay")

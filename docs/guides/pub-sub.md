@@ -85,6 +85,8 @@ await publisher.close()
 
 <!-- /tabs -->
 
+In Node and current Chromium and Firefox, TypeScript connections, supervisors, and event views also support `await using` (matching Python's `async with`) to call `close()` automatically when the block exits.
+
 ### Why `generations: true` matters
 
 A supervised publisher announces each connection as `[...namespace, generation]`. Setting `generations: true` / `generations=True` on `want()` tells the subscriber to discover the publisher's latest generation under `namespace` and seamlessly cut over whenever the publisher reconnects or rotates its token. Omit `generations` only when subscribing to an unsupervised publisher that announces `namespace` directly.
@@ -145,6 +147,88 @@ Track and group writers support three payload helpers:
 - `writeJSON(value)` / `write_json(value)` and `readJSON(obj)` / `read_json(obj)` — UTF-8 JSON without schema validation. Empty payloads and `NaN`/`Infinity` are rejected. Catch parse errors inside `onObject` to ignore malformed payloads.
 
 Await each `write()` before starting the next. A concurrent write on the same track fails immediately with `WRITE_PENDING` instead of growing an unbounded queue.
+
+## Typed tracks
+
+Pair a track name with a `PayloadCodec` once using `defineTrack` / `define_track`, and pass that typed track to both publishers and subscribers so the value type flows end to end. `jsonCodec(parse)` / `json_codec(parse)` wraps any schema validator or parse function:
+
+<!-- tabs -->
+<!-- tab: TypeScript -->
+
+```ts
+import { defineTrack, jsonCodec } from '@caprid/relay';
+
+interface Reading {
+  tempC: number;
+  at: number;
+}
+
+const Readings = defineTrack(
+  'readings',
+  jsonCodec<Reading>((value) => {
+    const { tempC, at } = value as Partial<Reading>;
+    if (typeof tempC !== 'number' || typeof at !== 'number') throw new TypeError('invalid reading');
+    return { tempC, at };
+  }),
+);
+
+// Publisher: registerTrack returns a TypedTrackWriter<Reading>
+const writer = publisher.registerTrack({ track: Readings });
+await writer.writeValue({ tempC: 21.4, at: Date.now() });
+
+// Subscriber: onValue receives decoded values; malformed payloads go to onDecodeError
+subscriber.want(
+  'sensor-1',
+  { namespace, track: Readings, generations: true },
+  {
+    onValue: (reading) => console.log('temp:', reading.tempC),
+    onDecodeError: (error) => console.warn('bad payload:', error),
+  },
+);
+```
+
+<!-- tab: Python -->
+
+```python
+import time
+from dataclasses import dataclass
+from caprid_relay import TypedWantHandlers, define_track, json_codec
+
+
+@dataclass(frozen=True)
+class Reading:
+    temp_c: float
+    at: float
+
+
+def parse_reading(raw: object) -> Reading:
+    if not isinstance(raw, dict):
+        raise ValueError("expected object")
+    return Reading(temp_c=float(raw["temp_c"]), at=float(raw["at"]))
+
+
+READINGS = define_track("readings", json_codec(parse_reading))
+
+# Publisher: register_track returns a TypedTrackWriter[Reading]
+writer = publisher.register_track(READINGS)
+await writer.write_value(Reading(temp_c=21.4, at=time.time()))
+
+# Subscriber: on_value receives decoded values; malformed payloads go to on_decode_error
+subscriber.want(
+    "sensor-1",
+    namespace,
+    READINGS,
+    TypedWantHandlers(
+        on_value=lambda reading, _obj: print("temp:", reading.temp_c),
+        on_decode_error=lambda err, _obj: print("bad payload:", err),
+    ),
+    generations=True,
+)
+```
+
+<!-- /tabs -->
+
+Status-only objects are never passed to the codec, and objects whose decoder throws are skipped. Use `Readings.read(object)` / `READINGS.read(obj)` when decoding manually (for example in `subscribeEvents`).
 
 ## Relay demand
 

@@ -121,11 +121,40 @@ subscriber.want('interrupt', { namespace, track: INTERRUPT_TRACK, generations: t
 
 For a complete browser + Python voice bot using these tracks, see the [voice bot examples](../../python/examples/voice_bot/README.md) (`python/examples/voice_bot` and `ts/examples/voice-bot`).
 
-## Browser echo cancellation (Chromium)
+## Audio processing: echo cancellation and noise suppression
 
-In a two-way call where the page captures a microphone, **Chromium's acoustic echo canceller removes only audio played through WebRTC**, not audio connected directly to `AudioContext.destination`.
+`createAudioProcessor(context, { engines })` runs microphone audio through a pluggable engine in an `AudioWorklet` before encoding—consistently across Chromium, Firefox, and Safari:
 
-In Chromium, route `player.output` through `createEchoCancellationLoopback` instead of connecting it to `context.destination`:
+- **`echoCancellationEngine()`** (sonora AEC3, embedded WebAssembly loaded dynamically on demand): cancels far-end playback connected to input `AUDIO_PROCESSOR_REFERENCE_INPUT` in every browser with no WebRTC loopback.
+- **`noiseSuppressionEngine({ wasm })`** (GTCRN neural noise suppression via `@sapphi-red/gtcrn-wasm`): suppresses steady and non-steady background noise (typing, fans) while preserving speech.
+
+```ts
+import {
+  AUDIO_PROCESSOR_REFERENCE_INPUT,
+  createAudioProcessor,
+  echoCancellationEngine,
+} from '@caprid/moq-media';
+
+// Turn off the browser's own AEC so it does not double-process the signal.
+const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false } });
+const processor = await createAudioProcessor<AudioWorkletNode>(context, {
+  engines: [echoCancellationEngine()],
+});
+
+context.createMediaStreamSource(stream).connect(processor.node);
+player.output.connect(processor.node, 0, AUDIO_PROCESSOR_REFERENCE_INPUT);
+player.output.connect(context.destination);
+processor.node.connect(captureNode);
+
+await processor.setMode('echo-cancellation');
+timeline.captureLatencyUs = microphoneLatencyUs + processor.latencyUs; // update after each setMode
+```
+
+Switch engines or bypass at runtime with `processor.setMode('off' | engineId)`. Add `processor.latencyUs` to your source timeline's `captureLatencyUs` so audio timestamps reflect the processing delay.
+
+### Chromium WebRTC loopback (alternative)
+
+If you prefer to rely on the browser's built-in echo canceller instead of `echoCancellationEngine()`, note that **Chromium's acoustic echo canceller removes only audio played through WebRTC**, not audio connected directly to `AudioContext.destination`. Route `player.output` through `createEchoCancellationLoopback` on Chromium:
 
 ```ts
 import { createEchoCancellationLoopback } from '@caprid/moq-media';
