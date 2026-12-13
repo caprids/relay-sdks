@@ -51,6 +51,11 @@ Formatting and linting are configured in `ts/biome.jsonc`, and every package ext
 compiler options in `ts/tsconfig.base.json`. `pnpm lint` fails on warnings, so a clean check prints
 nothing.
 
+`ts:check` also enforces browser bundle budgets. After building, run `cd ts && mise exec -- pnpm check:bundles`
+to repeat just that check. The [consumer fixtures](ts/scripts/check-bundles.mjs) measure minified ES2022 browser
+bundles in gzip bytes, including static imports but excluding lazy chunks. Subscriber builds must leave out the
+publisher and media players, and the audio/video entry must leave the embedded WASM in lazy chunks.
+
 ### TypeScript live Relay smoke test
 
 This opt-in test publishes and subscribes against a real relay, running the same scenario four

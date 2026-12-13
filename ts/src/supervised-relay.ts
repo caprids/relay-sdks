@@ -14,6 +14,7 @@ import { asyncDisposable } from './disposal.js';
 import type { RegisterTrackOptions, RegisterTypedTrackOptions, RelayTrackWriter } from './publish.js';
 import { type ConnectRelaySessionOptions, connectRelay, type RelaySession } from './relay-session.js';
 import { createWantSurface, type WantSurface } from './supervised-subscriber.js';
+import { registerSupervisedTracks } from './supervised-track.js';
 import {
   backoffOptions,
   goawayHostOption,
@@ -244,7 +245,7 @@ export async function superviseRelay(
       if (typeof generations !== 'boolean') throw new TypeError('generations must be a boolean');
       // A generation field is always valid; check the whole namespace once so a root at the size limit fails here.
       if (generations) namespaceFields([...root, newGeneration()]);
-      const publication = supervisor.publish(root, generations);
+      const publication = supervisor.publish(root, registerSupervisedTracks, generations);
       return {
         root: [...root],
         get namespace() {
