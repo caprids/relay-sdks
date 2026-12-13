@@ -2,10 +2,12 @@
  * A track a supervisor serves across connections: the writer the application keeps, bound in turn to each
  * generation's track, and moved make-before-break on a rotation. Shared by every supervisor that publishes.
  */
+import { assertTimeoutMs } from './connect-session.js';
 import { RelayError } from './errors.js';
 import type { PublishProperty, RegisterTrackOptions, RelayGroupWriter, RelayTrackWriter } from './publish.js';
 import { CLOSURE_GRACE_MS } from './subscription.js';
-import { objectPropertyPairs, payloadBytes } from './validation.js';
+import { type RegisterTrack, typedRegister } from './typed-track.js';
+import { objectPropertyPairs, payloadBytes, trackName, trackPropertyPairs } from './validation.js';
 import {
   CALL_STARTED_AT,
   type CallStarted,
@@ -31,6 +33,45 @@ export interface TrackGeneration {
   groupHolds: Map<() => void, RelayGroupWriter>;
   /** Called whenever `busy` drops to zero. */
   onIdle?: (() => void) | undefined;
+}
+
+/** Only publishing entry points supply this factory, so subscribers don't ship the writer or its validation. */
+export function registerSupervisedTracks(
+  tracks: Map<string, SupervisedTrack>,
+  generations: boolean,
+  current: () => TrackGeneration | undefined,
+  assertOpen: () => void,
+): RegisterTrack {
+  // Every name ever registered: a closed track's name stays taken, as on a single connection.
+  const names = new Set<string>();
+  return typedRegister((trackOptions) => {
+    if (typeof trackOptions !== 'object' || trackOptions === null) {
+      throw new TypeError('registerTrack takes an options object');
+    }
+    const { track, trackProperties, writeTimeoutMs = 10_000 } = trackOptions;
+    const name = trackName(track);
+    trackPropertyPairs(trackProperties);
+    assertTimeoutMs('writeTimeoutMs', writeTimeoutMs);
+    assertOpen();
+    if (names.has(name)) throw new RangeError('Track name is already registered on this supervised publication');
+    const properties = trackProperties?.map(({ type, value }) => ({
+      type,
+      // Copied now: every generation registers the track again, after the caller may have reused its buffers.
+      value:
+        typeof value === 'number' ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice(),
+    }));
+    const supervised = new SupervisedTrack(
+      { track: name, writeTimeoutMs, ...(properties ? { trackProperties: properties } : {}) },
+      () => tracks.delete(name),
+      // One namespace across connections is one track to its subscribers: its Group IDs carry on.
+      !generations,
+    );
+    tracks.set(name, supervised);
+    names.add(name);
+    const state = current();
+    if (state) supervised.bind(state);
+    return supervised.writer;
+  });
 }
 
 /** Count an operation or open group on `generation` until the returned release runs. */

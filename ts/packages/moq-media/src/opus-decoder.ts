@@ -4,7 +4,6 @@
  * in-band FEC an Opus encoder puts in the next packet, so a player built on it can only play a lost frame as silence.
  * Internal to the audio player; not exported from the package.
  */
-import { OPUS_DECODER_WASM_BASE64 } from './opus-decoder-wasm.js';
 
 /** The module's exports. Pointers and sizes are byte offsets into `memory`. */
 interface OpusExports {
@@ -87,6 +86,8 @@ const nativeBase64Decoder = (): ((base64: string) => Uint8Array) | undefined => 
 
 async function instantiate(nativeBase64: boolean): Promise<WasmOpusModule> {
   if (typeof WebAssembly === 'undefined') throw new Error('WebAssembly is unavailable');
+  // Keep the bytes out of the initial player bundle. Warming and first use share the same load.
+  const { OPUS_DECODER_WASM_BASE64 } = await import('./opus-decoder-wasm.js');
   const native = nativeBase64 ? nativeBase64Decoder() : undefined;
   // Asynchronous compilation: browsers refuse a synchronous compile of a module this size on the main thread.
   const bytes = (

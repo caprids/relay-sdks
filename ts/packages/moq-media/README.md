@@ -280,6 +280,12 @@ the frames it is pushed and does the following:
 - It reports what is audible to the broadcast's playout clock.
 - It plays them through its own gain into `player.output`, the one mix that the application routes.
 
+With code splitting enabled, the embedded libopus bytes load in a separate chunk (about 78 KB gzip) when you
+call `warmAudioPlayer` or `createAudioPlayer`, not when you import the player. Deploy the generated chunks alongside
+your entry bundle. Both calls load libopus by default, before the player knows the input codec. For AAC-only playback,
+pass `lossConcealment: false` to both to skip the download. Single-file builds can inline dynamic imports, including
+libopus and, if you use echo cancellation, Sonora.
+
 Inputs and helpers:
 
 - `input.cut({ fromUs, untilUs })` drops received audio in a timeline range.

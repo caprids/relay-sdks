@@ -17,14 +17,14 @@ import type {
   RelaySessionHooks,
   TransportFraming,
 } from './connect-session.js';
-import { assertTimeoutMs, onSessionGoaway, reportDial, reportEndpoint } from './connect-session.js';
+import { onSessionGoaway, reportDial, reportEndpoint } from './connect-session.js';
 import { linkDiagnostics } from './diagnostics-report.js';
 import { createDiscoveryIndex, DISCOVERY_CAPACITY } from './discovery.js';
 import { RelayError } from './errors.js';
 import type { RegisterTrackOptions, RelayPublication, RelayTrackWriter } from './publish.js';
 import { endpointUrl } from './room-endpoint.js';
 import type { Connection } from './supervised-subscriber.js';
-import { idle, SupervisedTrack, type TrackGeneration } from './supervised-track.js';
+import { idle, type registerSupervisedTracks, type SupervisedTrack, type TrackGeneration } from './supervised-track.js';
 import {
   backoffDelay,
   goawayPacer,
@@ -37,8 +37,7 @@ import {
   type SupervisedStatus,
   sleep,
 } from './supervision.js';
-import { type RegisterTrack, typedRegister } from './typed-track.js';
-import { trackName, trackPropertyPairs } from './validation.js';
+import type { RegisterTrack } from './typed-track.js';
 
 /** One connection as a supervisor sees it, whatever opened it. */
 /** A publication on one connection, as supervised tracks use it: they register by name on each generation. */
@@ -128,7 +127,7 @@ export interface Supervisor {
    * Serve `root` plus each generation's field on every connection, or with `generations` false the root itself on
    * every connection. Throws once stopped.
    */
-  publish(root: string[], generations?: boolean): SupervisedPublicationState;
+  publish(root: string[], register: typeof registerSupervisedTracks, generations?: boolean): SupervisedPublicationState;
   rotate(): void;
   /** Stop reconnecting and close every connection; settles once their publications drained. */
   stop(result: { error?: unknown }): Promise<void>;
@@ -197,8 +196,6 @@ interface Publication {
    */
   generations: boolean;
   tracks: Map<string, SupervisedTrack>;
-  /** Every name ever registered: a closed track's name stays taken, as on a single connection. */
-  names: Set<string>;
   closed: boolean;
 }
 
@@ -903,13 +900,17 @@ export function createSupervisor<O extends ConnectRelayOptions>(
     if (stopped) throw signal?.reason ?? closedError();
   };
 
-  const publish = (root: string[], generations = true): SupervisedPublicationState => {
+  const publish = (
+    root: string[],
+    register: typeof registerSupervisedTracks,
+    generations = true,
+  ): SupervisedPublicationState => {
     if (stopped) throw closedError();
     const key = JSON.stringify(root);
     if (roots.has(key)) throw new RangeError('Namespace is already published on this supervised connection');
     roots.add(key);
     published.push({ root, generations });
-    const publication: Publication = { root, generations, tracks: new Map(), names: new Set(), closed: false };
+    const publication: Publication = { root, generations, tracks: new Map(), closed: false };
     publications.add(publication);
     linkReport?.publication(root, 'published');
     if (current) attach(current, publication, false);
@@ -920,38 +921,14 @@ export function createSupervisor<O extends ConnectRelayOptions>(
         const state = current?.publications.get(publication);
         return state ? [...state.namespace] : undefined;
       },
-      registerTrack: typedRegister((trackOptions) => {
-        if (typeof trackOptions !== 'object' || trackOptions === null) {
-          throw new TypeError('registerTrack takes an options object');
-        }
-        const { track, trackProperties, writeTimeoutMs = 10_000 } = trackOptions;
-        const name = trackName(track);
-        trackPropertyPairs(trackProperties);
-        assertTimeoutMs('writeTimeoutMs', writeTimeoutMs);
-        if (stopped || publication.closed) throw closedError();
-        if (publication.names.has(name)) {
-          throw new RangeError('Track name is already registered on this supervised publication');
-        }
-        const properties = trackProperties?.map(({ type, value }) => ({
-          type,
-          // Copied now: every generation registers the track again, after the caller may have reused its buffers.
-          value:
-            typeof value === 'number'
-              ? value
-              : new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice(),
-        }));
-        const supervised = new SupervisedTrack(
-          { track: name, writeTimeoutMs, ...(properties ? { trackProperties: properties } : {}) },
-          () => publication.tracks.delete(name),
-          // One namespace across connections is one track to its subscribers: its Group IDs carry on.
-          !publication.generations,
-        );
-        publication.tracks.set(name, supervised);
-        publication.names.add(name);
-        const state = current?.publications.get(publication);
-        if (state) supervised.bind(state);
-        return supervised.writer;
-      }),
+      registerTrack: register(
+        publication.tracks,
+        generations,
+        () => current?.publications.get(publication),
+        () => {
+          if (stopped || publication.closed) throw closedError();
+        },
+      ),
       close() {
         closing ??= (async () => {
           publication.closed = true;

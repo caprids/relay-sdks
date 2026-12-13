@@ -19,6 +19,7 @@ import {
   type RelayPublisher,
   type RelayTrackWriter,
 } from './publish.js';
+import { registerSupervisedTracks } from './supervised-track.js';
 import {
   backoffOptions,
   goawayHostOption,
@@ -231,7 +232,7 @@ export async function superviseRelayPublisher(
       diagnostics: reporting,
     },
   );
-  const publication = supervisor.publish(root, generations);
+  const publication = supervisor.publish(root, registerSupervisedTracks, generations);
   await supervisor.start();
 
   return asyncDisposable<SupervisedPublisher>({

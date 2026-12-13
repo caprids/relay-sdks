@@ -62,7 +62,10 @@ describe('loadWasmOpus({ nativeBase64 })', () => {
     try {
       vi.resetModules();
       const fresh = await import('../packages/moq-media/src/opus-decoder.js');
-      const decoder = (await fresh.loadWasmOpus({ nativeBase64: true })).createDecoder(48_000, 1);
+      // A player joining while warm-up is fetching the chunk shares the in-flight load.
+      const warming = fresh.loadWasmOpus({ nativeBase64: true });
+      expect(fresh.loadWasmOpus()).toBe(warming);
+      const decoder = (await warming).createDecoder(48_000, 1);
       expect(decoder.conceal(960)[0]).toHaveLength(960);
       decoder.close();
       expect(calls).toHaveLength(1);

@@ -1,0 +1,96 @@
+// Run after pnpm build. Bundle each consumer independently so shared dependencies count in every budget.
+import { relative } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import { build } from 'esbuild';
+
+const core = `export * from '@caprid/relay';`;
+const helpers = `${core}
+  export * from '@caprid/relay/media';
+  export * from '@caprid/relay/diagnostics';`;
+const consumers = [
+  {
+    name: 'JSON subscriber',
+    budget: 25_000,
+    subscriber: true,
+    contents: `import { connectRelaySubscriber, readJSON } from '@caprid/relay';
+      export async function start(getToken, namespace, track, receive) {
+        const subscriber = await connectRelaySubscriber({ getToken });
+        subscriber.subscribe({ namespace, track }, {
+          onObject(object) { if (object.status === 'normal') receive(readJSON(object)); }
+        });
+        return subscriber;
+      }`,
+  },
+  {
+    name: 'Supervised JSON subscriber',
+    budget: 42_000,
+    subscriber: true,
+    contents: `import { connectSupervisedSubscriber, readJSON } from '@caprid/relay';
+      export async function start(getToken, namespace, track, receive) {
+        const subscriber = await connectSupervisedSubscriber({ getToken });
+        subscriber.want('data', { namespace, track }, {
+          onObject(object) { if (object.status === 'normal') receive(readJSON(object)); }
+        });
+        return subscriber;
+      }`,
+  },
+  { name: 'Core', budget: 60_000, contents: core },
+  { name: 'Core + helpers', budget: 75_000, contents: helpers },
+  {
+    name: 'Audio/video application',
+    budget: 80_000,
+    players: true,
+    contents: `export { connectSupervisedRelay, readJSON } from '@caprid/relay';
+      export { createFrameReader, createFrameWriter, createPresenceView, publishPresence } from '@caprid/relay/media';
+      export { createDiagnostics, publishDiagnostics } from '@caprid/relay/diagnostics';
+      export { createAudioPlayer, createVideoPlayer, canvasRenderer, parseMsfCatalog } from '@caprid/moq-media';`,
+  },
+];
+
+for (const { name, budget, contents, subscriber, players } of consumers) {
+  const { metafile, outputFiles } = await build({
+    stdin: { contents, resolveDir: process.cwd() },
+    bundle: true,
+    platform: 'browser',
+    target: 'es2022',
+    format: 'esm',
+    minify: true,
+    legalComments: 'none',
+    splitting: true,
+    outdir: 'out',
+    write: false,
+    metafile: true,
+  });
+  // Count the entry and its static imports, not lazy chunks (or unused dynamic imports esbuild emitted).
+  const initial = new Set();
+  function visit(path) {
+    if (initial.has(path)) return;
+    initial.add(path);
+    for (const dependency of metafile.outputs[path].imports) {
+      if (dependency.kind !== 'dynamic-import') visit(dependency.path);
+    }
+  }
+  for (const [path, output] of Object.entries(metafile.outputs)) {
+    if (output.entryPoint === '<stdin>') visit(path);
+  }
+  let gzip = 0;
+  const violations = [];
+  for (const file of outputFiles) {
+    const path = relative(process.cwd(), file.path).replaceAll('\\', '/');
+    if (!initial.has(path)) continue;
+    gzip += gzipSync(file.contents, { level: 9 }).length;
+    for (const [input, { bytesInOutput }] of Object.entries(metafile.outputs[path].inputs)) {
+      if (!bytesInOutput) continue;
+      if (input.endsWith('-wasm.js') || (!players && input.includes('/moq-media/'))) violations.push(input);
+      if (subscriber && /\/(publish|publish-session|write-slot|subgroup-writer)\.js$/.test(input))
+        violations.push(input);
+    }
+  }
+  if (!gzip) throw new Error(`${name}: missing entry bundle`);
+  console.log(`${name}: ${gzip} / ${budget} gzip bytes`);
+  if (gzip > budget || violations.length > 0) {
+    process.exitCode = 1;
+    if (gzip > budget) console.error(`${name}: over budget by ${gzip - budget} bytes`);
+    if (violations.length > 0) console.error(`${name}: unexpected initial modules: ${violations.join(', ')}`);
+  }
+}
