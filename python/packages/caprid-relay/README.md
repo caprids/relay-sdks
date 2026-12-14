@@ -85,8 +85,8 @@ draft 22 (`moqt-22`) with draft 20 (`moqt-20`) as an offered fallback.
 ## Documentation
 
 - [Quickstart](https://www.caprid.com/docs/getting-started/quickstart/) and
-  [Relay guides](https://www.caprid.com/docs/relay/connecting/): connecting, pub/sub, discovery,
-  switching tracks, control & telemetry, errors & recovery, and Python media.
+  [Relay guides](https://www.caprid.com/docs/relay/connecting/): connecting, tokens & paths,
+  pub/sub, discovery, switching tracks, control & telemetry, errors & recovery, and Python media.
 - [Python API reference](https://www.caprid.com/docs/reference/python/caprid_relay/): generated from the source.
 - [Shared specification](https://www.caprid.com/docs/spec/): protocol pins, behavior contract, and
   test vectors every Relay SDK implements.
