@@ -1,6 +1,9 @@
 import {
   audioTrackFromDecoderConfig,
+  avcCodecString,
+  buildMsfCatalog,
   chunkToLocFrame,
+  correctAvcLevel,
   LOC_AUDIO_CONFIG,
   LOC_TIMESTAMP,
   LOC_VIDEO_CONFIG,
@@ -31,6 +34,77 @@ it('rejects Annex B, unsupported codecs, and non-four-byte NAL framing before ad
   const shortLengths = avcc.slice();
   shortLengths[4] = 0xfd;
   expect(() => videoTrackFromDecoderConfig({ ...config, description: shortLengths })).toThrow(/four-byte/);
+});
+
+describe('an H.264 level the standard does not define', () => {
+  // Chrome on macOS encodes small renditions with level_idc 1; the avcC header and its SPS both carry it.
+  const levelOne = Uint8Array.from(Buffer.from('0142c001ffe1000a6742c001da05067e784001000468ce3c80', 'hex'));
+  const levelsOf = (record: Uint8Array) => [record[3], record[8 + 3]];
+
+  it('is refused by avcCodecString, naming the level', () => {
+    expect(() => avcCodecString(levelOne)).toThrow(/level_idc 1\b/);
+  });
+
+  it('is corrected in the codec string at 60 fps, keeping the description exact for the catalog', () => {
+    const video = videoTrackFromDecoderConfig({ ...config, codedWidth: 160, codedHeight: 120, description: levelOne });
+    expect(video.codec).toBe('avc1.42C00C');
+    expect(video.initData).toEqual(levelOne);
+  });
+
+  it('is corrected by the catalog for the frame rate a caller spreads in', () => {
+    const video = videoTrackFromDecoderConfig({ ...config, codedWidth: 160, codedHeight: 120, description: levelOne });
+    const catalog = JSON.parse(
+      new TextDecoder().decode(buildMsfCatalog({ namespace: ['ns'], video: { ...video, framerate: 120 } })),
+    );
+    const initData = Buffer.from(catalog.initDataList[0].data, 'base64');
+    expect(catalog.tracks[0].codec).toBe('avc1.42C00D');
+    expect(levelsOf(initData)).toEqual([0x0d, 0x0d]);
+  });
+
+  it.each([
+    [160, 120, 30, 0x0b],
+    [160, 120, 15, 0x0a],
+    [320, 180, 30, 0x0d],
+    [1280, 720, 30, 0x1f],
+    [1920, 1080, 60, 0x2a],
+  ])('picks the lowest level that fits %sx%s at %s fps', (width, height, framerate, level) => {
+    expect(levelsOf(correctAvcLevel(levelOne, { width, height, framerate }))).toEqual([level, level]);
+  });
+
+  it('skips level 11 when constraint_set3 makes it mean level 1b', () => {
+    const record = levelOne.slice();
+    record[2] = record[8 + 2] = 0xd0;
+    expect(levelsOf(correctAvcLevel(record, { width: 160, height: 120, framerate: 30 }))).toEqual([0x0c, 0x0c]);
+  });
+
+  it('skips level 11 when only an SPS sets constraint_set3', () => {
+    const record = levelOne.slice();
+    record[8 + 2] = 0xd0;
+    expect(levelsOf(correctAvcLevel(record, { width: 160, height: 120, framerate: 30 }))).toEqual([0x0c, 0x0c]);
+  });
+
+  it('leaves a Node Buffer it was given untouched', () => {
+    const buffer = Buffer.from(levelOne);
+    correctAvcLevel(buffer, { width: 160, height: 120, framerate: 30 });
+    expect(new Uint8Array(buffer)).toEqual(levelOne);
+  });
+
+  it('corrects level 0 and leaves a defined level alone', () => {
+    const zero = levelOne.slice();
+    zero[3] = zero[8 + 3] = 0;
+    expect(levelsOf(correctAvcLevel(zero, { width: 160, height: 120, framerate: 15 }))).toEqual([0x0a, 0x0a]);
+    expect(correctAvcLevel(avcc, { width: 7680, height: 4320 })).toBe(avcc);
+  });
+
+  it('cannot be corrected by a catalog that states no frame size', () => {
+    expect(() => buildMsfCatalog({ namespace: ['ns'], video: { codec: 'avc1', initData: levelOne } })).toThrow(
+      /level_idc 1\b/,
+    );
+  });
+
+  it('throws when no level fits the frame', () => {
+    expect(() => correctAvcLevel(levelOne, { width: 16384, height: 16384, framerate: 30 })).toThrow(/16384x16384/);
+  });
 });
 
 describe('video orientation from a decoder config', () => {

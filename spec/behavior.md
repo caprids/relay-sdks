@@ -2260,6 +2260,16 @@ to both languages.
   rejected until their SPS-derived chroma/bit-depth extension fields are implemented. Encoder-generated
   avcC records of other profiles can still be passed to the catalog builder. The extension requirement
   is reflected in [FFmpeg's avcC writer](https://patches.ffmpeg.org/doxygen/4.4/avc_8c_source.html).
+- The avcC codec string refuses a `level_idc` that ITU-T H.264 Table A-1 does not define (anything
+  but 9, 10–13, 20–22, 30–32, 40–42, 50–52 and 60–62), since no decoder accepts it. Chrome on macOS
+  writes `level_idc` 1 for small renditions. `correctAvcLevel` / `correct_avc_level` replace such a
+  level, in the avcC header and the level byte of each SPS in it, with the lowest Table A-1 level
+  whose MaxFS, MaxMBPS and per-dimension limit fit the coded size and frame rate (60 fps when
+  unknown), skipping level 11 where `constraint_set3_flag` would make it mean 1b. A defined level is
+  never changed. Both catalog builders apply it to the advertised init data and codec string; a
+  catalog track with an undefined level and no `width` and `height` is rejected. TypeScript's
+  `videoTrackFromDecoderConfig` corrects only its codec string (at 60 fps) and keeps the init data
+  exact, so the catalog corrects it for the frame rate a caller adds.
 - TypeScript consumes encoder/demuxer-provided avcC or hvcC and length-prefixed packets, and exposes
   only `avcCodecString`, `hevcCodecString` and `aacCodecString` for header inspection. It does not
   expose Annex B parsing or construction APIs. `@caprid/moq-media` maps standard WebCodecs decoder

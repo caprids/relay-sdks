@@ -7,6 +7,14 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: `buildMsfCatalog` now fixes an H.264 level that the standard doesn't define. Chrome on macOS
+  can encode small renditions with `level_idc` 1, and viewers' decoders refused the resulting `avc1.420001` codec
+  string. The advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the
+  track's `width`, `height` and `framerate`, or 60 fps when `framerate` is unset. `videoTrackFromDecoderConfig`
+  returns a codec string with the level fixed for 60 fps and leaves the init data exact for the catalog to fix. The new
+  `correctAvcLevel` export does the same for your own avcC. `avcCodecString` now throws on an undefined level instead
+  of returning a string that no decoder accepts, and `buildMsfCatalog` throws if such a track has no `width` and
+  `height`.
 - `@caprid/moq-media`: with code splitting enabled, the audio player now loads the libopus decoder (about 78 KB
   gzipped) when you call `warmAudioPlayer` or `createAudioPlayer` rather than when you import the player. Deploy
   the generated chunk alongside your entry bundle. For AAC-only playback, pass `lossConcealment: false` to both

@@ -82,7 +82,7 @@ export {
 } from './echo-loopback.js';
 export { createFrameHold, type FrameHold, type FrameHoldStats } from './frame-hold.js';
 export { GTCRN_WASM_VERSION, type GtcrnEngineOptions, type GtcrnWasmSource, gtcrnEngine } from './gtcrn.js';
-export { avcCodecString } from './h264.js';
+export { type AvcLevelFrame, avcCodecString, correctAvcLevel } from './h264.js';
 export { hevcCodecString } from './h265.js';
 export { buildInterrupt, INTERRUPT_TRACK, type Interrupt, type InterruptInput, parseInterrupt } from './interrupt.js';
 export {

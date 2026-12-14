@@ -101,12 +101,118 @@ def build_avcc(sps: Sequence[bytes], pps: Sequence[bytes]) -> bytes:
     return bytes(record)
 
 
-def avc_codec_string(avcc: bytes) -> str:
-    """The ``avc1.PPCCLL`` WebCodecs codec string an avcC declares (RFC 6381 §3.3)."""
+# The level_idc values H.264 defines, with each level's MaxMBPS (macroblocks per second) and MaxFS
+# (macroblocks per frame), from ITU-T H.264 Table A-1. Level 1b is level_idc 9, or 11 with
+# constraint_set3_flag in Baseline, Main and Extended; correction never picks it.
+_AVC_LEVELS: tuple[tuple[int, int, int], ...] = (
+    (10, 1485, 99),
+    (11, 3000, 396),
+    (12, 6000, 396),
+    (13, 11880, 396),
+    (20, 11880, 396),
+    (21, 19800, 792),
+    (22, 20250, 1620),
+    (30, 40500, 1620),
+    (31, 108000, 3600),
+    (32, 216000, 5120),
+    (40, 245760, 8192),
+    (41, 245760, 8192),
+    (42, 522240, 8704),
+    (50, 589824, 22080),
+    (51, 983040, 36864),
+    (52, 2073600, 36864),
+    (60, 4177920, 139264),
+    (61, 8355840, 139264),
+    (62, 16711680, 139264),
+)
+_DEFINED_LEVELS = frozenset({9, *(level for level, _, _ in _AVC_LEVELS)})
+# The frame rate correct_avc_level assumes when it is not told one: overstating a level is harmless.
+_ASSUMED_FRAMERATE = 60.0
+
+
+def _check_avc_record(avcc: bytes) -> None:
     if len(avcc) < 4 or avcc[0] != 1:
         raise ValueError("not an AVCDecoderConfigurationRecord")
 
+
+def _sps_offsets(avcc: bytes) -> list[int]:
+    """Where each well-formed SPS in an avcC starts.
+
+    An SPS opens with its NAL header, profile_idc, constraint flags and level_idc: fixed bytes that
+    come before any emulation prevention, so they can be read and patched in place.
+    """
+    offsets: list[int] = []
+    offset = 6
+    count = avcc[5] & 0x1F if len(avcc) > 5 else 0
+    while count > 0 and offset + 2 <= len(avcc):
+        length = int.from_bytes(avcc[offset : offset + 2], "big")
+        sps = offset + 2
+        if length >= 4 and sps + length <= len(avcc) and nal_unit_type(avcc[sps:]) == NAL_SPS:
+            offsets.append(sps)
+        offset = sps + length
+        count -= 1
+    return offsets
+
+
+def avc_codec_string(avcc: bytes) -> str:
+    """The ``avc1.PPCCLL`` WebCodecs codec string an avcC declares (RFC 6381 §3.3).
+
+    Raises ``ValueError`` on a ``level_idc`` H.264 does not define, since no decoder accepts the
+    codec string it would make; :func:`correct_avc_level` replaces such a level.
+    """
+    _check_avc_record(avcc)
+    if avcc[3] not in _DEFINED_LEVELS:
+        raise ValueError(
+            f"avcC declares H.264 level_idc {avcc[3]}, which H.264 does not define; correct it with correct_avc_level"
+        )
+
     return "avc1." + "".join(f"{byte:02X}" for byte in avcc[1:4])
+
+
+def correct_avc_level(avcc: bytes, *, width: int, height: int, framerate: float | None = None) -> bytes:
+    """An avcC whose H.264 level is one decoders accept.
+
+    A record whose ``level_idc`` H.264 defines comes back as is. One whose level it does not define,
+    as Chrome on macOS writes for small renditions (level_idc 1), comes back as a copy carrying the
+    lowest level whose frame size and macroblock rate fit ``width`` x ``height`` (coded pixels) at
+    ``framerate`` (60 when ``None``), in the record's header and in every SPS it holds. Parameter sets
+    repeated in the stream itself (``avc3``) are not rewritten. Raises ``ValueError`` when no level fits.
+    """
+    _check_avc_record(avcc)
+    level = avcc[3]
+    if level in _DEFINED_LEVELS:
+        return avcc
+
+    rate = _ASSUMED_FRAMERATE if framerate is None else framerate
+    if not (width > 0 and height > 0 and 0 < rate < float("inf")):
+        raise ValueError(f"cannot correct H.264 level_idc {level} without a positive frame size and rate")
+
+    width_mbs = -(-width // 16)
+    height_mbs = -(-height // 16)
+    frame_mbs = width_mbs * height_mbs
+    sps_offsets = _sps_offsets(avcc)
+    # Level 11 means 1b in Baseline, Main and Extended when constraint_set3_flag is set, in the
+    # header or any SPS.
+    eleven_is_one_b = any(avcc[at] in (66, 77, 88) and avcc[at + 1] & 0x10 for at in (1, *(o + 1 for o in sps_offsets)))
+    fit = next(
+        (
+            candidate
+            for candidate, max_mbps, max_fs in _AVC_LEVELS
+            if not (candidate == 11 and eleven_is_one_b)
+            and frame_mbs <= max_fs
+            and frame_mbs * rate <= max_mbps
+            # Table A-1 note: neither dimension may exceed sqrt(8 * MaxFS) macroblocks.
+            and max(width_mbs, height_mbs) ** 2 <= 8 * max_fs
+        ),
+        None,
+    )
+    if fit is None:
+        raise ValueError(f"no H.264 level fits {width}x{height} at {rate:g} fps (avcC declares level_idc {level})")
+
+    corrected = bytearray(avcc)
+    for at in (3, *(offset + 3 for offset in sps_offsets)):
+        corrected[at] = fit
+    return bytes(corrected)
 
 
 @dataclass(frozen=True, slots=True)

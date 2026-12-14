@@ -2,7 +2,7 @@
 
 import { parseAudioSpecificConfig } from './aac.js';
 import type { AudioTrackInfo, VideoTrackInfo } from './catalog.js';
-import { avcCodecString } from './h264.js';
+import { avcCodecString, correctAvcLevel } from './h264.js';
 import { hevcCodecString, hevcHasParameterSets, parseHevcConfigurationRecord } from './h265.js';
 import { type LocPropertiesOptions, locProperties } from './loc.js';
 import type { MsfAudioCatalogTrack, MsfVideoCatalogTrack } from './parse-catalog.js';
@@ -53,8 +53,10 @@ function avcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderConf
   }
   const sampleEntry = options.sampleEntry ?? config.codec.slice(0, 4);
   if (sampleEntry !== 'avc1' && sampleEntry !== 'avc3') throw new Error(`AVC cannot come from a ${sampleEntry} entry`);
-  const codec = sampleEntry + avcCodecString(initData).slice(4);
-  return { codec, ...positiveDimensions(config, 'AVC'), initData, ...orientationOf(config) };
+  const dimensions = positiveDimensions(config, 'AVC');
+  // The init data stays exact: buildMsfCatalog corrects an undefined level with the frame rate a caller adds.
+  const codec = sampleEntry + avcCodecString(correctAvcLevel(initData, dimensions)).slice(4);
+  return { codec, ...dimensions, initData, ...orientationOf(config) };
 }
 
 function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderConfigOptions): VideoTrackInfo {
@@ -84,8 +86,10 @@ function hevcTrack(config: VideoDecoderConfig, options: VideoTrackFromDecoderCon
 /**
  * Map a WebCodecs (or Mediabunny) video decoder config for AVC (`avc1`, `avc3`) or HEVC (`hvc1`, `hev1`). The
  * description, an avcC or hvcC with four-byte NAL lengths, is copied as the init data and the codec string is derived
- * from it; encoded packets must already be length-prefixed, since nothing converts Annex B. For HEVC the framerate
- * comes from the hvcC's average frame rate when it states one; otherwise, as for AVC, the result has none, and a caller
+ * from it. An H.264 level the standard does not define, as Chrome on macOS writes for small renditions, is replaced in
+ * the codec string by the lowest level that fits the coded size at 60 fps (see `correctAvcLevel`); the init data keeps
+ * the encoder's bytes, and `buildMsfCatalog` corrects them for the track's `framerate` when it advertises the track.
+ * Encoded packets must already be length-prefixed, since nothing converts Annex B. For HEVC the framerate comes from the hvcC's average frame rate when it states one; otherwise, as for AVC, the result has none, and a caller
  * that knows it spreads it in. The config's `rotation` and `flip`, when set, are kept. An HEVC stream with Dolby Vision metadata maps as plain HEVC: the Dolby Vision
  * configuration box is not read, and its RPU NAL units stay in the payloads for a decoder to skip.
  */

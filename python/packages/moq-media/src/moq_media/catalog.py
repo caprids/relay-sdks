@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Literal, TypedDict
 
-from .h264 import avc_codec_string
+from .h264 import avc_codec_string, correct_avc_level
 from .loc import AUDIO_TRACK, MEDIA_TIMELINE_TRACK, VIDEO_TRACK
 
 MSF_CATALOG_VERSION = "draft-01"
@@ -23,8 +23,11 @@ class VideoTrackInfo:
 
     An ``avc1`` or ``avc3`` track needs non-empty ``init_data``: the codec string's profile and level
     come from the avcC, and :func:`build_msf_catalog` raises ``ValueError`` without it. Build the
-    catalog once the encoder or demuxer has produced the decoder config. Fields left as ``None`` are
-    omitted from the catalog.
+    catalog once the encoder or demuxer has produced the decoder config. An avcC whose level H.264
+    does not define is advertised with the lowest level that fits ``width``, ``height`` and
+    ``framerate`` (60 fps when ``None``), as :func:`correct_avc_level` returns it; without ``width``
+    and ``height`` the builder raises ``ValueError``. Fields left as ``None`` are omitted from the
+    catalog.
     """
 
     name: str = VIDEO_TRACK
@@ -189,13 +192,19 @@ def build_msf_catalog(
             if h264 and not track.init_data:
                 raise ValueError(f"{track.codec} video needs init_data (its avcC): the codec string is derived from it")
             codec = track.codec
-            if h264 and track.init_data is not None:
-                codec = track.codec.split(".")[0] + avc_codec_string(track.init_data)[4:]
+            init_data = track.init_data
+            if h264 and init_data is not None:
+                # An undefined H.264 level (Chrome on macOS writes level_idc 1 for small renditions)
+                # becomes one that fits.
+                init_data = correct_avc_level(
+                    init_data, width=track.width or 0, height=track.height or 0, framerate=track.framerate or None
+                )
+                codec = track.codec.split(".")[0] + avc_codec_string(init_data)[4:]
             tracks.append(
                 _prune(
                     {
                         **shared,
-                        **register_init_data(track.name, track.init_data),
+                        **register_init_data(track.name, init_data),
                         "name": track.name,
                         "role": "video",
                         **groups,

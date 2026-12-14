@@ -1,5 +1,5 @@
 /** Independent LOC/MSF catalogs, adapted from Video.js build-catalog.ts. */
-import { avcCodecString } from './h264.js';
+import { avcCodecString, correctAvcLevel } from './h264.js';
 import { AUDIO_TRACK, MEDIA_TIMELINE_TRACK, VIDEO_TRACK } from './loc.js';
 /** Version emitted — the newest version `parseMsfCatalog` accepts. */
 export const MSF_CATALOG_VERSION = 'draft-01';
@@ -7,7 +7,9 @@ export const MSF_CATALOG_VERSION = 'draft-01';
 /**
  * The video track {@link buildMsfCatalog} advertises. An H.264 (`avc1`/`avc3`) track needs `initData`: its codec
  * string is derived from the avcC record, and the builder throws without it. Build the catalog once the encoder or
- * demuxer has produced the decoder config, not before.
+ * demuxer has produced the decoder config, not before. An avcC whose level H.264 does not define is advertised with the
+ * lowest level that fits `width`, `height` and `framerate` (60 fps when unset), as {@link correctAvcLevel} returns it;
+ * without `width` and `height` the builder throws.
  */
 export interface VideoTrackInfo {
   /** Track name. Default {@link VIDEO_TRACK}. */
@@ -284,12 +286,17 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
       const h264 = /^(avc1|avc3)(\.|$)/.test(track.codec);
       if (h264 && (track.initData === undefined || track.initData.length === 0))
         throw new TypeError(`${track.codec} video needs initData (its avcC): the codec string is derived from it`);
-      const codec =
-        h264 && track.initData ? track.codec.slice(0, 4) + avcCodecString(track.initData).slice(4) : track.codec;
+      // An undefined H.264 level (Chrome on macOS writes level_idc 1 for small renditions) becomes one that fits.
+      const { width = 0, height = 0, framerate } = track;
+      const initData =
+        h264 && track.initData
+          ? correctAvcLevel(track.initData, { width, height, ...(framerate ? { framerate } : {}) })
+          : track.initData;
+      const codec = h264 && initData ? track.codec.slice(0, 4) + avcCodecString(initData).slice(4) : track.codec;
       tracks.push(
         pruneUndefined({
           ...shared,
-          ...registerInitData(initDataList, track.name, track.initData),
+          ...registerInitData(initDataList, track.name, initData),
           name: track.name,
           role: 'video',
           ...groups,

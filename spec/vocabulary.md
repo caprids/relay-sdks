@@ -780,6 +780,7 @@ language-specific names of the original examples, and the table maps them.
 | Extract SPS/PPS | — (Python only) | `extract_parameter_sets` |
 | Build avcC | — (Python only) | `build_avcc` |
 | Codec string from avcC header | `avcCodecString` | `avc_codec_string` |
+| Replace an undefined H.264 level | `correctAvcLevel(avcc, { width, height, framerate? })` | `correct_avc_level(avcc, *, width, height, framerate=None)` |
 | Codec string from hvcC header | `hevcCodecString(hvcc, sampleEntry?)` | — (TypeScript only) |
 | Codec string from AudioSpecificConfig | `aacCodecString` | — (TypeScript only) |
 | Convert Annex B access unit | — (Python only) | `annexb_to_avcc` |
