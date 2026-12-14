@@ -33,10 +33,14 @@ reached it. On the playback side, the Video.js adapter repeats about 1,200 lines
   catalog follows. A video track may carry renditions (an `altGroup` inside its feed). The API and the
   catalog layout have room for renditions from the first release, but they ship later.
 - **Supervised by default.** The publish side takes the `registerTrack`/`closed` slice that both a
-  `RelayPublisher` and a `SupervisedPublisher` have. On each new generation it keeps its encoders,
-  forces a keyframe, starts a new broadcast clock, and serves a catalog that names that generation's
-  namespace. Encoder errors and decoder-configuration changes rebuild the encoder and update the
-  catalog instead of ending the broadcast.
+  `RelayPublisher` and a `SupervisedPublisher` have. Its encoders keep running across generations, and
+  each writer resumes at a keyframe. Every catalog names the namespace it is served on. For that,
+  `@caprid/relay/media` first gains per-subscription documents (a service builds each relay
+  subscription's bytes from the namespace it arrived on) and the group's namespace in a frame outcome.
+  This is because a generation callback is not the point at which a rotation has moved every track.
+  Encoder errors rebuild the encoder. A changed decoder configuration moves the track to a new name
+  (msf-01 §5.3) instead of ending the broadcast. Track names are never reused, so the package
+  numbers revisions.
 - **The package sets defaults, and every one can be overridden.** These are H.264 Constrained Baseline,
   with the level chosen from size and rate and corrected by `correctAvcLevel`, a bitrate scaled from
   pixels × frame rate, and Opus voice settings (voip, 20 ms, DTX, 32 kbps mono). The application still
@@ -69,6 +73,9 @@ reached it. On the playback side, the Video.js adapter repeats about 1,200 lines
 
 ## Consequences
 
+- `@caprid/relay/media` gains per-subscription documents in the catalog and document services, and the
+  group's namespace in a frame outcome, before the package's first slice. Python mirrors both, since
+  they are product-package behavior.
 - `spec/media-layer.md` gains a fourth tier in "Where the line goes", a section for the package, and
   a third home in "Package placement". `spec/vocabulary.md` gains the browser media names.
   `spec/behavior.md` gains the testable rules when the first slice ships.

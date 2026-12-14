@@ -2075,7 +2075,7 @@ const broadcast = publishBroadcast(publisher, {
 });
 broadcast.addFeed('screen', { video: screen, audio: tabAudio }); // a catalog update
 broadcast.feed('main').replace('video', null);                   // mute: stop encoding, keep the catalog entry
-broadcast.feed('main').replace('video', otherCamera);            // device switch, same track
+broadcast.feed('main').replace('video', otherCamera);            // device switch, see below
 broadcast.removeFeed('screen');                                  // ends its tracks, a catalog update
 broadcast.stats; broadcast.closed; broadcast.close();
 ```
@@ -2096,31 +2096,64 @@ catalogs that `watchBroadcast` names the same way.
 | Video and audio of any other feed `F` | `F-video`, `F-audio` |
 | Rendition `R` of a video track `T` | `T-R`, with `R` defaulting to `<height>p`: `video-360p`, `screen-video-720p` |
 
-Feed and rendition names are lowercase ASCII letters and digits, so a name splits at its hyphens
-unambiguously. Each track also carries the feed name as its msf-01 §5.2.10 `label`. A viewer groups
-tracks by `renderGroup`, not by parsing names. It takes a feed's name from its tracks' `label`, then
-from the convention above, and otherwise names it `group-<n>`. The catalog builder already refuses
-duplicate names. `addFeed` refuses a name already in use.
+| A replacement of any of these (see below) | the name followed by `-<n>`, `n` counting from 2: `video-2`, `screen-audio-3`, `video-360p-2` |
+
+Feed and rendition names are lowercase ASCII letters and digits, and not all digits, because an
+all-digit last field is a replacement's revision. `video` and `audio` are not feed names. With those
+rules no two of the names above are the same string, and a name splits at its hyphens one way only.
+Each track also carries the feed name as its msf-01 §5.2.10 `label`. A viewer groups tracks by
+`renderGroup`, not by parsing names. It takes a feed's name from its tracks' `label`, then from the
+convention above, and otherwise names it `group-<n>`. `addFeed` refuses a feed name in use.
+
+**Names are never reused.** A track name is not reused on a connection, and a supervised
+publisher's registrations outlive its connections (behavior.md, "Supervised connections"). So the
+package keeps a revision counter per name for the broadcast's life. A track whose decoding changes
+moves to its next revision as [track replacement](#track-replacement) describes: register the new
+name, list it in place of the old in the next catalog, close the old track. msf-01 §5.3 makes a
+changed codec, init data or size a new track. That covers:
+
+- `replace(kind, track)` only when the configuration has to change, such as a new size the
+  application asks for. The package scales a new track's frames to the configured coded size, so a
+  camera switch normally keeps the encoder, its decoder configuration and the track name.
+- an encoder rebuilt after an error, whose decoder configuration differs from the old one;
+- a feed removed and added again under the same name, whose tracks start at the next revision
+  (`screen-video-2`).
+
+A viewer follows a replacement through `findReplacementTrack`.
 
 ### Generations
 
 The publish side takes the `registerTrack` and `closed` slice of a publisher, which a
-`RelayPublisher` and a `SupervisedPublisher` both have. With a plain publisher, `closed` ends the
-broadcast. With a supervised one, each new generation is a new broadcast ([broadcast
-clock](#broadcast-clock-publisher)), and on `onGeneration` the package:
+`RelayPublisher` and a `SupervisedPublisher` both have. The returned `SupervisedPublisher` does not
+report its generations, and its track writers move to a new generation one at a time during a
+rotation, so a generation callback is not a point at which the whole broadcast has moved. The
+package therefore needs two additions to `@caprid/relay/media`, which ship first:
 
-- keeps its encoders running, and forces a keyframe on every video track;
-- starts a new broadcast clock and media timeline;
-- serves a catalog that names that generation's namespace in every track entry.
+- **Per-subscription documents.** The catalog and document services take a function of the
+  namespace the relay subscription arrived on, and build each subscription's bytes from it. A
+  generation's subscriptions get a catalog naming that generation, however far a rotation has got,
+  with no shared state to switch.
+- **The group's namespace in a frame outcome.** A frame writer's outcome for a frame that opened a
+  group says which namespace the group went out on, so the media timeline keeps its entries per
+  generation, as a timeline's group IDs are per generation.
 
-That last rule answers [#461](https://github.com/muxinc/relay-sdks/issues/461) for this package: a
-catalog always names the generation it is served on, never the root. A viewer wants the root with
-`generations: true` and resolves the catalog's namespace against the generation it is reading.
+With those, a catalog always names the namespace it is served on: a generation's namespace under a
+supervised publisher with generations (the default), the root under `generations: false`, and the
+publisher's namespace under a plain publisher. That answers
+[#461](https://github.com/muxinc/relay-sdks/issues/461) for this package. The watcher's
+`generations` option goes to its wants and defaults to `true`, as `want` does. A viewer of a plain
+publisher, or of a supervised one with `generations: false`, passes `false`. A want with
+`generations: true` finds nothing under such a root (behavior.md, "Supervised connections").
 
-An encoder error, or a decoder configuration that changes (a camera switch, a resized screen share),
-rebuilds the encoder and updates the catalog ([keeping the catalog
-current](#keeping-the-catalog-current)). Neither ends the broadcast. Only `close()`, an aborted
-signal, or a plain publisher's `closed` does.
+A writer that moves to a new generation resumes at the next keyframe, which the frame writer asks
+for, so the encoders keep running across reconnects and rotations. One broadcast clock serves the
+whole broadcast. Its timestamps are on the Unix-epoch timeline in every generation, and a player
+resets its playout clock at a restart or a move anyway ([broadcast clock](#broadcast-clock-publisher)).
+
+An encoder error rebuilds the encoder, and a changed decoder configuration moves the track to its
+next revision ([track names](#track-names)). Neither ends the broadcast. `close()`, an aborted
+signal, or the publisher's `closed` resolving does, for a plain publisher and a supervised one alike.
+A supervised publisher's `closed` resolves when its supervisor stops for good.
 
 ### Defaults
 
