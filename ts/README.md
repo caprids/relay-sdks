@@ -274,8 +274,8 @@ install matching versions. A release supports:
 ## Documentation
 
 - [Quickstart](https://www.caprid.com/docs/getting-started/quickstart/) and
-  [Relay guides](https://www.caprid.com/docs/relay/connecting/): connecting, pub/sub, discovery,
-  switching tracks, control & telemetry, errors & recovery, and browser media.
+  [Relay guides](https://www.caprid.com/docs/relay/connecting/): connecting, tokens & paths,
+  pub/sub, discovery, switching tracks, control & telemetry, errors & recovery, and browser media.
 - [TypeScript API reference](https://www.caprid.com/docs/reference/typescript/): generated from the
   source with TypeDoc.
 - [Shared specification](https://www.caprid.com/docs/spec/): protocol pins, behavior contract, and
