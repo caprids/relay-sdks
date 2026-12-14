@@ -45,12 +45,20 @@ describe('an H.264 level the standard does not define', () => {
     expect(() => avcCodecString(levelOne)).toThrow(/level_idc 1\b/);
   });
 
-  it('is corrected in the decoder description and codec string, assuming 60 fps', () => {
-    const description = levelOne.slice();
-    const video = videoTrackFromDecoderConfig({ ...config, codedWidth: 160, codedHeight: 120, description });
+  it('is corrected in the codec string at 60 fps, keeping the description exact for the catalog', () => {
+    const video = videoTrackFromDecoderConfig({ ...config, codedWidth: 160, codedHeight: 120, description: levelOne });
     expect(video.codec).toBe('avc1.42C00C');
-    expect(levelsOf(video.initData ?? new Uint8Array())).toEqual([0x0c, 0x0c]);
-    expect(description).toEqual(levelOne);
+    expect(video.initData).toEqual(levelOne);
+  });
+
+  it('is corrected by the catalog for the frame rate a caller spreads in', () => {
+    const video = videoTrackFromDecoderConfig({ ...config, codedWidth: 160, codedHeight: 120, description: levelOne });
+    const catalog = JSON.parse(
+      new TextDecoder().decode(buildMsfCatalog({ namespace: ['ns'], video: { ...video, framerate: 120 } })),
+    );
+    const initData = Buffer.from(catalog.initDataList[0].data, 'base64');
+    expect(catalog.tracks[0].codec).toBe('avc1.42C00D');
+    expect(levelsOf(initData)).toEqual([0x0d, 0x0d]);
   });
 
   it.each([

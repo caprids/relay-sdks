@@ -2266,8 +2266,10 @@ to both languages.
   level, in the avcC header and the level byte of each SPS in it, with the lowest Table A-1 level
   whose MaxFS, MaxMBPS and per-dimension limit fit the coded size and frame rate (60 fps when
   unknown), skipping level 11 where `constraint_set3_flag` would make it mean 1b. A defined level is
-  never changed. Both catalog builders and TypeScript's `videoTrackFromDecoderConfig` apply it; a
-  catalog track with an undefined level and no `width` and `height` is rejected.
+  never changed. Both catalog builders apply it to the advertised init data and codec string; a
+  catalog track with an undefined level and no `width` and `height` is rejected. TypeScript's
+  `videoTrackFromDecoderConfig` corrects only its codec string (at 60 fps) and keeps the init data
+  exact, so the catalog corrects it for the frame rate a caller adds.
 - TypeScript consumes encoder/demuxer-provided avcC or hvcC and length-prefixed packets, and exposes
   only `avcCodecString`, `hevcCodecString` and `aacCodecString` for header inspection. It does not
   expose Annex B parsing or construction APIs. `@caprid/moq-media` maps standard WebCodecs decoder
