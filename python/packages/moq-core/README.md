@@ -31,3 +31,8 @@ The distribution on PyPI is `caprid-moq-core`, and the import name is `moq_core`
 
 Before 1.0, a minor version can break the API. This package releases together with `caprid-relay` at
 the same version. See the [changelog](https://github.com/caprids/relay-sdks/blob/main/python/CHANGELOG.md).
+
+## Documentation
+
+- [Python API reference](https://www.caprid.com/docs/reference/python/moq_core/): generated from the
+  source.

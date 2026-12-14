@@ -134,6 +134,11 @@ names them. `pnpm check:boundaries`, run from `ts/`, checks that `npm/` and `nap
 Before 1.0, a minor version can break the API. This package and its platform packages release
 together with `@caprid/relay` at the same version; see the [changelog](https://github.com/caprids/relay-sdks/blob/main/ts/CHANGELOG.md).
 
+## Documentation
+
+- [TypeScript API reference](https://www.caprid.com/docs/reference/typescript/caprid/relay-quic/readme/): generated from
+  the source with TypeDoc.
+
 ## Building the addon
 
 To work on the crate, build the addon locally with Rust. The mise tasks bring the toolchain that `mise.toml` pins.
