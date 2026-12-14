@@ -10,7 +10,7 @@ If you need a single non-reconnecting connection for a short script or a custom 
 
 ## Connect with a Client token
 
-The SDK consumes short-lived Relay JWTs (**Client tokens**); it does not issue them. Mint a Client token through Switchboard's API or sign one in your backend with a signing key. Never put an API key in a client.
+The SDK consumes short-lived Relay JWTs (**Client tokens**); it does not issue them. Mint a Client token through Caprid's Switchboard API or sign one in your backend with a signing key. Never put an API key in a client.
 
 When you omit `url`, the SDK dials the hosted Relay (`https://relay.mux.global`) using the token's `root` claim as the path. Name namespaces relative to that root (for example `['rooms', '42']`, not `['org', 'rooms', '42']`).
 
