@@ -74,8 +74,9 @@ reached it. On the playback side, the Video.js adapter repeats about 1,200 lines
 ## Consequences
 
 - `@caprid/relay/media` gains per-subscription documents in the catalog and document services, and the
-  group's namespace in a frame outcome, before the package's first slice. Python mirrors both, since
-  they are product-package behavior.
+  group's namespace in a frame outcome, before the package's first slice. `findReplacementTrack`
+  follows a revision by name before it falls back to role and render group, so a replaced rendition
+  does not resolve to a sibling. Python mirrors all three.
 - `spec/media-layer.md` gains a fourth tier in "Where the line goes", a section for the package, and
   a third home in "Package placement". `spec/vocabulary.md` gains the browser media names.
   `spec/behavior.md` gains the testable rules when the first slice ships.

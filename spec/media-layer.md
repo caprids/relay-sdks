@@ -2119,7 +2119,20 @@ changed codec, init data or size a new track. That covers:
 - a feed removed and added again under the same name, whose tracks start at the next revision
   (`screen-video-2`).
 
-A viewer follows a replacement through `findReplacementTrack`.
+**Following a revision.** Today `findReplacementTrack` takes the first listed track with the
+current one's namespace, role and render group. That is ambiguous for renditions, which share all
+three and their `altGroup` too, so replacing `video-360p` could land on `video-720p`. The watcher
+follows a replacement in this order:
+
+1. A listed track with the same namespace and role whose name is the current one's base name (the
+   name without a trailing `-<n>`) followed by a higher revision: `video-360p` → `video-360p-2`.
+2. Otherwise, if the current track has no `altGroup`, today's rule: same namespace, role and render
+   group. This keeps catalogs from publishers that do not follow this convention working.
+3. Otherwise, there is no replacement. The rendition is gone, the feed's rendition list changes, and
+   the application picks again, as for any catalog update.
+
+`findReplacementTrack` / `find_replacement_track` take this rule in both languages as part of the
+prerequisite `@caprid/relay/media` and `@caprid/moq-media` work, with vectors.
 
 ### Generations
 
@@ -2223,7 +2236,7 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
 - **Restarts and failures.** A want restart resets that feed's players, and a rotation or move switches
   on the next keyframe. A decoder `DataError` is recoverable. A `NotSupportedError`, or a failure
   before the first decoded frame, is fatal for that feed. A catalog update that changes a track's
-  decoding reconfigures the decoder. A renamed track is followed through `findReplacementTrack`.
+  decoding reconfigures the decoder. A renamed track is followed as [following a revision](#track-names) describes.
 - **Ended is not stalled.** A feed is `stalled` when no frame was shown for about 1 s while
   playing. The broadcast is `ended` when its end catalog arrives or its root leaves the publishing
   roots. A feed is `ended` when a catalog update drops it.
