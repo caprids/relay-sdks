@@ -18,7 +18,7 @@ Every connection dials an HTTPS relay URL. The URL's path acts as a prefix for e
 - **Pass a room-rooted `url`.** Use `roomEndpoint` / `room_endpoint` (see [Choosing an endpoint](connecting.md#choosing-an-endpoint)) to dial a specific regional relay, a Self-hosted relay, or a sub-path under `root`. Namespaces are relative to the URL's path.
 - **Dial the bare host (`https://relay.mux.global`).** Namespaces are absolute and must include the `root` segments.
 
-The SDK sends namespace fields verbatim without splitting or joining on `/`. A connection cannot escape its URL path: a `..` field is treated as a literal segment, and dialing a URL path outside the token's grant fails at connect with `RelayError` code `UNAUTHORIZED`.
+The SDK sends namespace fields verbatim without splitting or joining on `/`. A connection cannot escape its URL path: a `..` field is treated as a literal segment, and dialing a URL path outside the token's grant fails at connect with `RelayError` code `UNAUTHORIZED` over WebTransport and native QUIC (over WebSocket, the relay refuses the upgrade and it surfaces as `TRANSPORT_ERROR` while connecting).
 
 ### Prefix matching rules
 
@@ -282,8 +282,8 @@ subscriber.want(
 - **Publishing with a `get`-only token fails fast.** Connecting and `registerTrack()` / `register_track()` still succeed, because the token is valid for the connection. As soon as you write (or await `announced` on a low-level publisher), the SDK sees that the JWT has `get` and no `put` and fails with `RelayError` code `NAMESPACE_NOT_SOLICITED` instead of waiting out the 10 s write deadline. On a supervised publisher, writes fail with `NAMESPACE_NOT_SOLICITED` rather than `RECONNECTING`, and the supervisor does not enter a reconnect loop.
 - **Publishing outside a non-empty `put` prefix fails at the write deadline.** The SDK does not match `put` prefixes locally. If `put` grants `["42/cams/ada"]` and you publish `['42', 'cams', 'bob']`, the relay solicits only `42/cams/ada` and writes to `bob` fail with `NAMESPACE_NOT_SOLICITED` when the write timeout expires.
 - **Discovering outside `get` stays silent.** `publishingRoots()` / `publishing_roots()` on a prefix outside `get` is accepted by the relay and reports an empty list with no error.
-- **Subscribing outside `get` fails per subscription.** `want()` / `subscribe()` reports a request error through `onError` / `on_error`.
-- **Dialing a URL path outside the token fails at connect.** Connecting fails with `RelayError` code `UNAUTHORIZED`.
+- **Subscribing outside `get` depends on `generations`.** A direct `subscribe()` or a `want()` without `generations` gets a request error through `onError` / `on_error`. A `want()` with `generations: true` / `generations=True` discovers a generation before subscribing; because discovery outside `get` stays empty, no subscription is made and the want waits silently with no error.
+- **Dialing a URL path outside the token fails at connect.** Over WebTransport and native QUIC, connecting fails with `RelayError` code `UNAUTHORIZED`. Over WebSocket, the relay refuses the upgrade and connecting fails with `TRANSPORT_ERROR`.
 
 ### Supervised publishers, generations, and catalogs
 
@@ -339,7 +339,9 @@ For more on how generations cut over make-before-break, see [Publishing and subs
 
 #### Which namespace a supervised publisher's catalog names
 
-An MSF catalog built with `buildMsfCatalog` / `build_msf_catalog` writes the `namespace` you pass into every track entry. Because a supervised publisher registers its `catalog` track once and re-serves the same catalog bytes across generations, pass the publisher's **root** namespace (`['ch', 'main']`), not a single generation's namespace.
+An MSF catalog built with `buildMsfCatalog` / `build_msf_catalog` writes the `namespace` you pass literally into every track entry, and `parseMsfCatalog` / `parse_msf_catalog` keeps explicit namespaces as written. Because a supervised publisher re-registers tracks on each generation without replaying writes, register the `catalog` track once and keep `createCatalogService(...).serve()` / `CatalogService(...).serve()` running to re-serve the catalog on each generation's demand. Pass the publisher's **root** namespace (`['ch', 'main']`) to the catalog builder, not a single generation's namespace.
+
+Catalog namespaces are relative to the publisher's URL path and are not translated between connections. If viewers dial a different URL path than the publisher (for example, a backend rooted at `acme` publishing `['games', '42']` to browsers rooted at `acme/games`), either give publisher and viewers the same root/URL path or translate the catalog's namespaces into the viewer's scope before subscribing.
 
 On the viewer, subscribe to the catalog track with `generations: true` / `generations=True`, parse it, and pass each track's `namespace` back into `want()` with `generations: true` / `generations=True`:
 
@@ -428,13 +430,13 @@ subscriber.want(
 
 <!-- /tabs -->
 
-Subscribing to `track.namespace` *without* `generations: true` / `generations=True` fails with `unroutable`, because the supervised publisher announces `['ch', 'main', '<generation>']` rather than `['ch', 'main']`. Normalizing a catalog entry that includes a generation segment back to `root` handles publishers that wrote a generation namespace into the catalog as well.
+If the catalog names the root (`['ch', 'main']`) and the publisher serves only generation children (`['ch', 'main', '<generation>']`), a `want()` without `generations: true` / `generations=True` never finds a publisher and keeps retrying internally. Pass `generations: true` / `generations=True` so the want discovers and follows the live generation, and normalize any catalog entry that names a specific generation back to `root`.
 
 ## Minting tokens
 
 The Relay SDKs consume Client tokens; they do not mint them. You have two options:
 
-- **Sign tokens in your backend (recommended for production).** Create a Signing key in Caprid's Switchboard and sign standard HS256 JWTs in your backend using the key's `kid` in the JWT header and its base64url-decoded `k` as the HMAC secret. Include your Caprid Namespace at the start of `root` (for example `"acme/games"`). Signing locally avoids a network round trip per viewer and keeps working if Switchboard is unreachable.
+- **Sign tokens in your backend (recommended for production).** Create a Signing key in Caprid's Switchboard and sign standard HS256 JWTs in your backend using the key's `kid` in the JWT header and its base64url-decoded `k` as the HMAC secret. Include your Caprid Namespace at the start of `root` (for example `"acme/games"`). A Signing key can only sign tokens within its own scope, which relays enforce on every connection (see [Credentials](https://www.caprid.com/docs/guides/credentials/)). Signing locally avoids a network round trip per viewer and keeps working if Switchboard is unreachable.
 - **Mint through Caprid's Switchboard API.** For testing or low-volume backends, call `POST /v1/namespaces/{namespace}/tokens` with your API key. Switchboard prepends your Namespace to `path` to build `root` and signs the JWT for you.
 
 Keep Client tokens short-lived (for example, one hour) and return a fresh token from `getToken` / `get_token` so supervised connections rotate seamlessly before `exp` (see [Token expiry and proactive rotation](connecting.md#token-expiry-and-proactive-rotation)).
