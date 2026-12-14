@@ -6,6 +6,13 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-moq-media`: `build_msf_catalog` now fixes an H.264 level that the standard doesn't define, such as the
+  `level_idc` 1 that Chrome on macOS can write for small renditions. Viewers' decoders refuse those codec strings. The
+  advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the track's
+  `width`, `height` and `framerate`, or 60 fps when `framerate` is unset. The new `correct_avc_level` does the same
+  for your own avcC. `avc_codec_string` (and so `H264Config.codec`) now raises `ValueError` on an undefined level,
+  and `build_msf_catalog` raises if such a track has no `width` and `height`.
+
 ## 0.8.0
 
 - **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind`, so checking

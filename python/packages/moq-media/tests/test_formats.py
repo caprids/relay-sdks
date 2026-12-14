@@ -14,12 +14,64 @@ from moq_media import (
     build_avcc,
     build_msf_catalog,
     compose_player_url,
+    correct_avc_level,
     encode_name_component,
     encode_namespace_name,
     extract_parameter_sets,
     iter_annexb_nal_units,
     loc_properties,
 )
+
+# Chrome on macOS encodes small renditions with level_idc 1; the avcC header and its SPS both carry it.
+LEVEL_ONE = bytes.fromhex("0142c001ffe1000a6742c001da05067e784001000468ce3c80")
+
+
+def _levels(avcc: bytes) -> tuple[int, int]:
+    return avcc[3], avcc[8 + 3]
+
+
+class TestUndefinedAvcLevel:
+    def test_codec_string_refuses_it_naming_the_level(self) -> None:
+        with pytest.raises(ValueError, match=r"level_idc 1\b"):
+            avc_codec_string(LEVEL_ONE)
+
+    @pytest.mark.parametrize(
+        ("width", "height", "framerate", "level"),
+        [
+            (160, 120, 30, 0x0B),
+            (160, 120, 15, 0x0A),
+            (160, 120, None, 0x0C),
+            (320, 180, 30, 0x0D),
+            (1280, 720, 30, 0x1F),
+            (1920, 1080, 60, 0x2A),
+        ],
+    )
+    def test_picks_the_lowest_level_that_fits(
+        self, width: int, height: int, framerate: float | None, level: int
+    ) -> None:
+        assert _levels(correct_avc_level(LEVEL_ONE, width=width, height=height, framerate=framerate)) == (level, level)
+
+    def test_skips_level_11_when_constraint_set3_makes_it_level_1b(self) -> None:
+        record = bytearray(LEVEL_ONE)
+        record[2] = record[8 + 2] = 0xD0
+        assert _levels(correct_avc_level(bytes(record), width=160, height=120, framerate=30)) == (0x0C, 0x0C)
+
+    def test_skips_level_11_when_only_an_sps_sets_constraint_set3(self) -> None:
+        record = bytearray(LEVEL_ONE)
+        record[8 + 2] = 0xD0
+        assert _levels(correct_avc_level(bytes(record), width=160, height=120, framerate=30)) == (0x0C, 0x0C)
+
+    def test_leaves_a_defined_level_alone(self) -> None:
+        avcc = bytes.fromhex("0142c014ffe1000a6742c014da05067e784001000468ce3c80")
+        assert correct_avc_level(avcc, width=7680, height=4320) is avcc
+
+    def test_throws_when_no_level_fits(self) -> None:
+        with pytest.raises(ValueError, match="16384x16384"):
+            correct_avc_level(LEVEL_ONE, width=16384, height=16384, framerate=30)
+
+    def test_catalog_without_a_frame_size_cannot_correct_it(self) -> None:
+        with pytest.raises(ValueError, match="level_idc 1"):
+            build_msf_catalog(["ns"], video=VideoTrackInfo(codec="avc1", init_data=LEVEL_ONE))
 
 
 class TestAnnexB:

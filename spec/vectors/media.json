@@ -100,6 +100,46 @@
       }
     },
     {
+      "name": "h264-undefined-level",
+      "input": {
+        "namespace": [
+          "room",
+          "live"
+        ],
+        "video": {
+          "codec": "avc1.FFFFFF",
+          "width": "160",
+          "height": "120",
+          "framerate": "30.0",
+          "initData": "0142c001ffe1000a6742c001da05067e784001000468ce3c80"
+        }
+      },
+      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/live\",\"packaging\":\"loc\",\"isLive\":true,\"initRef\":\"video-init\",\"name\":\"video\",\"role\":\"video\",\"renderGroup\":1,\"codec\":\"avc1.42C00B\",\"width\":160,\"height\":120,\"framerate\":30}],\"initDataList\":[{\"id\":\"video-init\",\"type\":\"inline\",\"data\":\"AULAC//hAApnQsAL2gUGfnhAAQAEaM48gA==\"}]}",
+      "parsed": {
+        "version": "draft-01",
+        "isComplete": false,
+        "tracks": [
+          {
+            "kind": "video",
+            "namespace": [
+              "room",
+              "live"
+            ],
+            "name": "video",
+            "packaging": "loc",
+            "isLive": true,
+            "role": "video",
+            "renderGroup": 1,
+            "codec": "avc1.42C00B",
+            "width": 160,
+            "height": 120,
+            "framerate": 30,
+            "initData": "0142c00bffe1000a6742c00bda05067e784001000468ce3c80"
+          }
+        ]
+      }
+    },
+    {
       "name": "vp8-minimal",
       "input": {
         "namespace": [

@@ -131,7 +131,9 @@ time.
 
 TypeScript takes the decoder config and length-prefixed H.264 or HEVC packets that an encoder or demuxer provides.
 `avcCodecString`, `hevcCodecString` and `aacCodecString` inspect the avcC, hvcC and AudioSpecificConfig headers. They do
-not parse the SPS or validate a bitstream. TypeScript has no Annex B
+not parse the SPS or validate a bitstream, but `avcCodecString` refuses an H.264 level the standard doesn't define.
+`correctAvcLevel` replaces such a level, which Chrome on macOS writes for small renditions, with the lowest one that
+fits; `videoTrackFromDecoderConfig` and `buildMsfCatalog` call it for you. TypeScript has no Annex B
 parsing, SPS or PPS reconstruction, or access-unit conversion. Python keeps its Annex B helpers for the PyAV publisher.
 
 See the [direct WebCodecs publishing example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md) for live browser video, catalog
