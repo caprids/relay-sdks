@@ -69,3 +69,8 @@ Public upstream APIs: [encoded packets](https://mediabunny.dev/api/EncodedPacket
 
 Before 1.0, a minor version can break the API. This package releases together with `@caprid/relay` at the same version.
 See the [changelog](https://github.com/caprids/relay-sdks/blob/main/ts/CHANGELOG.md).
+
+## Documentation
+
+- [TypeScript API reference](https://www.caprid.com/docs/reference/typescript/caprid/moq-mediabunny/readme/): generated
+  from the source with TypeDoc.
