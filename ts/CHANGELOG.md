@@ -7,6 +7,13 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/moq-media`: with code splitting enabled, the audio player now loads the libopus decoder (about 78 KB
+  gzipped) when you call `warmAudioPlayer` or `createAudioPlayer` rather than when you import the player. Deploy
+  the generated chunk alongside your entry bundle. For AAC-only playback, pass `lossConcealment: false` to both
+  calls to skip the download.
+- `@caprid/relay`: bundlers can now omit the track writer from apps that use `connectSupervisedSubscriber` without
+  publishing. This saves about 3 KB gzipped in our supervised JSON subscriber example. No code changes are needed.
+
 ## 0.10.0
 
 - **Breaking** (types only), `@caprid/relay`, for code that implements the SDK's interfaces itself, such as a test
