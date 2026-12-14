@@ -1256,6 +1256,44 @@ documents already, and the fields would be wire rules every port must keep); `ge
 `PresenceMember` (it changes on every rotation, which reports nothing).
 
 
+## Browser media: `publishBroadcast`, `watchBroadcast`, feed
+
+The browser tier in `@caprid/relay-browser` ([media-layer.md](media-layer.md#browser-broadcasts),
+[ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md), issues
+[#656](https://github.com/muxinc/relay-sdks/issues/656) and
+[#597](https://github.com/muxinc/relay-sdks/issues/597)). Designed, not built: the rows fix the
+names, and the signatures may still move before the first release. TypeScript only.
+
+A **broadcast** keeps its meaning from the shared timeline: the media tracks one MSF catalog lists.
+A **feed** is one MSF render group of a broadcast (msf-01 §5.2.11), at most one video and one audio
+track designed to be rendered together, such as a camera and its microphone. The publish side is a
+verb, as `publishPresence` is, because the call starts serving at once. The watch side pairs with it.
+
+| Concept | TypeScript | Python |
+| --- | --- | --- |
+| Capture, encode and publish tracks as one broadcast | `publishBroadcast(publisher, { feeds, presence, ... })` → `BroadcastPublisher` (`addFeed`, `removeFeed`, `feed(name)`, `stats`, `closed`, `close()`); `{ video, audio }` as shorthand for the `main` feed | — (Python owns its encoders, see `OpusEncoder`) |
+| One render group of a broadcast, by name | feed; `broadcast.feed(name)`, `watcher.feed(name)` | — |
+| The feed a single-feed broadcast uses, whose tracks keep the default names | `main` | the `video` and `audio` track names |
+| Swap or mute one kind of a published feed | `feed.replace(kind, track \| null)` | — |
+| Play a broadcast back | `watchBroadcast(subscriber, namespace, options)` → `BroadcastWatcher` (`feeds`, `feed(name)`, `close()`) | — |
+| Start and stop one feed, and switch its rendition | `feed.play({ render, audio })`, `feed.pause()`, `feed.renditions`, `feed.active`, `feed.select(name)` | — |
+| Microphone constraints the package recommends | `voiceConstraints` | — |
+
+Not adopted:
+- **`publishCamera`.** A screen share, a canvas and a microphone alone take the same path.
+- **`watchParticipant`.** A participant is a broadcast plus a presence entry, and has no watcher of its
+  own.
+- **`createRelayPlayback`** (#597's working name). It read as player-only, while the same object
+  serves call tiles. It also broke the publish/watch pairing.
+- **`source`** for a feed. It already names the clock source (`sourceTimeline`), the MoQ source URL
+  (`composeMoqSource`) and `trackSource`.
+- **`renderGroup`** in the API. It is exact on the wire, where the catalog field keeps the name. But
+  "group" already means a MoQ group (`openGroup`, Group IDs, `onGroupEnded`), and this API also
+  reports group events.
+- **`capture`.** It is wrong for canvas and file input.
+- **A `MediaStream` argument.** Tracks keep device choice and per-kind mute with the application, and
+  let one call carry several feeds.
+
 ## Client diagnostics: `createDiagnostics`, `publishDiagnostics`, `followDiagnostics`
 
 What a client saw, recorded and published on a diag path of its own for a collector or an operator

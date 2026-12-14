@@ -28,6 +28,7 @@ the SDKs. Everything below is built, except what [Not built](#not-built) lists.
 | Media Timeline format and accumulator, published with the document service | Format packages | [Media Timeline track](#media-timeline-track) |
 | Presence track: `publishPresence`, `createPresenceView`, `PRESENCE_TRACK` | `@caprid/relay/media` only | [Presence track](#presence-track) |
 | Opus encoder and decoder | Python only, `moq_media.opus`, behind the `opus` extra | [Package placement](#package-placement) |
+| Browser capture, encoding and playback: `publishBroadcast`, `watchBroadcast` (designed, not built) | `@caprid/relay-browser` only | [Browser broadcasts](#browser-broadcasts) |
 
 The callers in this repository are the Python [Video.js streaming
 example](../python/examples/videojs_stream/README.md) and [voice bot](../python/examples/voice_bot/README.md),
@@ -57,17 +58,19 @@ TypeScript. Each row is now a helper or SDK behavior:
 
 ## Where the line goes
 
-Three tiers. The SDK owns the bottom two.
+Three tiers, and in browsers a fourth. The SDK owns the bottom two everywhere, and the browser tier
+in browsers ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md)).
 
 | Tier | Owner | Contents |
 | --- | --- | --- |
-| Encoding | Application | Capture, encoder configuration, pacing, time-based drop policy, reconnection. PyAV, GStreamer, ffmpeg, WebCodecs. |
+| Browser capture and playback | SDK, `@caprid/relay-browser` only | `MediaStreamTrack` capture, WebCodecs encoder configuration, pacing, reconnection, and playing a broadcast back. See [Browser broadcasts](#browser-broadcasts). |
+| Encoding | Application | Capture, encoder configuration, pacing, time-based drop policy, reconnection. PyAV, GStreamer, ffmpeg, WebCodecs by hand. |
 | Media packaging | SDK | LOC object properties, the MSF catalog and its serving loop, the source URL, decoder configuration records, keyframe-to-group mapping |
 | Transport | SDK | Connections, tracks, groups, demand, deadlines, cancellation |
 
-The boundary is the encoded frame: bytes, a timestamp, and a keyframe flag. That is what a WebCodecs
+Below the browser tier, the boundary is the encoded frame: bytes, a timestamp, and a keyframe flag. That is what a WebCodecs
 `EncodedVideoChunk` carries and what Video.js's `loc-packaging.ts` consumes. The SDK never configures
-an encoder and never decides that a frame is too old to send: a frame writer's optional `stale`
+an encoder in the format or product packages, and never decides there that a frame is too old to send: a frame writer's optional `stale`
 predicate is the application's. The one place the tiers touch, decoder configuration, gets helpers
 in the packaging tier, because an `avc1` catalog entry is meaningless without an avcC and PyAV hands
 back Annex B.
@@ -256,10 +259,13 @@ lists:
 
 | Track | Role | `renderGroup` | `altGroup` |
 | --- | --- | --- | --- |
-| `video-hi`, `video-mid`, `video-lo` | video | 1 | 1 |
+| `video-720p`, `video-360p`, `video-180p` | video | 1 | 1 |
 | `audio` | audio | 1 | — |
-| `screen` | video | 2 | — |
+| `screen-video` | video | 2 | — |
 | `screen-audio` | audio | 2 | — |
+
+These names follow the [browser broadcast convention](#track-names): the first feed keeps `video`
+and `audio`, and every other feed and every rendition is named from them.
 
 The builder refuses:
 
@@ -2042,9 +2048,234 @@ is worth raising on the MSF or LOC draft. Until then, this repository's answer i
 - **Capture latency has no field.** No draft has a place to declare it, so it is folded into the
   Timestamp (see [Capture latency](#capture-latency)).
 
+## Browser broadcasts
+
+Designed, not built ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md);
+issues [#656](https://github.com/muxinc/relay-sdks/issues/656) and
+[#597](https://github.com/muxinc/relay-sdks/issues/597)). `@caprid/relay-browser` is the browser
+tier: it captures `MediaStreamTrack`s, encodes them with WebCodecs, publishes a broadcast that
+survives reconnects, and plays one back. It is TypeScript only. The wire conventions below are the
+part another language must follow to interoperate. The names are fixed in
+[vocabulary.md](vocabulary.md#browser-media-publishbroadcast-watchbroadcast-feed). The signatures are
+sketches until the first slice ships.
+
+### Broadcasts and feeds
+
+A broadcast is the set of media tracks one MSF catalog lists ([shared
+timeline](#one-timeline-anchored-at-the-unix-epoch)). A **feed** is one render group of a broadcast
+(msf-01 §5.2.11, "designed to be rendered together"). It holds at most one video and one audio
+track, such as a camera and its microphone, or a screen share and its tab audio. A participant who
+shares a screen during a call publishes one broadcast with two feeds, not two broadcasts. Two
+broadcasts are for things with separate lifetimes or separate tokens.
+
+```ts
+const broadcast = publishBroadcast(publisher, {
+  feeds: { main: { video: camera, audio: microphone } }, // or { video: camera, audio: microphone } for the main feed alone
+  presence: { name: 'Ada' },                             // optional, see "Media state in presence"
+});
+broadcast.addFeed('screen', { video: screen, audio: tabAudio }); // a catalog update
+broadcast.feed('main').replace('video', null);                   // mute: stop encoding, keep the catalog entry
+broadcast.feed('main').replace('video', otherCamera);            // device switch, see below
+broadcast.removeFeed('screen');                                  // ends its tracks, a catalog update
+broadcast.stats; broadcast.closed; broadcast.close();
+```
+
+The application owns `getUserMedia`, `getDisplayMedia`, device choice and permissions, and passes
+tracks, not a `MediaStream`. The package exports the microphone constraints it recommends
+(`echoCancellation`, `noiseSuppression` and `autoGainControl` all on), since the echo canceller only
+works when they are set. Stopping a `MediaStreamTrack` the broadcast holds acts as `replace(kind, null)`.
+
+### Track names
+
+Track names are the wire convention. A Python publisher or another client that follows it produces
+catalogs that `watchBroadcast` names the same way.
+
+| Track | Name |
+| --- | --- |
+| Video and audio of the feed named `main` | `video`, `audio` (the protocol defaults, so single-feed broadcasts look as they do today) |
+| Video and audio of any other feed `F` | `F-video`, `F-audio` |
+| Rendition `R` of a video track `T` | `T-R`, with `R` defaulting to `<height>p`: `video-360p`, `screen-video-720p` |
+
+| A replacement of any of these (see below) | the name followed by `-<n>`, `n` counting from 2: `video-2`, `screen-audio-3`, `video-360p-2` |
+
+Feed and rendition names are lowercase ASCII letters and digits, and not all digits, because an
+all-digit last field is a replacement's revision. `video` and `audio` are not feed names. With those
+rules no two of the names above are the same string, and a name splits at its hyphens one way only.
+Each track also carries the feed name as its msf-01 §5.2.10 `label`. A viewer groups tracks by
+`renderGroup`, not by parsing names. It takes a feed's name from its tracks' `label`, then from the
+convention above, and otherwise names it `group-<n>`. `addFeed` refuses a feed name in use.
+
+**Names are never reused.** A track name is not reused on a connection, and a supervised
+publisher's registrations outlive its connections (behavior.md, "Supervised connections"). So the
+package keeps a revision counter per name for the broadcast's life. A track whose decoding changes
+moves to its next revision as [track replacement](#track-replacement) describes: register the new
+name, list it in place of the old in the next catalog, close the old track. msf-01 §5.3 makes a
+changed codec, init data or size a new track. That covers:
+
+- `replace(kind, track)` only when the configuration has to change, such as a new size the
+  application asks for. The package scales a new track's frames to the configured coded size, so a
+  camera switch normally keeps the encoder, its decoder configuration and the track name.
+- an encoder rebuilt after an error, whose decoder configuration differs from the old one;
+- a feed removed and added again under the same name, whose tracks start at the next revision
+  (`screen-video-2`).
+
+**Following a revision.** Today `findReplacementTrack` takes the first listed track with the
+current one's namespace, role and render group. That is ambiguous for renditions, which share all
+three and their `altGroup` too, so replacing `video-360p` could land on `video-720p`. The watcher
+follows a replacement in this order:
+
+1. A listed track with the same namespace and role whose name is the current one's base name (the
+   name without a trailing `-<n>`) followed by a higher revision: `video-360p` → `video-360p-2`.
+2. Otherwise, if the current track has no `altGroup`, today's rule: same namespace, role and render
+   group. This keeps catalogs from publishers that do not follow this convention working.
+3. Otherwise, there is no replacement. The rendition is gone, the feed's rendition list changes, and
+   the application picks again, as for any catalog update.
+
+`findReplacementTrack` / `find_replacement_track` take this rule in both languages as part of the
+prerequisite `@caprid/relay/media` and `@caprid/moq-media` work, with vectors.
+
+### Generations
+
+The publish side takes the `registerTrack` and `closed` slice of a publisher, which a
+`RelayPublisher` and a `SupervisedPublisher` both have. The returned `SupervisedPublisher` does not
+report its generations, and its track writers move to a new generation one at a time during a
+rotation, so a generation callback is not a point at which the whole broadcast has moved. The
+package therefore needs two additions to `@caprid/relay/media`, which ship first:
+
+- **Per-subscription documents.** The catalog and document services take a function of the
+  namespace the relay subscription arrived on, and build each subscription's bytes from it. A
+  generation's subscriptions get a catalog naming that generation, however far a rotation has got,
+  with no shared state to switch.
+- **The group's namespace in a frame outcome.** A frame writer's outcome for a frame that opened a
+  group says which namespace the group went out on, so the media timeline keeps its entries per
+  generation, as a timeline's group IDs are per generation.
+
+With those, a catalog always names the namespace it is served on: a generation's namespace under a
+supervised publisher with generations (the default), the root under `generations: false`, and the
+publisher's namespace under a plain publisher. That answers
+[#461](https://github.com/muxinc/relay-sdks/issues/461) for this package. The watcher's
+`generations` option goes to its wants and defaults to `true`, as `want` does. A viewer of a plain
+publisher, or of a supervised one with `generations: false`, passes `false`. A want with
+`generations: true` finds nothing under such a root (behavior.md, "Supervised connections").
+
+A writer that moves to a new generation resumes at the next keyframe, which the frame writer asks
+for, so the encoders keep running across reconnects and rotations. One broadcast clock serves the
+whole broadcast. Its timestamps are on the Unix-epoch timeline in every generation, and a player
+resets its playout clock at a restart or a move anyway ([broadcast clock](#broadcast-clock-publisher)).
+
+An encoder error rebuilds the encoder, and a changed decoder configuration moves the track to its
+next revision ([track names](#track-names)). Neither ends the broadcast. `close()`, an aborted
+signal, or the publisher's `closed` resolving does, for a plain publisher and a supervised one alike.
+A supervised publisher's `closed` resolves when its supervisor stops for good.
+
+### Defaults
+
+Every default can be overridden per feed.
+
+- **Video codec.** H.264 Constrained Baseline, which every browser and hardware decoder takes. The
+  level is chosen from the coded size and frame rate, and every decoder configuration the encoder
+  emits goes through `correctAvcLevel` before it reaches the catalog, because Chrome can write an
+  undefined `level_idc` for small sizes.
+- **Video bitrate.** `40 × (width × height)^0.75 × framerate / 30` bits per second: about 180 kbps at
+  320×240, 1.2 Mbps at 1280×720 and 2.2 Mbps at 1920×1080, at 30 fps. The exponent and constant are a
+  starting point that live tests tune. An explicit `bitrate` wins.
+- **Video pacing.** `latencyMode: 'realtime'`. The frame rate comes from the track's settings, capped
+  at 30. A keyframe every 2 s, and whenever a frame writer needs one. A frame is skipped while the
+  encoder is busy, the writer has a backlog, or the track has no demand.
+- **Audio.** Opus, `application: 'voip'`, 20 ms frames, DTX on, in-band FEC off (WebCodecs
+  `AudioDecoder` cannot recover it), 32 kbps mono at 48 kHz. It is checked with `isConfigSupported` and
+  falls back to `{ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 }`. A feed
+  can ask for `audioProfile: 'music'` (Opus `audio`, the track's channel count, 96 kbps, DTX off), for
+  tab or system audio. Capture uses the audio worklet and calibration of [browser
+  capture](#browser-capture). Optional `audioProcessing` runs the [audio processor](#audio-processing).
+
+### Renditions
+
+Not in the first release, but the option and catalog layout are fixed now so adding them breaks
+nothing. A feed's `video` may list renditions, each a scaled encode of the same track. They are one
+`altGroup` inside the feed's render group, named as above. Each rendition encodes only while its
+track has demand. Choosing a rendition is the viewer's.
+
+### Media state in presence
+
+`publishPresence` adds no fields ([presence track](#presence-track)). `publishBroadcast`'s `presence`
+option does: it publishes the application's document with one reserved key, `media`, holding each
+feed's state, and keeps it current as feeds are added, removed and replaced.
+
+```json
+{"name":"Ada","media":{"main":{"video":"on","audio":"muted"},"screen":{"video":"on"}}}
+```
+
+A kind is `on` while it has a track, `muted` after `replace(kind, null)`, and absent if the feed was
+created without it. An application that passes `presence` must not use `media` itself. Speaking
+flags and audio levels are not part of this convention
+([#319](https://github.com/muxinc/relay-sdks/issues/319)).
+
+### Watching
+
+```ts
+const watcher = watchBroadcast(subscriber, namespace, { onEvent });
+watcher.feeds;                                    // from the catalog's render groups, kept current
+const main = watcher.feed('main');
+main.play({ render: canvasRenderer(canvas), audio: { context } });
+main.renditions; main.active; main.select('video-180p');
+main.pause();                                     // unwants its tracks; the catalog stays wanted
+watcher.close();                                  // unwants every key it holds
+```
+
+`watchBroadcast(subscriber, namespace, { render, audio })` plays the first feed with video, for the
+single-camera and Video.js cases. The subscriber is a `SupervisedSubscriber`, or the `Pick` of one
+that the Video.js adapter passes with prefixed want keys. The watcher never closes or rotates it.
+
+- **One clock per broadcast.** Every feed plays on the broadcast's single playout clock, so two feeds
+  shown at once stay in sync. Picture-in-picture is two playing feeds: `screen` large, and `main`
+  inset on its smallest rendition. Where each canvas goes is the application's.
+- **The watcher picks nothing.** Which feeds play, where they render, and which rendition each uses
+  belong to the application or player. The watcher lists, plays, pauses and switches when told,
+  make-before-break at a keyframe.
+- **Restarts and failures.** A want restart resets that feed's players, and a rotation or move switches
+  on the next keyframe. A decoder `DataError` is recoverable. A `NotSupportedError`, or a failure
+  before the first decoded frame, is fatal for that feed. A catalog update that changes a track's
+  decoding reconfigures the decoder. A renamed track is followed as [following a revision](#track-names) describes.
+- **Ended is not stalled.** A feed is `stalled` when no frame was shown for about 1 s while
+  playing. The broadcast is `ended` when its end catalog arrives or its root leaves the publishing
+  roots. A feed is `ended` when a catalog update drops it.
+- **Audio out.** The application owns the `AudioContext` and the gesture that starts it. The watcher
+  holds audio input until the context runs, instead of buffering into a suspended context, and
+  reports `waitingForGesture`. In Chromium it routes audio through `createEchoCancellationLoopback`
+  when the page also publishes a microphone. Firefox and Safari need no loopback.
+- **Main thread.** Players run on the main thread. The render sink is `(frame) => void`, so a worker
+  mode can come later without changing the API.
+
+### What stays the application's
+
+Layout, UI, device pickers, the gesture, `HTMLMediaElement` semantics (for Video.js), when to switch
+renditions, and bandwidth estimation. The WebCodecs example shows the easy path on the package. A
+bring-your-own-encoder example keeps the [format](#format-helpers) and [media
+publishing](#media-publishing) tiers demonstrated for applications that run their own encoder.
+
+### Bundles and support
+
+`sideEffects: false`. Publish and watch are independent modules: a publish-only bundle holds no
+player, and a watch-only bundle holds no encoder or capture code. `ts/scripts/check-bundles.mjs`
+enforces both, with budgets for a publish-only, a watch-only and a call bundle. Audio processing,
+the loopback and WebAssembly load lazily. The package feature-detects `VideoEncoder` and
+`AudioEncoder` and refuses with an error naming what is missing. Before a slice merges, it is tested
+on Chromium, Firefox 155 or later, and Safari.
+
+### Tests
+
+Unit tests run in Node over the in-memory relay hub (`ts/tests/helpers/relay-hub.ts`), with fake
+encoders and `MediaStreamTrack`s. They cover generation rotation, the catalog per generation,
+`replace`, mute, feeds added and removed, an encoder rebuild, the level and bitrate defaults, and on
+the watch side a catalog update, a rendition switch, a restart, a decoder failure, the end of the
+broadcast, and pause and play. A headless Chromium test publishes with `publishBroadcast` and plays
+with `watchBroadcast` through the hub, and forces a reconnect on both sides with both still running.
+The same test runs live against `ord.relay.mux.global`.
+
 ## Package placement
 
-The media layer has two homes, matching the existing boundary rules.
+The media layer has two homes, matching the existing boundary rules, and in browsers a third.
 
 - A format package per language, `@caprid/moq-media` and `moq-media` (module `moq_media`), holds
   the format helpers, the clocks, the frame sequencer and the readers, and in TypeScript the audio
@@ -2059,6 +2290,10 @@ The media layer has two homes, matching the existing boundary rules.
   `RelayTrackWriter`, subscriptions, demand and the write deadline, and because Relay-specific
   observations such as the dropped Video Config property belong there. The product package cannot
   import the format package, so the frame reader takes a sequencer as an argument.
+- The browser tier lives in `@caprid/relay-browser`, the only package that imports both: it
+  depends on `@caprid/moq-media` and takes `@caprid/relay` as a peer dependency. It owns WebCodecs
+  encoders and capture, which neither of the other two may
+  ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md)).
 
 The alternative was one home, everything under `caprid_relay.media` and `@caprid/relay/media`. It
 is one package fewer per language. It gives up the snapshot-and-migrate story, and it puts a catalog
