@@ -2858,6 +2858,43 @@ is a subscription's or a want's handlers that deliver only values newer than the
   predicate that raises counts as false, so the value is delivered.
 - Counters: delivered, superseded, late, catch-ups, undecodable.
 
+## Watching a broadcast
+
+`watchBroadcast` in `@caprid/relay-browser` plays a broadcast in a browser
+([media-layer.md](media-layer.md#watching), [ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md)).
+TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.test.ts`) and in browsers
+(`ts/scripts/test-watch-broadcast.mjs`).
+
+- The watcher wants the catalog under its key prefix as soon as it is created, on the namespace given, with
+  `generations` (default `true`). It parses each catalog against the namespace the want's subscription is on, and
+  wants a media track that the catalog serves beside itself on the given namespace with the same `generations`, so a
+  move to a newer generation changes no want. A catalog whose groups arrive out of order does not undo a newer one.
+- Feeds are the catalog's render groups that list a video or an audio track with a codec, in catalog order. A feed's
+  renditions are its first video alternate group; its audio is its first audio track a decoder can be configured for.
+  A feed takes its name from its tracks' names (`video`, `audio` and their renditions and revisions are `main`'s;
+  `F-video` and `F-audio` are `F`'s), else `group-<render group>`.
+- `play` wants the selected rendition (the first listed by default) with `mediaSubscribeParameters('video')` and a
+  cutover at object 0, and the audio with `mediaSubscribeParameters('audio')` only while the feed's `AudioContext`
+  runs; until then the feed reports `waitingForGesture`. `select` re-wants the same key with the new track, so the
+  switch is make-before-break and `active` changes at the new track's keyframe. A catalog update that changes the
+  selected track's decoding reconfigures the decoder without a new want; one that replaces the track follows it with
+  `findReplacementTrack`, and the selection moves with it.
+- A want restart resets the video player. A decoder `DataError` is reported as recoverable. A `NotSupportedError`, or a
+  failure with no frame decoded since the last one, stops the feed (`errored`); `play` again retries it.
+- With `catchUp` (default `true`), each media track's sequencer gets `catchUpAfterUs = min(1 s, target latency / 2)`,
+  from the clock's target latency when the feed starts playing, and its `onCatchUp` calls the subscriber's
+  `catchUp(key)`. With `catchUp: false` the sequencers have no catch-up, and a late track resyncs. Every want restart
+  of a feed's track is a `restart` event with the subscriber's reason; one with reason `'catch-up'` also counts in
+  `stats.catchUps`.
+- A playing feed with no frame shown for 1 s is `stalled`, and `playing` again at the next frame shown. Its position
+  holds still meanwhile.
+- The broadcast ends (`ended`) at an end catalog (`isComplete`), or when its root is removed from the subscriber's
+  `publishingRoots` after having been present. A catalog want the relay refuses, a first catalog that does not parse,
+  or the subscriber's `closed` resolving errors it (`errored`). Either releases every key the watcher holds. A later
+  catalog that does not parse is reported, and the last good one stands.
+- `pause` unwants the feed's media keys and keeps the catalog wanted. `close` unwants every key the watcher holds and
+  never calls the subscriber's `close` or `rotate`, nor closes an `AudioContext`.
+
 ## Client diagnostics
 
 Both SDKs: TypeScript in `@caprid/relay/diagnostics`, Python in `caprid_relay.diagnostics`, neither

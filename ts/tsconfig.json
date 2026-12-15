@@ -12,6 +12,7 @@
     "packages/moq-mediabunny/src/**/*.ts",
     "packages/relay-quic/src/**/*.ts",
     "packages/relay-websocket/src/**/*.ts",
+    "packages/relay-browser/src/**/*.ts",
     "examples/mediabunny/**/*.ts",
     "examples/webcodecs/**/*.ts",
     "examples/voice-bot/**/*.ts",
@@ -20,6 +21,7 @@
     "scripts/audio-processing/**/*.ts",
     "scripts/watch-video/**/*.ts",
     "scripts/video-player/**/*.ts",
+    "scripts/watch-broadcast/**/*.ts",
     "scripts/websocket-audio/**/*.ts"
   ],
   // Compiled on its own, against the built declarations, by `pnpm check:consumer-types`.

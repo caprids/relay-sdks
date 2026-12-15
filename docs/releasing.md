@@ -5,7 +5,7 @@ all its packages. [ADR 0003](adr/0003-hand-cut-lockstep-releases.md) records why
 
 | Train | Packages | Tag | Workflow |
 | --- | --- | --- | --- |
-| TypeScript | `@caprid/relay`, `@caprid/moq-core`, `@caprid/moq-media`, `@caprid/moq-mediabunny`, `@caprid/relay-quic` and its 7 platform packages, `@caprid/relay-websocket` | `ts/v<x.y.z>` | `release-ts.yml` |
+| TypeScript | `@caprid/relay`, `@caprid/moq-core`, `@caprid/moq-media`, `@caprid/moq-mediabunny`, `@caprid/relay-quic` and its 7 platform packages, `@caprid/relay-websocket`, `@caprid/relay-browser` | `ts/v<x.y.z>` | `release-ts.yml` |
 | Python | `caprid-relay`, `caprid-moq-core`, `caprid-moq-media` | `python/v<x.y.z>` | `release-python.yml` |
 
 ## Cut a release

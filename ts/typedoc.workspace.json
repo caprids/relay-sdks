@@ -8,7 +8,8 @@
     "packages/moq-media",
     "packages/moq-mediabunny",
     "packages/relay-quic",
-    "packages/relay-websocket"
+    "packages/relay-websocket",
+    "packages/relay-browser"
   ],
   "packageOptions": {
     "excludePrivate": true,

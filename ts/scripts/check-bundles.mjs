@@ -45,9 +45,28 @@ const consumers = [
       export { createDiagnostics, publishDiagnostics } from '@caprid/relay/diagnostics';
       export { createAudioPlayer, createVideoPlayer, canvasRenderer, parseMsfCatalog } from '@caprid/moq-media';`,
   },
+  {
+    // The browser tier's watch half alone (ADR 0010): no encoder, capture or publishing code. WebAssembly stays lazy,
+    // as everywhere. (esbuild keeps the audio player in the initial chunk: it splits the media package's index as one
+    // module, so the package's dynamic import of it saves nothing here.)
+    name: 'Watch-only browser application',
+    budget: 64_000,
+    players: true,
+    watchOnly: true,
+    contents: `export { connectSupervisedSubscriber } from '@caprid/relay';
+      export { canvasRenderer } from '@caprid/moq-media';
+      export { watchBroadcast } from './packages/relay-browser/dist/index.js';`,
+  },
 ];
 
-for (const { name, budget, contents, subscriber, players } of consumers) {
+// What a watch-only bundle must not hold: the browser tier's publish and capture modules, the media formats' capture
+// side (audio processing and its engines), and the SDK's publishing path.
+const PUBLISHING = /\/(publish|publish-session|write-slot|subgroup-writer|frame-writer|document-service)\.js$/;
+const CAPTURE =
+  /\/relay-browser\/dist\/(publish|capture|encode)[\w-]*\.js$|\/moq-media\/dist\/(audio-processing|gtcrn|sonora)[\w-]*\.js$/;
+const ENCODERS = /\b(VideoEncoder|AudioEncoder|getUserMedia|MediaStreamTrackProcessor)\b/;
+
+for (const { name, budget, contents, subscriber, players, watchOnly } of consumers) {
   const { metafile, outputFiles } = await build({
     stdin: { contents, resolveDir: process.cwd() },
     bundle: true,
@@ -84,7 +103,9 @@ for (const { name, budget, contents, subscriber, players } of consumers) {
       if (input.endsWith('-wasm.js') || (!players && input.includes('/moq-media/'))) violations.push(input);
       if (subscriber && /\/(publish|publish-session|write-slot|subgroup-writer)\.js$/.test(input))
         violations.push(input);
+      if (watchOnly && (PUBLISHING.test(input) || CAPTURE.test(input))) violations.push(input);
     }
+    if (watchOnly && ENCODERS.test(file.text)) violations.push(`${path} (names ${file.text.match(ENCODERS)[0]})`);
   }
   if (!gzip) throw new Error(`${name}: missing entry bundle`);
   console.log(`${name}: ${gzip} / ${budget} gzip bytes`);

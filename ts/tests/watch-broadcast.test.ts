@@ -1,0 +1,759 @@
+/**
+ * `watchBroadcast` over the in-memory relay hub: a real publisher serves a catalog and LOC video and audio, a real
+ * supervised subscriber wants them, and the watcher plays them with fake WebCodecs decoders and fake Web Audio.
+ */
+import {
+  buildMsfCatalog,
+  buildMsfEndCatalog,
+  CATALOG_TRACK,
+  locProperties,
+  locTrackProperties,
+  type MediaTrackInfo,
+} from '@caprid/moq-media';
+import {
+  connectRelayPublisher,
+  connectSupervisedSubscriber,
+  type MoqtTransport,
+  type PublishingRootsHandlers,
+  type PublishingRootsOptions,
+  type RelayPublisher,
+  type RelayTrackWriter,
+  type SupervisedSubscriber,
+  type WantHandlers,
+  type WantOptions,
+} from '@caprid/relay';
+import {
+  createDocumentService,
+  createFrameWriter,
+  type DocumentService,
+  mediaTrackProperties,
+} from '@caprid/relay/media';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type BroadcastEvent, type BroadcastSubscriber, watchBroadcast } from '../packages/relay-browser/src/index.js';
+import { FakeContext, FakeWorkletNode, OPUS_PACKETS, stubAudioGlobals } from './helpers/fake-audio.js';
+import { createRelayHub, type RelayHub } from './helpers/relay-hub.js';
+
+const NAMESPACE = ['room', 'ada'];
+const URL = 'https://relay.example.com/moq';
+const fast = { initialDelayMs: 0, maxDelayMs: 0 };
+const AVCC = new Uint8Array([1, 0x42, 0xe0, 0x1f, 0xff, 0xe1, 0, 0]);
+const FRAME_MS = 33;
+const KEYFRAME_EVERY = 10;
+
+class FakeFrame {
+  readonly timestamp: number;
+  readonly displayWidth: number;
+  readonly displayHeight: number;
+  constructor(timestamp: number, width: number, height: number) {
+    this.timestamp = timestamp;
+    this.displayWidth = width;
+    this.displayHeight = height;
+  }
+  close() {}
+}
+
+/** A decoder that outputs each chunk it decodes as a frame of its configured size, and fails on request. */
+class FakeDecoder {
+  static instances: FakeDecoder[] = [];
+  /** The next decode fails with this, as a real decoder's error callback reports it. */
+  static failNext: DOMException | undefined;
+  state = 'unconfigured';
+  config: VideoDecoderConfig | undefined;
+  readonly configs: VideoDecoderConfig[] = [];
+  readonly init: VideoDecoderInit;
+  decodeQueueSize = 0;
+  constructor(init: VideoDecoderInit) {
+    this.init = init;
+    FakeDecoder.instances.push(this);
+  }
+  configure(config: VideoDecoderConfig) {
+    this.config = config;
+    this.configs.push(config);
+    this.state = 'configured';
+  }
+  decode(chunk: { timestamp: number }) {
+    const failure = FakeDecoder.failNext;
+    if (failure) {
+      FakeDecoder.failNext = undefined;
+      queueMicrotask(() => {
+        this.state = 'closed';
+        this.init.error(failure);
+      });
+      return;
+    }
+    const { codedWidth = 0, codedHeight = 0 } = this.config ?? {};
+    queueMicrotask(() => {
+      if (this.state !== 'closed') {
+        this.init.output(new FakeFrame(chunk.timestamp, codedWidth, codedHeight) as unknown as VideoFrame);
+      }
+    });
+  }
+  flush() {
+    return Promise.resolve();
+  }
+  reset() {
+    this.state = 'unconfigured';
+  }
+  close() {
+    this.state = 'closed';
+  }
+}
+
+/** An `AudioContext` stand-in that starts suspended, as one created without a user gesture does. */
+class GestureContext extends FakeContext {
+  state: AudioContextState = 'suspended';
+  readonly #listeners = new Set<() => void>();
+  addEventListener(_type: 'statechange', listener: () => void) {
+    this.#listeners.add(listener);
+  }
+  removeEventListener(_type: 'statechange', listener: () => void) {
+    this.#listeners.delete(listener);
+  }
+  async resume() {
+    this.state = 'running';
+    for (const listener of this.#listeners) listener();
+  }
+}
+
+const cleanup: (() => unknown)[] = [];
+
+beforeEach(() => {
+  stubAudioGlobals();
+  FakeDecoder.instances.length = 0;
+  FakeDecoder.failNext = undefined;
+  vi.stubGlobal('VideoDecoder', FakeDecoder);
+  vi.stubGlobal(
+    'EncodedVideoChunk',
+    class {
+      constructor(init: object) {
+        Object.assign(this, init);
+      }
+    },
+  );
+});
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
+  vi.unstubAllGlobals();
+});
+
+interface PublishedTrack {
+  readonly info: MediaTrackInfo;
+  readonly writer: RelayTrackWriter;
+  readonly frames: ReturnType<typeof createFrameWriter>;
+}
+
+/** A broadcast published by hand: a catalog the test can replace, and video renditions and audio it paces itself. */
+async function publish(hub: RelayHub, media: MediaTrackInfo[], { keyframeEvery = KEYFRAME_EVERY } = {}) {
+  const publisher: RelayPublisher = await connectRelayPublisher({
+    url: URL,
+    namespace: NAMESPACE,
+    createTransport: hub.connectPublisher,
+  });
+  const controller = new AbortController();
+  cleanup.push(() => {
+    controller.abort();
+    publisher.close();
+  });
+  const catalogTrack = publisher.registerTrack({ track: CATALOG_TRACK });
+  const catalog: DocumentService = createDocumentService(catalogTrack);
+  catalog.serve({ signal: controller.signal }).catch(() => {});
+  const tracks = new Map<string, PublishedTrack>();
+  const register = (info: MediaTrackInfo) => {
+    const name = info.name ?? info.role;
+    const writer = publisher.registerTrack({
+      track: name,
+      trackProperties: [
+        ...locTrackProperties(),
+        ...(info.role === 'video'
+          ? mediaTrackProperties('video', { keyframeIntervalUs: keyframeEvery * FRAME_MS * 1000 })
+          : mediaTrackProperties('audio')),
+      ],
+    });
+    const frames = createFrameWriter(writer, info.role === 'audio' ? { grouping: 'frame' } : {});
+    tracks.set(name, { info, writer, frames });
+  };
+  for (const info of media) register(info);
+  const setCatalog = (list: MediaTrackInfo[]) => {
+    for (const info of list) if (!tracks.has(info.name ?? info.role)) register(info);
+    catalog.update(buildMsfCatalog({ namespace: NAMESPACE, media: list }));
+  };
+  setCatalog(media);
+  // Live pacing: every track that has demand gets a frame each tick, stamped with the wall clock.
+  let index = 0;
+  let paused = false;
+  // A backlog: while holding, each tick's frames queue up; afterwards one tick's frames go out per tick, so they keep
+  // arriving as late as the hold was long, as from a relay that buffered them.
+  let holding = false;
+  const backlog: (() => void)[] = [];
+  const pump = setInterval(() => {
+    if (paused) return;
+    const timestampUs = Date.now() * 1000;
+    const key = index % keyframeEvery === 0;
+    const at = index;
+    const send = () => {
+      for (const [, track] of tracks) {
+        if (!track.writer.hasDemand) continue;
+        const audio = track.info.role === 'audio';
+        const payload = audio ? (OPUS_PACKETS[at % OPUS_PACKETS.length] as Uint8Array) : new Uint8Array([at & 255]);
+        track.frames
+          .write({ payload, key: audio || key, properties: locProperties(timestampUs), timestampUs })
+          .catch(() => {});
+      }
+    };
+    index++;
+    if (holding || backlog.length > 0) backlog.push(send);
+    if (!holding) backlog.shift()?.();
+    if (backlog.length === 0) send();
+  }, FRAME_MS);
+  cleanup.push(() => clearInterval(pump));
+  return {
+    publisher,
+    tracks,
+    setCatalog,
+    end: () => catalog.update(buildMsfEndCatalog()),
+    pause: (value: boolean) => {
+      paused = value;
+    },
+    /** Holds frames back, then sends them in order at the live pace: they stay as far behind as the hold lasted. */
+    hold: (value: boolean) => {
+      holding = value;
+    },
+    /** Drops the backlog: the next frames are live again. */
+    dropBacklog: () => {
+      backlog.length = 0;
+    },
+  };
+}
+
+/** A supervised subscriber on the hub whose connections the test can drop. */
+async function subscribe(hub: RelayHub) {
+  const open = new Set<MoqtTransport>();
+  const subscriber = await connectSupervisedSubscriber({
+    url: URL,
+    reconnect: fast,
+    createTransport: (url, protocols) => {
+      const connection = hub.connectSubscriber(url, protocols);
+      open.add(connection.transport);
+      return connection;
+    },
+  });
+  cleanup.push(() => subscriber.close());
+  return {
+    subscriber,
+    dropConnection() {
+      for (const transport of open) transport.close({ closeCode: 0, reason: 'dropped' });
+      open.clear();
+    },
+  };
+}
+
+const video = (name: string, width: number, height: number): MediaTrackInfo => ({
+  role: 'video',
+  name,
+  codec: 'avc1.42E01F',
+  width,
+  height,
+  framerate: 30,
+  bitrate: width * height,
+  initData: AVCC,
+  altGroup: 1,
+});
+const audio: MediaTrackInfo = { role: 'audio', name: 'audio', channelConfig: '1' };
+const TWO_RENDITIONS = [video('video-360p', 640, 360), video('video-180p', 320, 180), audio];
+
+function watch(subscriber: BroadcastSubscriber, options: Parameters<typeof watchBroadcast>[2] = {}) {
+  const events: BroadcastEvent[] = [];
+  const shown: { timestamp: number; width: number }[] = [];
+  const watcher = watchBroadcast(subscriber, NAMESPACE, {
+    generations: false,
+    render: (frame) => shown.push({ timestamp: frame.timestamp, width: frame.displayWidth }),
+    onEvent: (event) => events.push(event),
+    ...options,
+  });
+  cleanup.push(() => watcher.close());
+  return { watcher, events, shown };
+}
+
+const ofType = <T extends BroadcastEvent['type']>(events: BroadcastEvent[], type: T) =>
+  events.filter((event): event is Extract<BroadcastEvent, { type: T }> => event.type === type);
+
+const feedStates = (events: BroadcastEvent[]) => ofType(events, 'feed-state').map(({ state }) => state);
+
+const waitFor = (check: () => void, timeout = 3_000) => vi.waitFor(check, { timeout, interval: 10 });
+
+describe('watchBroadcast over the relay hub', () => {
+  let hub: RelayHub;
+  beforeEach(() => {
+    hub = createRelayHub();
+    cleanup.push(() => hub.destroy());
+  });
+
+  it('lists the catalog as one main feed, plays its first rendition, and reports the first frame and its size', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const { watcher, events, shown } = watch(subscriber);
+    expect(watcher.state).toBe('loading');
+    await waitFor(() => expect(shown.length).toBeGreaterThan(3));
+    expect(watcher.state).toBe('ready');
+    expect(watcher.feeds.map((feed) => feed.name)).toEqual(['main']);
+    const main = watcher.feed('main');
+    expect(main?.renditions.map(({ name, width, height }) => [name, width, height])).toEqual([
+      ['video-360p', 640, 360],
+      ['video-180p', 320, 180],
+    ]);
+    expect(main?.hasAudio).toBe(true);
+    expect(main?.active).toBe('video-360p');
+    expect(main?.state).toBe('playing');
+    expect(shown.every(({ width }) => width === 640)).toBe(true);
+    expect(FakeDecoder.instances[0]?.configs[0]).toMatchObject({ codec: 'avc1.42E01F', codedWidth: 640 });
+    expect(ofType(events, 'state').map(({ state }) => state)).toEqual(['ready']);
+    expect(feedStates(events)).toEqual(['loading', 'playing']);
+    expect(ofType(events, 'first-frame')).toHaveLength(1);
+    expect(ofType(events, 'frame-size')).toEqual([{ type: 'frame-size', feed: 'main', width: 640, height: 360 }]);
+    expect(ofType(events, 'active')).toEqual([{ type: 'active', feed: 'main', rendition: 'video-360p' }]);
+    // No audio options: the audio track is not wanted.
+    expect(hub.subscribes).not.toContain('audio');
+    expect(main?.positionUs).toBeGreaterThanOrEqual(0);
+    expect(watcher.stats.feeds['main']?.video?.shown).toBeGreaterThan(0);
+  });
+
+  it('switches renditions make-before-break at a keyframe, and keeps the selection across a catalog update', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const { watcher, events, shown } = watch(subscriber);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    const main = watcher.feed('main');
+    main?.select('video-180p');
+    expect(main?.selected).toBe('video-180p');
+    // The current rendition plays until the new one's keyframe.
+    expect(main?.active).toBe('video-360p');
+    await waitFor(() => expect(main?.active).toBe('video-180p'));
+    const switchedAt = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(switchedAt + 2));
+    expect(shown.slice(switchedAt).every(({ width }) => width === 320)).toBe(true);
+    // One decoder plays on: the new rendition is a reconfiguration at its keyframe, not a new player.
+    expect(FakeDecoder.instances.at(-1)?.configs.at(-1)).toMatchObject({ codedWidth: 320 });
+    expect(ofType(events, 'active').map(({ rendition }) => rendition)).toEqual(['video-360p', 'video-180p']);
+    expect(ofType(events, 'frame-size').map(({ width }) => width)).toEqual([640, 320]);
+
+    // A catalog update that adds a rendition lists it and keeps playing the one selected.
+    broadcast.setCatalog([...TWO_RENDITIONS, video('video-720p', 1280, 720)]);
+    await waitFor(() => expect(ofType(events, 'renditions')).toHaveLength(1));
+    expect(main?.renditions.map(({ name }) => name)).toEqual(['video-360p', 'video-180p', 'video-720p']);
+    expect(main?.active).toBe('video-180p');
+    expect(() => main?.select('video-1080p')).toThrow(RangeError);
+  });
+
+  it('follows a replaced rendition and reconfigures when a catalog update changes its decoding', async () => {
+    const broadcast = await publish(hub, [video('video', 640, 360)]);
+    const { subscriber } = await subscribe(hub);
+    const { watcher, shown } = watch(subscriber);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    const main = watcher.feed('main');
+    // Same track, new size: the decoder takes the new config at the next keyframe.
+    broadcast.setCatalog([video('video', 320, 180)]);
+    await waitFor(() => expect(shown.at(-1)?.width).toBe(320));
+    // The track moves to its next revision: the watcher follows it.
+    broadcast.setCatalog([video('video-2', 640, 360)]);
+    await waitFor(() => expect(main?.active).toBe('video-2'));
+    await waitFor(() => expect(shown.at(-1)?.width).toBe(640));
+    expect(main?.renditions.map(({ name }) => name)).toEqual(['video-2']);
+  });
+
+  it('resets the player at a restart and plays the new subscription', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber, dropConnection } = await subscribe(hub);
+    const { watcher, shown } = watch(subscriber);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    const resets = watcher.stats.feeds['main']?.video?.decoderResets ?? 0;
+    dropConnection();
+    const before = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(before + 3));
+    expect(watcher.stats.feeds['main']?.video?.decoderResets).toBeGreaterThan(resets);
+    expect(watcher.feed('main')?.state).toBe('playing');
+    expect(watcher.state).toBe('ready');
+  });
+
+  it('plays on through a move of the connection', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const { watcher, events, shown } = watch(subscriber);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    subscriber.rotate();
+    const before = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(before + 5));
+    expect(watcher.feed('main')?.state).toBe('playing');
+    expect(ofType(events, 'error')).toEqual([]);
+  });
+
+  it('reports a recoverable decoder failure and plays on, and stops the feed on a fatal one', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const { watcher, events, shown } = watch(subscriber);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    FakeDecoder.failNext = new DOMException('corrupt', 'EncodingError');
+    await waitFor(() => expect(ofType(events, 'error')).toHaveLength(1));
+    expect(ofType(events, 'error')[0]).toMatchObject({ feed: 'main', kind: 'decode', fatal: false });
+    const before = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(before + 2));
+
+    FakeDecoder.failNext = new DOMException('no such codec', 'NotSupportedError');
+    await waitFor(() => expect(watcher.feed('main')?.state).toBe('errored'));
+    expect(ofType(events, 'error')[1]).toMatchObject({ feed: 'main', kind: 'unsupported', fatal: true });
+    // The feed's tracks are released; the broadcast and its catalog stay.
+    expect(watcher.state).toBe('ready');
+    expect(watcher.feed('main')?.active).toBeUndefined();
+    // play() retries.
+    watcher.feed('main')?.play({ render: () => {} });
+    await waitFor(() => expect(watcher.feed('main')?.state).toBe('playing'));
+  });
+
+  it('treats a decoder that fails before its first frame as fatal', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    FakeDecoder.failNext = new DOMException('broken', 'EncodingError');
+    const { watcher, events } = watch(subscriber);
+    await waitFor(() => expect(watcher.feed('main')?.state).toBe('errored'));
+    expect(ofType(events, 'error')).toMatchObject([{ kind: 'decode', fatal: true }]);
+  });
+
+  it('ends at the end catalog, releasing every key it holds', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const unwant = vi.spyOn(subscriber, 'unwant');
+    const { watcher, events, shown } = watch(subscriber, { keyPrefix: 'player/' });
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    broadcast.end();
+    await waitFor(() => expect(watcher.state).toBe('ended'));
+    expect(feedStates(events).at(-1)).toBe('ended');
+    expect(ofType(events, 'state').map(({ state }) => state)).toEqual(['ready', 'ended']);
+    expect(unwant.mock.calls.map(([key]) => key).sort()).toEqual(['player/catalog', 'player/main/video']);
+    expect(() => watcher.feed('main')?.play({ render: () => {} })).toThrow(/ended/);
+  });
+
+  it('stalls when frames stop and recovers when they come back', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const { watcher, events, shown } = watch(subscriber);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    broadcast.pause(true);
+    await waitFor(() => expect(watcher.feed('main')?.state).toBe('stalled'));
+    const position = watcher.feed('main')?.positionUs;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Position holds still while stalled.
+    expect(watcher.feed('main')?.positionUs).toBe(position);
+    broadcast.pause(false);
+    await waitFor(() => expect(watcher.feed('main')?.state).toBe('playing'));
+    expect(feedStates(events)).toEqual(['loading', 'playing', 'stalled', 'playing']);
+    expect(watcher.stats.feeds['main']?.stalls).toBe(1);
+  });
+
+  /**
+   * A subscriber view over the hub whose catch-ups model a relay's: the hub's backlog sits in the shared publisher, so
+   * the view drops it as a relay drops what it queued for the late subscription.
+   */
+  const catchUpView = (subscriber: SupervisedSubscriber, broadcast: { dropBacklog(): void }) => {
+    const catchUp = vi.fn((key: string) => {
+      broadcast.dropBacklog();
+      subscriber.catchUp(key);
+    });
+    const view: BroadcastSubscriber = {
+      want: subscriber.want.bind(subscriber),
+      unwant: (key) => subscriber.unwant(key),
+      catchUp,
+      closed: subscriber.closed,
+    };
+    return { view, catchUp };
+  };
+
+  // A one-second keyframe interval gives a 2 s target latency, against which the 1 s catch-up comes before a resync.
+  it('catches up to the live edge when frames keep arriving too late, by default', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS, { keyframeEvery: 30 });
+    const { subscriber } = await subscribe(hub);
+    const { view, catchUp } = catchUpView(subscriber, broadcast);
+    const { watcher, events, shown } = watch(view);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    // Held three seconds, then sent at the live pace: every frame is later than the target latency.
+    broadcast.hold(true);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    broadcast.hold(false);
+    await waitFor(() => expect(catchUp).toHaveBeenCalledWith(expect.stringMatching(/\/main\/video$/)), 3_000);
+    const before = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(before + 2));
+    expect(ofType(events, 'error')).toEqual([]);
+    expect(watcher.feed('main')?.state).toBe('playing');
+  }, 15_000);
+
+  it('keeps every frame and stays behind with catchUp: false', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS, { keyframeEvery: 30 });
+    const { subscriber } = await subscribe(hub);
+    const { view, catchUp } = catchUpView(subscriber, broadcast);
+    const { watcher, events, shown } = watch(view, { catchUp: false });
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    broadcast.hold(true);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    broadcast.hold(false);
+    // The clock re-anchors on the late frames, and they play.
+    const before = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(before + 30), 6_000);
+    expect(catchUp).not.toHaveBeenCalled();
+    expect(watcher.stats.feeds['main']?.catchUps).toBe(0);
+    expect(ofType(events, 'restart')).toEqual([]);
+  }, 15_000);
+
+  it('pauses by unwanting the media and keeping the catalog, and plays again at the live edge', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const unwant = vi.spyOn(subscriber, 'unwant');
+    const { watcher, events, shown } = watch(subscriber, { keyPrefix: 'player/' });
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    const main = watcher.feed('main');
+    main?.pause();
+    expect(main?.state).toBe('idle');
+    expect(main?.active).toBeUndefined();
+    // The hub keeps pulling a track once demanded, as other viewers would: the watcher's own want is what goes.
+    expect(unwant.mock.calls).toEqual([['player/main/video']]);
+    const paused = shown.length;
+    // The catalog is still followed while paused.
+    broadcast.setCatalog([video('video-360p', 640, 360), audio]);
+    await waitFor(() => expect(main?.renditions).toHaveLength(1));
+    expect(shown.length).toBe(paused);
+    const rendered: number[] = [];
+    main?.play({ render: (frame) => rendered.push(frame.timestamp) });
+    await waitFor(() => expect(rendered.length).toBeGreaterThan(2));
+    expect(feedStates(events)).toEqual(['loading', 'playing', 'idle', 'loading', 'playing']);
+    expect(ofType(events, 'first-frame')).toHaveLength(2);
+  });
+
+  it('holds audio back until the context runs, then plays it on the shared clock', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const context = new GestureContext();
+    const { watcher, events, shown } = watch(subscriber, { audio: { context: context as unknown as AudioContext } });
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    const main = watcher.feed('main');
+    expect(main?.waitingForGesture).toBe(true);
+    expect(hub.subscribes).not.toContain('audio');
+    expect(FakeWorkletNode.instances).toHaveLength(0);
+    await context.resume();
+    expect(main?.waitingForGesture).toBe(false);
+    await waitFor(() => expect(main?.stats.audio?.decoded ?? 0).toBeGreaterThan(0));
+    expect(hub.subscribes).toContain('audio');
+    expect(context.destination.connect).not.toHaveBeenCalled();
+    expect(ofType(events, 'waiting-for-gesture').map(({ waiting }) => waiting)).toEqual([true, false]);
+    main!.gain = 0.5;
+    expect(main?.gain).toBe(0.5);
+    watcher.close();
+    // The context stays the application's.
+    expect(context.close).not.toHaveBeenCalled();
+  });
+
+  it('never closes or rotates a borrowed subscriber, and unwants only its own keys', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const view: BroadcastSubscriber = {
+      want: subscriber.want.bind(subscriber),
+      unwant: vi.fn((key: string) => subscriber.unwant(key)),
+      catchUp: (key) => subscriber.catchUp(key),
+      closed: subscriber.closed,
+    };
+    subscriber.want('app/catalog', { namespace: NAMESPACE, track: CATALOG_TRACK });
+    const { watcher, shown } = watch(view);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(0));
+    watcher.close();
+    expect(watcher.closed).toBe(true);
+    const keys = (view.unwant as ReturnType<typeof vi.fn>).mock.calls.map(([key]) => key as string);
+    expect(keys.length).toBeGreaterThan(0);
+    expect(keys.every((key) => key.startsWith('watch-broadcast/'))).toBe(true);
+    expect(subscriber.status).toBe('live');
+  });
+
+  it('errors when the subscriber stops for good', async () => {
+    await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const { watcher, events, shown } = watch(subscriber);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(0));
+    subscriber.close();
+    await waitFor(() => expect(watcher.state).toBe('errored'));
+    expect(ofType(events, 'error').at(-1)).toMatchObject({ feed: undefined, kind: 'connection', fatal: true });
+    expect(watcher.feed('main')?.state).toBe('errored');
+  });
+});
+
+describe('watchBroadcast without a relay', () => {
+  function fakeSubscriber() {
+    const wants = new Map<string, [string, WantOptions, WantHandlers | undefined]>();
+    const unwant = vi.fn((key: string) => {
+      wants.delete(key);
+    });
+    const log: string[] = [];
+    const subscriber = {
+      want: (key: string, options: WantOptions, handlers?: WantHandlers) => {
+        log.push(`want ${key} ${options.track}`);
+        wants.set(key, [key, options, handlers]);
+      },
+      unwant,
+      catchUp: vi.fn(),
+      closed: new Promise<{ error?: unknown }>(() => {}),
+    } as unknown as BroadcastSubscriber;
+    const deliver = (key: string, payload: Uint8Array) =>
+      wants.get(key)?.[2]?.onObject?.({ status: 'normal', payload, groupId: 0, objectId: 0 } as never);
+    return { subscriber, wants, deliver, unwant, log };
+  }
+
+  it('names feeds by their tracks and plays the first with video on the shorthand', () => {
+    const fake = fakeSubscriber();
+    const { watcher } = watch(fake.subscriber, { generations: true });
+    const catalogKey = [...fake.wants.keys()].find((key) => key.endsWith('/catalog')) as string;
+    expect(fake.wants.get(catalogKey)?.[1]).toMatchObject({ namespace: NAMESPACE, generations: true });
+    fake.deliver(
+      catalogKey,
+      buildMsfCatalog({
+        namespace: NAMESPACE,
+        media: [
+          { role: 'audio', name: 'screen-audio', renderGroup: 2 },
+          { role: 'video', name: 'screen-video', codec: 'avc1.42E01F', initData: AVCC, renderGroup: 2 },
+          { role: 'video', name: 'video', codec: 'avc1.42E01F', initData: AVCC, renderGroup: 1 },
+          { role: 'audio', name: 'audio', renderGroup: 1 },
+          { role: 'video', name: 'camera', codec: 'avc1.42E01F', initData: AVCC, renderGroup: 3 },
+        ],
+      }),
+    );
+    expect(watcher.feeds.map((feed) => [feed.name, feed.hasVideo, feed.hasAudio])).toEqual([
+      ['screen', true, true],
+      ['main', true, true],
+      ['group-3', true, false],
+    ]);
+    // The first feed with video plays; a track served beside the catalog follows the root's generations.
+    const videoKey = [...fake.wants.keys()].find((key) => key.endsWith('/screen/video')) as string;
+    expect(fake.wants.get(videoKey)?.[1]).toMatchObject({
+      namespace: NAMESPACE,
+      track: 'screen-video',
+      generations: true,
+    });
+    expect(watcher.feed('main')?.state).toBe('idle');
+  });
+
+  it('keeps its wants when the catalog moves to a new generation of the root', () => {
+    const fake = fakeSubscriber();
+    watch(fake.subscriber, { generations: true });
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    const handlers = () => fake.wants.get(catalogKey)?.[2] as WantHandlers;
+    const servedOn = (generation: string) => {
+      const at = [...NAMESPACE, generation];
+      return buildMsfCatalog({ namespace: at, media: [video('video', 640, 360)] });
+    };
+    handlers().onSubscribed?.({} as never, { namespace: [...NAMESPACE, 'g1'], track: CATALOG_TRACK });
+    fake.deliver(catalogKey, servedOn('g1'));
+    handlers().onSwitched?.({
+      from: { namespace: [...NAMESPACE, 'g1'], track: CATALOG_TRACK },
+      to: { namespace: [...NAMESPACE, 'g2'], track: CATALOG_TRACK },
+      subscribed: {} as never,
+    });
+    fake.deliver(catalogKey, servedOn('g2'));
+    // The video want names the root and follows its generations itself: the new generation changes nothing.
+    expect(fake.log.filter((line) => line.includes('/main/video'))).toHaveLength(1);
+    expect(
+      fake.wants.get([...fake.wants.keys()].find((key) => key.endsWith('/main/video')) as string)?.[1],
+    ).toMatchObject({ namespace: NAMESPACE, generations: true });
+  });
+
+  it('plays the first audio alternate a decoder can be configured for', async () => {
+    const fake = fakeSubscriber();
+    const context = new GestureContext();
+    await context.resume();
+    const { watcher } = watch(fake.subscriber, { audio: { context: context as unknown as AudioContext } });
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(
+      catalogKey,
+      buildMsfCatalog({
+        namespace: NAMESPACE,
+        media: [
+          video('video', 640, 360),
+          { role: 'audio', name: 'audio-surround', channelConfig: '5.1', altGroup: 2 },
+          { role: 'audio', name: 'audio', channelConfig: '2', altGroup: 2 },
+        ],
+      }),
+    );
+    expect(watcher.feed('main')?.hasAudio).toBe(true);
+    expect(fake.log.filter((line) => line.includes('/main/audio'))).toEqual([
+      expect.stringMatching(/\/main\/audio audio$/),
+    ]);
+  });
+
+  it('creates nothing after the application closes the watcher from an event', () => {
+    const fake = fakeSubscriber();
+    let watcher: ReturnType<typeof watchBroadcast> | undefined;
+    ({ watcher } = watch(fake.subscriber, {
+      onEvent: (event) => {
+        if (event.type === 'feed-state' && event.state === 'loading') watcher?.close();
+      },
+    }));
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(catalogKey, buildMsfCatalog({ namespace: NAMESPACE, media: [video('video', 640, 360)] }));
+    expect(watcher.closed).toBe(true);
+    expect(fake.wants.size).toBe(0);
+    expect(fake.log.some((line) => line.includes('/main/video'))).toBe(false);
+  });
+
+  it('applies the gain a second play passes', async () => {
+    const fake = fakeSubscriber();
+    const context = new GestureContext();
+    await context.resume();
+    const audioOptions = { context: context as unknown as AudioContext };
+    const { watcher } = watch(fake.subscriber, { audio: audioOptions });
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(catalogKey, buildMsfCatalog({ namespace: NAMESPACE, media: [video('video', 640, 360), audio] }));
+    const main = watcher.feed('main');
+    expect(() => main?.play({ audio: { ...audioOptions, gain: -1 } })).toThrow(RangeError);
+    main?.play({ render: () => {}, audio: { ...audioOptions, gain: 0 } });
+    expect(main?.gain).toBe(0);
+  });
+
+  it('reports each restart, and counts the catch-ups', () => {
+    const fake = fakeSubscriber();
+    const { watcher, events } = watch(fake.subscriber);
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(catalogKey, buildMsfCatalog({ namespace: NAMESPACE, media: [video('video', 640, 360)] }));
+    const videoKey = [...fake.wants.keys()].find((key) => key.endsWith('/main/video')) as string;
+    const handlers = fake.wants.get(videoKey)?.[2] as WantHandlers;
+    handlers.onRestarted?.({ reason: 'catch-up', namespace: NAMESPACE });
+    handlers.onRestarted?.({ reason: 'connection', namespace: NAMESPACE });
+    expect(ofType(events, 'restart')).toEqual([
+      { type: 'restart', feed: 'main', media: 'video', reason: 'catch-up' },
+      { type: 'restart', feed: 'main', media: 'video', reason: 'connection' },
+    ]);
+    expect(watcher.feed('main')?.stats.catchUps).toBe(1);
+  });
+
+  it('fails the broadcast when the first catalog does not parse', () => {
+    const fake = fakeSubscriber();
+    const { watcher, events } = watch(fake.subscriber);
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(catalogKey, new TextEncoder().encode('{'));
+    expect(watcher.state).toBe('errored');
+    expect(ofType(events, 'error')).toMatchObject([{ kind: 'catalog', fatal: true }]);
+    expect(fake.unwant).toHaveBeenCalledWith(catalogKey);
+  });
+
+  it('ends when the root stops publishing', () => {
+    const fake = fakeSubscriber();
+    let onChanged: ((change: never) => void) | undefined;
+    const close = vi.fn();
+    const subscriber: BroadcastSubscriber = {
+      ...fake.subscriber,
+      publishingRoots: vi.fn((_options: PublishingRootsOptions, handlers?: PublishingRootsHandlers) => {
+        onChanged = handlers?.onChanged as never;
+        return { loaded: true, present: new Map(), close };
+      }),
+    };
+    const { watcher } = watch(subscriber);
+    expect(subscriber.publishingRoots).toHaveBeenCalledWith({ prefix: ['room'] }, expect.anything());
+    const ada = { id: 'ada', namespace: NAMESPACE };
+    onChanged?.({ added: [ada], removed: [], present: new Map([['ada', ada]]), initial: true } as never);
+    expect(watcher.state).toBe('loading');
+    onChanged?.({ added: [], removed: [ada], present: new Map(), initial: false } as never);
+    expect(watcher.state).toBe('ended');
+    expect(close).toHaveBeenCalled();
+  });
+});
