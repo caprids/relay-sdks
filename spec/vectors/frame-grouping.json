@@ -181,6 +181,22 @@
       ]
     },
     {
+      "name": "a LOC Timescale large enough that the conversion needs more than 53 bits",
+      "frames": [
+        {"loc": ["50000100001", "100000000002"]},
+        {"loc": ["52000100001", "100000000002"]},
+        {"loc": ["54000100001", "100000000002"]},
+        {"loc": ["56000100001", "100000000002"]},
+        {"loc": ["58000100001", "100000000002"]},
+        {"loc": ["60000100001", "100000000002"]},
+        {"loc": ["62000100001", "100000000002"]}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6], "finished": false}
+      ]
+    },
+    {
       "name": "a frame with no timestamp is refused and leaves the open group as it was",
       "frames": [
         {"timestampUs": "0"},

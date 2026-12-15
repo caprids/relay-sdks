@@ -176,10 +176,11 @@ const mediaTimeUs = (frame: Frame): number | undefined => {
   const given = intProperty(properties, LOC_TIMESCALE);
   const timescale = given !== undefined && Number.isSafeInteger(given) && given > 0 ? given : MICROSECONDS;
   if (timescale === MICROSECONDS) return timestamp;
-  // Split so no product leaves the safe integers: the remainder is below the timescale.
-  const whole = Math.floor(timestamp / timescale);
-  const rest = timestamp - whole * timescale;
-  return whole * MICROSECONDS + Math.floor((rest * MICROSECONDS) / timescale);
+  // In integers, so no product loses precision; rounded down, as Python's floor division is.
+  const scaled = BigInt(timestamp) * BigInt(MICROSECONDS);
+  const divisor = BigInt(timescale);
+  const quotient = scaled / divisor;
+  return Number(scaled % divisor < 0n ? quotient - 1n : quotient);
 };
 
 /** A failure ends the track exactly when the SDK says so: `CLOSED`, or the track is closed afterwards. */
