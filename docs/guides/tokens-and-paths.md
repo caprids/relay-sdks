@@ -436,9 +436,90 @@ If the catalog names the root (`['ch', 'main']`) and the publisher serves only g
 
 The Relay SDKs consume Client tokens; they do not mint them. You have two options:
 
-- **Sign tokens in your backend (recommended for production).** Create a Signing key in Caprid's Switchboard and sign standard HS256 JWTs in your backend using the key's `kid` in the JWT header and its base64url-decoded `k` as the HMAC secret. Include your Caprid Namespace at the start of `root` (for example `"acme/games"`). A Signing key can only sign tokens within its own scope, which relays enforce on every connection (see [Credentials](https://www.caprid.com/docs/guides/credentials/)). Signing locally avoids a network round trip per viewer and keeps working if Switchboard is unreachable.
+- **Sign tokens in your backend (recommended for production).** Create a Signing key with Caprid's Switchboard API (`POST /v1/namespaces/{namespace}/keys`), or fetch an existing key such as `<namespace>_default` (`GET /v1/namespaces/{namespace}/keys/{kid}`), to get its JWK (`kid` and `k`). Sign standard HS256 JWTs in your backend with `kid` in the JWT header and the base64url-decoded `k` as the HMAC secret. Include your Caprid Namespace at the start of `root` (for example `"acme/rooms/42"`). A Signing key can only sign tokens within its own scope, which relays enforce on every connection (see [Credentials](https://www.caprid.com/docs/guides/credentials/)). Signing locally avoids a network round trip per viewer and keeps working if Switchboard is unreachable.
 - **Mint through Caprid's Switchboard API.** For testing or low-volume backends, call `POST /v1/namespaces/{namespace}/tokens` with your API key. Switchboard prepends your Namespace to `path` to build `root` and signs the JWT for you.
 
 Keep Client tokens short-lived (for example, one hour) and return a fresh token from `getToken` / `get_token` so supervised connections rotate seamlessly before `exp` (see [Token expiry and proactive rotation](connecting.md#token-expiry-and-proactive-rotation)).
+
+### Worked example: one token per room
+
+Prefer minting one narrow token per room and caller over reusing a single Namespace-wide token. A room-scoped token limits the blast radius if a token leaks (for example, in browser logs or a compromised client) and prevents a bug in one session from publishing to or reading another room. Only include `put` when the caller needs to publish; omit `put` for read-only viewers.
+
+Store the Signing key JWK in a server-side environment variable (`CAPRID_SIGNING_KEY`, never in a browser or mobile client). Validate `roomId` and `userId` (no `/` or `..`) before placing them in `root` or `put`, and check that the authenticated user is allowed in that room before minting:
+
+<!-- tabs -->
+<!-- tab: TypeScript -->
+
+```ts
+// Backend token endpoint helper using `jose` (npm install jose)
+import { base64url, SignJWT } from 'jose';
+
+interface SigningKey {
+  kid: string;
+  k: string;
+}
+
+const SEGMENT = /^[A-Za-z0-9_-]+$/;
+const key: SigningKey = JSON.parse(process.env.CAPRID_SIGNING_KEY!); // JWK with kid and k
+const secret = base64url.decode(key.k);
+
+export function mintRoomToken(roomId: string, userId?: string): Promise<string> {
+  if (!SEGMENT.test(roomId) || (userId !== undefined && !SEGMENT.test(userId))) {
+    throw new TypeError('invalid roomId or userId');
+  }
+  const claims: Record<string, unknown> = {
+    root: `acme/rooms/${roomId}`, // include your Caprid Namespace
+    get: [''], // subscribe to anything in this room
+  };
+  if (userId !== undefined) {
+    claims.put = [userId]; // publish only under this user's path; omit put for read-only viewers
+  }
+  return new SignJWT(claims)
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT', kid: key.kid })
+    .setIssuedAt()
+    .setExpirationTime('1h')
+    .sign(secret);
+}
+```
+
+<!-- tab: Python -->
+
+```python
+# Backend token endpoint helper using PyJWT (pip install PyJWT)
+import base64
+import json
+import os
+import re
+import time
+import jwt
+
+SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
+KEY = json.loads(os.environ["CAPRID_SIGNING_KEY"])  # JWK with "kid" and "k"
+SECRET = base64.urlsafe_b64decode(KEY["k"] + "=" * (-len(KEY["k"]) % 4))
+
+
+def mint_room_token(room_id: str, user_id: str | None = None, *, ttl_seconds: int = 3600) -> str:
+    if not SEGMENT.fullmatch(room_id) or (user_id is not None and not SEGMENT.fullmatch(user_id)):
+        raise ValueError("invalid room_id or user_id")
+    now = int(time.time())
+    claims: dict[str, object] = {
+        "root": f"acme/rooms/{room_id}",  # include your Caprid Namespace
+        "get": [""],  # subscribe to anything in this room
+        "iat": now,
+        "exp": now + ttl_seconds,
+    }
+    if user_id is not None:
+        claims["put"] = [user_id]  # publish only under this user's path; omit put for read-only viewers
+    return jwt.encode(
+        claims,
+        SECRET,
+        algorithm="HS256",
+        headers={"kid": KEY["kid"]},
+    )
+```
+
+<!-- /tabs -->
+
+Clients connect without passing `url`: the SDK reads `root` from the JWT and dials `https://relay.mux.global/acme/rooms/<roomId>`. Because `put` is `[userId]` (not `[""]`), each participant can publish only at `[userId]` while subscribing to every participant in the room.
 
 See [Credentials](https://www.caprid.com/docs/guides/credentials/) for creating Signing keys, API request examples, token verification, and key rotation.

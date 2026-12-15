@@ -42,9 +42,10 @@ group. Later groups keep arriving, so a viewer can receive them out of order. Th
 [frame sequencer](#lateness-drop-instead-of-stall) puts them back in order or drops the ones that
 are too late.
 
-On a network that blocks UDP, or in Safari, the TypeScript SDK can carry MOQT on QMux over a
+On a network or hosting platform that blocks outbound UDP, or in Safari, the TypeScript SDK can carry MOQT on QMux over a
 WebSocket instead, but only if you opt in with the `@caprid/relay-websocket` package
-([networks without UDP and Safari](guides/connecting.md#networks-without-udp-typescript)). The Python SDK has
+([networks without UDP and Safari](guides/connecting.md#networks-without-udp-typescript),
+[Node transport choice](guides/connecting.md#node-choosing-between-native-quic-and-websocket)). The Python SDK has
 no equivalent. A WebSocket runs over TCP, which also resends, but every track shares one ordered byte
 stream, so one lost packet holds up all of them until TCP resends it, and a make-before-break track
 switch queues the new track behind the old one

@@ -196,4 +196,59 @@ subscriber.want(
 - **Switching renditions**: call `player.configure(newDecoderConfig)` before the new track's cutover keyframe arrives (see [Switching tracks & layers](switching-tracks.md)).
 - **Dedicated workers**: `createVideoPlayer` uses only WebCodecs and timers, so it runs inside a Web Worker rendering to a transferred `OffscreenCanvas` (using its own wall-clock `PlayoutClock`).
 
+## Presence and mute state
+
+Do not guess whether a remote camera or microphone is muted by timing gaps between decoded frames; a frame gap looks the same as a network stall. Instead, publish each participant's mute state with `publishPresence` and follow the room roster with `createPresenceView`, both from `@caprid/relay/media`:
+
+```ts
+import { createPresenceView, publishPresence } from '@caprid/relay/media';
+
+interface ParticipantState {
+  name: string;
+  audioMuted: boolean;
+  videoMuted: boolean;
+}
+
+// Publish your state on your supervised publisher (under [...prefix, myId]).
+const me = publishPresence<ParticipantState>(publisher, {
+  name: 'Ada',
+  audioMuted: false,
+  videoMuted: false,
+});
+
+// Call me.update(...) when the user toggles mic or camera mute.
+function setAudioMuted(audioMuted: boolean) {
+  me.update({ ...me.document, audioMuted });
+}
+
+function parseParticipant(value: unknown): ParticipantState {
+  const { name, audioMuted, videoMuted } = value as Partial<ParticipantState>;
+  if (typeof name !== 'string' || typeof audioMuted !== 'boolean' || typeof videoMuted !== 'boolean') {
+    throw new TypeError('invalid participant state');
+  }
+  return { name, audioMuted, videoMuted };
+}
+
+// Follow everyone under the room prefix and render who is present and muted.
+const roster = createPresenceView(
+  subscriber,
+  { prefix: ['room', roomId], parse: parseParticipant },
+  {
+    onChanged: ({ present }) => {
+      const members = [...present.values()].filter((member) => !member.stale);
+      renderRoster(
+        members.map((member) => ({
+          id: member.id,
+          name: member.document.name,
+          audioMuted: member.document.audioMuted,
+          videoMuted: member.document.videoMuted,
+        })),
+      );
+    },
+  },
+);
+```
+
+`publishPresence` sends updates only when the encoded JSON changes, and resends on a 2 s heartbeat so `createPresenceView` marks frozen or disconnected peers stale after 6 s. Close the publisher (`await publisher.close()`) to leave cleanly, and call `roster.close()` when unmounting the view. For heartbeats, staleness events, typed tracks, and the Python equivalent, see [Discovery and presence](discovery-presence.md#presence-metadata-and-fast-staleness-detection).
+
 See [Media layer specification](../../spec/media-layer.md) for the exact sequencer, audio player, and video player contracts.
