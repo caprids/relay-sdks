@@ -2713,10 +2713,15 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     ends a silence does (below), and that resync does not re-arm it either. The TypeScript reader calls `onCatchUp`, whose owner replaces the subscription at the
     live edge (a want's [catch-up](#supervised-subscriber)). Set it below the target latency, or a
     resync re-anchors on the late frames first. In TypeScript it may be a function of the clock's
-    current target latency, read at each poll and held to the same rules, so it can follow a target
-    that the keyframe interval lowers. A poll judges it before the resync, and after
-    `catchUp: true` the replacement has the target latency less the threshold before a resync falls
-    back, even when a dropped target had made the resync overdue.
+    current target latency, held to the same rules, so it can follow a target that the keyframe
+    interval lowers. It is called when the sequencer is created, to check it, and then at each poll
+    that finds frames arriving late with none delivered and no catch-up signalled yet. When the
+    threshold is below the target latency, a poll judges the catch-up before the resync, even one
+    that comes late enough to find both due, and after `catchUp: true` the replacement has the
+    target latency less the threshold, both as they were at that poll, before a resync falls back. A
+    target that drops after the signal, or one that dropped before it and made the resync overdue,
+    does not shorten that. At or above the target latency, the resync comes first, and a poll that
+    resyncs does not also return `catchUp: true`.
 - A delivered frame whose group ID is more than one past the previous delivered frame's carries
   `missingGroups` (TypeScript only): the inclusive range of group IDs of which nothing was
   delivered, whether never received, reset, or dropped as late or behind. It is the gap report an
@@ -2908,7 +2913,7 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
 - A want restart resets the video player. A decoder `DataError` is reported as recoverable. A `NotSupportedError`, or a
   failure with no frame decoded since the last one, stops the feed (`errored`); `play` again retries it.
 - With `catchUp` (default `true`), each media track's sequencer gets `catchUpAfterUs = (t) => min(1 s, t / 2)`, of the
-  clock's current target latency at each poll, and its `onCatchUp` calls the subscriber's
+  clock's current target latency when the sequencer judges a late streak, and its `onCatchUp` calls the subscriber's
   `catchUp(key)`. With `catchUp: false` the sequencers have no catch-up, and a late track resyncs. Every want restart
   of a feed's track is a `restart` event with the subscriber's reason; one with reason `'catch-up'` also counts in
   `stats.catchUps`.

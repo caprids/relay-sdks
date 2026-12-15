@@ -862,10 +862,11 @@ describe('createFrameSequencer: catchUpAfterUs', () => {
           const [groupId, objectId] = grouping === 'frame' ? [k, 0] : [Math.floor(k / 10), k % 10];
           sequencer.object(object(groupId, objectId, [{ type: LOC_TIMESTAMP, value: timestampUs }]));
           const poll = sequencer.poll();
+          const resync = poll.frames.some((frame) => frame.discontinuity === 'resync');
+          // A poll that both resyncs and signals would have the reader replace a subscription it just resynced.
+          if (poll.catchUp && resync) return { targetLatencyUs: clock.targetLatencyUs, first: 'both' };
           if (poll.catchUp) return { targetLatencyUs: clock.targetLatencyUs, first: 'catchUp' };
-          if (poll.frames.some((frame) => frame.discontinuity === 'resync')) {
-            return { targetLatencyUs: clock.targetLatencyUs, first: 'resync' };
-          }
+          if (resync) return { targetLatencyUs: clock.targetLatencyUs, first: 'resync' };
         }
         return { targetLatencyUs: clock.targetLatencyUs, first: 'neither' };
       };
@@ -877,6 +878,89 @@ describe('createFrameSequencer: catchUpAfterUs', () => {
       it('a function of the target latency catches up before the resync', () => {
         expect(run((t) => Math.min(1_000_000, t / 2))).toEqual({ targetLatencyUs: 660_000, first: 'catchUp' });
       });
+
+      it('a threshold equal to the target resyncs alone', () => {
+        expect(run((t) => t)).toEqual({ targetLatencyUs: 660_000, first: 'resync' });
+      });
+
+      // A poller that does not poll for a while finds both deadlines passed at once. Which comes first follows the
+      // threshold: below the target the catch-up was due first, at or above it the resync was.
+      const skip = (catchUpAfterUs: number | ((targetLatencyUs: number) => number)) => {
+        const state = { now: 0 };
+        const clock = createPlayoutClock({ now: () => state.now });
+        for (let i = 0; i < 4; i++) clock.reportKeyframeInterval(330_000);
+        clock.due(0);
+        const sequencer = createFrameSequencer({ clock, grouping, catchUpAfterUs });
+        const put = (k: number) => {
+          const timestampUs = state.now - (k >= 10 ? 800_000 : 0);
+          const [groupId, objectId] = grouping === 'frame' ? [k, 0] : [Math.floor(k / 10), k % 10];
+          sequencer.object(object(groupId, objectId, [{ type: LOC_TIMESTAMP, value: timestampUs }]));
+        };
+        // Polled at every frame until one is dropped as late: the resync's wait starts.
+        let k = 0;
+        for (let poll = sequencer.poll(); poll.waitUs === undefined; k++) {
+          state.now = k * 33_000;
+          put(k);
+          poll = sequencer.poll();
+          expect(poll.catchUp).toBeUndefined();
+        }
+        // The next late frame, and the next poll, come 1.1 s later: past both deadlines.
+        state.now += 1_100_000;
+        put(k);
+        return sequencer.poll();
+      };
+
+      it('a poll that finds both due resyncs alone when the threshold is above the target', () => {
+        const poll = skip(1_000_000);
+        expect(poll.catchUp).toBeUndefined();
+        expect(poll.frames[0]?.discontinuity).toBe('resync');
+      });
+
+      it('a poll that finds both due signals the catch-up alone when the threshold is below the target', () => {
+        const poll = skip((t) => t / 2);
+        expect(poll.catchUp).toBe(true);
+        expect(poll.frames).toEqual([]);
+      });
+    },
+  );
+
+  // The replacement's time is fixed when the catch-up is signalled: a target that drops afterwards does not cut it short.
+  it.each(['keyframe', 'frame'] as const)(
+    'keeps the replacement its time when the target latency drops after the signal, %s grouping',
+    (grouping) => {
+      const state = { now: 0 };
+      const clock = createPlayoutClock({ now: () => state.now });
+      clock.due(0);
+      const sequencer = createFrameSequencer({ clock, grouping, catchUpAfterUs: (t) => Math.min(1_000_000, t / 2) });
+      // 2.5 s late, past the 2 s target. Keyframe groups two IDs apart report no interval of their own.
+      const lateFrame = (k: number) => {
+        const [groupId, objectId] = grouping === 'frame' ? [k, 0] : [2 * Math.floor(k / 10), k % 10];
+        sequencer.object(object(groupId, objectId, [{ type: LOC_TIMESTAMP, value: state.now - 2_500_000 }]));
+      };
+      let k = 0;
+      let poll: ReturnType<typeof sequencer.poll> | undefined;
+      for (state.now = 10_000_000; !poll?.catchUp; state.now += 10_000) {
+        lateFrame(k++);
+        poll = sequencer.poll();
+        expect(poll.frames).toEqual([]);
+      }
+      // Signalled 1 s into the streak at the 2 s target: the replacement has 1 s.
+      const signalledUs = state.now - 10_000;
+      expect(signalledUs).toBe(11_000_000);
+      // 10 ms later, keyframes 330 ms apart lower the target to 660 ms, which makes the resync overdue on its own.
+      for (let i = 0; i < 4; i++) clock.reportKeyframeInterval(330_000);
+      expect(clock.targetLatencyUs).toBe(660_000);
+      for (; state.now < signalledUs + 1_000_000; state.now += 33_000) {
+        lateFrame(k++);
+        const later = sequencer.poll();
+        expect(later.frames).toEqual([]);
+        expect(later.catchUp).toBeUndefined();
+      }
+      expect(sequencer.stats.resyncs).toBe(0);
+      // No replacement came: the resync falls back.
+      state.now = signalledUs + 1_000_000;
+      lateFrame(k);
+      expect(sequencer.poll().frames[0]?.discontinuity).toBe('resync');
     },
   );
 

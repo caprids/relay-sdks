@@ -69,11 +69,14 @@ export interface FrameSequencerBaseOptions {
    * relay's backlog, and restarts the sequencer. The replacement starts at the live edge: under frame grouping, until a
    * frame of it is judged against a position, one late by less than a quarter of the target latency (while no audio
    * report paces the clock) is the clock's offset, not a backlog, and resyncs at once without arming the catch-up
-   * again. Keep it below the clock's target latency, or a resync re-anchors on the late frames first. The target
-   * latency follows the keyframe interval, so a fixed number can end up above it; a function of the current target
-   * latency, `(targetLatencyUs) => us`, is read again at each poll that judges lateness, as
-   * `(t) => Math.min(1_000_000, t / 2)`. Default: never. Positive and finite, as is every value the function returns;
-   * the function is also called once with the clock's target latency when the sequencer is created, to check it.
+   * again. Keep it below the clock's target latency, or a resync re-anchors on the late frames first: at or above it,
+   * a resync that comes due is delivered first, and a poll that resyncs does not also return `catchUp: true`. Below it,
+   * the catch-up is judged first, even by a poll that finds both due, and the replacement then has the target latency
+   * less the threshold, as they were at the signal, before a resync falls back. The target latency follows the
+   * keyframe interval, so a fixed number can end up above it; a function of the current target latency,
+   * `(targetLatencyUs) => us`, follows it, as `(t) => Math.min(1_000_000, t / 2)`. The function is called once when
+   * the sequencer is created, to check it, and again at each poll that finds frames arriving late with none delivered
+   * and no catch-up signalled yet. Default: never. Positive and finite, as is every value the function returns.
    */
   catchUpAfterUs?: number | ((targetLatencyUs: number) => number);
 }
@@ -324,6 +327,10 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   let lateLatestUs = 0;
   // A catch-up was signalled and no frame has been delivered since: it is not signalled again until one is.
   let caughtUp = false;
+  // After a catch-up signalled below the target latency, the local time before which a resync does not fall back: the
+  // target latency less the threshold, both as they were at the signal, so a target that drops later cannot cut the
+  // replacement's time short.
+  let replaceByUs: number | undefined;
   // Frame grouping: the subscription was replaced after a catch-up this sequencer signalled, and no frame of the
   // replacement has been delivered against a position yet. The replacement starts at the live edge, so a frame of it
   // that is late is late against a clock on another timeline, not behind a backlog: it resyncs at once.
@@ -453,6 +460,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
         : frame
     );
     lateSinceUs = undefined;
+    replaceByUs = undefined;
     if (!keepCaughtUp) caughtUp = false;
     keepCaughtUp = false;
     if (anchorNext) {
@@ -786,7 +794,8 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
     if (starve === undefined || !newestLate || out.length >= limit) return undefined;
     const positionUs = clock.position();
     if (positionUs === undefined) return undefined;
-    const wait = starve.sinceLocalUs + clock.targetLatencyUs - clock.localNow();
+    const dueUs = starve.sinceLocalUs + clock.targetLatencyUs;
+    const wait = (replaceByUs === undefined ? dueUs : Math.max(dueUs, replaceByUs)) - clock.localNow();
     if (wait > 0) return wait;
     const { groupId, group } = newestLate;
     newestLate = undefined;
@@ -943,6 +952,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       lastGroupOut = undefined;
       emptyThrough = undefined;
       lateSinceUs = undefined;
+      replaceByUs = undefined;
       starve = undefined;
       newestLate = undefined;
       // A catch-up's replacement starts at the live edge, behind no backlog.
@@ -967,23 +977,22 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       let waitUs: number | undefined;
       waitUs = keyframeGrouping ? pollKeyframes(frames) : pollFrames(frames);
       let catchUp = false;
-      // Judged at the latest late frame: lateness that stopped arriving (a talker who went quiet) is no backlog. Judged
-      // before the resync, which would deliver a late frame first.
       const thresholdUs =
         catchUpAfterUs !== undefined && lateSinceUs !== undefined && !caughtUp ? catchUpAfterUs() : undefined;
+      // A threshold below the target latency comes due before the resync, so it is judged first, even when a poll comes
+      // late enough to find both due. At or above the target, the resync comes first, and a resync that delivers ends
+      // the late streak, so the catch-up is not signalled with it.
+      const catchUpFirst = thresholdUs !== undefined && thresholdUs < clock.targetLatencyUs;
+      if (!catchUpFirst) waitUs = minWait(waitUs, resyncWait(frames));
+      // Judged at the latest late frame: lateness that stopped arriving (a talker who went quiet) is no backlog.
       if (thresholdUs !== undefined && lateSinceUs !== undefined && lateLatestUs - lateSinceUs >= thresholdUs) {
         catchUp = true;
         caughtUp = true;
         // The replacement gets as long before a resync as when the catch-up comes in time, the target latency less the
         // threshold, even when a target that dropped mid-streak has made the resync overdue already.
-        if (starve !== undefined) {
-          const shiftUs = clock.localNow() - thresholdUs - starve.sinceLocalUs;
-          if (shiftUs > 0) {
-            starve = { ...starve, sinceUs: starve.sinceUs + shiftUs, sinceLocalUs: starve.sinceLocalUs + shiftUs };
-          }
-        }
+        if (catchUpFirst) replaceByUs = clock.localNow() + clock.targetLatencyUs - thresholdUs;
       }
-      waitUs = minWait(waitUs, resyncWait(frames));
+      if (catchUpFirst) waitUs = minWait(waitUs, resyncWait(frames));
       // Held frames wait on deadlines that only exist once the clock has a position.
       if (waitUs === undefined && clock.position() === undefined && (groups.size > 0 || newestLate)) {
         waitUs = IDLE_RECHECK_US;
@@ -1022,7 +1031,7 @@ function timestampPlayout(value: boolean | TimestampPlayoutOptions | undefined) 
 
 /**
  * `catchUpAfterUs` as a reading of the clock's current target latency, `undefined` when off. A function's result is
- * held to the number form's rules, at creation and at every read.
+ * held to the number form's rules, at creation and at every call.
  */
 function catchUpThreshold(
   value: FrameSequencerBaseOptions['catchUpAfterUs'],

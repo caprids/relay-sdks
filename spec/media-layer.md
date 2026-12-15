@@ -847,11 +847,13 @@ package, so the reader takes the sequencer as an argument.
   none delivered for that long asks its owner to replace the subscription at the live edge instead,
   which drops the backlog. The threshold has to stay below the target latency, or the resync comes
   first. Since the target latency follows the keyframe interval, `catchUpAfterUs` is a number or a
-  function of the current target latency, read at each poll and held to the same rules (positive,
-  finite) (#682). A poll judges the catch-up before the resync, and the replacement then has the target
-  latency less the threshold before a resync falls back, even when a dropped target had made the
-  resync overdue. Python's sequencer
-  has no catch-up.
+  function of the current target latency, held to the same rules (positive, finite) (#682). The
+  function is called when the sequencer is created, to check it, and at each poll that finds a late
+  streak not yet signalled. A threshold below the target latency is judged before the resync, even by
+  a poll that finds both due, and the replacement then has the target latency less the threshold, as
+  they were at the signal, before a resync falls back; a target that drops before or after the signal
+  does not shorten that. At or above the target, the resync comes first and is never signalled
+  together with a catch-up. Python's sequencer has no catch-up.
 
 Measured live on 2026-10-15: the A/V test (`mise run ts:test:av-sync`) in Chromium 147 against
 `sjc.relay.mux.global`, through a UDP impairment proxy that, 4 s into playback, either blacked out
@@ -2275,7 +2277,7 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     than being live. The Video.js-style player usually wants this.
   - Building a video call: leave it on. Building a player for a live stream: turn it off.
   - Each media track's sequencer gets `catchUpAfterUs = (t) => min(1 s, t / 2)`, read from the
-    clock's current target latency `t` at each poll. It has to stay below the target latency,
+    clock's current target latency `t` whenever the sequencer judges a late streak. It has to stay below the target latency,
     because a sequencer that starves for the target latency resyncs, and a resync re-anchors on the
     late frames before a catch-up can drop them (see [Frame reader](#frame-reader)). The threshold is
     1 s at the clock's starting 2 s target, and follows the target down when the keyframe interval
