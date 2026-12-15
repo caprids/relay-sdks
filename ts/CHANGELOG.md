@@ -21,6 +21,21 @@ each section says what changed and what to do about it. How to cut a release is 
   calls to skip the download.
 - `@caprid/relay`: bundlers can now omit the track writer from apps that use `connectSupervisedSubscriber` without
   publishing. This saves about 3 KB gzipped in our supervised JSON subscriber example. No code changes are needed.
+- `@caprid/relay/media`: `createCatalogService` and `createDocumentService` (and `update`) take a `DocumentBuilder`,
+  `(namespace) => bytes`, in place of fixed bytes. Each relay subscription then gets the document built for the
+  namespace its group goes out on, so under a supervised publisher every generation's viewers get a catalog naming
+  that generation, however far a rotation has got: `createCatalogService(track, (namespace) => buildMsfCatalog({
+  ...input, namespace }))`. Fixed bytes work as before. `service.document` is `undefined` while the latest is a builder.
+- `@caprid/relay/media`: a frame outcome for a frame that opened its group carries `namespace`, the namespace that
+  group went out on: under a supervised publisher, its generation. A media timeline can keep its entries per
+  generation with it.
+- **Breaking** (types only), `@caprid/relay`, for code that implements `RelayGroupWriter` itself, such as a test
+  double: it gained `namespace`, the namespace the group goes out on. A supervised publisher's group reports the
+  generation it was opened on.
+- `@caprid/moq-media`: `findReplacementTrack` follows a higher revision of the current track's name first
+  (`video-360p` → `video-360p-2`, `audio-9` → `audio-10`). It falls back to the first track with the same namespace,
+  role and render group only when the current track has no `altGroup`, and otherwise finds none, so a replaced
+  rendition no longer resolves to a sibling rendition.
 
 ## 0.10.0
 

@@ -38,8 +38,15 @@ async def until(predicate: Callable[[], bool], label: str = "condition", timeout
 class FakeTrack:
     """One track registered on a :class:`FakePublisher`, with the writer the supervisor binds to."""
 
-    def __init__(self, name: str, track_properties: list[KeyValuePair], write_timeout: float) -> None:
+    def __init__(
+        self,
+        name: str,
+        track_properties: list[KeyValuePair],
+        write_timeout: float,
+        namespace: tuple[str, ...] = ("test",),
+    ) -> None:
         self.name = name
+        self.namespace = namespace
         self.track_properties = track_properties
         self.write_timeout = write_timeout
         self.writes: list[bytes] = []
@@ -146,6 +153,7 @@ class FakeGroup:
     def __init__(self, track: FakeTrack) -> None:
         self._track = track
         self.group_id = len(track.writes)
+        self.namespace = track.namespace
         self.objects: list[bytes] = []
         self.closed = False
         track.groups.append(self)
@@ -206,7 +214,7 @@ class FakePublisher:
             raise RelayError("Relay publisher is closed", code="CLOSED")
         if track in self.tracks:
             raise ValueError("Track name is already registered")
-        registered = FakeTrack(track, list(track_properties or []), write_timeout)
+        registered = FakeTrack(track, list(track_properties or []), write_timeout, self.namespace)
         self.tracks[track] = registered
         return registered.writer
 

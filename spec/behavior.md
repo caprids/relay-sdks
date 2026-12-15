@@ -2441,6 +2441,18 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   catalog's rule but always send the latest document. A retirement during a write ends the service
   with that failure. The track ending otherwise ends it quietly.
   On a [typed track's](#typed-tracks) writer it takes values and encodes each with the track's codec.
+- Either service takes, in place of fixed bytes, a document builder (`DocumentBuilder`): a function
+  of a namespace that returns the document's bytes. For each write the service opens the group
+  first and builds the document from the namespace that group goes out on, so each relay
+  subscription gets a document naming where it is served. Under a supervised publisher that is the
+  generation the subscription arrived on, however far a [rotation](#rotation) has got, with no
+  shared state to switch. A retry builds again. A builder that raises, or returns something that is
+  not bytes, has its group reset and ends the service with that failure. The document service's
+  `update` takes either form, and its `document` is `undefined` / `None` while the latest is a
+  builder. A typed track's service takes values only.
+- A group writer says which namespace its group goes out on (`namespace`): the publisher's, or under
+  a supervised publisher the generation the group was opened on, which a later move of the track
+  does not change.
 - A frame writer maps encoded frames onto one track's groups. Under keyframe grouping, the LOC
   mapping for video, a keyframe FINs the open group and opens a new one, and deltas append to it.
   Under frame grouping, for audio and any other independently decodable frames, every frame is its
@@ -2551,7 +2563,10 @@ object properties and a catalog is bytes. Implemented in both SDKs.
     ([media subscribing](#media-subscribing)).
 - Every frame gets exactly one outcome: sent, skipped, stale, dropped, interrupted or ended. The
   writer returns it rather than raising, so a caller keeps counters without catching per frame, and
-  the group the frame was written to or that was reset on its behalf travels with it. Closing the
+  the group the frame was written to or that was reset on its behalf travels with it. The outcome of
+  a frame that opened its group also carries the namespace that group went out on (`namespace`), so
+  a media timeline can keep its entries per generation, since Group IDs are per generation. The
+  outcome of a frame that opened nothing, or joined a group already open, carries none. Closing the
   writer FINs the open group, reports every waiting frame as dropped, and refuses further frames
   with `CLOSED`. The registered track stays the application's to close.
 - A replaceable track (`createReplaceableTrack` / `ReplaceableTrack`) publishes a track the
@@ -2797,8 +2812,13 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
   `vectors/frame-sequencer.json`.
 - A listener follows a track replacement by the catalog: `findReplacementTrack` /
   `find_replacement_track` returns nothing while a newer catalog still lists the track playing (its
-  namespace and name), and otherwise the first track listed with that track's namespace, role and
-  render group, or nothing when there is none (a removal, not a replacement).
+  namespace and name). Otherwise it returns, in this order: the first track listed with that
+  track's namespace and role whose name is its base name (the name without a trailing `-<n>`, `n`
+  decimal digits) followed by a higher revision (`n` compared as a number, a name without one being
+  revision 1); when the track has no `altGroup`, the first track listed with its namespace, role and
+  render group; and otherwise nothing (a removal, not a replacement). A rendition therefore never
+  resolves to a sibling ([following a revision](media-layer.md#track-names)). The order is pinned by
+  `vectors/media.json` (`trackReplacements`).
 - Playback is TypeScript only, in `@caprid/moq-media`: the headless audio player
   (`createAudioPlayer`, with `warmAudioPlayer` and `createFrameHold` for joining sooner) and video
   player (`createVideoPlayer`, with `canvasRenderer`) take frames from a frame reader, decode them

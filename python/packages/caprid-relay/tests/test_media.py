@@ -27,6 +27,8 @@ from moq_core import KeyValuePair, MoqtObject
 from moq_core.transport import SendStream
 
 TIMESTAMP = 0x10
+NS = ("test",)
+"""The namespace the fake tracks and the write-slot harness give their groups."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +138,7 @@ class TestKeyframeGrouping:
         writer = FrameWriter(track, stale=answers(False, False, True))
 
         # Fresh before and after the FIN, stale once the keyframe has opened its group: the group is reset and named.
-        assert await writer.write(key(3)) == FrameOutcome("stale", group_id=1)
+        assert await writer.write(key(3)) == FrameOutcome("stale", group_id=1, namespace=NS)
         assert track.groups[1].aborts == [None] and track.groups[1].payloads == [b"key"]
         assert (writer.groups, writer.objects) == (1, 1), "the keyframe went out with the open; the reset withdraws it"
 
@@ -207,7 +209,7 @@ class TestKeyframeGrouping:
         writer: FrameWriter[Sample] = FrameWriter(track)
 
         assert await kinds(writer, [key(0), delta(1)]) == ["sent", "sent"]
-        assert await writer.write(key(2)) == FrameOutcome("sent", group_id=1)
+        assert await writer.write(key(2)) == FrameOutcome("sent", group_id=1, namespace=NS)
         assert not track.groups[0].finished and writer.ended is None
 
     async def test_a_transient_error_on_a_track_that_closed_is_a_retirement_too(self) -> None:
@@ -377,7 +379,7 @@ class TestFrameGrouping:
 
         assert await writer.write(key(0)) == FrameOutcome("stale")
         assert track.groups == []
-        assert await writer.write(key(1)) == FrameOutcome("stale", group_id=0)
+        assert await writer.write(key(1)) == FrameOutcome("stale", group_id=0, namespace=NS)
         assert track.groups[0].aborts == [None] and track.groups[0].payloads == [b"key"]
         assert (writer.groups, writer.objects) == (1, 1), "the frame went out with the open; the reset withdraws it"
 
@@ -390,7 +392,7 @@ class TestFrameGrouping:
         # The frame failed inside the open: the group was reset and no writer came back to name.
         assert await writer.write(key(0)) == FrameOutcome("interrupted", error=error)
         assert track.groups[0].aborts == [None]
-        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1)
+        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1, namespace=NS)
         assert (writer.groups, writer.objects) == (1, 1), "one open returned a group, with one object"
 
     async def test_a_failed_fin_is_an_interruption(self) -> None:
@@ -399,7 +401,7 @@ class TestFrameGrouping:
         track.fail("group-close", error)
         writer: FrameWriter[Sample] = FrameWriter(track, grouping="frame")
 
-        assert await writer.write(key(0)) == FrameOutcome("interrupted", error=error, group_id=0)
+        assert await writer.write(key(0)) == FrameOutcome("interrupted", error=error, group_id=0, namespace=NS)
         assert track.groups[0].aborts == [None]
         assert (writer.groups, writer.objects) == (1, 1), "the object was accepted before the FIN failed"
 
@@ -440,7 +442,7 @@ class TestFrameGrouping:
             await writer.write(key(0))
 
         assert track.groups[0].aborts == [None] and track.groups[0].payloads == [b"key"]
-        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1)
+        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1, namespace=NS)
 
     @pytest.mark.parametrize("grouping", ["keyframe", "frame"])
     async def test_a_frame_with_no_payload_is_refused_instead_of_opening_an_empty_group(
@@ -453,7 +455,7 @@ class TestFrameGrouping:
             await writer.write(Sample(None, True, (), False, 0))  # ty: ignore[invalid-argument-type]
 
         assert track.groups == [] and writer.objects == 0
-        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=0)
+        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=0, namespace=NS)
 
     async def test_a_caller_cancelled_as_its_keyframe_finishes_opening_has_the_group_reset(
         self, monkeypatch: pytest.MonkeyPatch
@@ -480,7 +482,7 @@ class TestFrameGrouping:
 
         assert track.groups[0].aborts == [None]
         monkeypatch.setattr(track, "open_group", open_group)
-        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1)
+        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1, namespace=NS)
 
     @pytest.mark.parametrize("held", ["stream-open", "object-write"])
     async def test_a_caller_cancelled_while_its_keyframe_opens_frees_the_real_write_slot(self, held: str) -> None:
@@ -503,7 +505,7 @@ class TestFrameGrouping:
             await settle()
 
         assert len(h.opened[0].aborts) == 1
-        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1)
+        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1, namespace=NS)
 
     async def test_task_cancellation_inside_a_write_resets_the_group_and_propagates(self) -> None:
         gate = asyncio.Event()
@@ -519,7 +521,9 @@ class TestFrameGrouping:
         assert track.groups[0].aborts == [None]
 
         track.block = None
-        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1), "nothing of the cancelled group lingers"
+        assert await writer.write(key(1)) == FrameOutcome("sent", group_id=1, namespace=NS), (
+            "nothing of the cancelled group lingers"
+        )
         assert (writer.groups, writer.objects) == (1, 1)
 
 
@@ -594,7 +598,7 @@ class TestBacklog:
 
         arriving = await writer.write(key(2))
 
-        assert arriving == FrameOutcome("sent", group_id=1)
+        assert arriving == FrameOutcome("sent", group_id=1, namespace=NS)
         assert (await waiting).kind == "dropped" and (await in_flight).kind == "dropped"
         assert needed == [] and not writer.keyframe_needed, "nothing to ask for: the keyframe is in hand"
         assert sent_stamps(track) == [[], [2]]
@@ -768,7 +772,7 @@ class TestBacklog:
 
         assert await writing == FrameOutcome("dropped", group_id=0)
         assert (await waiting).kind == "dropped"
-        assert await recovery == FrameOutcome("sent", group_id=1)
+        assert await recovery == FrameOutcome("sent", group_id=1, namespace=NS)
 
     async def test_a_cancelled_or_repeated_close_still_fins_the_group(self) -> None:
         gate = asyncio.Event()
@@ -830,7 +834,7 @@ class TestBacklog:
         assert track.groups[0].aborts, "the group whose FIN was pending is reset"
         assert (await finning).kind == "dropped"
         fin.set()
-        assert await recovery == FrameOutcome("sent", group_id=1)
+        assert await recovery == FrameOutcome("sent", group_id=1, namespace=NS)
         assert sent_stamps(track) == [[0, 1], [4]]
 
     async def test_close_drops_the_backlog_after_the_frame_being_written(self) -> None:

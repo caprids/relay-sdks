@@ -202,6 +202,7 @@ class RelayPublication:
                 assert_open=self._assert_published,
                 end_track=lambda failed: registered.abort() if failed else registered.end(),
                 write_timeout=write_timeout,
+                namespace=namespace,
                 track_properties=properties,
                 no_publish_grant=self._lifetime.no_publish_grant,
             ),

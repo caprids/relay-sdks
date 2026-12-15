@@ -142,6 +142,7 @@ class Harness:
                 assert_open=self._assert_open,
                 end_track=self._end_track,
                 write_timeout=write_timeout,
+                namespace=("test",),
                 track_properties=track_properties,
                 clock=clock,
             ),

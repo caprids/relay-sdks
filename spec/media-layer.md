@@ -163,7 +163,9 @@ The catalog service is the loop the example's `serve_catalog()` ran on 2026-09-1
   repeated `true` for a replacement relay subscription matters most, because a viewer joining after
   a relay reconnect needs it. Every catalog object is a random-access point, which the MSF
   independent catalog form requires.
-- Its document is fixed. A catalog that changes is served by the document service instead (see
+- Its document is fixed, or built per relay subscription from the namespace the subscription's group
+  goes out on (`DocumentBuilder`), so a supervised publisher's catalog names each generation it is
+  served on. A catalog that changes is served by the document service instead (see
   [Keeping the catalog current](#keeping-the-catalog-current)), whose `update()` sends the new
   document as a new group at once while the relay is subscribed, and on the next subscription
   otherwise. It sends the latest document, not every update: updates made while a write is in flight
@@ -1509,8 +1511,9 @@ negative, NaN, infinite or above the bound is a `RangeError` / `ValueError`
 ([behavior.md, Arguments](behavior.md#arguments)).
 
 **The listener** keeps the catalog subscription open. When a catalog no longer lists the track it
-plays and lists another of the same role, render group and namespace (`findReplacementTrack` /
-`find_replacement_track`), it closes the old track's frame reader and subscription, restarts the
+plays and lists its replacement (`findReplacementTrack` / `find_replacement_track`: a higher
+revision of its name, `audio` → `audio-2`, or another track of the same role, render group and
+namespace; see [following a revision](#track-names)), it closes the old track's frame reader and subscription, restarts the
 frame sequencer (dropping every frame it holds; the clock resets), cuts everything the player
 holds (`input.cut()`), starts a new transcript (sequence numbers belong to one track), and subscribes
 to the new track, whose first frame then anchors the clock: the switch is by timestamp. A replacement
@@ -2119,7 +2122,7 @@ changed codec, init data or size a new track. That covers:
 - a feed removed and added again under the same name, whose tracks start at the next revision
   (`screen-video-2`).
 
-**Following a revision.** Today `findReplacementTrack` takes the first listed track with the
+**Following a revision.** `findReplacementTrack` used to take the first listed track with the
 current one's namespace, role and render group. That is ambiguous for renditions, which share all
 three and their `altGroup` too, so replacing `video-360p` could land on `video-720p`. The watcher
 follows a replacement in this order:
@@ -2131,8 +2134,9 @@ follows a replacement in this order:
 3. Otherwise, there is no replacement. The rendition is gone, the feed's rendition list changes, and
    the application picks again, as for any catalog update.
 
-`findReplacementTrack` / `find_replacement_track` take this rule in both languages as part of the
-prerequisite `@caprid/relay/media` and `@caprid/moq-media` work, with vectors.
+`findReplacementTrack` / `find_replacement_track` take this rule in both languages, pinned by
+`vectors/media.json` (`trackReplacements`). The revision is the trailing decimal digits, compared as a
+number, and a name without them is revision 1. Of several higher revisions the first listed wins.
 
 ### Generations
 
@@ -2140,15 +2144,17 @@ The publish side takes the `registerTrack` and `closed` slice of a publisher, wh
 `RelayPublisher` and a `SupervisedPublisher` both have. The returned `SupervisedPublisher` does not
 report its generations, and its track writers move to a new generation one at a time during a
 rotation, so a generation callback is not a point at which the whole broadcast has moved. The
-package therefore needs two additions to `@caprid/relay/media`, which ship first:
+package therefore relies on two additions to `@caprid/relay/media` and `caprid_relay.media`, which
+shipped first ([behavior.md](behavior.md#media-publishing)):
 
-- **Per-subscription documents.** The catalog and document services take a function of the
-  namespace the relay subscription arrived on, and build each subscription's bytes from it. A
-  generation's subscriptions get a catalog naming that generation, however far a rotation has got,
-  with no shared state to switch.
+- **Per-subscription documents.** The catalog and document services take a `DocumentBuilder`, a
+  function of the namespace the relay subscription arrived on, and build each subscription's bytes
+  from it. A generation's subscriptions get a catalog naming that generation, however far a rotation
+  has got, with no shared state to switch.
 - **The group's namespace in a frame outcome.** A frame writer's outcome for a frame that opened a
-  group says which namespace the group went out on, so the media timeline keeps its entries per
-  generation, as a timeline's group IDs are per generation.
+  group says which namespace the group went out on (`FrameOutcome.namespace`, from the group
+  writer's `namespace`), so the media timeline keeps its entries per generation, as a timeline's
+  group IDs are per generation.
 
 With those, a catalog always names the namespace it is served on: a generation's namespace under a
 supervised publisher with generations (the default), the root under `generations: false`, and the
