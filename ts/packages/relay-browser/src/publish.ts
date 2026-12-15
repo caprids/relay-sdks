@@ -131,7 +131,7 @@ export interface BroadcastOptions<P extends object = Record<string, unknown>> {
   presence?: P;
   /**
    * The context microphone capture runs in. Create or resume it from a user gesture. Default: a new 48 kHz context,
-   * which the broadcast resumes whenever it is given an audio track and closes when it ends. A browser may keep it
+   * which the broadcast resumes (from suspended or interrupted) whenever it is given an audio track and closes when it ends. A browser may keep it
    * suspended outside a user gesture; pass a context resumed from one to be sure. One the application passes stays
    * the application's.
    */
@@ -307,7 +307,7 @@ interface Broadcast {
   /** True once the broadcast started to end. */
   readonly ending: boolean;
   audioContext(): AudioContext;
-  /** Resume the context the broadcast made, if it is suspended: called with each audio track it is given. */
+  /** Resume the context the broadcast made unless it runs or closed: called with each audio track it is given. */
   resumeAudio(): void;
   catalogChanged(): void;
   mediaChanged(): void;
@@ -872,7 +872,9 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     },
     resumeAudio() {
       // Not awaited: outside a user gesture the promise may stay pending until the page gets one.
-      if (ownedContext?.state === 'suspended') void ownedContext.resume().catch(() => {});
+      // Safari reports an interruption (a call, another app's audio) as 'interrupted', not 'suspended'.
+      const state = ownedContext?.state as string | undefined;
+      if (state !== undefined && state !== 'running' && state !== 'closed') void ownedContext?.resume().catch(() => {});
     },
     catalogChanged() {
       // The first catalog waits for every track with a source to know its decoding, so viewers start with all of it.

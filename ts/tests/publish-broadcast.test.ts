@@ -613,6 +613,11 @@ describe('publishBroadcast on a plain publisher', () => {
     context.state = 'suspended';
     await feed?.replace('audio', microphone());
     expect(context.resume).toHaveBeenCalledTimes(2);
+    // Interrupted, as Safari reports a context a call took over.
+    await feed?.replace('audio', null);
+    context.state = 'interrupted' as AudioContextState;
+    await feed?.replace('audio', microphone());
+    expect(context.resume).toHaveBeenCalledTimes(3);
     await broadcast.close();
     expect(context.close).toHaveBeenCalled();
 
