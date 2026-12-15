@@ -44,6 +44,8 @@ export interface FakeTrack {
   options: RegisterTrackOptions;
   writer: RelayTrackWriter;
   writes: Uint8Array[];
+  /** The properties of each group's first object, in the order the groups opened. */
+  groupProperties: unknown[];
   /** When each supervised write or openGroup said the application made its call, from its internal option. */
   started: (number | undefined)[];
   /** Make the next write fail with this error instead of succeeding. */
@@ -109,6 +111,7 @@ export function fakePublisher(
       const track: FakeTrack = {
         options,
         writes: [],
+        groupProperties: [],
         started: [],
         closed: false,
         resetGroups() {
@@ -168,9 +171,10 @@ export function fakePublisher(
           async writeJSON(value) {
             await track.writer.writeText(JSON.stringify(value));
           },
-          async openGroup(groupOptions?: { payload?: ArrayBufferView; signal?: AbortSignal }) {
+          async openGroup(groupOptions?: { payload?: ArrayBufferView; properties?: unknown; signal?: AbortSignal }) {
             track.started.push((groupOptions as CallStarted | undefined)?.[CALL_STARTED_AT]);
             if (track.closed) throw new RelayError('CLOSED', 'Published track is closed', 'waiting-for-demand');
+            track.groupProperties.push(groupOptions?.properties);
             // As the SDK does: a first object goes with the open.
             const first = groupOptions?.payload;
             if (first) track.writes.push(new Uint8Array(first.buffer, first.byteOffset, first.byteLength).slice());

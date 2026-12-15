@@ -45,7 +45,12 @@ reached it. On the playback side, the Video.js adapter repeats about 1,200 lines
 - **The package sets defaults, and every one can be overridden.** Video defaults to H.264 Constrained
   Baseline with the level picked from size and frame rate and corrected by `correctAvcLevel`, and a
   bitrate scaled from pixels × frame rate. Audio defaults to Opus voice settings (voip, 20 ms, DTX,
-  32 kbps mono). The application still owns `getUserMedia`, device choice, the user gesture and the
+  32 kbps mono), sent in 100 ms groups. Amended 2026-12-15: DTX is turned off where the browser's
+  encoder stamps the packet after a silence at the previous packet's end rather than at its input,
+  because there the silence would vanish from the broadcast timeline. Chromium 153 does this and
+  Firefox 155 does not. A silent Chromium participant then sends 10 groups a second, as a talking one
+  does, instead of about 2.5. Suppressing silence in the capture worklet would bring that back down in
+  every browser and is a follow-up. The application still owns `getUserMedia`, device choice, the user gesture and the
   `AudioContext`. The package exports the constraints it recommends.
 - **TypeScript only.** What goes on the wire is spec, with vectors where it is bytes. That covers track
   names per feed and rendition, the catalog naming its generation, and the media state in presence.

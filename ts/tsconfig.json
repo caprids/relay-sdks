@@ -22,6 +22,7 @@
     "scripts/watch-video/**/*.ts",
     "scripts/video-player/**/*.ts",
     "scripts/watch-broadcast/**/*.ts",
+    "scripts/publish-broadcast/**/*.ts",
     "scripts/websocket-audio/**/*.ts"
   ],
   // Compiled on its own, against the built declarations, by `pnpm check:consumer-types`.

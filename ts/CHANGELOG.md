@@ -29,6 +29,17 @@ each section says what changed and what to do about it. How to cut a release is 
   `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only unwants its own keys.
   `{ render, audio }` plays the first feed with video. Install it at the same version as `@caprid/relay`, which it
   takes as a peer dependency.
+- `@caprid/relay-browser`: `publishBroadcast(publisher, { video, audio, presence })` publishes camera, screen or
+  microphone `MediaStreamTrack`s as one broadcast. It encodes H.264 Constrained Baseline at a level and bitrate scaled
+  to the size and frame rate (at most 30 fps, a keyframe every 2 s), and Opus voice settings (voip, 20 ms, DTX, 32 kbps
+  mono) in 100 ms groups, or `audioProfile: 'music'` for tab audio. DTX stays off in browsers whose encoder would drop
+  a silence from the timeline, Chromium among them. Every default can be overridden. It takes a `RelayPublisher` or a
+  `SupervisedPublisher`: the encoders keep running across reconnects and rotations, and each relay subscription gets
+  a catalog naming the namespace it arrived on. `feed('main').replace(kind, track | null)` mutes and switches devices
+  on the same encoder and track name; a failed encoder is rebuilt, and moves to a new track name (`video-2`) only if
+  its decoding changed. With `presence`, your document is published with a `media` key holding each kind's state.
+  Microphone capture (`captureMicrophone`), `voiceConstraints` and `voiceEncoderConfig` are exported on their own.
+  `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch` import one half alone.
 - `@caprid/moq-media`: the frame sequencer's `catchUpAfterUs` also takes a function of the clock's current target
   latency, `(targetLatencyUs) => us`. The target latency follows the keyframe interval, and a fixed threshold at or
   above it rarely fires, because the sequencer resyncs on the late frames first. Pass

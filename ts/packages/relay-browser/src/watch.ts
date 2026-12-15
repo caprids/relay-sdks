@@ -33,6 +33,8 @@ import { type AudioOutput, createAudioOutput } from './audio-output.js';
 import { type AudioChoice, type FeedLayout, feedsOf, sameDecoding, sameTrack, type VideoChoice } from './feeds.js';
 import { type BroadcastSubscriber, createWantScope } from './want-scope.js';
 
+export type { BroadcastSubscriber } from './want-scope.js';
+
 /**
  * Lifecycle state of a watched broadcast: `loading` until its first catalog, `ready` while it plays or can play,
  * `ended` once its end catalog arrived or its root stopped publishing, and `errored` after a failure the watcher
