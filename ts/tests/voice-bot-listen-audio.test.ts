@@ -11,7 +11,7 @@ import {
 } from '@caprid/moq-media';
 import type { SupervisedSubscriber, WantHandlers, WantOptions } from '@caprid/relay';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { listenAudio } from '../examples/webcodecs/listen-audio.js';
+import { listenAudio } from '../examples/voice-bot/listen-audio.js';
 import { FakeContext, FakeWorkletNode, OPUS_PACKETS, stubAudioGlobals } from './helpers/fake-audio.js';
 
 const NAMESPACE = ['room', 'mic'];

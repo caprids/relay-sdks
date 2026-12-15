@@ -12,17 +12,18 @@ import {
   CATALOG_TRACK,
   createFrameSequencer,
   createPlayoutClock,
+  createRenderClock,
   type FrameSequencerStats,
   type MsfCatalogTrack,
   type PlayoutClock,
   type PlayoutClockOptions,
   parseMsfCatalog,
+  type RenderClock,
   type SequencedFrame,
   VIDEO_TRACK,
 } from '@caprid/moq-media';
 import type { RelaySubscriber, RelaySubscription } from '@caprid/relay';
 import { createFrameReader, type FrameReader } from '@caprid/relay/media';
-import { createRenderClock, type RenderClock } from '../../examples/webcodecs/render-clock.js';
 import { createOnsetDetector, type HeardBeep, type ShownFlash } from './measure.js';
 
 /** How the player tells the playout clock which audio is audible now. */

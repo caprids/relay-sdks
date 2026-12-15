@@ -21,6 +21,9 @@ importers:
       '@caprid/moq-mediabunny':
         specifier: workspace:*
         version: link:packages/moq-mediabunny
+      '@caprid/relay-browser':
+        specifier: workspace:*
+        version: link:packages/relay-browser
       '@caprid/relay-quic':
         specifier: workspace:*
         version: link:packages/relay-quic

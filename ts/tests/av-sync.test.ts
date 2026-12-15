@@ -1,5 +1,5 @@
+import { createRenderClock } from '@caprid/moq-media';
 import { expect, it } from 'vitest';
-import { createRenderClock } from '../examples/webcodecs/render-clock.js';
 import { createOnsetDetector, matchEvents, summarize } from '../scripts/av-sync/measure.js';
 
 it('takes the render clock from the earliest observation in its window', () => {

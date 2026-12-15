@@ -67,7 +67,7 @@ dir = "ts"
 run = "pnpm test:relay"
 
 [tasks."ts:test:av-sync"]
-description = "Opt-in live A/V sync test of the WebCodecs example: Chromium and Firefox through the Relay, Firefox through an in-memory hub (RELAY_TOKEN)"
+description = "Opt-in live A/V sync test of browser capture and playout: Chromium and Firefox through the Relay, Firefox through an in-memory hub (RELAY_TOKEN)"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:av-sync"
@@ -79,19 +79,19 @@ dir = "ts"
 run = "pnpm test:audio-processing"
 
 [tasks."ts:test:audio-player"]
-description = "Opt-in live test of the audio player: Chromium plays the WebCodecs example's microphone through an in-memory hub, or the Relay with AUDIO_PLAYER_RUNS=relay (RELAY_TOKEN)"
+description = "Opt-in live test of the audio player: Chromium plays a captured microphone through an in-memory hub, or the Relay with AUDIO_PLAYER_RUNS=relay (RELAY_TOKEN)"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:audio-player"
 
 [tasks."ts:test:watch-video"]
-description = "Opt-in live test of the WebCodecs example's watchVideo with listenAudio: Chromium through the Relay (RELAY_TOKEN), or an in-memory hub with WATCH_VIDEO_TRANSPORT=hub, audio suspended, resumed and muted"
+description = "Opt-in live A/V sync test of @caprid/relay-browser's watchBroadcast: Chromium through the Relay (RELAY_TOKEN), or an in-memory hub with WATCH_VIDEO_TRANSPORT=hub, audio suspended, resumed and muted"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:watch-video"
 
 [tasks."ts:test:video-player"]
-description = "Opt-in live test of the video player: Chromium plays the WebCodecs example's canvas on a wall-paced clock, on the audio listener's clock, and in a worker, through an in-memory hub, or the Relay with VIDEO_PLAYER_RUNS=relay (RELAY_TOKEN)"
+description = "Opt-in live test of the video player: Chromium plays a published canvas on a wall-paced clock, on the audio listener's clock, and in a worker, through an in-memory hub, or the Relay with VIDEO_PLAYER_RUNS=relay (RELAY_TOKEN)"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:video-player"
@@ -107,6 +107,12 @@ description = "Opt-in browser test of @caprid/relay-browser's publishBroadcast: 
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:publish-broadcast"
+
+[tasks."ts:test:webcodecs-page"]
+description = "Opt-in live test of the WebCodecs example page: two tabs in one room publish, watch, mute, reconnect and leave, in Chromium through the Relay (RELAY_TOKEN); WEBCODECS_PAGE_BROWSER=firefox for Firefox, WEBCODECS_PAGE_WIRE=websocket for WebSocket"
+depends = ["ts:install"]
+dir = "ts"
+run = "pnpm test:webcodecs-page"
 
 [tasks."ts:test:conformance"]
 description = "Run the transport adapter conformance suite in headless Chromium against the Python accepting end"

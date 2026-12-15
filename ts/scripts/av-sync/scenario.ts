@@ -1,5 +1,5 @@
 /**
- * The live A/V sync scenario, run inside one browser page: the WebCodecs example publishes a canvas and a microphone,
+ * The live A/V sync scenario, run inside one browser page: the test publishes a canvas and a microphone,
  * and the test player subscribes to them. Every 600 ms the canvas flashes white and the microphone beeps at the same
  * moment. The player reports when it showed each flash frame and when each beep reached the output; the offset between
  * the two delays is the A/V offset. Publisher and player share the page, so they share `performance.now()`'s clock.
@@ -9,7 +9,7 @@
  * time known, and lets the scenario switch devices: a second microphone (at another sample rate where the browser
  * allows it), a replaced capture context, a 200 ms step in the player's output delay, and a 3 s audio gap.
  */
-import { createBroadcastClock } from '@caprid/moq-media';
+import { createBroadcastClock, createRenderClock } from '@caprid/moq-media';
 import {
   connectRelayPublisher,
   connectRelaySubscriber,
@@ -17,9 +17,8 @@ import {
   type RelaySubscriber,
   type RelayTransportFactory,
 } from '@caprid/relay';
-import { captureMicrophone, type MicrophoneBlock } from '../../examples/webcodecs/capture-microphone.js';
-import { publishCanvas } from '../../examples/webcodecs/publish-canvas.js';
-import { createRenderClock } from '../../examples/webcodecs/render-clock.js';
+import { captureMicrophone, type MicrophoneBlock } from '../../packages/relay-browser/src/capture-audio.js';
+import { publishCanvas } from '../shared/publish-canvas.js';
 import {
   createOnsetDetector,
   type EmittedEvent,
@@ -177,7 +176,7 @@ export async function runAvSyncScenario(options: ScenarioOptions): Promise<Scena
       second = await syntheticMicrophone(48_000);
     }
     closers.push(() => second.close());
-    const microphone = await captureMicrophone(clock, first.stream, {
+    const microphone = await captureMicrophone(clock, first.stream.getAudioTracks()[0], {
       context: captureContext,
       // Synthetic: the beep reaches the worklet with no device in between, and the tap below measures the path.
       captureLatencyUs: () => 0,
@@ -236,7 +235,7 @@ export async function runAvSyncScenario(options: ScenarioOptions): Promise<Scena
     const painter = setInterval(paint, 10);
     closers.push(() => clearInterval(painter));
 
-    const publishing = publishCanvas(canvas, publisher, options.namespace, { signal: stop.signal, microphone });
+    const publishing = publishCanvas(canvas, publisher, { signal: stop.signal, microphone });
     void publishing.catch((error) => {
       if (!stop.signal.aborted) fail(error);
     });
@@ -321,7 +320,7 @@ export async function runAvSyncScenario(options: ScenarioOptions): Promise<Scena
     await hold(3000 + (options.jitterMs ?? 0));
     await begin('baseline');
     await hold(phaseMs);
-    microphone.useStream(second.stream);
+    microphone.useTrack(second.stream.getAudioTracks()[0]);
     microphoneNow = second;
     await begin('second microphone', `${second.context.sampleRate} Hz${secondNote ? `; ${secondNote}` : ''}`);
     await hold(phaseMs);
