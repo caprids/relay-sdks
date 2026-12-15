@@ -184,6 +184,76 @@ const subscriber = await connectSupervisedSubscriber({ getToken, createTransport
 
 Using WebSocket in Safari carries the TCP trade-offs above: head-of-line blocking on one TCP connection, and no datagrams.
 
+### Node: choosing between native QUIC and WebSocket
+
+In Node, you have two transport adapters:
+
+- **Native QUIC** (`@caprid/relay-quic`): the default when you import connect functions from `@caprid/relay/node`, or when you pass `nativeQuicTransport()` as `createTransport`. Runs over UDP with independent streams per group.
+- **WebSocket** (`@caprid/relay-websocket`): pass `createWebSocketTransport()` as `createTransport`. Runs QMux over TCP 443.
+
+`withWebSocketFallback()` wraps only the runtime's global `WebTransport`, not native QUIC. Because Node does not have a global `WebTransport`, `withWebSocketFallback()` dials WebSocket immediately in Node and never tries native QUIC. There is no automatic QUIC-to-WebSocket fallback built into `@caprid/relay/node` today.
+
+Some hosting platforms block outbound UDP. On those hosts, native QUIC dials time out or fail, and WebSocket over TCP 443 (`createWebSocketTransport()`) works instead (with the TCP trade-offs noted above: shared stream head-of-line blocking and no datagrams).
+
+#### Missing native binary
+
+`@caprid/relay-quic` loads a prebuilt platform binary from its optional dependency `@caprid/relay-quic-<platform>-<arch>[-<libc>]` (for example `@caprid/relay-quic-linux-x64-gnu`). If your package manager skipped optional dependencies or dependencies were installed on a different OS or CPU architecture than the runtime host:
+
+- Calling `nativeQuicTransport()` directly throws an `Error` naming the missing package (`@caprid/relay-quic has no native binary for this platform (<suffix>). Install its optional dependency @caprid/relay-quic-<suffix>...`).
+- Connecting through `@caprid/relay/node` wraps that load failure in a `RelayError` with `code: 'TRANSPORT_UNAVAILABLE'` (`phase: 'connecting'`), with the underlying error in `cause`. On a supervised connection, `TRANSPORT_UNAVAILABLE` is retried with backoff rather than rejecting immediately, so load `nativeQuicTransport()` up front or watch `onStatus`.
+
+#### Trying native QUIC with WebSocket fallback
+
+If your Node service may run where outbound UDP is blocked or the optional native binary is absent, try loading `nativeQuicTransport()` and dialing QUIC first, then fall back to `createWebSocketTransport()` on a missing binary or a dial failure (`CONNECTION_TIMEOUT` or `TRANSPORT_ERROR`). Rethrow `UNAUTHORIZED` and argument errors rather than masking them with a fallback:
+
+```ts
+import { connectSupervisedRelay, RelayError, type RelayTransportFactory } from '@caprid/relay';
+import { createWebSocketTransport } from '@caprid/relay-websocket';
+
+async function loadQuicTransport(): Promise<RelayTransportFactory | undefined> {
+  try {
+    const { nativeQuicTransport } = await import('@caprid/relay-quic');
+    return nativeQuicTransport();
+  } catch {
+    return undefined;
+  }
+}
+
+export async function connectNodeRelay(getToken: () => Promise<string>) {
+  const quic = await loadQuicTransport();
+  if (quic) {
+    const abort = new AbortController();
+    let live = false;
+    try {
+      return await connectSupervisedRelay({
+        getToken,
+        createTransport: quic,
+        connectTimeoutMs: 5_000,
+        signal: abort.signal,
+        onStatus: (status, error) => {
+          if (status === 'live') live = true;
+          else if (!live && status === 'reconnecting') abort.abort(error);
+        },
+      });
+    } catch (error) {
+      const isDialFailure =
+        error instanceof RelayError &&
+        (error.code === 'CONNECTION_TIMEOUT' || error.code === 'TRANSPORT_ERROR');
+      if (!isDialFailure) throw error;
+    }
+  }
+
+  return connectSupervisedRelay({
+    getToken,
+    createTransport: createWebSocketTransport(),
+  });
+}
+```
+
+Read `relay.framing` (`'native-quic'` or `'websocket'`) once connected to log which transport was chosen.
+
+Python (`caprid_relay`) uses native QUIC via `aioquic` and has no WebSocket transport, so Python backends require outbound UDP to the relay.
+
 ### Custom CAs and pinned certificates
 
 For a Self-hosted relay using a private CA or self-signed certificate:
