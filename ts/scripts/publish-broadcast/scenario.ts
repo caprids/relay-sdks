@@ -26,6 +26,8 @@ export interface ScenarioOptions {
   token: string | undefined;
   /** Connect through the in-memory relay hub instead of the Relay at `endpoint`. */
   hub?: { publisher: RelayTransportFactory; subscriber: RelayTransportFactory } | undefined;
+  /** The transport each side dials the Relay with, when there is no `hub`. Default: WebTransport. */
+  createTransport?: { publisher: RelayTransportFactory; subscriber: RelayTransportFactory } | undefined;
   namespace: string[];
   /**
    * Whether the publisher serves generations and the watcher follows them. The in-memory hub serves no namespace
@@ -122,8 +124,8 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
     const getToken = () => options.token;
     const { hub } = options;
     const fast = { initialDelayMs: 100, maxDelayMs: 500 };
-    const publishing = droppable(hub?.publisher ?? webTransport());
-    const watching = droppable(hub?.subscriber ?? webTransport());
+    const publishing = droppable(hub?.publisher ?? options.createTransport?.publisher ?? webTransport());
+    const watching = droppable(hub?.subscriber ?? options.createTransport?.subscriber ?? webTransport());
 
     // The sources: a canvas and a tone, captured in one 48 kHz context the page owns.
     const captureContext = new AudioContext({ sampleRate: 48_000 });
