@@ -3,10 +3,15 @@
  * publisher whose generations the test rotates, over a plain fake publisher, and over the in-memory relay hub with a
  * real subscriber reading what it publishes.
  */
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import {
+  type AudioProcessor,
   type BroadcastClock,
   CATALOG_TRACK,
+  createBroadcastClock,
   locTimestampUs,
+  locTrackProperties,
   locVideoConfig,
   type MsfCatalog,
   parseMsfCatalog,
@@ -14,6 +19,7 @@ import {
 import { connectRelayPublisher, connectSupervisedSubscriber, type MoqtObject } from '@caprid/relay';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MicrophoneBlock } from '../packages/relay-browser/src/capture-audio.js';
+import { createAudioEncoding, supportedOpusConfig } from '../packages/relay-browser/src/encode-audio.js';
 import {
   constrainedBaselineCodec,
   defaultVideoBitrate,
@@ -26,9 +32,10 @@ import {
   voiceConstraints,
   voiceEncoderConfig,
 } from '../packages/relay-browser/src/index.js';
+import { mediaTrackProperties } from '../src/media-track-properties.js';
 import type { ConnectRelayPublisherOptions } from '../src/publish.js';
 import { superviseRelayPublisher } from '../src/supervised-publisher.js';
-import { stubAudioGlobals } from './helpers/fake-audio.js';
+import { FakeContext, FakeNode, stubAudioGlobals } from './helpers/fake-audio.js';
 import { createRelayHub } from './helpers/relay-hub.js';
 import { type FakePublisher, fakePublisher, until } from './helpers/supervision-fakes.js';
 
@@ -143,7 +150,7 @@ class FakeVideoEncoder {
   static holdOutput = false;
   readonly init: VideoEncoderInit;
   readonly description = FakeVideoEncoder.description;
-  readonly hold = FakeVideoEncoder.holdOutput;
+  hold = FakeVideoEncoder.holdOutput;
   state: CodecState = 'unconfigured';
   encodeQueueSize = 0;
   config: VideoEncoderConfig | undefined;
@@ -202,17 +209,32 @@ class FakeVideoEncoder {
   }
 }
 
-/** An Opus encoder that outputs each 20 ms input as one packet, stamped `stamp(input timestamp)`. */
+/**
+ * An Opus encoder that outputs each 20 ms input as one packet, stamped with the input's timestamp, or as the
+ * statics say a browser's encoder does.
+ */
 class FakeAudioEncoder {
   static instances: FakeAudioEncoder[] = [];
-  /** Firefox 155 stamps every packet with the first input's timestamp. */
+  /** Firefox 155 stamps every packet with the first input’s timestamp when inputs are stamped near the Unix epoch. */
   static stuckTimestamps = false;
+  /** Firefox subtracts the encoder's lookahead from every packet after the first. */
+  static lookaheadUs = 0;
+  /**
+   * With DTX asked for, an all-zero input gets no packet, and the next packet is stamped from its input
+   * (`keeps-time`, as Firefox does) or at the previous packet's end (`counts-packets`, as Chromium does).
+   */
+  static dtx: 'off' | 'keeps-time' | 'counts-packets' = 'off';
+  /** Hold output until `release()`. */
+  static holdOutput = false;
   static supported: (config: AudioEncoderConfig) => boolean = () => true;
   readonly init: AudioEncoderInit;
   state: CodecState = 'unconfigured';
   encodeQueueSize = 0;
   config: AudioEncoderConfig | undefined;
   #first: number | undefined;
+  #inputs = 0;
+  #outputs = 0;
+  #held: (() => void)[] = [];
   static async isConfigSupported(config: AudioEncoderConfig) {
     return { supported: FakeAudioEncoder.supported(config), config };
   }
@@ -224,9 +246,20 @@ class FakeAudioEncoder {
     this.config = config;
     this.state = 'configured';
   }
-  encode(data: { timestamp: number }) {
+  encode(data: { timestamp: number; data?: Float32Array }) {
+    const input = this.#inputs++;
     this.#first ??= data.timestamp;
-    const timestamp = FakeAudioEncoder.stuckTimestamps ? this.#first : data.timestamp;
+    const { dtx } = FakeAudioEncoder;
+    const usedtx = (this.config as { opus?: { usedtx?: boolean } } | undefined)?.opus?.usedtx === true;
+    if (dtx !== 'off' && usedtx && data.data?.every((sample) => sample === 0)) return;
+    const output = this.#outputs++;
+    const timestamp = FakeAudioEncoder.stuckTimestamps
+      ? this.#first
+      : dtx === 'counts-packets'
+        ? this.#first + output * 20_000
+        : input === 0
+          ? data.timestamp
+          : data.timestamp - FakeAudioEncoder.lookaheadUs;
     const chunk = {
       type: 'key',
       timestamp,
@@ -234,9 +267,17 @@ class FakeAudioEncoder {
       byteLength: 3,
       copyTo: (target: Uint8Array) => target.set([0xf8, 0xff, 0xfe]),
     };
-    queueMicrotask(() => {
+    const deliver = () => {
       if (this.state !== 'closed') this.init.output(chunk as unknown as EncodedAudioChunk);
-    });
+    };
+    if (FakeAudioEncoder.holdOutput) this.#held.push(deliver);
+    else queueMicrotask(deliver);
+  }
+  async flush() {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  release() {
+    for (const output of this.#held.splice(0)) output();
   }
   close() {
     this.state = 'closed';
@@ -246,9 +287,11 @@ class FakeAudioEncoder {
 class FakeAudioData {
   readonly timestamp: number;
   readonly numberOfChannels: number;
-  constructor(init: { timestamp: number; numberOfChannels: number }) {
+  readonly data: Float32Array;
+  constructor(init: { timestamp: number; numberOfChannels: number; data: Float32Array }) {
     this.timestamp = init.timestamp;
     this.numberOfChannels = init.numberOfChannels;
+    this.data = init.data;
   }
   close() {}
 }
@@ -275,9 +318,18 @@ const camera = (width = 640, height = 360, frameRate = 30) =>
   new FakeTrack('video', { width, height, frameRate }) as unknown as MediaStreamTrack;
 const microphone = () => new FakeTrack('audio', { channelCount: 1 }) as unknown as MediaStreamTrack;
 
+/** A context that starts suspended, as one made outside a user gesture does, until `resume()`. */
+class SuspendedContext extends FakeContext {
+  state: AudioContextState = 'suspended';
+  resume = vi.fn(async () => {
+    this.state = 'running';
+  });
+}
+
 const cleanup: (() => unknown)[] = [];
 beforeEach(() => {
   stubAudioGlobals();
+  vi.stubGlobal('AudioContext', SuspendedContext);
   fakes.videos.length = 0;
   fakes.microphones.length = 0;
   FakeVideoEncoder.instances.length = 0;
@@ -285,6 +337,9 @@ beforeEach(() => {
   FakeVideoEncoder.holdOutput = false;
   FakeAudioEncoder.instances.length = 0;
   FakeAudioEncoder.stuckTimestamps = false;
+  FakeAudioEncoder.lookaheadUs = 0;
+  FakeAudioEncoder.dtx = 'off';
+  FakeAudioEncoder.holdOutput = false;
   FakeAudioEncoder.supported = () => true;
   vi.stubGlobal('VideoEncoder', FakeVideoEncoder);
   vi.stubGlobal('AudioEncoder', FakeAudioEncoder);
@@ -395,9 +450,11 @@ describe('publishBroadcast on a plain publisher', () => {
       latencyMode: 'realtime',
       avc: { format: 'avc' },
     });
-    expect(FakeAudioEncoder.instances).toHaveLength(0);
+    // Only the DTX probe's encoder so far: the broadcast's starts with the first block.
+    const probes = FakeAudioEncoder.instances.length;
     fakes.microphones[0]?.push();
-    expect(FakeAudioEncoder.instances[0]?.config).toMatchObject({ opus: { application: 'voip', usedtx: true } });
+    expect(FakeAudioEncoder.instances).toHaveLength(probes + 1);
+    expect(FakeAudioEncoder.instances.at(-1)?.config).toMatchObject({ opus: { application: 'voip', usedtx: true } });
   });
 
   it('encodes video only with demand after the first catalog entry, and sends audio stamped from capture', async () => {
@@ -525,12 +582,156 @@ describe('publishBroadcast on a plain publisher', () => {
     await until(() => fakes.microphones.length === 1);
     await until(() => fakes.microphones[0]?.onblock !== undefined);
     fakes.microphones[0]?.push();
-    expect(FakeAudioEncoder.instances[0]?.config).toEqual({
+    expect(FakeAudioEncoder.instances.at(-1)?.config).toEqual({
       codec: 'opus',
       sampleRate: 48_000,
       numberOfChannels: 2,
       bitrate: 96_000,
     });
+  });
+
+  it('resumes the AudioContext it makes, again with each audio track it is given, and never the application’s', async () => {
+    const { publisher } = plain();
+    const broadcast = publishBroadcast(publisher, { audio: microphone() });
+    await until(() => fakes.microphones[0]?.onblock !== undefined, 'capture');
+    const context = FakeContext.instances[0] as SuspendedContext;
+    expect(context.resume).toHaveBeenCalledTimes(1);
+    const feed = broadcast.feed('main');
+    await feed?.replace('audio', null);
+    // Suspended again, as a browser does with a page in the background.
+    context.state = 'suspended';
+    await feed?.replace('audio', microphone());
+    expect(context.resume).toHaveBeenCalledTimes(2);
+    await broadcast.close();
+    expect(context.close).toHaveBeenCalled();
+
+    const own = new SuspendedContext();
+    const second = start(
+      publishBroadcast(fakePublisher(['room', 'bo']), { audio: microphone(), audioContext: own as never }),
+    );
+    await until(() => fakes.microphones[1]?.onblock !== undefined, 'the second capture');
+    expect(own.resume).not.toHaveBeenCalled();
+    await second.close();
+    expect(own.close).not.toHaveBeenCalled();
+  });
+
+  it('sizes the video track’s delivery timeouts from the configured keyframe interval', async () => {
+    const { publisher } = plain();
+    start(publishBroadcast(publisher, { video: camera(), videoEncoding: { keyframeIntervalMs: 500 } }));
+    expect(publisher.tracks.get('video')?.options.trackProperties).toEqual([
+      ...locTrackProperties(),
+      ...mediaTrackProperties('video', { keyframeIntervalUs: 500_000 }),
+    ]);
+    expect(mediaTrackProperties('video', { keyframeIntervalUs: 500_000 })).not.toEqual(
+      mediaTrackProperties('video', { keyframeIntervalUs: 2_000_000 }),
+    );
+  });
+
+  it('registers nothing that stays when the presence track cannot be registered, or the catalog', () => {
+    const taken = fakePublisher(['room', 'ada']);
+    taken.registerTrack({ track: 'presence' });
+    expect(() => publishBroadcast(taken, { audio: microphone(), presence: { name: 'Ada' } })).toThrow(RangeError);
+    expect(taken.tracks.get(CATALOG_TRACK)?.closed).toBe(true);
+
+    const catalogTaken = fakePublisher(['room', 'bo']);
+    catalogTaken.registerTrack({ track: CATALOG_TRACK });
+    expect(() => publishBroadcast(catalogTaken, { audio: microphone(), presence: { name: 'Bo' } })).toThrow(RangeError);
+    expect(catalogTaken.tracks.has('presence')).toBe(false);
+  });
+
+  it('adds the audio processor’s current delay to each block’s capture latency', async () => {
+    const { publisher, demand } = plain();
+    const processor = { node: new FakeNode(), latencyUs: 10_000 } as unknown as AudioProcessor & { latencyUs: number };
+    start(
+      publishBroadcast(publisher, {
+        audio: microphone(),
+        audioContext: new FakeContext() as never,
+        audioProcessing: processor,
+      }),
+    );
+    demand('audio');
+    await until(() => fakes.microphones[0]?.onblock !== undefined, 'capture');
+    const sent = () => publisher.tracks.get('audio')?.groupProperties ?? [];
+    fakes.microphones[0]?.push();
+    await until(() => sent().length === 1, 'the first packet');
+    // The application switched the processor's mode: its delay changed with no new track.
+    processor.latencyUs = 50_000;
+    fakes.microphones[0]?.push();
+    await until(() => sent().length === 2, 'the second packet');
+    const [first, second] = sent().map(
+      (properties) => locTimestampUs(properties as Parameters<typeof locTimestampUs>[0]) as number,
+    );
+    // 20 ms later in capture, 40 ms more delay: stamped 20 ms earlier.
+    expect((second as number) - (first as number)).toBe(-20_000);
+  });
+
+  it('sends no audio packet the encoder held at a mute after the unmute', async () => {
+    const { publisher, demand } = plain();
+    const broadcast = start(publishBroadcast(publisher, { audio: microphone() }));
+    demand('audio');
+    await until(() => fakes.microphones[0]?.onblock !== undefined, 'capture');
+    FakeAudioEncoder.holdOutput = true;
+    fakes.microphones[0]?.push();
+    const feed = broadcast.feed('main');
+    await feed?.replace('audio', null);
+    await feed?.replace('audio', microphone());
+    // The held packet comes out after the unmute.
+    FakeAudioEncoder.instances.at(-1)?.release();
+    FakeAudioEncoder.holdOutput = false;
+    fakes.microphones[0]?.push();
+    await until(() => (broadcast.stats.feeds['main']?.audio?.sent ?? 0) === 1, 'the packet after the unmute');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(publisher.tracks.get('audio')?.writes).toHaveLength(1);
+  });
+
+  it('sends no video frame the encoder held at a mute after the unmute', async () => {
+    const { publisher, demand } = plain();
+    const broadcast = start(publishBroadcast(publisher, { video: camera() }));
+    demand('video');
+    const writes = () => publisher.tracks.get('video')?.writes ?? [];
+    await until(() => writes().length >= 2, 'video');
+    const encoder = FakeVideoEncoder.instances[0] as FakeVideoEncoder;
+    encoder.hold = true;
+    const encoded = encoder.keyFrames.length;
+    await until(() => encoder.keyFrames.length > encoded, 'a held frame');
+    const feed = broadcast.feed('main');
+    await feed?.replace('video', null);
+    const before = writes().length;
+    await feed?.replace('video', camera());
+    encoder.hold = false;
+    // The held delta frame comes out after the unmute; the first frame sent is the unmute's keyframe.
+    await encoder.flush();
+    await until(() => writes().length > before, 'video after the unmute');
+    expect(writes()[before]?.[0]).toBe(0x65);
+  });
+
+  it('leaves a closed broadcast unreachable from its publisher and its signal', async () => {
+    setFlagsFromString('--expose-gc');
+    const gc = runInNewContext('gc') as () => void;
+    const fake = fakePublisher(['room', 'ada']);
+    // A publisher that outlives the broadcast: its closed never settles. The fake's own tracks go with the fake.
+    const closed = new Promise<never>(() => {});
+    const publisher = { registerTrack: fake.registerTrack, closed };
+    const controller = new AbortController();
+    let clock: WeakRef<BroadcastClock> | undefined;
+    await (async () => {
+      const own = createBroadcastClock();
+      clock = new WeakRef(own);
+      const broadcast = publishBroadcast(publisher, { audio: microphone(), clock: own, signal: controller.signal });
+      await until(() => fakes.microphones[0]?.onblock !== undefined, 'capture');
+      await broadcast.close();
+    })();
+    fake.close();
+    fakes.microphones.length = 0;
+    FakeAudioEncoder.instances.length = 0;
+    for (let round = 0; round < 10 && clock?.deref() !== undefined; round++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      gc();
+    }
+    expect(clock?.deref()).toBeUndefined();
+    // Both outlive it.
+    expect(publisher.closed).toBe(closed);
+    expect(controller.signal.aborted).toBe(false);
   });
 
   it('refuses a codec it cannot list, bad ranges and an unencodable presence before registering anything', () => {
@@ -571,6 +772,65 @@ describe('publishBroadcast on a plain publisher', () => {
     const failure = new Error('gone');
     again.end(failure);
     expect(await second.closed).toEqual({ error: failure });
+  });
+});
+
+describe('audio timestamps', () => {
+  for (const [browser, lookaheadUs] of [
+    ['an encoder without lookahead', 0],
+    ['Firefox', 6_500],
+  ] as const) {
+    it(`follow the input sample count across DTX silence, as ${browser} stamps packets`, async () => {
+      FakeAudioEncoder.lookaheadUs = lookaheadUs;
+      FakeAudioEncoder.dtx = 'keeps-time';
+      const timeline = createBroadcastClock().sourceTimeline();
+      const stamps: number[] = [];
+      const encoding = createAudioEncoding({
+        config: voiceEncoderConfig,
+        onFrame: (frame) => stamps.push(locTimestampUs(frame.properties) as number),
+        onError(error) {
+          throw error;
+        },
+      });
+      // 100 ms of tone, 200 ms of silence the encoder sends nothing for, 100 ms of tone.
+      for (let block = 0; block < 20; block++) {
+        encoding.encode({
+          samples: new Float32Array(960).fill(block >= 5 && block < 15 ? 0 : 0.25),
+          channels: 1,
+          sampleRate: 48_000,
+          contextUs: 5_000_000 + block * 20_000,
+          timeline,
+          captureLatencyUs: 0,
+        });
+      }
+      await until(() => stamps.length === 10, 'the packets');
+      encoding.close();
+      const expected = [0, 1, 2, 3, 4, 15, 16, 17, 18, 19].map((block) => block * 20_000);
+      const offsets = stamps.map((stamp) => stamp - (stamps[0] as number));
+      for (const [index, offset] of offsets.entries()) {
+        expect(Math.abs(offset - (expected[index] as number))).toBeLessThanOrEqual(lookaheadUs);
+      }
+    });
+  }
+
+  it('keep DTX where the encoder stamps the packet after a silence from its input', async () => {
+    FakeAudioEncoder.dtx = 'keeps-time';
+    FakeAudioEncoder.lookaheadUs = 6_500;
+    expect(await supportedOpusConfig(voiceEncoderConfig, 48_000)).toMatchObject({ opus: { usedtx: true } });
+  });
+
+  it('turn DTX off where the encoder stamps packets by counting them, as Chromium does', async () => {
+    FakeAudioEncoder.dtx = 'counts-packets';
+    expect(await supportedOpusConfig(voiceEncoderConfig, 48_000)).toMatchObject({
+      opus: { application: 'voip', usedtx: false },
+    });
+    // The broadcast encodes with it.
+    const publisher = fakePublisher(['room', 'ada']);
+    cleanup.push(() => publisher.close());
+    start(publishBroadcast(publisher, { audio: microphone() }));
+    await until(() => fakes.microphones[0]?.onblock !== undefined, 'capture');
+    fakes.microphones[0]?.push();
+    expect(FakeAudioEncoder.instances.at(-1)?.config).toMatchObject({ opus: { usedtx: false } });
   });
 });
 

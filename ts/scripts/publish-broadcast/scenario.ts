@@ -5,11 +5,13 @@
  * both still running, mute the video, and switch it to a track of another size. Every phase is measured by what the
  * watcher shows and decodes.
  */
-import { canvasRenderer } from '@caprid/moq-media';
+import { canvasRenderer, locTimestampUs } from '@caprid/moq-media';
 import {
   connectSupervisedPublisher,
   connectSupervisedSubscriber,
   type MoqtTransport,
+  type RegisterTrackOptions,
+  type RelayTrackWriter,
   type RelayTransportFactory,
   type SupervisedPublisher,
   type SupervisedSubscriber,
@@ -32,6 +34,11 @@ export interface ScenarioOptions {
   generations: boolean;
   /** Seconds per phase. Default 4. */
   phaseSeconds?: number;
+  /**
+   * Gate the tone a second on, a second off, so the Opus encoder's DTX sends little or nothing in the gaps. The result
+   * then says how far the audio timestamps drifted from the wall clock over the run: silence must not shorten it.
+   */
+  toneGaps?: boolean;
   /** Progress lines for the launcher. */
   report(value: object): unknown;
 }
@@ -50,6 +57,8 @@ export interface PhaseResult {
   audioDecoded: number;
   /** How far the feed's position moved during the phase, in ms. */
   positionMs: number;
+  /** The median of wall clock minus timestamp over the audio objects the publisher sent in the phase, in ms. */
+  audioStampLagMs: number | undefined;
   /** The publisher's video stats at the phase's end. */
   video: { track: string | undefined; state: string; encoded: number; sent: number; rebuilds: number } | undefined;
 }
@@ -123,7 +132,13 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
     const tone = captureContext.createOscillator();
     tone.frequency.value = 440;
     const toneOut = captureContext.createMediaStreamDestination();
-    tone.connect(toneOut);
+    const gate = captureContext.createGain();
+    if (options.toneGaps) {
+      for (let second = 0; second < 5 * (phaseMs / 1000) + 60; second++) {
+        gate.gain.setValueAtTime(second % 2 === 0 ? 1 : 0, captureContext.currentTime + second);
+      }
+    }
+    tone.connect(gate).connect(toneOut);
     tone.start();
     const camera = animatedTrack(WIDTH, HEIGHT, stop.signal);
     const microphone = toneOut.stream.getAudioTracks()[0] as MediaStreamTrack;
@@ -136,7 +151,31 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
       generations: options.generations,
       createTransport: publishing.create,
     });
-    const broadcast = publishBroadcast(publisher, {
+    // Each audio object's timestamp against the wall clock as the publisher sends it: one object per group.
+    const audioStamps: { atMs: number; lagMs: number }[] = [];
+    const supervised = publisher;
+    const watched = {
+      get closed() {
+        return supervised.closed;
+      },
+      registerTrack(registration: RegisterTrackOptions): RelayTrackWriter {
+        const writer = supervised.registerTrack(registration);
+        if (registration.track !== 'audio') return writer;
+        const openGroup: typeof writer.openGroup = (group) => {
+          const stamp = group?.properties && locTimestampUs(group.properties as Parameters<typeof locTimestampUs>[0]);
+          if (stamp !== undefined) audioStamps.push({ atMs: performance.now(), lagMs: Date.now() - stamp / 1000 });
+          return writer.openGroup(group);
+        };
+        return new Proxy(writer, {
+          get(target, key) {
+            if (key === 'openGroup') return openGroup;
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      },
+    };
+    const broadcast = publishBroadcast(watched, {
       video: camera,
       audio: microphone,
       audioContext: captureContext,
@@ -209,6 +248,7 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
     const runPhase = async (phase: string, action: () => unknown) => {
       const from = shown.length;
       const audioFrom = main.stats.audio?.decoded ?? 0;
+      const stampsFrom = audioStamps.length;
       const positionFrom = main.positionUs ?? 0;
       const startedAt = performance.now();
       await action();
@@ -233,6 +273,7 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
         medianLatencyMs: median(inPhase.map(({ latencyMs }) => latencyMs)),
         audioDecoded: (main.stats.audio?.decoded ?? 0) - audioFrom,
         positionMs: Math.round(((main.positionUs ?? 0) - positionFrom) / 1000),
+        audioStampLagMs: median(audioStamps.slice(stampsFrom).map(({ lagMs }) => lagMs)),
         video: stats && {
           track: stats.track,
           state: stats.state,

@@ -2894,7 +2894,7 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   or encoder and audio data (audio) classes a given kind needs gets a `NotSupportedError` naming what is missing, and
   bad options a `TypeError` or `RangeError`, before anything is registered: among them a `videoEncoding` codec that is
   not `avc1`, a range out of bounds, an `audioEncoder` with other than 1 or 2 channels, and a presence document JSON
-  cannot encode.
+  cannot encode. The catalog track is registered before presence, and closed again if presence cannot be.
 - `main`'s tracks are `video` and `audio`, in render group 1. The catalog is served on every relay subscription with a
   `DocumentBuilder`, so each names the namespace it arrived on: the generation under a supervised publisher. The
   first catalog waits until every kind with a track knows its decoder configuration, for 2 s at most, after which
@@ -2905,7 +2905,8 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   encoder emits has its avcC level corrected before it reaches the catalog and the keyframes' LOC Video Config. Each
   default gives way to the feed's `videoEncoding`.
 - Video pacing: one frame per frame interval, drawn at the configured size whatever the track's size, centred with its
-  aspect ratio kept. A keyframe at least every 2 s, on the frame writer's `onKeyframeNeeded` or `keyframeNeeded`, and
+  aspect ratio kept. A keyframe at least every `keyframeIntervalMs` (2 s by default, which also sizes the track's
+  delivery timeouts in `mediaTrackProperties`), on the frame writer's `onKeyframeNeeded` or `keyframeNeeded`, and
   at the first frame after a track is given. A frame is not encoded while the encoder has two queued or a flush runs,
   while the writer has a backlog, or, once the catalog lists the track, while the track has no demand.
 - An encoder that has taken three frames, put none out and queues none is holding its output (Firefox's H.264
@@ -2914,17 +2915,22 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   `audioProfile: 'music'` Opus `audio`, DTX off, 96 kbps, stereo when the track's settings say two channels. An
   `audioEncoder` replaces the profile's configuration, its `numberOfChannels` deciding the capture's channels. The
   configuration is checked with `isConfigSupported` at the capture context's rate, then the minimal Opus
-  configuration with the same rate, channels and bitrate, else a `NotSupportedError` ends the broadcast. The catalog
-  entry comes from the configuration, before the first packet.
+  configuration with the same rate, channels and bitrate, else a `NotSupportedError` ends the broadcast. DTX is
+  turned off when a probe (40 silent frames, then 3 of tone) shows the encoder stamping the packet after the silence
+  short of its input's place, as Chromium's does. The catalog entry comes from the configuration, before the first
+  packet.
 - Audio capture is the audio worklet of [browser capture](media-layer.md#browser-capture), in 20 ms blocks on the
-  `audioContext` option or a 48 kHz context the broadcast creates and closes. Each packet's place in the encoder's own
-  sample count is the later of its timestamp and the previous packet's end, so an encoder that stamps every packet
-  with the first input's time (Firefox 155) still gets consecutive timestamps; the place maps back through the block it
-  started in onto the broadcast clock. A packet is written only while the track has demand, as its own group.
+  `audioContext` option or a 48 kHz context the broadcast creates, resumes with each audio track it is given, and
+  closes. The encoder's inputs carry its own sample count from 0, and each packet's place in it is the later of its
+  timestamp and the previous packet's end: the timestamp keeps a DTX silence in time, and the previous end covers
+  Firefox's lookahead and an encoder that stamps every packet with the first input's time (Firefox 155 does with
+  inputs stamped near the Unix epoch). The place maps back through the block it started in onto the broadcast clock,
+  and an audio processor's delay, read per block, adds to the block's capture latency. A packet is written only while
+  the track has demand, as its own group.
 - `replace(kind, track)` gives the kind a new source on the same encoder, track name and configured size, and
-  `replace(kind, null)` mutes it: no frames are encoded or sent, including output the encoder still held, a muted
-  microphone is disconnected from the capture
-  graph, and the catalog entry stays. A track whose `readyState` is `ended`, given or found when the next frame or
+  `replace(kind, null)` mutes it: no frames are encoded or sent, and output the encoder still held is not sent after
+  an unmute either (a video frame stamped before the unmute is dropped; the audio encoder is closed and the next block
+  builds another). A muted microphone is disconnected from the capture graph, and the catalog entry stays. A track whose `readyState` is `ended`, given or found when the next frame or
   block is due, counts as `null`. A kind the feed was created without is added.
 - An encoder error builds a new encoder. Its first decoder configuration keeps the track name when the codec, size and
   init data match the listed one; otherwise the track moves to its next revision: `video-2` is registered, listed in
@@ -2939,7 +2945,8 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   failure. The signal starts the end like `close()` and does not cut the catalog off. It stops the encoders and
   capture, sends an end catalog when the catalog track is open and was served,
   waiting up to 1 s while the relay subscribes, and closes every track it registered. `closed` resolves with the
-  failure, if any, and never rejects.
+  failure, if any, and never rejects. A broadcast that ended holds no listener on the signal, and the publisher's
+  `closed` reaction no longer reaches it, so a long-lived publisher or signal does not keep it in memory.
 
 ## Watching a broadcast
 

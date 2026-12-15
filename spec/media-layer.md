@@ -2202,7 +2202,10 @@ Every default can be overridden per feed.
   encoder is busy, the writer has a backlog, or the track has no demand.
 - **Audio.** Opus, `application: 'voip'`, 20 ms frames, DTX on, in-band FEC off (WebCodecs
   `AudioDecoder` cannot recover it), 32 kbps mono at 48 kHz. It is checked with `isConfigSupported` and
-  falls back to `{ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 }`. A feed
+  falls back to `{ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 }`. DTX is
+  turned off where the browser's encoder stamps the packet after a silence at the previous packet's
+  end rather than at its input (Chromium 153 does; Firefox 155 does not), found by encoding a short
+  silence and tone first: there the silence would vanish from the broadcast timeline. A feed
   can ask for `audioProfile: 'music'` (Opus `audio`, the track's channel count, 96 kbps, DTX off), for
   tab or system audio. Capture uses the audio worklet and calibration of [browser
   capture](#browser-capture). Optional `audioProcessing` runs the [audio processor](#audio-processing).

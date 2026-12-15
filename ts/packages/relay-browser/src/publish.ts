@@ -27,12 +27,7 @@ import {
   type PresencePublisher,
   publishPresence,
 } from '@caprid/relay/media';
-import {
-  captureMicrophone,
-  estimateCaptureLatencyUs,
-  type MicrophoneBlock,
-  type MicrophoneCapture,
-} from './capture-audio.js';
+import { captureMicrophone, type MicrophoneBlock, type MicrophoneCapture } from './capture-audio.js';
 import { createVideoCapture, type VideoCapture } from './capture-video.js';
 import {
   type AudioEncoding,
@@ -136,7 +131,9 @@ export interface BroadcastOptions<P extends object = Record<string, unknown>> {
   presence?: P;
   /**
    * The context microphone capture runs in. Create or resume it from a user gesture. Default: a new 48 kHz context,
-   * which the broadcast closes when it ends; one the application passes stays the application's.
+   * which the broadcast resumes whenever it is given an audio track and closes when it ends. A browser may keep it
+   * suspended outside a user gesture; pass a context resumed from one to be sure. One the application passes stays
+   * the application's.
    */
   audioContext?: AudioContext;
   /** The broadcast clock every track is stamped from. Default: a new one. */
@@ -310,6 +307,8 @@ interface Broadcast {
   /** True once the broadcast started to end. */
   readonly ending: boolean;
   audioContext(): AudioContext;
+  /** Resume the context the broadcast made, if it is suspended: called with each audio track it is given. */
+  resumeAudio(): void;
   catalogChanged(): void;
   mediaChanged(): void;
   /** A track the lane holds was stopped: `track.stop()` fires no `ended` event, so lanes look. */
@@ -348,15 +347,20 @@ class KindState {
   readonly properties: RegisterTrackOptions['trackProperties'];
   readonly onKeyframeNeeded: (() => void) | undefined;
 
-  constructor(broadcast: Broadcast, feed: string, kind: FeedKind, onKeyframeNeeded?: () => void) {
+  constructor(
+    broadcast: Broadcast,
+    feed: string,
+    kind: FeedKind,
+    video?: { keyframeIntervalUs: number; onKeyframeNeeded: () => void },
+  ) {
     this.broadcast = broadcast;
     this.feed = feed;
     this.kind = kind;
-    this.onKeyframeNeeded = onKeyframeNeeded;
-    this.properties =
-      kind === 'video'
-        ? [...locTrackProperties(), ...mediaTrackProperties('video', { keyframeIntervalUs: 2_000_000 })]
-        : [...locTrackProperties(), ...mediaTrackProperties('audio')];
+    this.onKeyframeNeeded = video?.onKeyframeNeeded;
+    // The delivery timeouts are sized from the keyframe interval the encoder runs at.
+    this.properties = video
+      ? [...locTrackProperties(), ...mediaTrackProperties('video', { keyframeIntervalUs: video.keyframeIntervalUs })]
+      : [...locTrackProperties(), ...mediaTrackProperties('audio')];
     this.track = this.#register();
     this.writer = this.#writer();
   }
@@ -460,12 +464,20 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
   let lastKeyframeUs = Number.NEGATIVE_INFINITY;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
-  const state = new KindState(broadcast, feed, 'video', () => {
-    forceKeyframe = true;
+  /**
+   * Chunks stamped before this go unsent: infinite while muted, the unmute's time after it, so a frame the encoder
+   * still held at the mute is not sent after an unmute either.
+   */
+  let sendFromUs = Number.NEGATIVE_INFINITY;
+  const { keyframeIntervalMs } = resolveVideoEncoding(input.videoEncoding ?? {}, {});
+  const state = new KindState(broadcast, feed, 'video', {
+    keyframeIntervalUs: Math.max(1, Math.round(keyframeIntervalMs * 1000)),
+    onKeyframeNeeded() {
+      forceKeyframe = true;
+    },
   });
 
   const onChunk = ({ chunk, config }: EncodedVideo) => {
-    // Chunks the encoder still held when the kind was muted are not sent.
     if (closed) return;
     const { width, height, framerate, bitrate } = encoding as ResolvedVideoEncoding;
     const next: MediaTrackInfo = {
@@ -488,7 +500,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
     }
     const frame = chunkToLocFrame(chunk, { videoConfig: info.initData as Uint8Array });
     state.failures = 0;
-    if (source) state.write(frame);
+    if (chunk.timestamp >= sendFromUs) state.write(frame);
   };
   const build = () => {
     encoder = createVideoEncoding({
@@ -561,6 +573,8 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       return state.stats(source, info);
     },
     async setSource(track) {
+      if (!track) sendFromUs = Number.POSITIVE_INFINITY;
+      else if (!source) sendFromUs = broadcast.clock.now();
       source = track;
       // The first track sets the coded size; later ones are scaled into it.
       if (track && !starting) starting = start(track);
@@ -591,16 +605,19 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
   let closed = false;
   const state = new KindState(broadcast, feed, 'audio');
 
-  const onBlock = (block: MicrophoneBlock) => {
+  const onBlock = (captured: MicrophoneBlock) => {
     if (closed || !source || !config) return;
+    // The processor's delay adds to the device's. Read per block: it changes with the processor's mode.
+    const block = processor
+      ? { ...captured, captureLatencyUs: captured.captureLatencyUs + processor.latencyUs }
+      : captured;
     if (source.readyState === 'ended') return broadcast.sourceEnded('audio', source);
     if (!encoding) {
       encoding = createAudioEncoding({
         config,
         onFrame(frame) {
           state.failures = 0;
-          // Packets the encoder still held when the kind was muted are not sent.
-          if (source) state.write(frame);
+          state.write(frame);
         },
         onError(error) {
           encoding = undefined;
@@ -629,13 +646,6 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       context,
       channels,
       ...(processor ? { through: processor.node as unknown as AudioNode } : {}),
-      // The processor's own delay adds to the device's.
-      ...(processor
-        ? {
-            captureLatencyUs: (current: MediaStreamTrack | undefined) =>
-              estimateCaptureLatencyUs(current) + processor.latencyUs,
-          }
-        : {}),
     });
     if (closed) return capture.close();
     config = resolved;
@@ -666,7 +676,13 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       return state.stats(source, info);
     },
     async setSource(track) {
+      if (!track && source) {
+        // A mute closes the encoder, and with it the packets it still holds: none is sent after an unmute.
+        encoding?.close();
+        encoding = undefined;
+      }
       source = track;
+      if (track) broadcast.resumeAudio();
       if (track && !starting) starting = start(track);
       await starting;
       if (closed) return;
@@ -680,6 +696,19 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       await state.close();
     },
   };
+}
+
+/** What a publisher's `closed` reaction holds of a broadcast: its end, until it ended. */
+interface EndBox {
+  end: ((error: unknown) => Promise<void>) | undefined;
+}
+
+/**
+ * End the box's broadcast when the publisher closes. Outside `publishBroadcast`, so the reaction's closure holds this
+ * function's scope (the box) and not the broadcast's.
+ */
+function endWithPublisher(publisher: BroadcastTrackPublisher, box: EndBox): void {
+  void publisher.closed.then(({ error }) => box.end?.(error ?? new Error('The publisher closed')));
 }
 
 function initialMedia(initial: Record<FeedKind, MediaStreamTrack | null | undefined>) {
@@ -779,12 +808,21 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     resolveClosed = resolve;
   });
 
-  // Presence first: a document JSON cannot encode throws before anything else is registered.
-  const presencePublisher: PresencePublisher<object> | undefined =
-    presence === undefined
-      ? undefined
-      : publishPresence<object>(publisher, { ...presence, media: { [MAIN]: initialMedia(initial) } });
+  const initialPresence =
+    presence === undefined ? undefined : { ...presence, media: { [MAIN]: initialMedia(initial) } };
+  // A document JSON cannot encode throws before anything is registered.
+  if (initialPresence !== undefined && typeof JSON.stringify(initialPresence) !== 'string') {
+    throw new TypeError('presence must be a value JSON.stringify can encode');
+  }
   const catalogTrack = publisher.registerTrack({ track: CATALOG_TRACK });
+  let presencePublisher: PresencePublisher<object> | undefined;
+  try {
+    presencePublisher = initialPresence === undefined ? undefined : publishPresence<object>(publisher, initialPresence);
+  } catch (error) {
+    // The caller gets no broadcast to close: nothing it registered stays.
+    catalogTrack.close();
+    throw error;
+  }
   const catalog = createDocumentService(catalogTrack);
   const lanes = new Map<FeedKind, Lane>();
   const endedListeners = new Map<FeedKind, () => void>();
@@ -824,8 +862,15 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     },
     audioContext() {
       if (options.audioContext) return options.audioContext;
-      ownedContext ??= new AudioContext({ sampleRate: 48_000 });
+      if (!ownedContext) {
+        ownedContext = new AudioContext({ sampleRate: 48_000 });
+        broadcast.resumeAudio();
+      }
       return ownedContext;
+    },
+    resumeAudio() {
+      // Not awaited: outside a user gesture the promise may stay pending until the page gets one.
+      if (ownedContext?.state === 'suspended') void ownedContext.resume().catch(() => {});
     },
     catalogChanged() {
       // The first catalog waits for every track with a source to know its decoding, so viewers start with all of it.
@@ -916,6 +961,9 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
       }
+      // A finished broadcast must not stay reachable from a long-lived publisher or signal.
+      ends.end = undefined;
+      options.signal?.removeEventListener('abort', onAbort);
       lifetime.abort(error ?? new Error('The broadcast is closed'));
       catalogTrack.close();
       await serving;
@@ -932,8 +980,11 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
   const serving = catalog.serve({ signal: lifetime.signal }).catch((error: unknown) => {
     if (!lifetime.signal.aborted) fail(error);
   });
-  void publisher.closed.then(({ error }) => end(error ?? new Error('The publisher closed')));
-  options.signal?.addEventListener('abort', () => void end(options.signal?.reason), { once: true });
+  // The publisher may outlive many broadcasts: its reaction holds only this box, emptied at the end.
+  const ends: EndBox = { end };
+  endWithPublisher(publisher, ends);
+  const onAbort = () => void end(options.signal?.reason);
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   if (options.signal?.aborted) void end(options.signal.reason);
 
   for (const kind of ['video', 'audio'] as const) {

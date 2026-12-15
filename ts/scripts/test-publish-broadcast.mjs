@@ -13,6 +13,8 @@ import { startModuleServer } from './module-server.js';
 // dropped, a mute and a switch to a track of another size. It runs through the in-memory relay hub inside the page by
 // default, or through the Relay with PUBLISH_BROADCAST_TRANSPORT=relay (RELAY_URL, RELAY_TOKEN, RELAY_NAMESPACE_PREFIX).
 // PUBLISH_BROADCAST_PHASE_SECONDS sets each phase's length; PUBLISH_BROADCAST_OUT writes the full result as JSON.
+// PUBLISH_BROADCAST_TONE_GAPS=1 gates the tone a second on, a second off: Opus DTX sends little in the gaps, and the
+// audio timestamps must keep pace with the wall clock through them.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const transport = process.env.PUBLISH_BROADCAST_TRANSPORT ?? 'hub';
@@ -25,6 +27,7 @@ const prefix = (process.env.RELAY_NAMESPACE_PREFIX ?? 'relay-sdk-smoke').split('
 const browserName = process.env.PUBLISH_BROADCAST_BROWSER ?? 'chromium';
 assert(['chromium', 'firefox', 'webkit'].includes(browserName), `Unknown PUBLISH_BROADCAST_BROWSER: ${browserName}`);
 const phaseSeconds = Number(process.env.PUBLISH_BROADCAST_PHASE_SECONDS ?? 4);
+const toneGaps = process.env.PUBLISH_BROADCAST_TONE_GAPS === '1';
 const redact = (value) => (token ? String(value).replaceAll(token, '[redacted]') : String(value));
 const report = (value) => console.log(redact(typeof value === 'string' ? value : JSON.stringify(value)));
 
@@ -46,10 +49,15 @@ const verdicts = {
 // Capture to screen through the hub, the watcher's playout delay included: an encoder that held its output back would
 // put the video seconds behind.
 const MAX_LATENCY_MS = 1_000;
+// With the tone gated, half of each phase is silence the encoder sends little of.
+const audioWanted = toneGaps ? (phaseSeconds * AUDIO) / 2 : phaseSeconds * AUDIO;
+// How far the audio timestamps may drift from the wall clock between the first phase and the last: a timeline that
+// silence shortened would lose up to a second per gap.
+const MAX_AUDIO_DRIFT_MS = 100;
 const verdict = (phase) =>
   verdicts[phase.phase](phase) &&
   (phase.medianLatencyMs === undefined || phase.medianLatencyMs <= MAX_LATENCY_MS) &&
-  phase.audioDecoded >= (phase.phase === 'both connections dropped' ? 1 : phaseSeconds * AUDIO) &&
+  phase.audioDecoded >= (phase.phase === 'both connections dropped' ? 1 : audioWanted) &&
   phase.positionMs >= (phase.phase === 'video muted' ? 0 : phaseSeconds * 500);
 
 const server = await startModuleServer({
@@ -104,7 +112,7 @@ try {
     watchdog = setTimeout(() => reject(new Error(`No result within ${budgetMs / 1000} s`)), budgetMs);
   });
   const evaluation = page.evaluate(
-    async ({ transport, endpoint, token, namespace, phaseSeconds }) => {
+    async ({ transport, endpoint, token, namespace, phaseSeconds, toneGaps }) => {
       const { runPublishBroadcastScenario } = await import('/scripts/publish-broadcast/scenario.js');
       let hub;
       if (transport === 'hub') {
@@ -120,6 +128,7 @@ try {
           namespace,
           generations: transport === 'relay',
           phaseSeconds,
+          toneGaps,
           report: window.reportPhase,
         });
       } catch (error) {
@@ -131,19 +140,23 @@ try {
         throw new Error(describe(error));
       }
     },
-    { transport, endpoint, token, namespace, phaseSeconds },
+    { transport, endpoint, token, namespace, phaseSeconds, toneGaps },
   );
   evaluation.catch(() => {});
   const result = await Promise.race([evaluation, expired]).finally(() => clearTimeout(watchdog));
   const phases = result.phases.map((phase) => ({ result: verdict(phase) ? 'PASS' : 'FAIL', ...phase }));
   for (const phase of phases) report(phase);
+  const lags = result.phases.map((phase) => phase.audioStampLagMs).filter((lag) => lag !== undefined);
+  const audioDriftMs = lags.length >= 2 ? Math.round(lags.at(-1) - lags[0]) : undefined;
   failed =
+    audioDriftMs === undefined ||
+    Math.abs(audioDriftMs) > MAX_AUDIO_DRIFT_MS ||
     phases.some((phase) => phase.result === 'FAIL') ||
     phases.length !== Object.keys(verdicts).length ||
     result.errors > 0 ||
     result.state !== 'ready';
   const { phases: _, ...summary } = result;
-  report({ browser: browserName, transport, result: failed ? 'FAIL' : 'PASS', ...summary });
+  report({ browser: browserName, transport, toneGaps, audioDriftMs, result: failed ? 'FAIL' : 'PASS', ...summary });
   if (process.env.PUBLISH_BROADCAST_OUT) {
     await writeFile(process.env.PUBLISH_BROADCAST_OUT, redact(JSON.stringify(result, null, 2)));
   }
