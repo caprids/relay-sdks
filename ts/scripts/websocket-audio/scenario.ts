@@ -218,7 +218,7 @@ export async function runPublisherScenario(options: PublisherScenarioOptions): P
     trackProperties: mediaTrackProperties('video', { keyframeIntervalUs: keyframeIntervalMs * 1000 }),
   });
   let forceKeyframe = true;
-  const audio = createFrameWriter(audioTrack, { grouping: 'frame' });
+  const audio = createFrameWriter(audioTrack, { grouping: 'duration' });
   const video = createFrameWriter(videoTrack, { onKeyframeNeeded: () => (forceKeyframe = true) });
   const statsIntervalMs = options.diagnosticsStatsMs;
   const diagnosticsPublication =
@@ -239,9 +239,10 @@ export async function runPublisherScenario(options: PublisherScenarioOptions): P
     setInterval(() => {
       // Catch up on frames a late timer owes, as an encoder's output would after a stall.
       while (performance.now() >= nextAudio) {
+        const timestampUs = Math.round((nextAudio - started) * 1000);
         nextAudio += AUDIO_FRAME_MS;
         const calledAt = performance.now();
-        audio.write({ payload: payload(audioBytes), key: true }).then(
+        audio.write({ payload: payload(audioBytes), key: true, timestampUs }).then(
           (outcome) => {
             audioWriteMs.push(performance.now() - calledAt);
             count(audioOutcomes, outcome.kind);

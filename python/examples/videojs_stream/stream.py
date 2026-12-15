@@ -1364,7 +1364,7 @@ async def run(config: Config, stats: Stats, log: Log) -> None:
     }
 
     if audio_track is not None:
-        writers["audio"] = FrameWriter(audio_track, grouping="frame", stale=stale_for(queues["audio"]))
+        writers["audio"] = FrameWriter(audio_track, grouping="duration", stale=stale_for(queues["audio"]))
 
     timeline = MediaTimeline(max_entries=TIMELINE_MAX_ENTRIES)
 

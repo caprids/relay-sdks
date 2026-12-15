@@ -13,7 +13,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const text = (label: string): Frame => ({ payload: new TextEncoder().encode(label), key: true });
+/** One 20 ms audio frame labelled `label`, at the next media time. */
+let mediaUs = 0;
+const text = (label: string): Frame => {
+  mediaUs += 20_000;
+  return { payload: new TextEncoder().encode(label), key: true, timestampUs: mediaUs };
+};
 const labels = (track: { groups: { objects: { bytes: Uint8Array }[] }[] }) =>
   track.groups.flatMap((group) => group.objects.map((object) => new TextDecoder().decode(object.bytes)));
 
@@ -64,13 +69,14 @@ describe('creation', () => {
     expect(named('audio').writer.closed).toBe(true);
   });
 
-  it('sends each frame as its own group on the current track', async () => {
+  it('sends frames in 100 ms groups on the current track', async () => {
     const { create, named } = setup();
     const reply = create();
-    const outcomes = await Promise.all([reply.write(text('a')), reply.write(text('b'))]);
-    expect(outcomes.map((outcome) => outcome.kind)).toEqual(['sent', 'sent']);
-    expect(named('audio').groups.map((group) => group.objects.length)).toEqual([1, 1]);
-    expect(labels(named('audio'))).toEqual(['a', 'b']);
+    const frames = ['a', 'b', 'c', 'd', 'e', 'f'].map(text);
+    const outcomes = await Promise.all(frames.map((frame) => reply.write(frame)));
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(['sent', 'sent', 'sent', 'sent', 'sent', 'sent']);
+    expect(named('audio').groups.map((group) => group.objects.length)).toEqual([5, 1]);
+    expect(labels(named('audio'))).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
   });
 
   it('hands writer options to every frame writer', async () => {

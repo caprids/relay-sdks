@@ -539,8 +539,8 @@ it('encodes only enough to obtain the catalog before video demand arrives', asyn
 });
 
 it.each([
-  ['counts samples, as Chromium does', 0, [5_000, 25_000, 65_000, 100_000]],
-  ['stamps before its input by its lookahead, as Firefox does', 6_500, [5_000, 18_500, 38_500, 100_000]],
+  ['counts samples, as Chromium does', 0, [[5_000, 25_000, 65_000], [100_000]]],
+  ['stamps before its input by its lookahead, as Firefox does', 6_500, [[5_000, 18_500, 38_500, 100_000]]],
 ])(
   'publishes the microphone as Opus on the broadcast timeline when the encoder %s',
   async (_, lookaheadUs, expected) => {
@@ -558,9 +558,9 @@ it.each([
     mic.deliver(0, replaced);
     await vi.advanceTimersByTimeAsync(0);
     const audio = session.tracks.get('audio')!;
-    // One group per frame, each stamped where its block was captured.
-    expect(audio.objects.map((group) => group.length)).toEqual([1, 1, 1, 1]);
-    expect(timestampsOf(audio.objects)).toEqual(expected.map((value) => [value]));
+    // Duration grouping, each frame stamped where its block was captured. A frame that ends 100 ms or more past its
+    // group's first FINs the group, judged by the step from the frame before it.
+    expect(timestampsOf(audio.objects)).toEqual(expected);
     // The encoder sees one contiguous count; a new context gets a new encoder.
     const [first, second] = TestAudioEncoder.instances;
     expect(first?.inputs).toEqual([0, 20_000, 40_000]);
@@ -595,7 +595,7 @@ it('stamps audio with the capture latency of the microphone it came from, not th
   mic.timeline.captureLatencyUs = 190_000;
   mic.deliver(60_000, mic.timeline, 30_000);
   await vi.advanceTimersByTimeAsync(0);
-  expect(timestampsOf(session.tracks.get('audio')!.objects)).toEqual([[15_000], [35_000]]);
+  expect(timestampsOf(session.tracks.get('audio')!.objects)).toEqual([[15_000, 35_000]]);
   session.stop.abort(new Error('Stopped'));
   await completion;
 });

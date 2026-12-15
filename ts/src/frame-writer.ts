@@ -1,3 +1,4 @@
+import { intProperty } from '@caprid/moq-core';
 import type { Diagnostics } from './client-diagnostics.js';
 import { diagnosticsOption, gapJudge, mediaTimeMs } from './diagnostics-report.js';
 import { RelayError } from './errors.js';
@@ -6,10 +7,15 @@ import { type MaybeMovedOff, MOVED_OFF } from './write-slot.js';
 
 /**
  * How a {@link FrameWriter} maps frames onto groups. `'keyframe'` is the LOC mapping for video: a keyframe FINs the
- * open group and opens a new one, deltas append to it. `'frame'` sends every frame as its own single-object group, the
- * mapping for audio and any other independently decodable frames.
+ * open group and opens a new one, deltas append to it. `'duration'` is the mapping for audio: frames append to the open
+ * group until it holds `groupDurationUs` of media (default 100 ms), so a relay carries a few groups a second rather
+ * than one per frame. `'frame'` sends every frame as its own single-object group, for independent values that each
+ * stand alone, such as events.
  */
-export type FrameGrouping = 'keyframe' | 'frame';
+export type FrameGrouping = 'keyframe' | 'duration' | 'frame';
+
+/** The media a duration-grouped group holds by default, in microseconds: five 20 ms Opus frames. */
+export const DEFAULT_GROUP_DURATION_US = 100_000;
 
 /**
  * One encoded frame as the frame writer sees it. Any object with these fields qualifies, `@caprid/moq-media`'s `LocFrame`
@@ -18,15 +24,19 @@ export type FrameGrouping = 'keyframe' | 'frame';
 export interface Frame {
   /** The object payload. Keep it unchanged until the frame's write settles. */
   readonly payload: ArrayBufferView;
-  /** A random-access point: under keyframe grouping it starts a new group. */
+  /** A random-access point: under keyframe grouping it starts a new group. Duration and frame grouping ignore it. */
   readonly key: boolean;
   /** The object properties sent with the frame, already built (for LOC media, `locProperties`). */
   readonly properties?: readonly PublishProperty[];
-  /** Frames before this one were dropped, so an open group can no longer be completed and is reset. */
+  /**
+   * Frames before this one were dropped. Under keyframe grouping the open group can no longer be completed and is
+   * reset; under duration grouping the open group is FINed and this frame opens the next.
+   */
   readonly discontinuity?: boolean;
   /**
-   * The frame's presentation time in microseconds, as `LocFrame` has it. Only diagnostics read it, to see gaps in what
-   * the encoder hands over; without it they read the LOC Timestamp (0x10) among `properties`.
+   * The frame's presentation time in microseconds, as `LocFrame` has it. Duration grouping reads it to decide where a
+   * group ends, and diagnostics to see gaps in what the encoder hands over; without it both read the LOC Timestamp
+   * (0x10) among `properties`. Under duration grouping a frame with neither is refused.
    */
   readonly timestampUs?: number;
 }
@@ -56,8 +66,15 @@ export interface FrameOutcome {
 
 /** Options for {@link createFrameWriter}. */
 export interface FrameWriterOptions<F extends Frame = Frame> {
-  /** Default `'keyframe'`. */
+  /** Default `'keyframe'`. Use `'duration'` for audio. */
   grouping?: FrameGrouping;
+  /**
+   * Duration grouping only: how much media one group holds, in microseconds. A positive integer; default
+   * {@link DEFAULT_GROUP_DURATION_US} (100 ms). The frame that brings a group to it FINs the group at once. A longer
+   * group means fewer streams for the relay, but a reset loses more audio and a late joiner, which the relay starts at
+   * the beginning of its latest group, receives more that is old.
+   */
+  groupDurationUs?: number;
   /**
    * Whether a frame is too late to send, against the application's own clock. Consulted before a group opens and again
    * before each write, since time passes inside those steps.
@@ -65,7 +82,8 @@ export interface FrameWriterOptions<F extends Frame = Frame> {
   stale?: (frame: F) => boolean;
   /**
    * How many frames may wait behind the one being written before the writer drops. A positive integer; default 8
-   * under keyframe grouping; no bound under frame grouping, where memory is then unbounded while delivery is blocked.
+   * under keyframe grouping; no bound under duration and frame grouping, where memory is then unbounded while delivery
+   * is blocked.
    */
   maxBacklog?: number;
   /**
@@ -115,8 +133,8 @@ export interface FrameWriter<F extends Frame = Frame> {
   readonly backlog: number;
   /**
    * Whether the next frame the writer can send must be a keyframe: from the start until a keyframe arrives, and again
-   * after a relay demand change, an interruption, a stale or discontinuous frame, or a drop. Always false under frame
-   * grouping. Check it before each `encode()`.
+   * after a relay demand change, an interruption, a stale or discontinuous frame, or a drop. Always false under duration
+   * and frame grouping. Check it before each `encode()`.
    */
   readonly keyframeNeeded: boolean;
 }
@@ -127,12 +145,43 @@ interface Pending<F> {
   reject(error: unknown): void;
 }
 
-/** Frame grouping has no default bound: a bound of its own dropped voice frames in outages of 2 s or more. */
-const DEFAULT_BACKLOG: Record<FrameGrouping, number> = { keyframe: 8, frame: Number.POSITIVE_INFINITY };
+/** Duration and frame grouping have no default bound: a bound of its own dropped voice frames in outages of 2 s or more. */
+const DEFAULT_BACKLOG: Record<FrameGrouping, number> = {
+  keyframe: 8,
+  duration: Number.POSITIVE_INFINITY,
+  frame: Number.POSITIVE_INFINITY,
+};
 /** A write that takes longer than this, from the call to its outcome, counts as slow in the `send` section. */
 const SLOW_WRITE_MS = 100;
 /** A media timestamp this far behind the latest one starts a new timeline, rather than being a reordered frame. */
 const TIMELINE_RESET_MS = 1_000;
+
+/** LOC Timestamp and Timescale property types (draft-ietf-moq-loc), and LOC's default timescale. */
+const LOC_TIMESTAMP = 0x10;
+const LOC_TIMESCALE = 0x08;
+const MICROSECONDS = 1_000_000;
+
+/**
+ * A frame's media time in microseconds: `timestampUs`, else its LOC Timestamp in its LOC Timescale, in whole
+ * microseconds rounded down and computed exactly; `undefined` when it has neither. Exact, because duration grouping
+ * compares it against group boundaries.
+ */
+const mediaTimeUs = (frame: Frame): number | undefined => {
+  if (frame.timestampUs !== undefined) {
+    return typeof frame.timestampUs === 'number' && Number.isFinite(frame.timestampUs) ? frame.timestampUs : undefined;
+  }
+  const properties = Array.isArray(frame.properties) ? frame.properties : [];
+  const timestamp = intProperty(properties, LOC_TIMESTAMP);
+  if (timestamp === undefined || !Number.isSafeInteger(timestamp)) return undefined;
+  const given = intProperty(properties, LOC_TIMESCALE);
+  const timescale = given !== undefined && Number.isSafeInteger(given) && given > 0 ? given : MICROSECONDS;
+  if (timescale === MICROSECONDS) return timestamp;
+  // In integers, so no product loses precision; rounded down, as Python's floor division is.
+  const scaled = BigInt(timestamp) * BigInt(MICROSECONDS);
+  const divisor = BigInt(timescale);
+  const quotient = scaled / divisor;
+  return Number(scaled % divisor < 0n ? quotient - 1n : quotient);
+};
 
 /** A failure ends the track exactly when the SDK says so: `CLOSED`, or the track is closed afterwards. */
 const retired = (track: RelayTrackWriter, error: RelayError) => error.code === 'CLOSED' || track.closed;
@@ -146,8 +195,9 @@ const reaching = (group: RelayGroupWriter | undefined): boolean =>
  *
  * A frame the relay has no subscription for is `'skipped'` at once, because an encoder loop cannot block on the write
  * deadline; publishing resumes at the next keyframe. When the backlog is full the transport has fallen behind:
- * keyframe grouping drops the backlog and the open group, frame grouping drops the oldest frame when `maxBacklog` is set
- * (it has no bound by default). Under keyframe grouping the writer watches the track's demand from now until it
+ * keyframe grouping drops the backlog and the open group, duration and frame grouping drop the oldest frame when
+ * `maxBacklog` is set (they have no bound by default). Under duration grouping, for audio, frames append to the open
+ * group until it holds `groupDurationUs` of media, and each needs a timestamp. Under keyframe grouping the writer watches the track's demand from now until it
  * closes, and says when it needs a keyframe; with diagnostics it watches demand under either grouping.
  *
  * ```ts
@@ -162,8 +212,19 @@ export function createFrameWriter<F extends Frame = Frame>(
 ): FrameWriter<F> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
   const grouping = options.grouping ?? 'keyframe';
-  if (typeof grouping !== 'string') throw new TypeError("grouping must be 'keyframe' or 'frame'");
-  if (grouping !== 'keyframe' && grouping !== 'frame') throw new RangeError("grouping must be 'keyframe' or 'frame'");
+  if (typeof grouping !== 'string') throw new TypeError("grouping must be 'keyframe', 'duration' or 'frame'");
+  if (grouping !== 'keyframe' && grouping !== 'duration' && grouping !== 'frame') {
+    throw new RangeError("grouping must be 'keyframe', 'duration' or 'frame'");
+  }
+  const givenDuration = options.groupDurationUs ?? undefined;
+  if (givenDuration !== undefined) {
+    if (typeof givenDuration !== 'number') throw new TypeError('groupDurationUs must be a positive integer');
+    if (!Number.isSafeInteger(givenDuration) || givenDuration < 1) {
+      throw new RangeError('groupDurationUs must be a positive integer');
+    }
+    if (grouping !== 'duration') throw new RangeError("groupDurationUs applies to grouping 'duration' only");
+  }
+  const groupDurationUs = givenDuration ?? DEFAULT_GROUP_DURATION_US;
   const given = options.maxBacklog ?? undefined;
   if (given !== undefined && typeof given !== 'number') throw new TypeError('maxBacklog must be a positive integer');
   if (given !== undefined && (!Number.isSafeInteger(given) || given < 1))
@@ -201,6 +262,9 @@ export function createFrameWriter<F extends Frame = Frame>(
   let keyframeRequests = 0;
   let idle: Promise<void> = Promise.resolve();
   let demand: AsyncIterableIterator<boolean> | undefined;
+  /** Duration grouping: the media time of the open group's first frame, and of its latest. */
+  let groupStartUs = 0;
+  let groupLatestUs: number | undefined;
 
   const needKeyframe = () => {
     if (!keyframes || keyframeNeeded || closing || ended) return;
@@ -397,6 +461,85 @@ export function createFrameWriter<F extends Frame = Frame>(
     return { kind: 'sent', groupId: opened.groupId, namespace: opened.namespace };
   };
 
+  /** Duration grouping: FIN the open group, reporting a failure as `ownGroup` does. */
+  const finDuration = async (groupId: number): Promise<FrameOutcome | undefined> => {
+    const failure = await endGroup();
+    return failure ? failed(failure, groupId) : undefined;
+  };
+
+  const intoSpan = async (frame: F): Promise<FrameOutcome> => {
+    // Checked when the frame was handed over.
+    const timeUs = mediaTimeUs(frame) as number;
+    /** Set when this frame opened its group: the namespace that group went out on. */
+    let namespace: readonly string[] | undefined;
+    // Every frame stands alone: a stale one leaves the open group as it is.
+    if (stale(frame)) return { kind: 'stale' };
+    // The write slot ended the group when relay demand changed: nothing is left to FIN.
+    if (group?.closed) group = undefined;
+    const boundary =
+      group === undefined ||
+      !reaching(group) ||
+      frame.discontinuity === true ||
+      timeUs < groupStartUs ||
+      timeUs - groupStartUs >= groupDurationUs;
+    if (boundary) {
+      if (group) {
+        // Only a group that ran past its span without a frame reaching it, a discontinuity or a move gets here open.
+        const previous = group.groupId;
+        const failure = await endGroup();
+        if (failure && retired(track, failure)) return failed(failure, previous);
+        if (stale(frame)) return { kind: 'stale' };
+      }
+      if (!track.hasDemand) return { kind: 'skipped' };
+      // The frame opens its group as object 0, so its delivery timeout counts the wait for the stream (§5.2).
+      let opened: RelayGroupWriter;
+      try {
+        opened = await track.openGroup(firstObject(frame));
+      } catch (error) {
+        if (error instanceof RelayError) return failed(error, undefined);
+        throw error;
+      }
+      groups++;
+      objects++;
+      bytes += frame.payload.byteLength;
+      group = opened;
+      namespace = opened.namespace;
+      groupStartUs = timeUs;
+      groupLatestUs = undefined;
+      if (stale(frame)) {
+        // Opening the group took long enough that the frame is too old; a reset costs less than late audio.
+        resetGroup();
+        return { kind: 'stale', groupId: opened.groupId, namespace: opened.namespace };
+      }
+    } else {
+      const target = group as RelayGroupWriter;
+      try {
+        await target.write(frame.payload, frame.properties ? { properties: frame.properties } : {});
+      } catch (error) {
+        if (!(error instanceof RelayError)) throw error;
+        // The SDK reset the group's stream already; the next frame opens a fresh one.
+        if (group === target) group = undefined;
+        return failed(error, target.groupId);
+      }
+      objects++;
+      bytes += frame.payload.byteLength;
+    }
+    const groupId = (group as RelayGroupWriter).groupId;
+    // The frame reaches the span when it ends there, its length judged by the step from the frame before it in the
+    // group: FIN now, so the relay sees the group end without waiting for the next frame.
+    if (
+      groupLatestUs !== undefined &&
+      timeUs > groupLatestUs &&
+      timeUs - groupStartUs + (timeUs - groupLatestUs) >= groupDurationUs
+    ) {
+      const failure = await finDuration(groupId);
+      if (failure) return failure;
+      return { kind: 'sent', groupId };
+    }
+    groupLatestUs = timeUs;
+    return namespace === undefined ? { kind: 'sent', groupId } : { kind: 'sent', groupId, namespace };
+  };
+
   const serve = async (frame: F): Promise<FrameOutcome> => {
     if (ended) return { kind: 'ended', error: ended };
     if (track.closed) {
@@ -406,7 +549,16 @@ export function createFrameWriter<F extends Frame = Frame>(
       stopWatching();
       return { kind: 'ended', error: ended };
     }
-    if (!keyframes) return ownGroup(frame);
+    if (grouping === 'frame') return ownGroup(frame);
+    if (grouping === 'duration') {
+      try {
+        return await intoSpan(frame);
+      } catch (error) {
+        // Whatever escapes (a payload the SDK rejected, the caller's predicate throwing) must not hold the write slot.
+        resetGroup();
+        throw error;
+      }
+    }
     if (group?.closed) {
       // The write slot ended the group when relay demand changed (before the demand watcher may have run): the GOP in
       // progress cannot continue. A keyframe here is the recovery.
@@ -451,6 +603,11 @@ export function createFrameWriter<F extends Frame = Frame>(
       return Promise.reject(new RelayError('CLOSED', 'Frame writer is closed', 'waiting-for-demand'));
     }
     if (typeof frame !== 'object' || frame === null) return Promise.reject(new TypeError('frame must be an object'));
+    if (grouping === 'duration' && mediaTimeUs(frame) === undefined) {
+      return Promise.reject(
+        new TypeError("grouping 'duration' needs each frame's timestampUs, or a LOC Timestamp among its properties"),
+      );
+    }
     if (ended) return Promise.resolve({ kind: 'ended', error: ended });
     const callbacks: (() => void)[] = [];
     let arriving: FrameOutcome | undefined;

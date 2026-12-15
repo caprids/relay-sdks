@@ -21,13 +21,20 @@ class Audio:
     """An independently decodable frame, the kind a replaceable track carries."""
 
     payload: bytes
+    timestamp_us: int = 0
     key: bool = True
     properties: Sequence[KeyValuePair] = ()
     discontinuity: bool = False
 
 
+_media_us = 0
+
+
 def frame(label: str) -> Audio:
-    return Audio(label.encode())
+    """One 20 ms frame labelled ``label``, at the next media time."""
+    global _media_us
+    _media_us += 20_000
+    return Audio(label.encode(), _media_us)
 
 
 class Publisher:
@@ -98,14 +105,17 @@ class TestCreation:
 
         assert publisher.tracks["audio"].closed
 
-    async def test_write_sends_each_frame_as_its_own_group_on_the_current_track(self) -> None:
+    async def test_write_sends_frames_in_100_ms_groups_on_the_current_track(self) -> None:
         publisher = Publisher()
         reply = create(publisher, Catalog())
 
-        outcomes = [await reply.write(frame("a")), await reply.write(frame("b"))]
+        outcomes = [await reply.write(frame(label)) for label in "abcdef"]
 
-        assert [outcome.kind for outcome in outcomes] == ["sent", "sent"]
-        assert [group.payloads for group in publisher.tracks["audio"].groups] == [[b"a"], [b"b"]]
+        assert [outcome.kind for outcome in outcomes] == ["sent"] * 6
+        assert [group.payloads for group in publisher.tracks["audio"].groups] == [
+            [b"a", b"b", b"c", b"d", b"e"],
+            [b"f"],
+        ]
 
     async def test_writer_options_reach_the_frame_writer(self) -> None:
         publisher = Publisher()
@@ -278,7 +288,7 @@ class TestDemandWait:
         outcomes = await asyncio.gather(*writes)
 
         assert [outcome.kind for outcome in outcomes] == ["sent"] * 3
-        assert [group.payloads for group in replacement.groups] == [[b"one"], [b"two"], [b"three"]]
+        assert [group.payloads for group in replacement.groups] == [[b"one", b"two", b"three"]]
 
     async def test_frames_written_while_the_waiting_frames_go_out_follow_them(self) -> None:
         publisher = Publisher(demand=False)

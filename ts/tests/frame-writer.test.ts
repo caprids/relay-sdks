@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import type { LocFrame } from '@caprid/moq-media';
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { RelayError } from '../src/errors.js';
@@ -341,6 +342,203 @@ describe('backlog', () => {
     const results = kinds(await Promise.all(outcomes));
     expect(results).toHaveLength(200);
     expect(results.every((kind) => kind === 'sent')).toBe(true);
+  });
+});
+
+interface GroupingVectorFrame {
+  timestampUs?: string;
+  loc?: [string, string?];
+  discontinuity?: boolean;
+}
+interface GroupingVector {
+  name: string;
+  groupDurationUs?: string;
+  frames: GroupingVectorFrame[];
+  groups: { frames: number[]; finished: boolean }[];
+  refused?: number[];
+}
+const groupingVectors: { cases: GroupingVector[] } = JSON.parse(
+  readFileSync(new URL('../../spec/vectors/frame-grouping.json', import.meta.url), 'utf8'),
+);
+
+/** An audio frame at `timestampUs`, carried the way `LocFrame` carries it. */
+const audio = (timestampUs: number, extra: Partial<Frame> = {}): Frame => ({
+  payload: Uint8Array.of(0x4f, ++sequence),
+  key: true,
+  timestampUs,
+  ...extra,
+});
+
+describe('spec/vectors/frame-grouping.json', () => {
+  it.each(groupingVectors.cases)('duration grouping: $name', async ({ groupDurationUs, frames, groups, refused }) => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, {
+      grouping: 'duration',
+      ...(groupDurationUs === undefined ? {} : { groupDurationUs: Number(groupDurationUs) }),
+    });
+    const sent: number[] = [];
+    const rejected: number[] = [];
+    for (const [index, vector] of frames.entries()) {
+      const frame: Frame = {
+        payload: Uint8Array.of(index),
+        key: true,
+        ...(vector.timestampUs === undefined ? {} : { timestampUs: Number(vector.timestampUs) }),
+        ...(vector.loc === undefined
+          ? {}
+          : {
+              properties: [
+                { type: 0x10, value: Number(vector.loc[0]) },
+                ...(vector.loc[1] === undefined ? [] : [{ type: 0x08, value: Number(vector.loc[1]) }]),
+              ],
+            }),
+        ...(vector.discontinuity ? { discontinuity: true } : {}),
+      };
+      try {
+        const outcome = await writer.write(frame);
+        expect(outcome.kind).toBe('sent');
+        sent.push(index);
+      } catch (error) {
+        expect(error).toBeInstanceOf(TypeError);
+        rejected.push(index);
+      }
+    }
+    expect(rejected).toEqual(refused ?? []);
+    expect(
+      track.groups.map((group) => ({
+        frames: group.objects.map((object) => object.bytes[0]),
+        finished: group.finished,
+      })),
+    ).toEqual(groups);
+    expect(writer.groups).toBe(groups.length);
+    expect(writer.objects).toBe(sent.length);
+    await writer.close();
+    expect(track.groups.every((group) => group.finished)).toBe(true);
+  });
+});
+
+describe('duration grouping', () => {
+  it('checks groupDurationUs, and takes it under duration grouping only', () => {
+    const track = slotTrack();
+    expect(() => createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: 0 })).toThrow(RangeError);
+    expect(() => createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: 1.5 })).toThrow(RangeError);
+    expect(() => createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: Number.NaN })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: '100000' as unknown as number }),
+    ).toThrow(TypeError);
+    expect(() => createFrameWriter(track.writer, { grouping: 'frame', groupDurationUs: 100_000 })).toThrow(RangeError);
+    expect(() => createFrameWriter(track.writer, { groupDurationUs: 100_000 })).toThrow(RangeError);
+    expect(() => createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: 1 })).not.toThrow();
+  });
+
+  it('never needs a keyframe and skips at once without demand', async () => {
+    const onKeyframeNeeded = vi.fn();
+    const track = slotTrack({ demand: false });
+    const writer = createFrameWriter(track.writer, { grouping: 'duration', onKeyframeNeeded });
+    expect(writer.keyframeNeeded).toBe(false);
+    expect(await writer.write(audio(0, { key: false }))).toEqual({ kind: 'skipped' });
+    track.demand(true);
+    expect(await writer.write(audio(20_000, { key: false }))).toEqual({
+      kind: 'sent',
+      groupId: 0,
+      namespace: ['test'],
+    });
+    expect(writer.keyframeNeeded).toBe(false);
+    expect(onKeyframeNeeded).not.toHaveBeenCalled();
+  });
+
+  it('opens a new group with the next frame after a demand change', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, { grouping: 'duration' });
+    await writer.write(audio(0));
+    await writer.write(audio(20_000));
+    track.demand(true);
+    // The frame that opens a group says which namespace it went out on; one that joins it does not.
+    expect(await writer.write(audio(40_000))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
+    expect(await writer.write(audio(60_000))).toEqual({ kind: 'sent', groupId: 1 });
+    expect(track.groups.map((group) => group.objects.length)).toEqual([2, 2]);
+  });
+
+  it('drops a stale frame and keeps the open group for the next one', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, {
+      grouping: 'duration',
+      stale: (frame) => frame.timestampUs === 20_000,
+    });
+    expect(
+      kinds([await writer.write(audio(0)), await writer.write(audio(20_000)), await writer.write(audio(40_000))]),
+    ).toEqual(['sent', 'stale', 'sent']);
+    expect(track.groups.map((group) => [group.objects.length, group.aborted])).toEqual([[2, false]]);
+  });
+
+  it('reports an interruption and opens a new group with the next frame', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, { grouping: 'duration' });
+    await writer.write(audio(0));
+    track.failNextWrite(new Error('stream reset'));
+    const interrupted = await writer.write(audio(20_000));
+    expect([interrupted.kind, interrupted.groupId]).toEqual(['interrupted', 0]);
+    expect(interrupted.error).toBeInstanceOf(RelayError);
+    expect(await writer.write(audio(40_000))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
+    expect(writer.keyframeNeeded).toBe(false);
+  });
+
+  it('ends on a retirement', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, { grouping: 'duration' });
+    await writer.write(audio(0));
+    track.disconnect();
+    const ended = await writer.write(audio(20_000));
+    expect(ended.kind).toBe('ended');
+    expect((await writer.write(audio(40_000))).kind).toBe('ended');
+    expect(writer.closed).toBe(true);
+  });
+
+  it('refuses a frame with no timestamp without touching the open group', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, { grouping: 'duration' });
+    await writer.write(audio(0));
+    await expect(writer.write({ payload: Uint8Array.of(1), key: true })).rejects.toThrow(TypeError);
+    await expect(writer.write(audio(Number.NaN))).rejects.toThrow(TypeError);
+    expect(await writer.write(audio(20_000))).toEqual({ kind: 'sent', groupId: 0 });
+  });
+
+  it('has no default bound and drops the oldest waiting frame when one is set', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, { grouping: 'duration', maxBacklog: 2 });
+    track.stall();
+    const outcomes = [0, 20_000, 40_000, 60_000].map((timestampUs) => writer.write(audio(timestampUs)));
+    track.release();
+    expect(kinds(await Promise.all(outcomes))).toEqual(['sent', 'dropped', 'sent', 'sent']);
+    expect(track.groups.map((group) => group.objects.length)).toEqual([3]);
+
+    const unbounded = slotTrack();
+    const many = createFrameWriter(unbounded.writer, { grouping: 'duration' });
+    unbounded.stall();
+    const pending = Array.from({ length: 50 }, (_, index) => many.write(audio(index * 20_000)));
+    expect(many.backlog).toBe(49);
+    unbounded.release();
+    expect(kinds(await Promise.all(pending)).every((kind) => kind === 'sent')).toBe(true);
+    expect(unbounded.groups).toHaveLength(10);
+  });
+
+  it('names the reset group and its namespace for a frame stale once its group opened', async () => {
+    const track = slotTrack();
+    const answers = [false, true];
+    const writer = createFrameWriter(track.writer, { grouping: 'duration', stale: () => answers.shift() ?? false });
+    expect(await writer.write(audio(0))).toEqual({ kind: 'stale', groupId: 0, namespace: ['test'] });
+    expect(track.groups[0]?.aborted).toBe(true);
+    expect(await writer.write(audio(20_000))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
+  });
+
+  it('FINs the open group on close', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, { grouping: 'duration' });
+    await writer.write(audio(0));
+    expect(track.groups[0]?.finished).toBe(false);
+    await writer.close();
+    expect(track.groups[0]?.finished).toBe(true);
   });
 });
 

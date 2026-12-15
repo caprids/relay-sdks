@@ -116,8 +116,8 @@ stale frame resets the current GOP, skips its dependent frames, and resumes at a
 Timestamps keep their original timeline. The publisher does not replay an outage at reduced speed.
 
 The group mapping itself is the SDK's: each track has a `FrameWriter` from `caprid_relay.media`
-(`grouping="keyframe"` for video, `"frame"` for audio, so audio stays one group per frame on the
-wire), and the queue's age check is handed to it as the `stale` predicate, which the writer consults
+(`grouping="keyframe"` for video, `"duration"` for audio, so audio goes out in 100 ms groups
+rather than one group per frame), and the queue's age check is handed to it as the `stale` predicate, which the writer consults
 again after a blocked write so what went stale behind it is dropped before it is sent. A five-second
 group-operation deadline resets an interrupted audio frame or video GOP while keeping the track
 usable. Once the link recovers, audio resumes with recent frames and video with the next usable
