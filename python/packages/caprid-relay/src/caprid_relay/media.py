@@ -136,7 +136,7 @@ class FrameOutcome:
     group_id: int | None = None
     """The group the frame was written to, or the one opened or reset on its behalf."""
     namespace: tuple[str, ...] | None = None
-    """Set when the frame opened its group: the namespace the group went out on.
+    """The namespace the group went out on, set when the frame opened its group.
 
     Under a supervised publisher that is the generation the group was opened on, so Group IDs from
     different generations can be told apart.
@@ -941,8 +941,8 @@ class FrameWriter(Generic[F]):
 DocumentBuilder: TypeAlias = Callable[[tuple[str, ...]], bytes]
 """Builds a document for one relay subscription from the namespace it arrived on.
 
-Each subscription then gets a document naming where it is served: under a supervised publisher, the
-generation its group goes out on. Called for each write, synchronously, with the namespace of the
+Each subscription then gets a document naming where it is served (under a supervised publisher, the
+generation its group goes out on). Called for each write, synchronously, with the namespace of the
 group the document goes out in. An exception, or a result that is not bytes-like, ends ``serve()``
 with that failure.
 """
@@ -966,7 +966,7 @@ class CatalogService:
     ``retry_delay`` seconds for as long as demand remains, keeping only this document.
     A failure that ends the track ends the service.
 
-    ``document`` may instead be a :data:`DocumentBuilder`: each relay subscription then gets the
+    ``document`` may instead be a :data:`DocumentBuilder`. Each relay subscription then gets the
     document it builds from the namespace the subscription arrived on, such as a catalog naming a
     supervised publisher's generation::
 
@@ -1013,8 +1013,8 @@ class DocumentService:
     service.
 
     ``document`` and each :meth:`update` may be a :data:`DocumentBuilder` instead of bytes, as
-    :class:`CatalogService` takes: each relay subscription then gets the document it builds from the
-    namespace the subscription arrived on.
+    :class:`CatalogService` accepts. Each relay subscription then gets the document it builds from
+    the namespace the subscription arrived on.
     """
 
     __slots__ = ("_document", "_due", "_failures", "_retry_delay", "_sends", "_track", "_wake")
@@ -1131,8 +1131,8 @@ class DocumentService:
     async def _write_built(self, build: DocumentBuilder) -> None:
         """Send one document built for the namespace its group goes out on.
 
-        The group is opened first, because only it says where it goes: a supervised track can move to
-        another generation between any check and the write.
+        Opens the group first because only the group says where it goes; a supervised track can move
+        to another generation between any check and the write.
         """
         group = await self._track.open_group()
         try:

@@ -48,7 +48,7 @@ export interface FrameOutcome {
   /** The group the frame was written to, or the one opened or reset on its behalf. */
   readonly groupId?: number;
   /**
-   * Set when the frame opened its group: the namespace the group went out on. Under a supervised publisher that is the
+   * The namespace the group went out on, set when the frame opened its group. Under a supervised publisher that is the
    * generation the group was opened on, so Group IDs from different generations can be told apart.
    */
   readonly namespace?: readonly string[];
