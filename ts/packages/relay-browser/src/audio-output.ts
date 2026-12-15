@@ -12,7 +12,7 @@ export interface AudioOutput {
   readonly status: AudioOutputState;
   /** Whether the context runs. Until it does, feeds hold their audio back. */
   readonly running: boolean;
-  /** Start loading the player, once: call it when the context runs. */
+  /** Start loading the player once, called when the context runs. */
   start(): void;
   close(): void;
 }

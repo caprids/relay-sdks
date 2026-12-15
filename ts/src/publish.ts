@@ -119,7 +119,7 @@ export interface RelayGroupWriter {
   /** The group's ID. Group IDs start at 0 on each track and increase by one per group the track opens. */
   readonly groupId: number;
   /**
-   * The namespace the group goes out on: the publisher's. A supervised publisher's group goes out on the generation it
+   * The publisher's namespace that the group goes out on. A supervised publisher's group goes out on the generation it
    * was opened on, which a rotation does not change.
    */
   readonly namespace: readonly string[];

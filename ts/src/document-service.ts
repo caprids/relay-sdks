@@ -5,7 +5,7 @@ import { payloadBytes } from './validation.js';
 
 /**
  * Builds a document for one relay subscription from the namespace it arrived on, so each subscription gets a document
- * naming where it is served: under a supervised publisher, the generation its group goes out on. Called for each
+ * naming where it is served (under a supervised publisher, the generation its group goes out on). Called for each
  * write, synchronously, with the namespace of the group the document goes out in. A throw, or a result that is not an
  * `ArrayBufferView`, ends {@link CatalogService.serve} with that failure.
  */
@@ -124,8 +124,8 @@ class BuildFailure {
 }
 
 /**
- * Send one document built for the namespace its group goes out on. The group is opened first, because only it says
- * where it goes: a supervised track can move to another generation between any check and the write.
+ * Send one document built for the namespace its group goes out on. Opens the group first because only the group says
+ * where it goes; a supervised track can move to another generation between any check and the write.
  */
 async function writeBuilt(track: RelayTrackWriter, build: DocumentBuilder, signal: AbortSignal | undefined) {
   const group = await track.openGroup(signal ? { signal } : {});
@@ -234,7 +234,7 @@ async function serveDocument(
  * void catalog.serve({ signal });
  * ```
  *
- * `document` may instead be a {@link DocumentBuilder}: each relay subscription then gets the document it builds from
+ * `document` may instead be a {@link DocumentBuilder}. Each relay subscription then gets the document it builds from
  * the namespace the subscription arrived on, such as a catalog naming a supervised publisher's generation:
  *
  * ```ts
@@ -267,7 +267,7 @@ export function createCatalogService(
  * relay demand only replaces it.
  *
  * `document` and each `update()` may be a {@link DocumentBuilder} instead of bytes, as {@link createCatalogService}
- * takes: each relay subscription then gets the document it builds from the namespace the subscription arrived on.
+ * accepts. Each relay subscription then gets the document it builds from the namespace the subscription arrived on.
  *
  * On the writer of a typed track the document is a value, encoded with the track's codec. An omitted or `undefined`
  * value means no document yet, as it does for bytes. The codec comes from the writer itself, so a typed writer

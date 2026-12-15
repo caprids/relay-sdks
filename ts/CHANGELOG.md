@@ -13,7 +13,7 @@ each section says what changed and what to do about it. How to cut a release is 
   catalog updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind
   and whether it was fatal) and the end of the broadcast. A viewer that falls behind catches up to the live edge
   unless you pass `catchUp: false`, which keeps every frame and stays behind. It holds audio back until your
-  `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only ever unwants its own keys.
+  `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only unwants its own keys.
   `{ render, audio }` plays the first feed with video. Install it at the same version as `@caprid/relay`, which it
   takes as a peer dependency.
 - `@caprid/moq-media`: the frame sequencer's `catchUpAfterUs` also takes a function of the clock's current target
@@ -42,13 +42,13 @@ each section says what changed and what to do about it. How to cut a release is 
   that generation, however far a rotation has got: `createCatalogService(track, (namespace) => buildMsfCatalog({
   ...input, namespace }))`. Fixed bytes work as before. `service.document` is `undefined` while the latest is a builder.
 - `@caprid/relay/media`: a frame outcome for a frame that opened its group carries `namespace`, the namespace that
-  group went out on: under a supervised publisher, its generation. A media timeline can keep its entries per
+  group went out on, which is the generation under a supervised publisher. A media timeline can keep its entries per
   generation with it.
-- **Breaking** (types only), `@caprid/relay`, for code that implements `RelayGroupWriter` itself, such as a test
-  double: it gained `namespace`, the namespace the group goes out on. A supervised publisher's group reports the
-  generation it was opened on.
+- **Breaking** (types only), `@caprid/relay`: `RelayGroupWriter` gained `namespace`, the namespace the group goes out
+  on. This affects code that implements `RelayGroupWriter` directly, such as a test double. A supervised publisher's
+  group reports the generation it was opened on.
 - `@caprid/moq-media`: `findReplacementTrack` follows a higher revision of the current track's name first
-  (`video-360p` → `video-360p-2`, `audio-9` → `audio-10`). It falls back to the first track with the same namespace,
+  (`video-360p` to `video-360p-2`, `audio-9` to `audio-10`). It falls back to the first track with the same namespace,
   role and render group only when the current track has no `altGroup`, and otherwise finds none, so a replaced
   rendition no longer resolves to a sibling rendition.
 

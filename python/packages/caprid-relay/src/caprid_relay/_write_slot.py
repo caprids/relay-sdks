@@ -497,7 +497,7 @@ class RelayGroupWriter:
 
     @property
     def namespace(self) -> tuple[str, ...]:
-        """The namespace the group goes out on: the publisher's.
+        """The publisher's namespace that the group goes out on.
 
         A supervised publisher's group goes out on the generation it was opened on, which a rotation
         does not change.

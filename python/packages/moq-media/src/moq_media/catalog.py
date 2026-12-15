@@ -490,9 +490,12 @@ _REVISION = re.compile(r"(.+)-([0-9]+)", re.DOTALL)
 
 
 def _track_revision(name: str) -> tuple[str, tuple[int, str]]:
-    """A track name's base name and a sort key for its revision: ``video-360p-2`` is revision 2 of
-    ``video-360p``, and a name without a trailing ``-<n>`` is revision 1 of itself. The key compares
-    digit strings by value without ``int()``, whose digit limit a long name could pass."""
+    """Return a track name's base name and a sort key for its revision.
+
+    For example, ``video-360p-2`` is revision 2 of ``video-360p``, and a name without a trailing
+    ``-<n>`` is revision 1 of itself. The key compares digit strings by value without ``int()``,
+    whose digit limit a long name could pass.
+    """
     match = _REVISION.fullmatch(name)
     if match is None:
         return name, (1, "1")
@@ -503,17 +506,18 @@ def _track_revision(name: str) -> tuple[str, tuple[int, str]]:
 def find_replacement_track(current: MsfCatalogTrack, tracks: Sequence[MsfCatalogTrack]) -> MsfCatalogTrack | None:
     """Find the track in a newer catalog that replaces ``current``, a track of an older one.
 
-    A publisher that replaces a track lists a new name in its place (msf-01 §5.3: a changed track is a
-    new Namespace|Name tuple), as a voice agent does to interrupt its own reply. While ``tracks`` still
-    lists ``current``'s namespace and name the answer is ``None``. Otherwise, in this order:
+    A publisher that replaces a track lists a new name in its place (msf-01 §5.3 says a changed
+    track is a new Namespace|Name tuple), as a voice agent does to interrupt its own reply. While
+    ``tracks`` still lists ``current``'s namespace and name the answer is ``None``. Otherwise,
+    checks in this order:
 
     1. the first track listed with ``current``'s namespace and role whose name is ``current``'s base
-       name (its name without a trailing ``-<n>``) followed by a higher revision: ``video-360p`` →
-       ``video-360p-2``, ``audio-2`` → ``audio-3``;
+       name (its name without a trailing ``-<n>``) followed by a higher revision, such as
+       ``video-360p`` to ``video-360p-2`` or ``audio-2`` to ``audio-3``;
     2. when ``current`` has no ``alt_group``, the first track listed with ``current``'s namespace, role
        and render group, for publishers that name replacements another way;
-    3. otherwise ``None``: the track was removed, not replaced. A rendition (a track with an
-       ``alt_group``) never resolves to a sibling.
+    3. otherwise ``None``, meaning the track was removed rather than replaced. A rendition (a track
+       with an ``alt_group``) never resolves to a sibling.
     """
     here = [track for track in tracks if track.namespace == current.namespace]
     if any(track.name == current.name for track in here):

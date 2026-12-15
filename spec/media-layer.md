@@ -1522,7 +1522,7 @@ negative, NaN, infinite or above the bound is a `RangeError` / `ValueError`
 
 **The listener** keeps the catalog subscription open. When a catalog no longer lists the track it
 plays and lists its replacement (`findReplacementTrack` / `find_replacement_track`: a higher
-revision of its name, `audio` → `audio-2`, or another track of the same role, render group and
+revision of its name, such as `audio` to `audio-2`, or another track of the same role, render group and
 namespace; see [following a revision](#track-names)), it closes the old track's frame reader and subscription, restarts the
 frame sequencer (dropping every frame it holds; the clock resets), cuts everything the player
 holds (`input.cut()`), starts a new transcript (sequence numbers belong to one track), and subscribes
@@ -2066,7 +2066,7 @@ is worth raising on the MSF or LOC draft. Until then, this repository's answer i
 Designed, not built ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md);
 issues [#656](https://github.com/muxinc/relay-sdks/issues/656) and
 [#597](https://github.com/muxinc/relay-sdks/issues/597)). `@caprid/relay-browser` is the browser
-tier: it captures `MediaStreamTrack`s, encodes them with WebCodecs, publishes a broadcast that
+tier. It captures `MediaStreamTrack`s, encodes them with WebCodecs, publishes a broadcast that
 survives reconnects, and plays one back. It is TypeScript only. The wire conventions below are the
 part another language must follow to interoperate. The names are fixed in
 [vocabulary.md](vocabulary.md#browser-media-publishbroadcast-watchbroadcast-feed). The signatures are
@@ -2138,7 +2138,7 @@ three and their `altGroup` too, so replacing `video-360p` could land on `video-7
 follows a replacement in this order:
 
 1. A listed track with the same namespace and role whose name is the current one's base name (the
-   name without a trailing `-<n>`) followed by a higher revision: `video-360p` → `video-360p-2`.
+   name without a trailing `-<n>`) followed by a higher revision, such as `video-360p` to `video-360p-2`.
 2. Otherwise, if the current track has no `altGroup`, today's rule: same namespace, role and render
    group. This keeps catalogs from publishers that do not follow this convention working.
 3. Otherwise, there is no replacement. The rendition is gone, the feed's rendition list changes, and
@@ -2180,30 +2180,31 @@ for, so the encoders keep running across reconnects and rotations. One broadcast
 whole broadcast. Its timestamps are on the Unix-epoch timeline in every generation, and a player
 resets its playout clock at a restart or a move anyway ([broadcast clock](#broadcast-clock-publisher)).
 
-An encoder error rebuilds the encoder, and a changed decoder configuration moves the track to its
-next revision ([track names](#track-names)). Neither ends the broadcast. `close()`, an aborted
-signal, or the publisher's `closed` resolving does, for a plain publisher and a supervised one alike.
-A supervised publisher's `closed` resolves when its supervisor stops for good.
+When an encoder errors, the package rebuilds it. When the decoder configuration changes, the package
+moves the track to its next revision ([track names](#track-names)). Neither ends the broadcast.
+`close()`, an aborted signal, or the publisher's `closed` resolving does, for a plain publisher and a
+supervised one alike. A supervised publisher's `closed` resolves when its supervisor stops for good.
 
 ### Defaults
 
 Every default can be overridden per feed.
 
-- **Video codec.** H.264 Constrained Baseline, which every browser and hardware decoder takes. The
-  level is chosen from the coded size and frame rate, and every decoder configuration the encoder
-  emits goes through `correctAvcLevel` before it reaches the catalog, because Chrome can write an
-  undefined `level_idc` for small sizes.
-- **Video bitrate.** `40 × (width × height)^0.75 × framerate / 30` bits per second: about 180 kbps at
-  320×240, 1.2 Mbps at 1280×720 and 2.2 Mbps at 1920×1080, at 30 fps. The exponent and constant are a
-  starting point that live tests tune. An explicit `bitrate` wins.
-- **Video pacing.** `latencyMode: 'realtime'`. The frame rate comes from the track's settings, capped
-  at 30. A keyframe every 2 s, and whenever a frame writer needs one. A frame is skipped while the
-  encoder is busy, the writer has a backlog, or the track has no demand.
+- **Video codec.** H.264 Constrained Baseline, which every browser and hardware decoder accepts. The
+  package chooses the level from the coded size and frame rate, and runs every decoder configuration
+  the encoder emits through `correctAvcLevel` before listing it in the catalog, because Chrome can
+  write an undefined `level_idc` for small sizes.
+- **Video bitrate.** `40 × (width × height)^0.75 × framerate / 30` bits per second, which is about
+  180 kbps at 320×240, 1.2 Mbps at 1280×720, and 2.2 Mbps at 1920×1080 at 30 fps. The exponent and
+  constant are a starting point that live tests tune. An explicit `bitrate` wins.
+- **Video pacing.** The encoder runs with `latencyMode: 'realtime'`. The frame rate comes from the
+  track's settings, capped at 30. The package requests a keyframe every 2 s and whenever a frame
+  writer needs one, and skips a frame while the encoder is busy, the writer has a backlog, or the
+  track has no demand.
 - **Audio.** Opus, `application: 'voip'`, 20 ms frames, DTX on, in-band FEC off (WebCodecs
-  `AudioDecoder` cannot recover it), 32 kbps mono at 48 kHz. It is checked with `isConfigSupported` and
-  falls back to `{ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 }`. A feed
-  can ask for `audioProfile: 'music'` (Opus `audio`, the track's channel count, 96 kbps, DTX off), for
-  tab or system audio. Capture uses the audio worklet and calibration of [browser
+  `AudioDecoder` cannot recover it), 32 kbps mono at 48 kHz. The package checks this config with
+  `isConfigSupported` and falls back to `{ codec: 'opus', sampleRate: 48000, numberOfChannels: 1, bitrate: 32000 }`.
+  A feed can ask for `audioProfile: 'music'` (Opus `audio`, the track's channel count, 96 kbps, DTX
+  off) for tab or system audio. Capture uses the audio worklet and calibration of [browser
   capture](#browser-capture). Optional `audioProcessing` runs the [audio processor](#audio-processing).
 
 ### Renditions
@@ -2216,7 +2217,7 @@ track has demand. Choosing a rendition is the viewer's.
 ### Media state in presence
 
 `publishPresence` adds no fields ([presence track](#presence-track)). `publishBroadcast`'s `presence`
-option does: it publishes the application's document with one reserved key, `media`, holding each
+option does. It publishes the application's document with one reserved key, `media`, holding each
 feed's state, and keeps it current as feeds are added, removed and replaced.
 
 ```json
@@ -2230,11 +2231,11 @@ flags and audio levels are not part of this convention
 
 ### Watching
 
-Built in the package's first release, playing one feed at a time in its tests; the rules it is tested against are in
-[behavior.md](behavior.md#watching-a-broadcast). Two points of this sketch are narrower there: a feed is named from
-its track names only, since `parseMsfCatalog` does not read `label` yet, and the Chromium loopback is on when the
-application passes `audio: { context, echoCancellation: true }`, until `publishBroadcast` can tell the watcher that
-the page sends a microphone.
+Built in the package's first release, with tests playing one feed at a time. The tested rules are in
+[behavior.md](behavior.md#watching-a-broadcast). Two details are narrower than the sketch below. A
+feed takes its name from its track names only, because `parseMsfCatalog` does not read `label` yet.
+The Chromium loopback turns on when the application passes `audio: { context, echoCancellation: true }`,
+until `publishBroadcast` can tell the watcher that the page sends a microphone.
 
 ```ts
 const watcher = watchBroadcast(subscriber, namespace, { onEvent });
@@ -2260,20 +2261,20 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
   on the next keyframe. A decoder `DataError` is recoverable. A `NotSupportedError`, or a failure
   before the first decoded frame, is fatal for that feed. A catalog update that changes a track's
   decoding reconfigures the decoder. A renamed track is followed as [following a revision](#track-names) describes.
-- **Catch-up or continuity: `catchUp`.** A viewer can fall behind the live edge, for example when the
+- **Catch-up or continuity (`catchUp`).** A viewer can fall behind the live edge, for example when the
   relay delivers a backlog after a stall, and the watcher has to choose between staying live and keeping
   every frame. It cannot do both.
-  - `catchUp: true`, the default: a track whose frames keep arriving later than the playout clock can
-    use is caught up. The watcher calls the subscriber's `catchUp(key)`, the relay drops the backlog, and
-    the want rejoins at the live edge (a `restart` event with reason `'catch-up'`, counted in
-    `stats.catchUps`). Video resumes at the next keyframe, so the picture cuts briefly, but the viewer
-    stays live. This is right for interactive applications such as calls, live chat and anything
-    conversational, where lag breaks the conversation.
-  - `catchUp: false`: the sequencer resyncs instead. The clock re-anchors on the late frames and
+  - With `catchUp: true` (the default), the watcher catches up any track whose frames keep arriving
+    later than the playout clock can use. The watcher calls the subscriber's `catchUp(key)`, the relay
+    drops the backlog, and the want rejoins at the live edge (a `restart` event with reason `'catch-up'`,
+    counted in `stats.catchUps`). Video resumes at the next keyframe, so the picture cuts briefly, but
+    the viewer stays live. This fits interactive applications such as calls and live chat, where lag
+    breaks the conversation.
+  - With `catchUp: false`, the sequencer resyncs instead. The clock re-anchors on the late frames and
     playback carries on with no cut, but it stays that far behind for the rest of the session. This
     suits one-to-many viewing such as a broadcast or watch-along stream, where continuity matters more
     than being live. The Video.js-style player usually wants this.
-  - Building a video call: leave it on. Building a player for a live stream: turn it off.
+  - Leave it on for a video call, and turn it off for a live-stream player.
   - Each media track's sequencer gets `catchUpAfterUs = (t) => min(1 s, t / 2)`, read from the
     clock's current target latency `t` at each poll. It has to stay below the target latency,
     because a sequencer that starves for the target latency resyncs, and a resync re-anchors on the
@@ -2294,27 +2295,27 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
 
 Layout, UI, device pickers, the gesture, `HTMLMediaElement` semantics (for Video.js), when to switch
 renditions, and bandwidth estimation. The WebCodecs example shows the easy path on the package. A
-bring-your-own-encoder example keeps the [format](#format-helpers) and [media
-publishing](#media-publishing) tiers demonstrated for applications that run their own encoder.
+bring-your-own-encoder example demonstrates the [format](#format-helpers) and [media
+publishing](#media-publishing) tiers for applications that run their own encoder.
 
 ### Bundles and support
 
-`sideEffects: false`. Publish and watch are independent modules: a publish-only bundle holds no
-player, and a watch-only bundle holds no encoder or capture code. `ts/scripts/check-bundles.mjs`
-enforces both, with budgets for a publish-only, a watch-only and a call bundle. Audio processing,
-the loopback and WebAssembly load lazily. The package feature-detects `VideoEncoder` and
-`AudioEncoder` and refuses with an error naming what is missing. Before a slice merges, it is tested
-on Chromium, Firefox 155 or later, and Safari.
+The package declares `sideEffects: false`. Publish and watch are independent modules, so a
+publish-only bundle holds no player and a watch-only bundle holds no encoder or capture code.
+`ts/scripts/check-bundles.mjs` enforces both, with budgets for a publish-only, a watch-only and a
+call bundle. Audio processing, the loopback and WebAssembly load lazily. The package feature-detects
+`VideoEncoder` and `AudioEncoder` and refuses with an error naming what is missing. We test each
+slice on Chromium, Firefox 155 or later, and Safari before merging.
 
 ### Tests
 
 Unit tests run in Node over the in-memory relay hub (`ts/tests/helpers/relay-hub.ts`), with fake
-encoders and `MediaStreamTrack`s. They cover generation rotation, the catalog per generation,
-`replace`, mute, feeds added and removed, an encoder rebuild, the level and bitrate defaults, and on
-the watch side a catalog update, a rendition switch, a restart, a decoder failure, the end of the
-broadcast, and pause and play. A headless Chromium test publishes with `publishBroadcast` and plays
-with `watchBroadcast` through the hub, and forces a reconnect on both sides with both still running.
-The same test runs live against `ord.relay.mux.global`.
+encoders and `MediaStreamTrack`s. Publish tests cover generation rotation, the catalog per
+generation, `replace`, mute, feeds added and removed, an encoder rebuild, and the level and bitrate
+defaults. Watch tests cover a catalog update, a rendition switch, a restart, a decoder failure, the
+end of the broadcast, and pause and play. A headless Chromium test publishes with `publishBroadcast`
+and plays with `watchBroadcast` through the hub, and forces a reconnect on both sides with both still
+running. The same test runs live against `ord.relay.mux.global`.
 
 ## Package placement
 

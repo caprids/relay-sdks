@@ -39,18 +39,18 @@ watcher.close(); // unwants only the watcher's own keys
 
 ## What it does
 
-- **Feeds.** A broadcast is one MSF catalog. Each render group in it is a feed: at most one video track, with its
-  alternates as renditions, and one audio track. A single-feed broadcast's feed is `main`. `watcher.feeds` follows the
-  catalog, and a feed a catalog update drops is `ended`.
-- **Playing.** `feed.play({ render, audio })` wants the feed's tracks at the live edge. `render` gets each decoded
+- **Feeds.** A broadcast is one MSF catalog. Each render group in it is a feed, with at most one video track
+  (plus its alternates as renditions) and one audio track. A single-feed broadcast's feed is `main`. `watcher.feeds`
+  tracks the catalog, and a feed dropped by a catalog update becomes `ended`.
+- **Playing.** `feed.play({ render, audio })` wants the feed's tracks at the live edge. `render` receives each decoded
   frame when the playout clock says it is due. Every feed of a broadcast plays on one clock, so feeds shown together
   stay in sync, and video follows the audio. The `{ render, audio }` options of `watchBroadcast` play the first feed
   with video as soon as the catalog lists it.
 - **Renditions.** The watcher lists renditions and switches when you call `select`. It never picks one by itself. A
-  switch is make-before-break: the current rendition plays until the new one's keyframe. A rendition the publisher
-  replaces with a new track is followed, and stays selected.
+  switch is make-before-break, so the current rendition plays until the new one's keyframe arrives. When the publisher
+  replaces a rendition with a new track, the watcher follows it and keeps it selected.
 - **Restarts and failures.** A restarted subscription resets the players, and a move to a newer generation switches
-  at a keyframe. A decoder `DataError` is reported and played through. A `NotSupportedError`, or a
+  at a keyframe. The watcher reports a decoder `DataError` and continues playback. A `NotSupportedError`, or a
   decoder that fails before its first frame, stops the feed (`errored`), and `play()` tries again.
 - **Stalled and ended.** A feed is `stalled` when no frame was shown for about a second while playing, and returns to
   `playing` with the next frame. The broadcast is `ended` when its end catalog arrives, or when its root stops
@@ -61,9 +61,9 @@ watcher.close(); // unwants only the watcher's own keys
 - **Catch-up or continuity.** A viewer can fall behind the live edge, for example when the relay delivers a backlog
   after a stall. `catchUp` (default `true`) decides what happens then:
   - `catchUp: true` drops the backlog and rejoins the live edge. Video resumes at the next keyframe, so there is a
-    short cut, but the viewer stays live. This is right for interactive applications such as calls, live chat and
-    anything conversational, where lag breaks the conversation. Each catch-up is a `restart` event with reason
-    `'catch-up'`, counted in `feed.stats.catchUps`.
+    short cut, but the viewer stays live. This fits interactive applications such as calls and live chat, where lag
+    breaks the conversation. Each catch-up is a `restart` event with reason `'catch-up'`, counted in
+    `feed.stats.catchUps`.
   - `catchUp: false` keeps every frame. The clock re-anchors on the late frames and playback carries on with no cut,
     but it stays that far behind for the rest of the session. This suits one-to-many viewing, such as a broadcast or a
     watch-along stream, where continuity matters more than being live. A Video.js-style player usually wants this.
@@ -76,10 +76,10 @@ watcher.close(); // unwants only the watcher's own keys
 - **Generations.** By default `namespace` is a supervised publisher's root, and the watcher follows its newest
   generation. Pass `generations: false` for a plain publisher, or a supervised one with `generations: false`.
 
-Everything that happens arrives at `onEvent`: the broadcast's and each feed's state, rendition lists and the active
-rendition, the first frame, frame sizes, waiting for a gesture, restarts with their reason, and errors with their kind and whether they were fatal.
-`feed.stats` has the video player's and audio input's counters and join phases, and `feed.positionUs` the time played
-since the first frame, which holds still while the feed stalls.
+`onEvent` receives every watcher event: broadcast and feed state changes, rendition lists, the active rendition, the
+first frame, frame sizes, waiting for a gesture, restarts with their reason, and errors with their kind and whether
+they were fatal. `feed.stats` holds the video player and audio input counters and join phases. `feed.positionUs`
+reports the time played since the first frame and pauses while the feed stalls.
 
 The players run on the main thread. The package declares no side effects, so a bundler keeps only what you import.
 

@@ -1,5 +1,5 @@
 /**
- * `watchBroadcast`: a broadcast played back in a browser (spec/media-layer.md, "Browser broadcasts" and "Watching").
+ * `watchBroadcast` plays a broadcast back in a browser (spec/media-layer.md, "Browser broadcasts" and "Watching").
  * It owns the wiring every player on the SDK would otherwise repeat: the catalog and its updates, one playout clock,
  * a frame reader and a video player per feed, renditions, restarts and moves, decoder failures, stalls, the end of the
  * broadcast, and audio held back until the application's `AudioContext` runs.
@@ -34,26 +34,29 @@ import { type AudioChoice, type FeedLayout, feedsOf, sameDecoding, sameTrack, ty
 import { type BroadcastSubscriber, createWantScope } from './want-scope.js';
 
 /**
- * Where a watched broadcast stands: `loading` until its first catalog, `ready` while it plays or can, `ended` once its
- * end catalog arrived or its root stopped publishing, and `errored` after a failure the watcher cannot recover from.
+ * Lifecycle state of a watched broadcast: `loading` until its first catalog, `ready` while it plays or can play,
+ * `ended` once its end catalog arrived or its root stopped publishing, and `errored` after a failure the watcher
+ * cannot recover from.
  */
 export type BroadcastState = 'loading' | 'ready' | 'ended' | 'errored';
 
 /**
- * Where one feed stands: `idle` until `play()` and after `pause()`; `loading` from `play()` until its first frame is
- * shown; `playing`; `stalled` when no frame was shown for about a second while playing; `ended` once a catalog update
- * dropped it or the broadcast ended; `errored` after a failure fatal for the feed, which `play()` can retry.
+ * Lifecycle state of one feed: `idle` until `play()` and after `pause()`; `loading` from `play()` until its first
+ * frame is shown; `playing`; `stalled` when no frame was shown for about a second while playing; `ended` once a
+ * catalog update dropped it or the broadcast ended; `errored` after a failure fatal for the feed, which `play()` can
+ * retry.
  */
 export type FeedState = 'idle' | 'loading' | 'playing' | 'stalled' | 'ended' | 'errored';
 
 /**
- * What failed: `catalog`, a catalog that does not parse; `refused`, a want the relay refused for good; `decode`, a
- * decoder failure; `unsupported`, a browser that cannot decode the feed; `connection`, the subscriber stopped;
- * `audio`, the audio player or its loopback could not start; `render`, the application's `render` threw.
+ * Category of a broadcast error: `catalog` for a catalog that does not parse; `refused` for a want the relay refused
+ * for good; `decode` for a decoder failure; `unsupported` for a browser that cannot decode the feed; `connection` when
+ * the subscriber stopped; `audio` when the audio player or its loopback could not start; `render` when the
+ * application's `render` callback threw.
  */
 export type BroadcastErrorKind = 'catalog' | 'refused' | 'decode' | 'unsupported' | 'connection' | 'audio' | 'render';
 
-/** One video rendition of a feed: a video alternate the catalog lists. */
+/** One video rendition of a feed, corresponding to a video alternate in the catalog. */
 export interface Rendition {
   /** The track name, which `select` takes. */
   readonly name: string;
@@ -72,14 +75,14 @@ export interface Rendition {
 /** Where a feed's audio plays. */
 export interface FeedAudioOptions {
   /**
-   * The application's context. Create or resume it from a user gesture: until it runs, the feed holds its audio back
+   * The application's context. Create or resume it from a user gesture. Until it runs, the feed holds its audio back
    * and reports `waitingForGesture`. The watcher never closes it.
    */
   context: AudioContext;
   /**
-   * Route the audio through a local WebRTC loopback so Chromium's echo canceller hears it: set it when the page also
-   * sends a microphone. Other browsers cancel echo from all page output and ignore it. Taken from the first feed that
-   * plays through the context. Default `false`.
+   * Route the audio through a local WebRTC loopback so Chromium's echo canceller hears it. Set this when the page also
+   * sends a microphone. Other browsers cancel echo from all page output and ignore this option. Taken from the first
+   * feed that plays through the context. Default `false`.
    */
   echoCancellation?: boolean;
   /** The audio's gain, from 0 (silent) up. Default 1. */
@@ -90,12 +93,12 @@ export interface FeedAudioOptions {
 export interface FeedPlayOptions {
   /**
    * Show a decoded frame when it is due, such as `canvasRenderer(canvas)` from `@caprid/moq-media`. The frame is
-   * borrowed: keep `frame.clone()` to hold it past the call. Without it, the feed plays its audio only.
+   * borrowed; call `frame.clone()` to hold it past the call. Without it, the feed plays its audio only.
    */
   render?: (frame: VideoFrame) => void;
   /** Play the feed's audio through this context. Without it, the feed plays its video only. */
   audio?: FeedAudioOptions;
-  /** The rendition to play. Default: the one selected last, else the first listed. */
+  /** The rendition to play. Defaults to the one selected last, or the first listed. */
   rendition?: string;
 }
 
@@ -111,7 +114,7 @@ export interface FeedStats {
   readonly audioJoin: Readonly<AudioInputJoinPhases> | undefined;
   /** Times the feed stalled. */
   readonly stalls: number;
-  /** Times one of the feed's tracks fell behind and rejoined the live edge: see {@link WatchBroadcastOptions.catchUp}. */
+  /** Times one of the feed's tracks fell behind and rejoined the live edge. See {@link WatchBroadcastOptions.catchUp}. */
   readonly catchUps: number;
   /** When `play()` was called, in microseconds on the playout clock's local time source (`performance.now()`). */
   readonly playUs: number | undefined;
@@ -151,7 +154,7 @@ export interface FeedEventBase {
   readonly feed: string;
 }
 
-/** A feed's state changed: `stalled`, and back to `playing`, are a stall and its recovery. */
+/** A feed's state changed. Transitions to `stalled` and back to `playing` mark a stall and its recovery. */
 export interface FeedStateEvent extends FeedEventBase {
   /** Which event this is. */
   readonly type: 'feed-state';
@@ -159,7 +162,10 @@ export interface FeedStateEvent extends FeedEventBase {
   readonly state: FeedState;
 }
 
-/** A catalog update changed a feed's renditions. A replaced rendition is followed, and stays selected. */
+/**
+ * A catalog update changed a feed's renditions. When a publisher replaces a rendition, the watcher follows it and
+ * keeps it selected.
+ */
 export interface RenditionsEvent extends FeedEventBase {
   /** Which event this is. */
   readonly type: 'renditions';
@@ -203,7 +209,7 @@ export interface WaitingForGestureEvent extends FeedEventBase {
 
 /**
  * Something failed. A fatal error of a feed stops that feed (`errored`); a fatal error without a feed stops the
- * broadcast. A recoverable one is reported and played through.
+ * broadcast. The watcher reports recoverable errors and continues playback.
  */
 export interface BroadcastErrorEvent {
   /** Which event this is. */
@@ -219,9 +225,9 @@ export interface BroadcastErrorEvent {
 }
 
 /**
- * One of a feed's subscriptions restarted, and its player was reset. `reason` is the supervised subscriber's: `'catch-up'`
- * when the track fell behind and rejoined the live edge ({@link WatchBroadcastOptions.catchUp}), else a connection,
- * generation or relay restart.
+ * One of a feed's subscriptions restarted and its player reset. `reason` comes from the supervised subscriber:
+ * `'catch-up'` when the track fell behind and rejoined the live edge ({@link WatchBroadcastOptions.catchUp}), or a
+ * connection, generation, or relay restart otherwise.
  */
 export interface RestartEvent {
   /** Which event this is. */
@@ -234,7 +240,7 @@ export interface RestartEvent {
   readonly reason: RestartReason;
 }
 
-/** What `onEvent` receives: narrow on `type`. */
+/** Event delivered to `onEvent`. Narrow on `type`. */
 export type BroadcastEvent =
   | BroadcastStateEvent
   | FeedsEvent
@@ -247,11 +253,14 @@ export type BroadcastEvent =
   | RestartEvent
   | BroadcastErrorEvent;
 
-/** One feed of a watched broadcast: a render group of its catalog, at most one video (with renditions) and one audio. */
+/**
+ * One feed of a watched broadcast, corresponding to a render group of its catalog with at most one video track (with
+ * renditions) and one audio track.
+ */
 export interface BroadcastFeed {
-  /** The feed's name: `main` for a single-feed broadcast, from its track names otherwise. */
+  /** The feed's name (`main` for a single-feed broadcast, or derived from its track names otherwise). */
   readonly name: string;
-  /** Where the feed stands. */
+  /** Current state of the feed. */
   readonly state: FeedState;
   /** Whether the feed lists a video track. */
   readonly hasVideo: boolean;
@@ -261,7 +270,7 @@ export interface BroadcastFeed {
   readonly renditions: readonly Rendition[];
   /** The rendition delivering now, or `undefined`. */
   readonly active: string | undefined;
-  /** The rendition `play` wants: the one selected, else the first listed. */
+  /** The rendition `play` wants (the selected one, or the first listed). */
   readonly selected: string | undefined;
   /** Whether the feed's audio waits for its `AudioContext` to run. */
   readonly waitingForGesture: boolean;
@@ -279,11 +288,11 @@ export interface BroadcastFeed {
    * the audio options. Throws once the feed or the broadcast ended.
    */
   play(options: FeedPlayOptions): void;
-  /** Unwant the feed's tracks and stop its players. The catalog stays wanted: `play()` rejoins at the live edge. */
+  /** Unwant the feed's tracks and stop its players. The catalog stays wanted, and `play()` rejoins at the live edge. */
   pause(): void;
   /**
-   * Play another rendition. While playing, the switch is make-before-break: the current one keeps playing until the
-   * new one's next keyframe, and `active` changes then. Throws for a name the feed does not list.
+   * Play another rendition. While playing, the switch is make-before-break, so the current rendition keeps playing
+   * until the new one's next keyframe arrives and `active` updates. Throws for a name the feed does not list.
    */
   select(rendition: string): void;
 }
@@ -291,46 +300,46 @@ export interface BroadcastFeed {
 /** Options for {@link watchBroadcast}. */
 export interface WatchBroadcastOptions {
   /**
-   * `namespace` is a supervised publisher's root: follow its newest generation. Pass `false` for a plain publisher, or
-   * a supervised one with `generations: false`, whose broadcast is at `namespace` itself. Default `true`.
+   * Treat `namespace` as a supervised publisher's root and follow its newest generation. Pass `false` for a plain
+   * publisher, or a supervised one with `generations: false`, whose broadcast is at `namespace` itself. Default `true`.
    */
   generations?: boolean;
   /**
    * Prefix of every want key the watcher uses on the subscriber, so the application's own wants and other watchers
-   * never collide with them. Default: a prefix unique to this watcher.
+   * never collide with them. Defaults to a prefix unique to this watcher.
    */
   keyPrefix?: string;
   /**
-   * What a feed does when it falls behind the live edge, as when the relay holds a backlog for this viewer after a
-   * stall. Default `true`.
+   * What a feed does when it falls behind the live edge, such as when the relay holds a backlog for this viewer after
+   * a stall. Default `true`.
    *
    * - `true`: catch up. When a track's frames keep arriving too late to play, the watcher drops the backlog and
    *   rejoins the live edge (a `restart` event with reason `'catch-up'`, counted in `stats.catchUps`). Video resumes
-   *   at the next keyframe, so the picture cuts briefly, but the viewer stays live. This is right for interactive
-   *   applications (calls, live chat, anything conversational), where lag breaks the conversation.
-   * - `false`: keep everything. The playout clock re-anchors on the late frames and playback carries on with no cut,
-   *   but it stays that far behind for the rest of the session. This suits one-to-many viewing (a broadcast, a
-   *   watch-along stream), where continuity matters more than being live; a player in the style of a Video.js
-   *   live player usually wants this.
+   *   at the next keyframe, so the picture cuts briefly, but the viewer stays live. This fits interactive applications
+   *   such as calls and live chat, where lag breaks the conversation.
+   * - `false`: keep every frame. The playout clock re-anchors on the late frames and playback carries on with no cut,
+   *   but it stays that far behind for the rest of the session. This suits one-to-many viewing such as a broadcast or a
+   *   watch-along stream, where continuity matters more than being live. A Video.js-style live player usually wants
+   *   this.
    *
-   * If you are building a video call, leave it on; if you are building a player for a live stream, turn it off.
+   * Leave it on for a video call, and turn it off for a live-stream player.
    *
    * A track counts as behind once its frames have arrived late for `min(1 s, target latency / 2)`, read from the
    * playout clock's current target latency, which follows the broadcast's keyframe interval. It stays below the
    * target latency, so the watcher catches up before the clock would re-anchor on the late frames.
    */
   catchUp?: boolean;
-  /** Shorthand: play the first feed with video, with this `render`, as soon as the catalog lists it. */
+  /** Shorthand to play the first feed with video, with this `render`, as soon as the catalog lists it. */
   render?: (frame: VideoFrame) => void;
-  /** Shorthand: play that feed's audio through this context. */
+  /** Shorthand to play that feed's audio through this context. */
   audio?: FeedAudioOptions;
-  /** Everything that happens, as it happens. An exception from it goes to `console.error`. */
+  /** Called for each broadcast and feed event. Exceptions thrown by the callback are logged with `console.error`. */
   onEvent?(event: BroadcastEvent): void;
 }
 
 /** A broadcast being watched. Create one with {@link watchBroadcast}. */
 export interface BroadcastWatcher {
-  /** Where the broadcast stands. */
+  /** Current state of the broadcast. */
   readonly state: BroadcastState;
   /** The failure that made the broadcast `errored`. */
   readonly error: unknown;
@@ -432,9 +441,10 @@ function sameRenditions(a: readonly VideoChoice[], b: readonly VideoChoice[]): b
 const errorName = (error: unknown) => (error instanceof Error ? error.name : undefined);
 
 /**
- * Watch the broadcast whose catalog is published at `namespace`: read its catalog, list its feeds and renditions, and
- * play the feeds the application asks for on one playout clock. `{ render, audio }` plays the first feed with video at
- * once. The watcher borrows `subscriber` and never closes or rotates it; `close()` unwants only the keys it holds.
+ * Watch the broadcast whose catalog is published at `namespace`. Reads its catalog, lists its feeds and renditions,
+ * and plays the feeds the application asks for on one playout clock. Passing `{ render, audio }` plays the first feed
+ * with video at once. The watcher borrows `subscriber` and never closes or rotates it; `close()` unwants only the keys
+ * it holds.
  *
  * ```ts
  * const watcher = watchBroadcast(subscriber, ['room', 'ada'], {
