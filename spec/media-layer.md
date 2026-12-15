@@ -2284,18 +2284,22 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
   before the first decoded frame, is fatal for that feed. A catalog update that changes a track's
   decoding reconfigures the decoder. A renamed track is followed as [following a revision](#track-names) describes.
 - **Catch-up or continuity (`catchUp`).** A viewer can fall behind the live edge, for example when the
-  relay delivers a backlog after a stall, and the watcher has to choose between staying live and keeping
-  every frame. It cannot do both.
+  relay delivers a backlog after a stall. The watcher then either goes back to live or plays on from
+  where the late frames are. Both lose some frames.
   - With `catchUp: true` (the default), the watcher catches up any track whose frames keep arriving
     later than the playout clock can use. The watcher calls the subscriber's `catchUp(key)`, the relay
     drops the backlog, and the want rejoins at the live edge (a `restart` event with reason `'catch-up'`,
     counted in `stats.catchUps`). Video resumes at the next keyframe, so the picture cuts briefly, but
     the viewer stays live. This fits interactive applications such as calls and live chat, where lag
     breaks the conversation.
-  - With `catchUp: false`, the sequencer resyncs instead. The clock re-anchors on the late frames and
-    playback carries on with no cut, but it stays that far behind for the rest of the session. This
-    suits one-to-many viewing such as a broadcast or watch-along stream, where continuity matters more
-    than being live. The Video.js-style player usually wants this.
+  - With `catchUp: false`, the watcher never replaces a subscription because it fell behind. The
+    sequencer drops frames that arrive too late, so the picture can freeze, until their lateness has
+    held steady for the clock's target latency (2 s to start with). It then resyncs: the clock
+    re-anchors on the late frames and playback goes on that far behind live, for as long as frames keep
+    arriving that late. If the backlog clears and a keyframe arrives more than the target latency ahead
+    of the position, the sequencer resyncs forward and the viewer jumps ahead. This suits one-to-many
+    viewing such as a broadcast or watch-along stream, where being live matters less than not skipping
+    ahead after each stall. The Video.js-style player usually wants this.
   - Leave it on for a video call, and turn it off for a live-stream player.
   - Each media track's sequencer gets `catchUpAfterUs = (t) => min(1 s, t / 2)`, read from the
     clock's current target latency `t` whenever the sequencer judges a late streak. It has to stay below the target latency,
