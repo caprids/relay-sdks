@@ -115,6 +115,14 @@ function sleep(
   });
 }
 
+/** A builder's own failure, which ends the service with the builder's error. */
+class BuildFailure {
+  readonly error: unknown;
+  constructor(error: unknown) {
+    this.error = error;
+  }
+}
+
 /**
  * Send one document built for the namespace its group goes out on. The group is opened first, because only it says
  * where it goes: a supervised track can move to another generation between any check and the write.
@@ -122,7 +130,13 @@ function sleep(
 async function writeBuilt(track: RelayTrackWriter, build: DocumentBuilder, signal: AbortSignal | undefined) {
   const group = await track.openGroup(signal ? { signal } : {});
   try {
-    const bytes = payloadBytes(build(group.namespace));
+    let bytes: Uint8Array;
+    try {
+      bytes = payloadBytes(build(group.namespace));
+    } catch (error) {
+      // The application's failure, never retried as a transport one, even when it is a RelayError.
+      throw new BuildFailure(error);
+    }
     await group.write(bytes);
     await group.close();
   } catch (error) {
@@ -189,6 +203,7 @@ async function serveDocument(
         else await track.write(document, signal ? { signal } : {});
         state.sends++;
       } catch (error) {
+        if (error instanceof BuildFailure) throw error.error;
         signal?.throwIfAborted();
         if (!(error instanceof RelayError) || error.code === 'CLOSED' || track.closed) throw error;
         state.failures++;

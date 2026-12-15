@@ -1105,6 +1105,8 @@ class DocumentService:
                     await self._track.write(document)
                 else:
                     await self._write_built(document)
+            except _BuildFailure as failure:
+                raise failure.error from None
             except RelayError as error:
                 if _retired(self._track, error):
                     raise
@@ -1134,11 +1136,24 @@ class DocumentService:
         """
         group = await self._track.open_group()
         try:
-            await group.write(payload_bytes(build(group.namespace)))
+            try:
+                document = payload_bytes(build(group.namespace))
+            except Exception as error:
+                # The application's failure, never retried as a transport one, even when it is a RelayError.
+                raise _BuildFailure(error) from error
+            await group.write(document)
             await group.close()
         except BaseException:
             group.abort()
             raise
+
+
+class _BuildFailure(Exception):
+    """A document builder's own failure, which ends the service with the builder's error."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
 
 
 class _Missing:

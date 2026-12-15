@@ -2447,7 +2447,9 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   subscription gets a document naming where it is served. Under a supervised publisher that is the
   generation the subscription arrived on, however far a [rotation](#rotation) has got, with no
   shared state to switch. A retry builds again. A builder that raises, or returns something that is
-  not bytes, has its group reset and ends the service with that failure. The document service's
+  not bytes, has its group reset and ends the service with that failure, never retried, even when it
+  is a `RelayError`. A subscription the relay makes on a generation the track has already moved off
+  gets nothing, as for any supervised track. The document service's
   `update` takes either form, and its `document` is `undefined` / `None` while the latest is a
   builder. A typed track's service takes values only.
 - A group writer says which namespace its group goes out on (`namespace`): the publisher's, or under

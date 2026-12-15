@@ -22,6 +22,7 @@ from relay_helpers.supervision_fakes import FakePublisher, until
 from caprid_relay import (
     CancellationToken,
     ConnectingTransport,
+    RelayError,
     RelaySubscriptionHandlers,
     SupervisionBackoff,
     connect_relay_subscriber,
@@ -131,6 +132,18 @@ async def test_a_builder_that_raises_or_returns_no_bytes_ends_serve_and_resets_i
     assert raised.value is failure
     assert [len(group.aborts) for group in track.groups] == [1]
     assert not track.closed
+
+    relay_failure = RelayError("not a transport failure", code="RECONNECTING")
+
+    def raising_relay_error(namespace: tuple[str, ...]) -> bytes:
+        raise relay_failure
+
+    relay_track = FakeTrackWriter()
+    relay_built = CatalogService(relay_track, raising_relay_error, retry_delay=0)
+    with pytest.raises(RelayError) as relay_raised:
+        await asyncio.wait_for(relay_built.serve(), 1)
+    assert relay_raised.value is relay_failure
+    assert (relay_built.failures, len(relay_track.groups)) == (0, 1)
 
     wrong = FakeTrackWriter()
     no_bytes: Any = lambda namespace: "catalog"  # noqa: E731

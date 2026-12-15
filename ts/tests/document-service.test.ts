@@ -222,6 +222,19 @@ describe('a document built per relay subscription', () => {
     expect(throwing.groups.map((group) => group.aborted)).toEqual([true]);
     expect(throwing.writer.closed).toBe(false);
 
+    const relayFailure = new RelayError('RECONNECTING', 'not a transport failure', 'connection');
+    const relayThrowing = slotTrack();
+    const relayBuilt = createCatalogService(
+      relayThrowing.writer,
+      () => {
+        throw relayFailure;
+      },
+      { retryDelayMs: 0 },
+    );
+    await expect(relayBuilt.serve()).rejects.toBe(relayFailure);
+    expect(relayBuilt.failures).toBe(0);
+    expect(relayThrowing.groups).toHaveLength(1);
+
     const wrong = slotTrack();
     await expect(createCatalogService(wrong.writer, () => 'catalog' as never).serve()).rejects.toThrow(TypeError);
     expect(wrong.groups.map((group) => group.aborted)).toEqual([true]);
