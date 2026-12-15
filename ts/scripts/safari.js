@@ -31,9 +31,13 @@ async function freePort() {
 export async function launchSafari({ report }) {
   const port = await freePort();
   const driver = spawn('/usr/bin/safaridriver', ['-p', String(port)], { stdio: 'ignore' });
+  // A driver that never started emits `error` and need not emit `exit`, so it counts as gone too.
   let exited = false;
   const failed = new Promise((_, reject) => {
-    driver.once('error', (error) => reject(new Error(`safaridriver did not start: ${error.message}`)));
+    driver.once('error', (error) => {
+      if (driver.pid === undefined) exited = true;
+      reject(new Error(`safaridriver did not start: ${error.message}`));
+    });
     driver.once('exit', (code) => {
       exited = true;
       reject(new Error(`safaridriver exited with code ${code}`));
@@ -55,7 +59,7 @@ export async function launchSafari({ report }) {
   let session;
   const close = async () => {
     if (session) await command('DELETE', `/session/${session}`).catch(() => {});
-    if (!exited) {
+    if (!exited && driver.pid !== undefined && driver.exitCode === null && driver.signalCode === null) {
       const gone = new Promise((resolve) => driver.once('exit', resolve));
       driver.kill();
       await gone;
@@ -64,8 +68,9 @@ export async function launchSafari({ report }) {
 
   try {
     // safaridriver prints nothing when it starts listening, so ask until it answers.
+    // The loop ends with the driver too, or it would keep the process alive after a failed start.
     const listening = async () => {
-      for (;;) {
+      while (!exited) {
         try {
           await command('GET', '/status');
           return;
