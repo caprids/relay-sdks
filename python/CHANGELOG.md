@@ -19,10 +19,10 @@ is in [docs/releasing.md](../docs/releasing.md).
   `CatalogService(track, lambda namespace: build_msf_catalog(namespace, video=video))`. Fixed bytes work as before.
   `service.document` is `None` while the latest is a builder.
 - `caprid-relay`, `caprid_relay.media`: a `FrameOutcome` for a frame that opened its group carries `namespace`, the
-  namespace that group went out on: under a supervised publisher, its generation. `RelayGroupWriter` and
+  namespace that group went out on, which is the generation under a supervised publisher. `RelayGroupWriter` and
   `TypedGroupWriter` gained `namespace` too.
 - `caprid-moq-media`: `find_replacement_track` follows a higher revision of the current track's name first
-  (`video-360p` → `video-360p-2`, `audio-9` → `audio-10`). It falls back to the first track with the same namespace,
+  (`video-360p` to `video-360p-2`, `audio-9` to `audio-10`). It falls back to the first track with the same namespace,
   role and render group only when the current track has no `alt_group`, and otherwise finds none, so a replaced
   rendition no longer resolves to a sibling rendition.
 
