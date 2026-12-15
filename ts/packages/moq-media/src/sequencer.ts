@@ -782,15 +782,12 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
 
   // Nothing within the budget for a whole target latency: deliver the newest late group or frame, and reset the
   // clock so it re-anchors there. A lasting increase in delay must not keep the player black or silent.
-  // How long until a starvation resync is due, without making it: `undefined` when none is pending.
-  const resyncDueIn = (): number | undefined => {
-    if (starve === undefined || !newestLate || clock.position() === undefined) return undefined;
-    return Math.max(0, starve.sinceLocalUs + clock.targetLatencyUs - clock.localNow());
-  };
   const resyncWait = (out: SequencedFrame[]): number | undefined => {
     if (starve === undefined || !newestLate || out.length >= limit) return undefined;
-    const wait = resyncDueIn();
-    if (wait === undefined || wait > 0) return wait;
+    const positionUs = clock.position();
+    if (positionUs === undefined) return undefined;
+    const wait = starve.sinceLocalUs + clock.targetLatencyUs - clock.localNow();
+    if (wait > 0) return wait;
     const { groupId, group } = newestLate;
     newestLate = undefined;
     starve = undefined;
@@ -970,19 +967,23 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       let waitUs: number | undefined;
       waitUs = keyframeGrouping ? pollKeyframes(frames) : pollFrames(frames);
       let catchUp = false;
-      // Judged at the latest late frame: lateness that stopped arriving (a talker who went quiet) is no backlog.
-      if (
-        catchUpAfterUs !== undefined &&
-        lateSinceUs !== undefined &&
-        !caughtUp &&
-        lateLatestUs - lateSinceUs >= catchUpAfterUs()
-      ) {
+      // Judged at the latest late frame: lateness that stopped arriving (a talker who went quiet) is no backlog. Judged
+      // before the resync, which would deliver a late frame first.
+      const thresholdUs =
+        catchUpAfterUs !== undefined && lateSinceUs !== undefined && !caughtUp ? catchUpAfterUs() : undefined;
+      if (thresholdUs !== undefined && lateSinceUs !== undefined && lateLatestUs - lateSinceUs >= thresholdUs) {
         catchUp = true;
         caughtUp = true;
+        // The replacement gets as long before a resync as when the catch-up comes in time, the target latency less the
+        // threshold, even when a target that dropped mid-streak has made the resync overdue already.
+        if (starve !== undefined) {
+          const shiftUs = clock.localNow() - thresholdUs - starve.sinceLocalUs;
+          if (shiftUs > 0) {
+            starve = { ...starve, sinceUs: starve.sinceUs + shiftUs, sinceLocalUs: starve.sinceLocalUs + shiftUs };
+          }
+        }
       }
-      // Judged before the resync: a target latency that dropped mid-streak can make both due at once, and the resync
-      // would deliver a late frame first. A resync that is due then waits for the next poll.
-      waitUs = minWait(waitUs, catchUp ? resyncDueIn() : resyncWait(frames));
+      waitUs = minWait(waitUs, resyncWait(frames));
       // Held frames wait on deadlines that only exist once the clock has a position.
       if (waitUs === undefined && clock.position() === undefined && (groups.size > 0 || newestLate)) {
         waitUs = IDLE_RECHECK_US;

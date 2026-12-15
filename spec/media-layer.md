@@ -846,8 +846,9 @@ package, so the reader takes the sequencer as an argument.
   which drops the backlog. The threshold has to stay below the target latency, or the resync comes
   first. Since the target latency follows the keyframe interval, `catchUpAfterUs` is a number or a
   function of the current target latency, read at each poll and held to the same rules (positive,
-  finite) (#682). A poll judges the catch-up before the resync, so when a dropped target makes both
-  due at once, the catch-up is signalled and the resync waits for the next poll. Python's sequencer
+  finite) (#682). A poll judges the catch-up before the resync, and the replacement then has the target
+  latency less the threshold before a resync falls back, even when a dropped target had made the
+  resync overdue. Python's sequencer
   has no catch-up.
 
 Measured live on 2026-10-15: the A/V test (`mise run ts:test:av-sync`) in Chromium 147 against

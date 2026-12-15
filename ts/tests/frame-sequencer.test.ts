@@ -916,6 +916,20 @@ describe('createFrameSequencer: catchUpAfterUs', () => {
     expect(poll.frames).toEqual([]);
     expect(seen.at(-1)).toBe(660_000);
     expect(sequencer.stats.resyncs).toBe(0);
+    // The replacement is asynchronous: the late subscription keeps delivering meanwhile. It has the target latency less
+    // the threshold, 330 ms, before a resync, as when the catch-up comes in time.
+    const signalledUs = state.now;
+    for (state.now += 33_000; state.now < signalledUs + 330_000; state.now += 33_000) {
+      lateFrame(++k);
+      const later = sequencer.poll();
+      expect(later.frames).toEqual([]);
+      expect(later.waitUs).toBeGreaterThan(0);
+    }
+    expect(sequencer.stats.resyncs).toBe(0);
+    // No replacement came: the resync falls back.
+    state.now = signalledUs + 340_000;
+    lateFrame(++k);
+    expect(sequencer.poll().frames[0]?.discontinuity).toBe('resync');
   });
 
   it('signals a catch-up once frames have kept arriving late for that long with none delivered', () => {
