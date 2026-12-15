@@ -405,7 +405,9 @@ def reply_writer(track: RelayTrackWriter, clock: BroadcastClock) -> FrameWriter[
 
     A packet that a stalled write held back would be late at the listener too: dropping it adds no delay.
     """
-    return FrameWriter(track, grouping="frame", stale=lambda packet: clock.now_us() - packet.timestamp_us > _STALE_US)
+    return FrameWriter(
+        track, grouping="duration", stale=lambda packet: clock.now_us() - packet.timestamp_us > _STALE_US
+    )
 
 
 def bot_catalog() -> bytes:

@@ -156,20 +156,29 @@ draft since -20)
 
 **Frame writer**:
 The module that maps one track's encoded frames onto its groups, one frame at a time: under
-keyframe grouping a keyframe opens a group and deltas append to it, under frame grouping every
-frame is its own group. It skips frames the relay has no subscription for, resumes at the next
+keyframe grouping (video) a keyframe opens a group and deltas append to it, under duration
+grouping (audio) frames append to a group until it holds the group duration of media, and under
+frame grouping every frame is its own group. It skips frames the relay has no subscription for, resumes at the next
 keyframe after any failure, and says when it needs one. It knows no format.
 _Avoid_: frame publisher, media writer, GOP mapper, track publisher, sink, media sink
 
+**Group duration**:
+How much media a duration-grouped group holds before the frame writer FINs it and the next frame
+opens a new one: 100 ms by default, five 20 ms Opus frames. It trades relay load (one QUIC stream
+per group) against the audio a reset loses and the older audio a late joiner receives first.
+_Avoid_: group size, group length, chunk duration
+
 **Backlog**:
 The frames handed to a frame writer that the transport has not taken yet, in arrival order and
-bounded by default under keyframe grouping, and under frame grouping only when a bound is given.
+bounded by default under keyframe grouping, and under duration and frame grouping only when a
+bound is given.
 An encoder whose output it cannot await fills it, and one that awaits each write never does.
 _Avoid_: queue (unqualified), buffer, pending writes
 
 **Drop**:
 A frame the frame writer discarded because its backlog overflowed: under keyframe grouping the
-whole backlog and the open group go, under frame grouping (when a bound is set) the oldest frame.
+whole backlog and the open group go, under duration and frame grouping (when a bound is set) the
+oldest frame.
 Unlike a stale frame, it says the transport fell behind, not that the frame was late against the application's clock.
 _Avoid_: stale (that is the application's lateness), skip (that is no demand), overflow (the cause)
 

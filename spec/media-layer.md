@@ -52,7 +52,7 @@ TypeScript. Each row is now a helper or SDK behavior:
 | Bitstream contract | Every access unit re-framed from Annex B start codes to 4-byte length prefixes, without SPS, PPS and AUD, because `avc1` promises parameter sets out of band | `H264Config.to_avcc` (Python); WebCodecs outputs AVC format | ISO/IEC 14496-15 |
 | Catalog document | `version`, a namespace per track, `packaging: "loc"`, `isLive`, `role`, codec and dimensions, `initDataList` with inline base64 entries and per-track `initRef`; no `isComplete`, which would declare a live broadcast over | `buildMsfCatalog` | draft-ietf-moq-msf-01 §5, read against the Video.js parser |
 | Catalog track | The document re-sent on every relay subscription, transient failures retried while demand remains | Catalog service | Video.js `parse-source.ts`; the demand semantics in behavior.md |
-| Group mapping | A video group opened on each keyframe, deltas appended; audio one group per frame; after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts` |
+| Group mapping | A video group opened on each keyframe, deltas appended; audio in 100 ms groups (duration grouping); after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts`; moq-dev's 100 ms audio groups |
 | Source URL | `moqt://host/path#msf:<ns>--catalog&c4m=<token>`, with every byte outside `[A-Za-z0-9_]` in a namespace field escaped as `.xx` | `composeMoqSource` | msf-01 §11.1; Video.js `parse-source.ts` |
 | Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder rejects an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
 
@@ -182,17 +182,24 @@ example's time-based staleness policy:
   delta appends to it. While the relay has no demand, each frame is reported `skipped` at once,
   without waiting on the write deadline, because an encoder loop cannot block for ten seconds.
   When demand returns, and after any group failure, deltas are skipped until the next keyframe.
-- Frame grouping (audio, and anything else independently decodable): every frame is its own
-  single-object group, the LOC mapping for independently decodable frames.
+- Duration grouping (audio): frames append to the open group until it holds `groupDurationUs` /
+  `group_duration_us` of media, default 100 ms, and the frame that brings it there FINs it at once.
+  Audio used to go out one group per frame, LOC-05 §4.1's example mapping, which is
+  50 QUIC streams a second per 20 ms Opus track and real CPU on the relays; moq-dev's publishers
+  moved to 100 ms groups for the same reason. Each frame needs a media time, `timestampUs` /
+  `timestamp_us` or its LOC Timestamp, and a frame without one is refused. MSF-02 places a GOP's
+  samples in one group and says nothing specific to audio.
+- Frame grouping (independent values that each stand alone, such as diagnostics events): every
+  frame is its own single-object group.
 - The writer sends the frame's properties as given. Video Config or Audio Config rides a keyframe
   only when the caller put it there, for consumers that receive odd-typed properties; the catalog
   stays the copy players rely on.
 - Calls on one writer are served in arrival order, so a callback-driven encoder can call it without
   tracking a pending write. The backlog is bounded in frames, not groups: Video.js's three queued
   groups are seconds of video, too much for live. Under keyframe grouping the bound defaults to 8
-  frames, and a full backlog drops it with the open group and resumes at the next keyframe. Frame
-  grouping has no default bound, so it drops no frame for the backlog unless the application sets
-  one, and then drops the oldest.
+  frames, and a full backlog drops it with the open group and resumes at the next keyframe. Duration
+  and frame grouping have no default bound, so they drop no frame for the backlog unless the
+  application sets one, and then drop the oldest.
 - Under keyframe grouping the writer says when it needs a keyframe (`keyframeNeeded` /
   `keyframe_needed`), and `onKeyframeNeeded` / `on_keyframe_needed` fires on each entry into that
   state, so the encoder can force one rather than wait out its interval. A new relay subscription,
@@ -1506,7 +1513,7 @@ listener follows it.
 
 **The publisher.** `createReplaceableTrack(publisher, { track, catalog, ... })` in
 `@caprid/relay/media`, `ReplaceableTrack(publisher, track=..., catalog_service=..., build_catalog=...)`
-in `caprid_relay.media`, wraps a frame writer (frame grouping by default) over the current track.
+in `caprid_relay.media`, wraps a frame writer (duration grouping by default) over the current track.
 `replace()` registers the next track, `audio-2`, `audio-3` and so on (or the application's `name(n)`),
 lists it in the catalog in the old one's place, drops what the old track has not sent and closes it. The
 drop happens synchronously in the call, before anything else runs, so no frame of the old track goes out after the switch.

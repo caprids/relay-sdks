@@ -6,6 +6,19 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking** (behavior), `caprid-relay`: audio now goes out in 100 ms groups instead of one group per frame. One
+  group per 20 ms Opus frame meant 50 QUIC streams a second per audio track, which cost relays real CPU; 100 ms groups
+  are 10 a second. `FrameWriter` has a new `grouping="duration"`: frames append to the open group until it holds
+  `group_duration_us` of media (default `DEFAULT_GROUP_DURATION_US`, 100 ms), and the frame that brings it there FINs
+  the group at once. Each frame needs a `timestamp_us` attribute or a LOC Timestamp property, and `write` raises
+  `TypeError` for one with neither. `ReplaceableTrack` now defaults its writers to `grouping="duration"`, so frames
+  you write to it need timestamps (`OpusPacket` has one, and `loc_properties` carries one); pass
+  `writer_options={"grouping": "frame"}` to keep one group per frame. For your own audio frame writers, change
+  `grouping="frame"` to `grouping="duration"`. `grouping="frame"` keeps its meaning, for standalone values such as
+  events. Subscribers need no change: `FrameSequencer(grouping="frame")` already plays groups of several frames. A
+  longer group has costs: a reset or a delivery timeout loses up to a group of audio rather than one frame, and a late
+  joiner, which moq-relay starts at the beginning of its latest group, receives up to 100 ms of older audio first.
+
 - `caprid-moq-media`: `build_msf_catalog` now fixes an H.264 level that the standard doesn't define, such as the
   `level_idc` 1 that Chrome on macOS can write for small renditions. Viewers' decoders refuse those codec strings. The
   advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the track's

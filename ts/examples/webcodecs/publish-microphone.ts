@@ -62,9 +62,10 @@ export function encodeMicrophone(
   options: EncodeMicrophoneOptions,
 ): MicrophoneEncoding {
   const { signal } = options;
-  // Every audio frame is its own group: Opus frames decode independently, so a lost one costs only itself. With no
-  // maxBacklog the writer drops none while the transport falls behind: they wait, and arrive late.
-  const frames = createFrameWriter<LocFrame>(track, { grouping: 'frame' });
+  // Audio goes out in 100 ms groups (duration grouping): a few streams a second for the relay rather than one per
+  // 20 ms frame, and a reset loses at most one group. With no maxBacklog the writer drops none while the transport
+  // falls behind: they wait, and arrive late.
+  const frames = createFrameWriter<LocFrame>(track, { grouping: 'duration' });
   let encoder: AudioEncoder | undefined;
   let timeline: SourceTimeline | undefined;
   const stop = () => {

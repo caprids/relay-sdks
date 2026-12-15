@@ -77,7 +77,7 @@ class Talker:
 
     def __init__(self, track: RelayTrackWriter) -> None:
         self.loud = False
-        self._writer: FrameWriter[OpusPacket] = FrameWriter(track, grouping="frame")
+        self._writer: FrameWriter[OpusPacket] = FrameWriter(track, grouping="duration")
         self._encoder = OpusEncoder()
         self._clock = BroadcastClock()
         self._task = asyncio.create_task(self._run())
@@ -152,7 +152,7 @@ class TestSpeaker:
         audio, interrupts = TimedTrackWriter(clock), FakeTrackWriter()
         self.transcripts = FakeTrackWriter()
         events: list[str] = []
-        writer: FrameWriter[OpusPacket] = FrameWriter(audio, grouping="frame")
+        writer: FrameWriter[OpusPacket] = FrameWriter(audio, grouping="duration")
 
         def log(event: str, _: dict[str, Any]) -> None:
             events.append(event)
@@ -162,7 +162,8 @@ class TestSpeaker:
 
     @staticmethod
     def stamps(audio: FakeTrackWriter) -> list[int]:
-        return [loc_timestamp_us(group.objects[0][1]) or 0 for group in audio.groups]
+        """Every audio frame's LOC timestamp, in order: frames go out in 100 ms groups."""
+        return [loc_timestamp_us(properties) or 0 for group in audio.groups for _, properties in group.objects]
 
     async def published(self, count: int) -> list[TranscriptSegment]:
         """The transcript segments written, once there are ``count``: the speaker writes them apart from the audio."""
@@ -181,7 +182,7 @@ class TestSpeaker:
         self.transcripts.write = slow_write  # ty: ignore[invalid-assignment]
         speaker.say(parrot(Utterance(tone(1600, 16_000), 16_000, 0, 100_000)))
         await wait_for(lambda: "replied" in events, timeout=3)
-        assert len(audio.groups) >= 5
+        assert len(self.stamps(audio)) >= 5
         assert max(audio.lateness_us) < 2 * OPUS_FRAME_US
         assert [segment.final for segment in await self.published(2)] == [False, True]
 

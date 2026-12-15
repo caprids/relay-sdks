@@ -31,7 +31,7 @@ await talkToBot(publisher, subscriber, {
 ```
 
 - [`publishMicrophone`](../webcodecs/publish-microphone.ts) publishes a catalog with one audio track
-  and mono Opus from `captureMicrophone`, one group per frame. `publishCanvas` encodes its
+  and mono Opus from `captureMicrophone`, in 100 ms groups. `publishCanvas` encodes its
   microphone through the same code.
 - [`listenAudio`](../webcodecs/listen-audio.ts) plays the bot's `audio` track with the audio-only
   target latency and, because the bot's catalog lists the interrupt track, cuts on each interrupt.

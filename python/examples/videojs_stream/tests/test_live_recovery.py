@@ -46,7 +46,7 @@ def writers(
 ) -> dict[str, FrameWriter[EncodedSample]]:
     return {
         "video": FrameWriter(video, stale=stale_for(buffers["video"])),
-        "audio": FrameWriter(audio, grouping="frame", stale=stale_for(buffers["audio"])),
+        "audio": FrameWriter(audio, grouping="duration", stale=stale_for(buffers["audio"])),
     }
 
 
@@ -62,7 +62,7 @@ def idle_catalog() -> CatalogService:
 
 
 async def publish(queue: LiveQueue, track: FakeTrackWriter, stats: Stats) -> None:
-    grouping = "keyframe" if queue.kind == "video" else "frame"
+    grouping = "keyframe" if queue.kind == "video" else "duration"
     writer = FrameWriter(track, grouping=grouping, stale=stale_for(queue))
     await publish_media(
         queue, writer, stats, lambda *_: None, lambda *_: pytest.fail("healthy track ended"), CancellationToken()
@@ -119,7 +119,8 @@ async def test_video_stall_does_not_block_audio_and_overflow_recovers_at_live_ke
         buffers["video"].put_nowait(sample("video", 0))
         await asyncio.wait_for(video.blocked.wait(), 1)
         buffers["audio"].put_nowait(sample("audio", 0))
-        await wait_for(lambda: bool(audio.groups) and audio.groups[0].finished)
+        # The audio frame reaches its track while video is stuck; its 100 ms group stays open for the next frame.
+        await wait_for(lambda: bool(audio.groups) and audio.groups[0].payloads != [])
         assert not gate.is_set()
         for queue in buffers.values():
             assert queue.started is not None

@@ -193,6 +193,7 @@ for (const name of Object.keys(sdkExports)) {
 // The media entry point exports only the media policy, which the root leaves out (#263, #303).
 const mediaPolicy = await import('../dist/media.js');
 assert.deepEqual(Object.keys(mediaPolicy).sort(), [
+  'DEFAULT_GROUP_DURATION_US',
   'PRESENCE_HEARTBEAT_MS',
   'PRESENCE_TRACK',
   'createCatalogService',
