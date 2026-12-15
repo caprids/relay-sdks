@@ -37,6 +37,7 @@ export {
   type FrameSizeEvent,
   type Rendition,
   type RenditionsEvent,
+  type RestartEvent,
   type WaitingForGestureEvent,
   type WatchBroadcastOptions,
   watchBroadcast,

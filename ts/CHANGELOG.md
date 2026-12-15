@@ -11,10 +11,11 @@ each section says what changed and what to do about it. How to cut a release is 
   options)` reads the broadcast's catalog and lists its feeds and renditions. It plays the feeds you ask for with
   WebCodecs and Web Audio, on one playout clock. It switches renditions make-before-break at a keyframe, follows
   catalog updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind
-  and whether it was fatal) and the end of the broadcast. It holds audio back until your `AudioContext` runs. It
-  borrows a `SupervisedSubscriber`, or a `Pick` of one, and only ever unwants its own keys. `{ render, audio }` plays
-  the first feed with video. Install it at the same version as `@caprid/relay`, which it takes as a peer
-  dependency.
+  and whether it was fatal) and the end of the broadcast. A viewer that falls behind catches up to the live edge
+  unless you pass `catchUp: false`, which keeps every frame and stays behind. It holds audio back until your
+  `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only ever unwants its own keys.
+  `{ render, audio }` plays the first feed with video. Install it at the same version as `@caprid/relay`, which it
+  takes as a peer dependency.
 - `@caprid/moq-media`: `buildMsfCatalog` now fixes an H.264 level that the standard doesn't define. Chrome on macOS
   can encode small renditions with `level_idc` 1, and viewers' decoders refused the resulting `avc1.420001` codec
   string. The advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the

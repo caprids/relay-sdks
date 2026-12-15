@@ -1275,8 +1275,8 @@ verb, as `publishPresence` is, because the call starts serving at once. The watc
 | One render group of a broadcast, by name | feed; `broadcast.feed(name)`, `watcher.feed(name)` | — |
 | The feed a single-feed broadcast uses, whose tracks keep the default names | `main` | the `video` and `audio` track names |
 | Swap or mute one kind of a published feed | `feed.replace(kind, track \| null)` | — |
-| Play a broadcast back | `watchBroadcast(subscriber, namespace, { generations, keyPrefix, render, audio, onEvent })` → `BroadcastWatcher` (`state`, `feeds`, `feed(name)`, `stats`, `close()`); `subscriber` is a `BroadcastSubscriber`, a `Pick` of a `SupervisedSubscriber` | — |
-| What a watcher reports | `onEvent(event: BroadcastEvent)`: `state`, `feeds`, `feed-state`, `renditions`, `active`, `first-frame`, `frame-size`, `waiting-for-gesture`, `error` (`kind: BroadcastErrorKind`, `fatal`) | — |
+| Play a broadcast back | `watchBroadcast(subscriber, namespace, { generations, keyPrefix, catchUp, render, audio, onEvent })` → `BroadcastWatcher` (`state`, `feeds`, `feed(name)`, `stats`, `close()`); `subscriber` is a `BroadcastSubscriber`, a `Pick` of a `SupervisedSubscriber` | — |
+| What a watcher reports | `onEvent(event: BroadcastEvent)`: `state`, `feeds`, `feed-state`, `renditions`, `active`, `first-frame`, `frame-size`, `waiting-for-gesture`, `restart` (`media`, `reason: RestartReason`), `error` (`kind: BroadcastErrorKind`, `fatal`) | — |
 | Start and stop one feed, and switch its rendition | `feed.play({ render, audio, rendition })`, `feed.pause()`, `feed.renditions` (`Rendition`), `feed.active`, `feed.select(name)`, `feed.state` (`FeedState`), `feed.waitingForGesture`, `feed.positionUs`, `feed.gain`, `feed.stats` | — |
 | Microphone constraints the package recommends | `voiceConstraints` | — |
 

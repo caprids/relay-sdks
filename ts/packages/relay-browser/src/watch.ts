@@ -22,7 +22,7 @@ import {
   type VideoPlayerJoinPhases,
   type VideoPlayerStats,
 } from '@caprid/moq-media';
-import type { MoqtObject, PublishingRoots, WantHandlers, WantOptions } from '@caprid/relay';
+import type { MoqtObject, PublishingRoots, RestartReason, WantHandlers, WantOptions } from '@caprid/relay';
 import {
   createFrameReader,
   createLatestValueReader,
@@ -111,6 +111,8 @@ export interface FeedStats {
   readonly audioJoin: Readonly<AudioInputJoinPhases> | undefined;
   /** Times the feed stalled. */
   readonly stalls: number;
+  /** Times one of the feed's tracks fell behind and rejoined the live edge: see {@link WatchBroadcastOptions.catchUp}. */
+  readonly catchUps: number;
   /** When `play()` was called, in microseconds on the playout clock's local time source (`performance.now()`). */
   readonly playUs: number | undefined;
   /** When the first frame was shown, on the same time source. */
@@ -216,6 +218,22 @@ export interface BroadcastErrorEvent {
   readonly error: unknown;
 }
 
+/**
+ * One of a feed's subscriptions restarted, and its player was reset. `reason` is the supervised subscriber's: `'catch-up'`
+ * when the track fell behind and rejoined the live edge ({@link WatchBroadcastOptions.catchUp}), else a connection,
+ * generation or relay restart.
+ */
+export interface RestartEvent {
+  /** Which event this is. */
+  readonly type: 'restart';
+  /** The feed whose subscription restarted. */
+  readonly feed: string;
+  /** Which of its tracks. */
+  readonly media: 'video' | 'audio';
+  /** Why it restarted. */
+  readonly reason: RestartReason;
+}
+
 /** What `onEvent` receives: narrow on `type`. */
 export type BroadcastEvent =
   | BroadcastStateEvent
@@ -226,6 +244,7 @@ export type BroadcastEvent =
   | FirstFrameEvent
   | FrameSizeEvent
   | WaitingForGestureEvent
+  | RestartEvent
   | BroadcastErrorEvent;
 
 /** One feed of a watched broadcast: a render group of its catalog, at most one video (with renditions) and one audio. */
@@ -281,6 +300,27 @@ export interface WatchBroadcastOptions {
    * never collide with them. Default: a prefix unique to this watcher.
    */
   keyPrefix?: string;
+  /**
+   * What a feed does when it falls behind the live edge, as when the relay holds a backlog for this viewer after a
+   * stall. Default `true`.
+   *
+   * - `true`: catch up. When a track's frames keep arriving too late to play, the watcher drops the backlog and
+   *   rejoins the live edge (a `restart` event with reason `'catch-up'`, counted in `stats.catchUps`). Video resumes
+   *   at the next keyframe, so the picture cuts briefly, but the viewer stays live. This is right for interactive
+   *   applications (calls, live chat, anything conversational), where lag breaks the conversation.
+   * - `false`: keep everything. The playout clock re-anchors on the late frames and playback carries on with no cut,
+   *   but it stays that far behind for the rest of the session. This suits one-to-many viewing (a broadcast, a
+   *   watch-along stream), where continuity matters more than being live; a player in the style of a Video.js
+   *   live player usually wants this.
+   *
+   * If you are building a video call, leave it on; if you are building a player for a live stream, turn it off.
+   *
+   * A track counts as behind once its frames have arrived late for `min(1 s, target latency / 2)`, taken from the
+   * playout clock when the feed starts playing. It stays below the target latency, so the watcher catches up before
+   * the clock would re-anchor on the late frames. A broadcast with keyframes less than a second apart lowers the
+   * clock's target latency below 2 s once playing, and there a re-anchor can still come first.
+   */
+  catchUp?: boolean;
   /** Shorthand: play the first feed with video, with this `render`, as soon as the catalog lists it. */
   render?: (frame: VideoFrame) => void;
   /** Shorthand: play that feed's audio through this context. */
@@ -348,6 +388,8 @@ interface Playing {
   originUs: number | undefined;
   lastShownMs: number;
   size: { width: number; height: number } | undefined;
+  /** The sequencers' `catchUpAfterUs`, set when the feed starts playing, or `undefined` with `catchUp: false`. */
+  catchUpAfterUs: number | undefined;
 }
 
 interface Feed {
@@ -359,6 +401,7 @@ interface Feed {
   waitingForGesture: boolean;
   gain: number;
   stalls: number;
+  catchUps: number;
   positionUs: number | undefined;
   playing: Playing | undefined;
   /** The last play's stats, kept after `pause()`. */
@@ -413,6 +456,7 @@ export function watchBroadcast(
 ): BroadcastWatcher {
   const root = [...namespace];
   const generations = options.generations ?? true;
+  const catchUp = options.catchUp ?? true;
   const prefix = options.keyPrefix ?? `watch-broadcast/${++watchers}/`;
   const scope = createWantScope(subscriber, prefix);
   const clock = createPlayoutClock();
@@ -472,6 +516,15 @@ export function watchBroadcast(
     track: track.name,
     generations: generations && sameNamespace(track.namespace, root),
   });
+
+  /** The sequencer option that turns catch-up on, or nothing with `catchUp: false`. */
+  const catchUpOf = (playing: Playing) =>
+    playing.catchUpAfterUs === undefined ? {} : { catchUpAfterUs: playing.catchUpAfterUs };
+
+  const restarted = (feed: Feed, media: 'video' | 'audio', reason: RestartReason) => {
+    if (reason === 'catch-up') feed.catchUps++;
+    emit({ type: 'restart', feed: feed.layout.name, media, reason });
+  };
 
   const anyPlaying = () => feeds.some((feed) => feed.playing);
 
@@ -556,7 +609,7 @@ export function watchBroadcast(
       },
       onError: (cause) => onVideoError(feed, run, cause),
     });
-    const reader = createFrameReader(createFrameSequencer({ clock }), {
+    const reader = createFrameReader(createFrameSequencer({ clock, ...catchUpOf(playing) }), {
       onFrame: player.push,
       onCatchUp: () => scope.catchUp(key),
     });
@@ -577,10 +630,11 @@ export function watchBroadcast(
           }
           setActive(feed, context.track);
         },
-        onRestarted: () => {
+        onRestarted: (info) => {
           reader.onRestarted();
           // The frames still waiting belong to the subscription that ended, and would look due once the clock moves.
           player.reset();
+          if (feed.playing?.video === run) restarted(feed, 'video', info.reason);
         },
         onSwitched: (info) => {
           reader.onSwitched(info);
@@ -722,7 +776,7 @@ export function watchBroadcast(
     if (!run) {
       const key = `${feed.layout.name}/audio`;
       const hold = createFrameHold<SequencedFrame>();
-      const reader = createFrameReader(createFrameSequencer({ clock, grouping: 'frame' }), {
+      const reader = createFrameReader(createFrameSequencer({ clock, grouping: 'frame', ...catchUpOf(playing) }), {
         onFrame: hold.push,
         onCatchUp: () => scope.catchUp(key),
       });
@@ -734,6 +788,10 @@ export function watchBroadcast(
         { ...wantTarget(choice.track), parameters: mediaSubscribeParameters('audio') },
         {
           ...reader,
+          onRestarted: (info) => {
+            reader.onRestarted();
+            if (playing.audioRun === started) restarted(feed, 'audio', info.reason);
+          },
           onError: (cause) => {
             if (playing.audioRun === started) failAudio(feed, playing, 'refused', cause);
           },
@@ -767,6 +825,7 @@ export function watchBroadcast(
           audio: undefined,
           audioJoin: undefined,
           stalls: feed.stalls,
+          catchUps: feed.catchUps,
           playUs: undefined,
           firstFrameUs: undefined,
         }
@@ -778,6 +837,7 @@ export function watchBroadcast(
       audio: playing.audioRun?.input?.stats,
       audioJoin: playing.audioRun?.input?.joinPhases,
       stalls: feed.stalls,
+      catchUps: feed.catchUps,
       playUs: playing.playUs,
       firstFrameUs: playing.firstFrameUs,
     };
@@ -819,6 +879,8 @@ export function watchBroadcast(
         originUs: undefined,
         lastShownMs: performance.now(),
         size: undefined,
+        // Below the clock's target latency, so a track catches up before the clock re-anchors on its late frames.
+        catchUpAfterUs: catchUp ? Math.min(1_000_000, clock.targetLatencyUs / 2) : undefined,
       };
       feed.playing = playing;
       feed.positionUs = undefined;
@@ -852,6 +914,7 @@ export function watchBroadcast(
       waitingForGesture: false,
       gain: 1,
       stalls: 0,
+      catchUps: 0,
       positionUs: undefined,
       playing: undefined,
       lastStats: undefined,

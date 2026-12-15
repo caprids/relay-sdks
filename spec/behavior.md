@@ -2881,6 +2881,11 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   `findReplacementTrack`, and the selection moves with it.
 - A want restart resets the video player. A decoder `DataError` is reported as recoverable. A `NotSupportedError`, or a
   failure with no frame decoded since the last one, stops the feed (`errored`); `play` again retries it.
+- With `catchUp` (default `true`), each media track's sequencer gets `catchUpAfterUs = min(1 s, target latency / 2)`,
+  from the clock's target latency when the feed starts playing, and its `onCatchUp` calls the subscriber's
+  `catchUp(key)`. With `catchUp: false` the sequencers have no catch-up, and a late track resyncs. Every want restart
+  of a feed's track is a `restart` event with the subscriber's reason; one with reason `'catch-up'` also counts in
+  `stats.catchUps`.
 - A playing feed with no frame shown for 1 s is `stalled`, and `playing` again at the next frame shown. Its position
   holds still meanwhile.
 - The broadcast ends (`ended`) at an end catalog (`isComplete`), or when its root is removed from the subscriber's

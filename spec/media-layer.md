@@ -2154,7 +2154,8 @@ With those, a catalog always names the namespace it is served on: a generation's
 supervised publisher with generations (the default), the root under `generations: false`, and the
 publisher's namespace under a plain publisher. That answers
 [#461](https://github.com/muxinc/relay-sdks/issues/461) for this package. The watcher's
-`generations` option goes to its wants and defaults to `true`, as `want` does. A viewer of a plain
+`generations` option goes to its wants. It defaults to `true`, unlike `want`'s, because a supervised
+publisher with generations is the default publisher. A viewer of a plain
 publisher, or of a supervised one with `generations: false`, passes `false`. A want with
 `generations: true` finds nothing under such a root (behavior.md, "Supervised connections").
 
@@ -2243,6 +2244,27 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
   on the next keyframe. A decoder `DataError` is recoverable. A `NotSupportedError`, or a failure
   before the first decoded frame, is fatal for that feed. A catalog update that changes a track's
   decoding reconfigures the decoder. A renamed track is followed as [following a revision](#track-names) describes.
+- **Catch-up or continuity: `catchUp`.** A viewer can fall behind the live edge, for example when the
+  relay delivers a backlog after a stall, and the watcher has to choose between staying live and keeping
+  every frame. It cannot do both.
+  - `catchUp: true`, the default: a track whose frames keep arriving later than the playout clock can
+    use is caught up. The watcher calls the subscriber's `catchUp(key)`, the relay drops the backlog, and
+    the want rejoins at the live edge (a `restart` event with reason `'catch-up'`, counted in
+    `stats.catchUps`). Video resumes at the next keyframe, so the picture cuts briefly, but the viewer
+    stays live. This is right for interactive applications such as calls, live chat and anything
+    conversational, where lag breaks the conversation.
+  - `catchUp: false`: the sequencer resyncs instead. The clock re-anchors on the late frames and
+    playback carries on with no cut, but it stays that far behind for the rest of the session. This
+    suits one-to-many viewing such as a broadcast or watch-along stream, where continuity matters more
+    than being live. The Video.js-style player usually wants this.
+  - Building a video call: leave it on. Building a player for a live stream: turn it off.
+  - Each media track's sequencer gets `catchUpAfterUs = min(1 s, target latency / 2)`, from the
+    clock's target latency when the feed starts playing. It has to stay below the target latency,
+    because a sequencer that starves for the target latency resyncs, and a resync re-anchors on the
+    late frames before a catch-up can drop them (`catchUpAfterUs` in `sequencer.ts`). The clock starts
+    at a 2 s target, so the threshold is 1 s. A broadcast whose keyframe interval is under 1 s later
+    lowers the clock's target below 2 s while the threshold stays at 1 s, and there the resync can
+    come first.
 - **Ended is not stalled.** A feed is `stalled` when no frame was shown for about 1 s while
   playing. The broadcast is `ended` when its end catalog arrives or its root leaves the publishing
   roots. A feed is `ended` when a catalog update drops it.

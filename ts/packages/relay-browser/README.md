@@ -58,6 +58,18 @@ watcher.close(); // unwants only the watcher's own keys
 - **Audio.** You own the `AudioContext` and the user gesture that starts it. Until the context runs, the feed holds its
   audio back and reports `waitingForGesture`. Set `echoCancellation` when the page also sends a microphone, so
   Chromium's echo canceller hears the audio.
+- **Catch-up or continuity.** A viewer can fall behind the live edge, for example when the relay delivers a backlog
+  after a stall. `catchUp` (default `true`) decides what happens then:
+  - `catchUp: true` drops the backlog and rejoins the live edge. Video resumes at the next keyframe, so there is a
+    short cut, but the viewer stays live. This is right for interactive applications such as calls, live chat and
+    anything conversational, where lag breaks the conversation. Each catch-up is a `restart` event with reason
+    `'catch-up'`, counted in `feed.stats.catchUps`.
+  - `catchUp: false` keeps every frame. The clock re-anchors on the late frames and playback carries on with no cut,
+    but it stays that far behind for the rest of the session. This suits one-to-many viewing, such as a broadcast or a
+    watch-along stream, where continuity matters more than being live. A Video.js-style player usually wants this.
+
+  If you're building a video call, leave it on. If you're building a player for a live stream, pass
+  `catchUp: false`.
 - **A borrowed subscriber.** Pass a `SupervisedSubscriber`, or a `Pick` of its `want`, `unwant`, `catchUp`, `closed`
   and, optionally, `publishingRoots`. Every want key has a prefix (`keyPrefix`), and the watcher never closes or
   rotates the subscriber.
@@ -65,7 +77,7 @@ watcher.close(); // unwants only the watcher's own keys
   generation. Pass `generations: false` for a plain publisher, or a supervised one with `generations: false`.
 
 Everything that happens arrives at `onEvent`: the broadcast's and each feed's state, rendition lists and the active
-rendition, the first frame, frame sizes, waiting for a gesture, and errors with their kind and whether they were fatal.
+rendition, the first frame, frame sizes, waiting for a gesture, restarts with their reason, and errors with their kind and whether they were fatal.
 `feed.stats` has the video player's and audio input's counters and join phases, and `feed.positionUs` the time played
 since the first frame, which holds still while the feed stalls.
 

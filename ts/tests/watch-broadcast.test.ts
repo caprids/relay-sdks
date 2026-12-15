@@ -18,6 +18,7 @@ import {
   type PublishingRootsOptions,
   type RelayPublisher,
   type RelayTrackWriter,
+  type SupervisedSubscriber,
   type WantHandlers,
   type WantOptions,
 } from '@caprid/relay';
@@ -142,7 +143,7 @@ interface PublishedTrack {
 }
 
 /** A broadcast published by hand: a catalog the test can replace, and video renditions and audio it paces itself. */
-async function publish(hub: RelayHub, media: MediaTrackInfo[]) {
+async function publish(hub: RelayHub, media: MediaTrackInfo[], { keyframeEvery = KEYFRAME_EVERY } = {}) {
   const publisher: RelayPublisher = await connectRelayPublisher({
     url: URL,
     namespace: NAMESPACE,
@@ -164,7 +165,7 @@ async function publish(hub: RelayHub, media: MediaTrackInfo[]) {
       trackProperties: [
         ...locTrackProperties(),
         ...(info.role === 'video'
-          ? mediaTrackProperties('video', { keyframeIntervalUs: KEYFRAME_EVERY * FRAME_MS * 1000 })
+          ? mediaTrackProperties('video', { keyframeIntervalUs: keyframeEvery * FRAME_MS * 1000 })
           : mediaTrackProperties('audio')),
       ],
     });
@@ -180,19 +181,29 @@ async function publish(hub: RelayHub, media: MediaTrackInfo[]) {
   // Live pacing: every track that has demand gets a frame each tick, stamped with the wall clock.
   let index = 0;
   let paused = false;
+  // A backlog: while holding, each tick's frames queue up; afterwards one tick's frames go out per tick, so they keep
+  // arriving as late as the hold was long, as from a relay that buffered them.
+  let holding = false;
+  const backlog: (() => void)[] = [];
   const pump = setInterval(() => {
     if (paused) return;
     const timestampUs = Date.now() * 1000;
-    const key = index % KEYFRAME_EVERY === 0;
-    for (const [, track] of tracks) {
-      if (!track.writer.hasDemand) continue;
-      const audio = track.info.role === 'audio';
-      const payload = audio ? (OPUS_PACKETS[index % OPUS_PACKETS.length] as Uint8Array) : new Uint8Array([index & 255]);
-      track.frames
-        .write({ payload, key: audio || key, properties: locProperties(timestampUs), timestampUs })
-        .catch(() => {});
-    }
+    const key = index % keyframeEvery === 0;
+    const at = index;
+    const send = () => {
+      for (const [, track] of tracks) {
+        if (!track.writer.hasDemand) continue;
+        const audio = track.info.role === 'audio';
+        const payload = audio ? (OPUS_PACKETS[at % OPUS_PACKETS.length] as Uint8Array) : new Uint8Array([at & 255]);
+        track.frames
+          .write({ payload, key: audio || key, properties: locProperties(timestampUs), timestampUs })
+          .catch(() => {});
+      }
+    };
     index++;
+    if (holding || backlog.length > 0) backlog.push(send);
+    if (!holding) backlog.shift()?.();
+    if (backlog.length === 0) send();
   }, FRAME_MS);
   cleanup.push(() => clearInterval(pump));
   return {
@@ -202,6 +213,14 @@ async function publish(hub: RelayHub, media: MediaTrackInfo[]) {
     end: () => catalog.update(buildMsfEndCatalog()),
     pause: (value: boolean) => {
       paused = value;
+    },
+    /** Holds frames back, then sends them in order at the live pace: they stay as far behind as the hold lasted. */
+    hold: (value: boolean) => {
+      holding = value;
+    },
+    /** Drops the backlog: the next frames are live again. */
+    dropBacklog: () => {
+      backlog.length = 0;
     },
   };
 }
@@ -429,6 +448,59 @@ describe('watchBroadcast over the relay hub', () => {
     expect(watcher.stats.feeds['main']?.stalls).toBe(1);
   });
 
+  /**
+   * A subscriber view over the hub whose catch-ups model a relay's: the hub's backlog sits in the shared publisher, so
+   * the view drops it as a relay drops what it queued for the late subscription.
+   */
+  const catchUpView = (subscriber: SupervisedSubscriber, broadcast: { dropBacklog(): void }) => {
+    const catchUp = vi.fn((key: string) => {
+      broadcast.dropBacklog();
+      subscriber.catchUp(key);
+    });
+    const view: BroadcastSubscriber = {
+      want: subscriber.want.bind(subscriber),
+      unwant: (key) => subscriber.unwant(key),
+      catchUp,
+      closed: subscriber.closed,
+    };
+    return { view, catchUp };
+  };
+
+  // A one-second keyframe interval gives a 2 s target latency, against which the 1 s catch-up comes before a resync.
+  it('catches up to the live edge when frames keep arriving too late, by default', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS, { keyframeEvery: 30 });
+    const { subscriber } = await subscribe(hub);
+    const { view, catchUp } = catchUpView(subscriber, broadcast);
+    const { watcher, events, shown } = watch(view);
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    // Held three seconds, then sent at the live pace: every frame is later than the target latency.
+    broadcast.hold(true);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    broadcast.hold(false);
+    await waitFor(() => expect(catchUp).toHaveBeenCalledWith(expect.stringMatching(/\/main\/video$/)), 3_000);
+    const before = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(before + 2));
+    expect(ofType(events, 'error')).toEqual([]);
+    expect(watcher.feed('main')?.state).toBe('playing');
+  }, 15_000);
+
+  it('keeps every frame and stays behind with catchUp: false', async () => {
+    const broadcast = await publish(hub, TWO_RENDITIONS, { keyframeEvery: 30 });
+    const { subscriber } = await subscribe(hub);
+    const { view, catchUp } = catchUpView(subscriber, broadcast);
+    const { watcher, events, shown } = watch(view, { catchUp: false });
+    await waitFor(() => expect(shown.length).toBeGreaterThan(2));
+    broadcast.hold(true);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    broadcast.hold(false);
+    // The clock re-anchors on the late frames, and they play.
+    const before = shown.length;
+    await waitFor(() => expect(shown.length).toBeGreaterThan(before + 30), 6_000);
+    expect(catchUp).not.toHaveBeenCalled();
+    expect(watcher.stats.feeds['main']?.catchUps).toBe(0);
+    expect(ofType(events, 'restart')).toEqual([]);
+  }, 15_000);
+
   it('pauses by unwanting the media and keeping the catalog, and plays again at the live edge', async () => {
     const broadcast = await publish(hub, TWO_RENDITIONS);
     const { subscriber } = await subscribe(hub);
@@ -636,6 +708,22 @@ describe('watchBroadcast without a relay', () => {
     expect(() => main?.play({ audio: { ...audioOptions, gain: -1 } })).toThrow(RangeError);
     main?.play({ render: () => {}, audio: { ...audioOptions, gain: 0 } });
     expect(main?.gain).toBe(0);
+  });
+
+  it('reports each restart, and counts the catch-ups', () => {
+    const fake = fakeSubscriber();
+    const { watcher, events } = watch(fake.subscriber);
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(catalogKey, buildMsfCatalog({ namespace: NAMESPACE, media: [video('video', 640, 360)] }));
+    const videoKey = [...fake.wants.keys()].find((key) => key.endsWith('/main/video')) as string;
+    const handlers = fake.wants.get(videoKey)?.[2] as WantHandlers;
+    handlers.onRestarted?.({ reason: 'catch-up', namespace: NAMESPACE });
+    handlers.onRestarted?.({ reason: 'connection', namespace: NAMESPACE });
+    expect(ofType(events, 'restart')).toEqual([
+      { type: 'restart', feed: 'main', media: 'video', reason: 'catch-up' },
+      { type: 'restart', feed: 'main', media: 'video', reason: 'connection' },
+    ]);
+    expect(watcher.feed('main')?.stats.catchUps).toBe(1);
   });
 
   it('fails the broadcast when the first catalog does not parse', () => {
