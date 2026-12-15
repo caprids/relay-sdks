@@ -2892,11 +2892,13 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   never closes it. `{ video, audio }` is the `main` feed; `{ feeds: { main } }` names it. Another feed name is a
   `RangeError`. A kind given as `null` is in the feed, muted. A browser without the encoder, frame and canvas (video)
   or encoder and audio data (audio) classes a given kind needs gets a `NotSupportedError` naming what is missing, and
-  bad options a `TypeError` or `RangeError`, before anything is registered.
+  bad options a `TypeError` or `RangeError`, before anything is registered: among them a `videoEncoding` codec that is
+  not `avc1`, a range out of bounds, an `audioEncoder` with other than 1 or 2 channels, and a presence document JSON
+  cannot encode.
 - `main`'s tracks are `video` and `audio`, in render group 1. The catalog is served on every relay subscription with a
   `DocumentBuilder`, so each names the namespace it arrived on: the generation under a supervised publisher. The
-  first catalog waits until every kind with a track knows its decoder configuration, for 2 s at most; a muted kind does
-  not hold it back. Later changes update it at once.
+  first catalog waits until every kind with a track knows its decoder configuration, for 2 s at most, after which
+  whatever is known goes out; a muted kind does not hold it back. Later changes update it at once.
 - Video defaults: H.264 Constrained Baseline at the lowest level `correctAvcLevel` fits to the coded size and frame
   rate; the coded size from the track's settings, rounded down to even; the frame rate from the settings, at most 30;
   `40 × (w·h)^0.75 × fps/30` bits per second; `latencyMode: 'realtime'`; avcC framing. Every decoder configuration the
@@ -2909,7 +2911,8 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
 - An encoder that has taken three frames, put none out and queues none is holding its output (Firefox's H.264
   encoder): from then on each frame is flushed out after it is encoded.
 - Audio defaults: Opus `voip`, 20 ms frames, DTX on, in-band FEC off, 32 kbps mono (`voiceEncoderConfig`), or with
-  `audioProfile: 'music'` Opus `audio`, DTX off, 96 kbps, stereo when the track's settings say two channels. The
+  `audioProfile: 'music'` Opus `audio`, DTX off, 96 kbps, stereo when the track's settings say two channels. An
+  `audioEncoder` replaces the profile's configuration, its `numberOfChannels` deciding the capture's channels. The
   configuration is checked with `isConfigSupported` at the capture context's rate, then the minimal Opus
   configuration with the same rate, channels and bitrate, else a `NotSupportedError` ends the broadcast. The catalog
   entry comes from the configuration, before the first packet.
@@ -2919,7 +2922,8 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   with the first input's time (Firefox 155) still gets consecutive timestamps; the place maps back through the block it
   started in onto the broadcast clock. A packet is written only while the track has demand, as its own group.
 - `replace(kind, track)` gives the kind a new source on the same encoder, track name and configured size, and
-  `replace(kind, null)` mutes it: no frames are encoded or sent, a muted microphone is disconnected from the capture
+  `replace(kind, null)` mutes it: no frames are encoded or sent, including output the encoder still held, a muted
+  microphone is disconnected from the capture
   graph, and the catalog entry stays. A track whose `readyState` is `ended`, given or found when the next frame or
   block is due, counts as `null`. A kind the feed was created without is added.
 - An encoder error builds a new encoder. Its first decoder configuration keeps the track name when the codec, size and
@@ -2932,7 +2936,8 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   change. A document with its own `media` key is a `RangeError`. When the broadcast ends, the document goes on
   without `media`, since the presence track lasts as long as the publisher.
 - The broadcast ends at `close()`, the signal, the publisher's `closed`, a track that ends under a writer, or a fatal
-  failure. It stops the encoders and capture, sends an end catalog when the catalog track is open and was served,
+  failure. The signal starts the end like `close()` and does not cut the catalog off. It stops the encoders and
+  capture, sends an end catalog when the catalog track is open and was served,
   waiting up to 1 s while the relay subscribes, and closes every track it registered. `closed` resolves with the
   failure, if any, and never rejects.
 

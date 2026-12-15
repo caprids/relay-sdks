@@ -307,6 +307,8 @@ interface Broadcast {
   readonly publisher: BroadcastTrackPublisher;
   readonly clock: BroadcastClock;
   readonly signal: AbortSignal;
+  /** True once the broadcast started to end. */
+  readonly ending: boolean;
   audioContext(): AudioContext;
   catalogChanged(): void;
   mediaChanged(): void;
@@ -401,12 +403,13 @@ class KindState {
       this.skipped++;
       return;
     }
-    this.writer.write(frame).then(
+    const writer = this.writer;
+    writer.write(frame).then(
       (outcome: FrameOutcome) => {
         if (outcome.kind === 'sent') this.sent++;
         else this.skipped++;
-        // A retired track ends with the broadcast's own close; any other end is the publisher's.
-        if (outcome.kind === 'ended' && !this.broadcast.signal.aborted && !this.writer.closed) {
+        // A revision retires its old writer and the broadcast's end closes all of them; any other end is the publisher's.
+        if (outcome.kind === 'ended' && writer === this.writer && !this.broadcast.ending) {
           this.broadcast.fail(outcome.error ?? new Error(`The ${this.name} track ended`));
         }
       },
@@ -462,8 +465,8 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
   });
 
   const onChunk = ({ chunk, config }: EncodedVideo) => {
+    // Chunks the encoder still held when the kind was muted are not sent.
     if (closed) return;
-    state.failures = 0;
     const { width, height, framerate, bitrate } = encoding as ResolvedVideoEncoding;
     const next: MediaTrackInfo = {
       role: 'video',
@@ -483,7 +486,9 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
         void revised.retire();
       }
     }
-    state.write(chunkToLocFrame(chunk, { videoConfig: info.initData as Uint8Array }));
+    const frame = chunkToLocFrame(chunk, { videoConfig: info.initData as Uint8Array });
+    state.failures = 0;
+    if (source) state.write(frame);
   };
   const build = () => {
     encoder = createVideoEncoding({
@@ -560,6 +565,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       // The first track sets the coded size; later ones are scaled into it.
       if (track && !starting) starting = start(track);
       await starting;
+      if (closed) return;
       capture?.useTrack(source);
       // A picture after a mute starts at a keyframe.
       if (track) forceKeyframe = true;
@@ -593,7 +599,8 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
         config,
         onFrame(frame) {
           state.failures = 0;
-          state.write(frame);
+          // Packets the encoder still held when the kind was muted are not sent.
+          if (source) state.write(frame);
         },
         onError(error) {
           encoding = undefined;
@@ -607,7 +614,13 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
   };
   const start = async (track: MediaStreamTrack) => {
     const context = broadcast.audioContext();
-    const channels = input.audioProfile === 'music' && (track.getSettings().channelCount ?? 1) >= 2 ? 2 : 1;
+    const channels =
+      input.audioEncoder?.numberOfChannels === 2 ||
+      (input.audioEncoder === undefined &&
+        input.audioProfile === 'music' &&
+        (track.getSettings().channelCount ?? 1) >= 2)
+        ? 2
+        : 1;
     const wanted =
       input.audioEncoder ?? (input.audioProfile === 'music' ? musicEncoderConfig(channels) : voiceEncoderConfig);
     const resolved = await supportedOpusConfig({ ...wanted, numberOfChannels: channels }, context.sampleRate);
@@ -656,6 +669,7 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       source = track;
       if (track && !starting) starting = start(track);
       await starting;
+      if (closed) return;
       // Muted, the microphone is disconnected, not only unsent.
       capture?.useTrack(source);
     },
@@ -666,6 +680,15 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       await state.close();
     },
   };
+}
+
+function initialMedia(initial: Record<FeedKind, MediaStreamTrack | null | undefined>) {
+  const result: Partial<Record<FeedKind, FeedMediaState>> = {};
+  for (const kind of ['video', 'audio'] as const) {
+    const track = initial[kind];
+    if (track !== undefined) result[kind] = track && track.readyState !== 'ended' ? 'on' : 'muted';
+  }
+  return result;
 }
 
 function feedOf(options: PublishBroadcastOptions<object>): FeedInput {
@@ -729,6 +752,15 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     }
     if ('media' in presence) throw new RangeError('presence must not have a media key: the broadcast publishes it');
   }
+  if (input.videoEncoding !== undefined) {
+    // Ranges and the codec now, before anything is registered; the track's own settings fill the rest later.
+    const checked = resolveVideoEncoding(input.videoEncoding, {});
+    if (!checked.codec.startsWith('avc1.')) throw new RangeError('videoEncoding.codec must be an avc1 (H.264) codec');
+  }
+  const channels = input.audioEncoder?.numberOfChannels;
+  if (channels !== undefined && channels !== 1 && channels !== 2) {
+    throw new RangeError('audioEncoder.numberOfChannels must be 1 or 2');
+  }
   if (input.audioProcessing !== undefined && options.audioContext === undefined) {
     throw new TypeError('audioProcessing needs the audioContext its processor was made on');
   }
@@ -747,14 +779,19 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     resolveClosed = resolve;
   });
 
+  // Presence first: a document JSON cannot encode throws before anything else is registered.
+  const presencePublisher: PresencePublisher<object> | undefined =
+    presence === undefined
+      ? undefined
+      : publishPresence<object>(publisher, { ...presence, media: { [MAIN]: initialMedia(initial) } });
   const catalogTrack = publisher.registerTrack({ track: CATALOG_TRACK });
   const catalog = createDocumentService(catalogTrack);
   const lanes = new Map<FeedKind, Lane>();
   const endedListeners = new Map<FeedKind, () => void>();
   let catalogOpen = false;
+  let deadlinePassed = false;
   let firstCatalogTimer: ReturnType<typeof setTimeout> | undefined;
   let appDocument = presence;
-  let presencePublisher: PresencePublisher<object> | undefined;
 
   const media = (): Partial<Record<FeedKind, FeedMediaState>> => {
     const result: Partial<Record<FeedKind, FeedMediaState>> = {};
@@ -782,6 +819,9 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     publisher,
     clock,
     signal,
+    get ending() {
+      return ended;
+    },
     audioContext() {
       if (options.audioContext) return options.audioContext;
       ownedContext ??= new AudioContext({ sampleRate: 48_000 });
@@ -789,7 +829,7 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     },
     catalogChanged() {
       // The first catalog waits for every track with a source to know its decoding, so viewers start with all of it.
-      if (catalogOpen || [...lanes.values()].every((lane) => lane.settled)) publishCatalog();
+      if (catalogOpen || deadlinePassed || [...lanes.values()].every((lane) => lane.settled)) publishCatalog();
     },
     mediaChanged() {
       if (presencePublisher && !ended) presencePublisher.update(presenceDocument());
@@ -880,17 +920,18 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
       catalogTrack.close();
       await serving;
       // The presence track lasts as long as the publisher: it goes on without the broadcast's media.
-      presencePublisher?.update({ ...(appDocument as object) });
+      try {
+        presencePublisher?.update({ ...(appDocument as object) });
+      } catch {}
       if (ownedContext) await ownedContext.close().catch(() => {});
-      resolveClosed(error === undefined ? {} : { error });
-    })();
+    })().finally(() => resolveClosed(error === undefined ? {} : { error }));
     return closing;
   }
 
-  const serving = catalog.serve({ signal }).catch((error: unknown) => {
-    if (!signal.aborted) fail(error);
+  // Served until the end catalog went out: the application's signal starts the end, it does not cut the catalog off.
+  const serving = catalog.serve({ signal: lifetime.signal }).catch((error: unknown) => {
+    if (!lifetime.signal.aborted) fail(error);
   });
-  if (presence !== undefined) presencePublisher = publishPresence<object>(publisher, presenceDocument());
   void publisher.closed.then(({ error }) => end(error ?? new Error('The publisher closed')));
   options.signal?.addEventListener('abort', () => void end(options.signal?.reason), { once: true });
   if (options.signal?.aborted) void end(options.signal.reason);
@@ -898,7 +939,11 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
   for (const kind of ['video', 'audio'] as const) {
     if (initial[kind] !== undefined) void feed.replace(kind, initial[kind] as MediaStreamTrack | null).catch(() => {});
   }
-  firstCatalogTimer = setTimeout(publishCatalog, FIRST_CATALOG_WAIT_MS);
+  firstCatalogTimer = setTimeout(() => {
+    // From now on whatever is known goes out, even while a kind still starts.
+    deadlinePassed = true;
+    publishCatalog();
+  }, FIRST_CATALOG_WAIT_MS);
 
   return {
     feed: (name) => (name === MAIN ? feed : undefined),
@@ -917,8 +962,11 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
                 throw new TypeError('presence must be an object');
               }
               if ('media' in document) throw new RangeError('presence must not have a media key');
+              // Published before it is kept: a document the presence track refuses leaves the current one in place.
+              presencePublisher?.update(
+                ended ? { ...(document as object) } : { ...document, media: { [MAIN]: media() } },
+              );
               appDocument = document;
-              presencePublisher?.update(ended ? { ...(document as object) } : presenceDocument());
             },
           },
     get stats() {

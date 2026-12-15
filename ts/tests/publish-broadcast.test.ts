@@ -533,6 +533,28 @@ describe('publishBroadcast on a plain publisher', () => {
     });
   });
 
+  it('refuses a codec it cannot list, bad ranges and an unencodable presence before registering anything', () => {
+    const publisher = fakePublisher(['room', 'ada']);
+    expect(() => publishBroadcast(publisher, { video: camera(), videoEncoding: { codec: 'vp8' } })).toThrow(RangeError);
+    expect(() => publishBroadcast(publisher, { video: camera(), videoEncoding: { framerate: -1 } })).toThrow(
+      RangeError,
+    );
+    expect(() => publishBroadcast(publisher, { video: camera(), presence: { big: 1n } })).toThrow(TypeError);
+    expect(publisher.tracks.size).toBe(0);
+  });
+
+  it('sends the end catalog when the application’s signal ends the broadcast', async () => {
+    const { publisher, demand, catalogs } = plain();
+    const controller = new AbortController();
+    const broadcast = publishBroadcast(publisher, { video: camera(), signal: controller.signal });
+    demand(CATALOG_TRACK);
+    await until(() => catalogs().length > 0);
+    const reason = new Error('left');
+    controller.abort(reason);
+    expect(await broadcast.closed).toEqual({ error: reason });
+    expect(decode(catalogs().at(-1) as Uint8Array)).toMatchObject({ isComplete: true });
+  });
+
   it('ends with the publisher, and close() sends an end catalog and closes its tracks', async () => {
     const { publisher, demand, catalogs } = plain();
     const broadcast = publishBroadcast(publisher, { video: camera() });
