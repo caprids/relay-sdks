@@ -24,7 +24,7 @@ import { startTestPattern } from './test-pattern.js';
 
 declare global {
   interface Window {
-    webcodecs: { url: string; namespace: string[]; token?: string };
+    webcodecs: { url?: string; namespace: string[]; token?: string };
   }
 }
 
@@ -53,7 +53,7 @@ const query = new URLSearchParams(location.search);
 const me = crypto.randomUUID().slice(0, 8);
 name.value = `Guest ${me.slice(0, 4)}`;
 token.value = window.webcodecs.token ?? '';
-element<HTMLElement>('where').textContent = `${room.join('/')} on ${url}`;
+element<HTMLElement>('where').textContent = `${room.join('/')} on ${url ?? 'the default relay'}`;
 element<HTMLAnchorElement>('watch-link').href = `?watch${query.has('websocket') ? '&websocket' : ''}`;
 
 const say = (line: string) => {
@@ -61,7 +61,8 @@ const say = (line: string) => {
 };
 const describe = (error: unknown) => (error instanceof Error ? `${error.name}: ${error.message}` : String(error));
 const connection = (side: string, signal: AbortSignal) => ({
-  url,
+  // With no URL, the SDK uses its default relay at the token's root.
+  ...(url === undefined ? {} : { url }),
   getToken: () => token.value || undefined,
   signal,
   onStatus(state: string, error?: unknown) {

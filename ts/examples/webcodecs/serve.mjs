@@ -8,9 +8,10 @@ import { startModuleServer } from '../../scripts/module-server.js';
 
 // Serve the WebCodecs example page on http://127.0.0.1 (a secure context, as WebTransport needs). The page is a small
 // room: each tab can publish a test pattern and the microphone, and list and play everyone in the room, over the Relay
-// at RELAY_URL, under --namespace (default RELAY_NAMESPACE_PREFIX or relay-sdk-example, plus webcodecs). Open it with
-// ?watch to start watching without a click, and with ?websocket to connect over WebSocket, as Safari needs. With
-// RELAY_TOKEN set, the page holds the token; the server listens on the loopback interface only, and never prints it.
+// at RELAY_URL (default relay.mux.global at the token's root), under --namespace (default RELAY_NAMESPACE_PREFIX or
+// relay-sdk-example, plus webcodecs). Open it with ?watch to start watching without a click, and with ?websocket to
+// connect over WebSocket, as Safari needs. With RELAY_TOKEN set, the page holds the token; the server listens on the
+// loopback interface only, and never prints it.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const { values } = parseArgs({
@@ -19,10 +20,16 @@ const { values } = parseArgs({
 const namespace = (values.namespace ?? `${process.env.RELAY_NAMESPACE_PREFIX ?? 'relay-sdk-example'}/webcodecs`)
   .split('/')
   .filter(Boolean);
-const relayUrl = process.env.RELAY_URL ?? DEFAULT_ENDPOINT;
+const relayUrl = process.env.RELAY_URL;
+// --room roots the endpoint at its slash-separated fields; --namespace is then relative to them. With neither --room nor
+// RELAY_URL the page passes no URL, and the SDK roots the default endpoint at the token's root. A bare default URL would
+// connect, but a namespace outside the token's root finds nobody.
+const url =
+  values.room === undefined
+    ? relayUrl
+    : roomEndpoint(relayUrl ?? DEFAULT_ENDPOINT, values.room.split('/').filter(Boolean));
 const config = {
-  // --room roots RELAY_URL at its slash-separated fields; --namespace is then relative to them.
-  url: values.room === undefined ? relayUrl : roomEndpoint(relayUrl, values.room.split('/').filter(Boolean)),
+  ...(url === undefined ? {} : { url }),
   namespace,
   ...(process.env.RELAY_TOKEN ? { token: process.env.RELAY_TOKEN } : {}),
 };

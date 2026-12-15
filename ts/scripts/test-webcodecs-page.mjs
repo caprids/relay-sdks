@@ -6,8 +6,9 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 // The WebCodecs example page, end to end: examples/webcodecs/serve.mjs serves it, and two tabs, Ada and Bob, meet in one
-// room on the Relay (RELAY_URL, RELAY_TOKEN, RELAY_NAMESPACE_PREFIX: with a bare-host RELAY_URL, the prefix starts with
-// the token's root). Both publish and watch. The test clicks the page's own buttons and reads its roster, through a
+// room on the Relay. RELAY_TOKEN is required. RELAY_URL defaults to relay.mux.global at the token's root; set it to test
+// one region, as https://ord.relay.mux.global/<root>. With a bare-host RELAY_URL, RELAY_NAMESPACE_PREFIX has to start
+// with the token's root, or the tabs connect and never see each other. Both publish and watch. The test clicks the page's own buttons and reads its roster, through a
 // mute and an unmute of each kind, both tabs' connections dropped, and Ada leaving. It needs a relay that serves
 // namespace discovery, which the in-memory hub does not. WEBCODECS_PAGE_BROWSER is chromium (default) or firefox;
 // WEBCODECS_PAGE_WIRE=websocket opens the page with ?websocket.
