@@ -1744,14 +1744,15 @@ says.
 A viewer can fall behind, for example when its network stalls and the relay then delivers everything it held. The
 `catchUp` option decides what the viewer gets next:
 
-- **If you're building a call or a live chat, leave `catchUp` on.** It is the default. The viewer skips what it
-  missed and is live again. The picture freezes until the next keyframe, at most 2 s with the package's publishing
-  defaults, and the words said in between are lost. People can go on talking to each other without a delay.
-- **If you're building one-to-many viewing, such as a live stream player, pass `catchUp: false`.** The viewer
-  never jumps ahead to live. If frames keep arriving late, the picture can freeze for up to the clock's target
-  latency, 2 s to start with, and the frames that arrive meanwhile are dropped. Playback then goes on from the late
-  frames with no more cuts. The viewer stays that far behind live for the rest of the session, and a longer delay later
-  adds to it.
+- **If you're building a call or a live chat, leave `catchUp` on.** It is the default. Once frames have kept arriving
+  late for about a second (less with short keyframe intervals), the viewer skips what it missed and goes back to live.
+  The picture freezes until the next keyframe after that, and the package publishes one every 2 s by default. The words
+  said in between are lost, but people can go on talking to each other without a delay.
+- **If you're building one-to-many viewing, such as a live stream player, pass `catchUp: false`.** The viewer does not
+  skip to live because it fell behind. Frames that arrive too late are dropped, so the picture can freeze. Once the
+  delay has held steady for the clock's target latency, 2 s to start with, playback goes on from the late frames. The
+  viewer then stays that far behind live for as long as frames keep arriving that late. If the backlog clears and
+  frames arrive more than the target latency ahead of playback, the viewer does jump forward.
 
 ```ts
 watchBroadcast(subscriber, namespace, { render, audio, catchUp: false });
