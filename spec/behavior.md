@@ -2912,7 +2912,7 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   holds still meanwhile.
 - The broadcast ends (`ended`) at an end catalog (`isComplete`), or when its root is removed from the subscriber's
   `publishingRoots` after having been present. A catalog want the relay refuses, a first catalog that does not parse,
-  or the subscriber's `closed` resolving errors it (`errored`). Either releases every key the watcher holds. A later
+  or the subscriber's `closed` resolving errors it (`errored`). Either state releases every key the watcher holds. A later
   catalog that does not parse is reported, and the last good one stands.
 - `pause` unwants the feed's media keys and keeps the catalog wanted. `close` unwants every key the watcher holds and
   never calls the subscriber's `close` or `rotate`, nor closes an `AudioContext`.

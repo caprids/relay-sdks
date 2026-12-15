@@ -1185,12 +1185,13 @@ says this write can decline (skip, drop, report) instead of waiting for demand o
 failures it reports are data because an encoder loop keeps producing after any of them; catching an
 exception per frame would be the caller's whole loop.
 
-`DocumentBuilder`, not `DocumentFactory` or a `perSubscription` option: the function builds bytes, as
-`buildMsfCatalog` does, and the services tell it from bytes by its type, so neither service grows a
-second argument or option. It takes the namespace alone, the one fact a subscription's document
-depends on. `namespace` on a group and on a frame outcome, not `generation`: a plain publisher has no
-generation, and under `generations: false` every generation serves the root, while the namespace is
-what a catalog names in every case.
+We chose `DocumentBuilder` over `DocumentFactory` or a `perSubscription` option because the
+function builds bytes, as `buildMsfCatalog` does, and the services distinguish it from bytes by
+type, so neither service grows a second argument or option. It takes the namespace alone, which is
+the only fact a subscription's document depends on. We chose `namespace` over `generation` on a
+group and on a frame outcome because a plain publisher has no generation and under
+`generations: false` every generation serves the root, while the namespace is what a catalog names
+in every case.
 
 `Frame` is a protocol, not a class. The application's own encoded-sample type qualifies once it
 carries the frame's object properties, so nothing is converted between the encoder and the writer.
