@@ -484,6 +484,23 @@ describe('watchBroadcast over the relay hub', () => {
     expect(watcher.feed('main')?.state).toBe('playing');
   }, 15_000);
 
+  // Keyframes 330 ms apart lower the target latency to 660 ms, below a fixed 1 s catch-up: there the clock would
+  // re-anchor on the late frames first. The catch-up follows the target down to 330 ms and still comes first. The hub
+  // keeps its backlog in the publisher, so the restart itself is the view's; what the watcher owns is the request.
+  it('catches up with keyframes less than a second apart', async () => {
+    const broadcast = await publish(hub, [video('video-360p', 640, 360)], { keyframeEvery: 10 });
+    const { subscriber } = await subscribe(hub);
+    const { view, catchUp } = catchUpView(subscriber, broadcast);
+    const { events, shown } = watch(view);
+    // Past a few keyframes, so the clock has the interval.
+    await waitFor(() => expect(shown.length).toBeGreaterThan(30));
+    broadcast.hold(true);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    broadcast.hold(false);
+    await waitFor(() => expect(catchUp).toHaveBeenCalledWith(expect.stringMatching(/\/main\/video$/)), 3_000);
+    expect(ofType(events, 'error')).toEqual([]);
+  }, 15_000);
+
   it('keeps every frame and stays behind with catchUp: false', async () => {
     const broadcast = await publish(hub, TWO_RENDITIONS, { keyframeEvery: 30 });
     const { subscriber } = await subscribe(hub);

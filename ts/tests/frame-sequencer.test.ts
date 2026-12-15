@@ -814,6 +814,72 @@ describe('createFrameSequencer: catchUpAfterUs', () => {
     expect(() => createFrameSequencer({ clock, grouping: 'frame', catchUpAfterUs: 200_000 })).not.toThrow();
   });
 
+  it('refuses a function whose result is not positive and finite, at creation and at each read', () => {
+    const clock = createPlayoutClock({ now: () => 0 });
+    expect(() => createFrameSequencer({ clock, catchUpAfterUs: () => 0 })).toThrow(RangeError);
+    expect(() => createFrameSequencer({ clock, catchUpAfterUs: () => -1 })).toThrow(RangeError);
+    expect(() => createFrameSequencer({ clock, catchUpAfterUs: () => Number.POSITIVE_INFINITY })).toThrow(RangeError);
+    expect(() => createFrameSequencer({ clock, catchUpAfterUs: () => Number.NaN })).toThrow(TypeError);
+    // @ts-expect-error the function must return a number
+    expect(() => createFrameSequencer({ clock, catchUpAfterUs: () => undefined })).toThrow(TypeError);
+    const seen: number[] = [];
+    createFrameSequencer({
+      clock,
+      catchUpAfterUs: (t) => {
+        seen.push(t);
+        return t / 2;
+      },
+    });
+    expect(seen).toEqual([2_000_000]);
+
+    let result = 100_000;
+    const { state, sequencer, put } = harness({ grouping: 'frame', catchUpAfterUs: () => result });
+    put(0, 0);
+    sequencer.poll();
+    result = 0;
+    state.now = 1_000_000;
+    put(1, 100_000);
+    expect(() => sequencer.poll()).toThrow(RangeError);
+  });
+
+  // The target latency follows the keyframe interval: keyframes 330 ms apart give 660 ms. A fixed 1 s threshold is
+  // then above it, and the sequencer resyncs on the late frames before a catch-up; a function of the target follows
+  // it down and catches up first.
+  describe.each(['keyframe', 'frame'] as const)(
+    'when the target latency drops below a fixed value, %s grouping',
+    (grouping) => {
+      const run = (catchUpAfterUs: number | ((targetLatencyUs: number) => number)) => {
+        const state = { now: 0 };
+        const clock = createPlayoutClock({ now: () => state.now });
+        for (let i = 0; i < 4; i++) clock.reportKeyframeInterval(330_000);
+        clock.due(0);
+        const sequencer = createFrameSequencer({ clock, grouping, catchUpAfterUs });
+        const frameUs = 33_000;
+        // On time for ten frames, then 800 ms late from there on: past the 660 ms target, as behind a relay backlog.
+        for (let k = 0; k < 120; k++) {
+          state.now = k * frameUs;
+          const timestampUs = k * frameUs - (k >= 10 ? 800_000 : 0);
+          const [groupId, objectId] = grouping === 'frame' ? [k, 0] : [Math.floor(k / 10), k % 10];
+          sequencer.object(object(groupId, objectId, [{ type: LOC_TIMESTAMP, value: timestampUs }]));
+          const poll = sequencer.poll();
+          if (poll.catchUp) return { targetLatencyUs: clock.targetLatencyUs, first: 'catchUp' };
+          if (poll.frames.some((frame) => frame.discontinuity === 'resync')) {
+            return { targetLatencyUs: clock.targetLatencyUs, first: 'resync' };
+          }
+        }
+        return { targetLatencyUs: clock.targetLatencyUs, first: 'neither' };
+      };
+
+      it('a fixed value above the target never catches up: the resync comes first', () => {
+        expect(run(1_000_000)).toEqual({ targetLatencyUs: 660_000, first: 'resync' });
+      });
+
+      it('a function of the target latency catches up before the resync', () => {
+        expect(run((t) => Math.min(1_000_000, t / 2))).toEqual({ targetLatencyUs: 660_000, first: 'catchUp' });
+      });
+    },
+  );
+
   it('signals a catch-up once frames have kept arriving late for that long with none delivered', () => {
     const { state, sequencer, put } = harness({ grouping: 'frame', catchUpAfterUs: 200_000 });
     put(0, 0);
