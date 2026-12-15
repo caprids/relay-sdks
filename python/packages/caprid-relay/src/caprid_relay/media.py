@@ -34,7 +34,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
-from moq_core import KeyValuePair, MessageParameters, ObjectStatus
+from moq_core import KeyValuePair, MessageParameters, ObjectStatus, int_property
 
 from ._diagnostics_report import InputGaps, diagnostics_option, js_round, media_time_ms, monotonic_ms
 from ._frame_reader import FrameReader, FrameReaderPoll, FrameReaderSequencer
@@ -90,6 +90,11 @@ _SLOW_WRITE_MS = 100
 
 # The largest float: a media timestamp above it is not one the input gaps can measure.
 _FLOAT_MAX = sys.float_info.max
+
+# LOC Timestamp and Timescale property types (draft-ietf-moq-loc), and LOC's default timescale.
+_LOC_TIMESTAMP = 0x10
+_LOC_TIMESCALE = 0x08
+_MICROSECONDS = 1_000_000
 
 
 class _GroupWriter(Protocol):
@@ -198,7 +203,9 @@ _DEFAULT_BACKLOG: dict[Grouping, int | None] = {"keyframe": 8, "duration": None,
 
 
 def _media_time_us(frame: object) -> float | None:
-    """A frame's media time in microseconds: ``timestamp_us``, else its LOC Timestamp; ``None`` without either."""
+    """A frame's media time in microseconds: ``timestamp_us``, else its LOC Timestamp in its LOC Timescale, in whole
+    microseconds rounded down and computed exactly; ``None`` without either. Exact, because duration grouping compares
+    it against group boundaries."""
     timestamp_us = getattr(frame, "timestamp_us", None)
 
     if timestamp_us is not None:
@@ -212,8 +219,18 @@ def _media_time_us(frame: object) -> float | None:
 
         return None
 
-    media_ms = media_time_ms(getattr(frame, "properties", None))
-    return None if media_ms is None or abs(media_ms) > _FLOAT_MAX / 1000 else media_ms * 1000
+    properties = getattr(frame, "properties", None) or ()
+    timestamp = int_property(properties, _LOC_TIMESTAMP)
+
+    if timestamp is None:
+        return None
+
+    timescale = int_property(properties, _LOC_TIMESCALE)
+
+    if timescale is None or timescale <= 0:
+        return timestamp
+
+    return timestamp * _MICROSECONDS // timescale
 
 
 class _BacklogDropped(Exception):
@@ -998,6 +1015,8 @@ class FrameWriter(Generic[F]):
     async def _write_into_span(self, frame: F) -> FrameOutcome:
         # Checked when the frame was handed over.
         time_us = cast("float", _media_time_us(frame))
+        # Set when this frame opened its group: the namespace that group went out on.
+        namespace: tuple[str, ...] | None = None
 
         # Every frame stands alone: a stale one leaves the open group as it is.
         if self._stale(frame):
@@ -1044,12 +1063,14 @@ class FrameWriter(Generic[F]):
             self._objects += 1
             self._bytes += len(payload)
             self._group = opened
+            namespace = opened.namespace
             self._group_start_us = time_us
             self._group_latest_us = None
 
             if self._stale(frame):
                 # Opening the group took long enough that the frame is too old; a reset costs less than late audio.
-                return FrameOutcome("stale", group_id=self._reset_group())
+                self._reset_group()
+                return FrameOutcome("stale", group_id=opened.group_id, namespace=namespace)
 
             group_id = opened.group_id
         else:
@@ -1084,7 +1105,7 @@ class FrameWriter(Generic[F]):
         else:
             self._group_latest_us = time_us
 
-        return FrameOutcome("sent", group_id=group_id)
+        return FrameOutcome("sent", group_id=group_id, namespace=namespace)
 
     # ------------------------------------------------------------------ failures
 

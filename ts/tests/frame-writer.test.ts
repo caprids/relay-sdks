@@ -347,7 +347,7 @@ describe('backlog', () => {
 
 interface GroupingVectorFrame {
   timestampUs?: string;
-  loc?: [string, string];
+  loc?: [string, string?];
   discontinuity?: boolean;
 }
 interface GroupingVector {
@@ -388,7 +388,7 @@ describe('spec/vectors/frame-grouping.json', () => {
           : {
               properties: [
                 { type: 0x10, value: Number(vector.loc[0]) },
-                { type: 0x08, value: Number(vector.loc[1]) },
+                ...(vector.loc[1] === undefined ? [] : [{ type: 0x08, value: Number(vector.loc[1]) }]),
               ],
             }),
         ...(vector.discontinuity ? { discontinuity: true } : {}),
@@ -439,7 +439,11 @@ describe('duration grouping', () => {
     expect(writer.keyframeNeeded).toBe(false);
     expect(await writer.write(audio(0, { key: false }))).toEqual({ kind: 'skipped' });
     track.demand(true);
-    expect(await writer.write(audio(20_000, { key: false }))).toEqual({ kind: 'sent', groupId: 0 });
+    expect(await writer.write(audio(20_000, { key: false }))).toEqual({
+      kind: 'sent',
+      groupId: 0,
+      namespace: ['test'],
+    });
     expect(writer.keyframeNeeded).toBe(false);
     expect(onKeyframeNeeded).not.toHaveBeenCalled();
   });
@@ -450,7 +454,8 @@ describe('duration grouping', () => {
     await writer.write(audio(0));
     await writer.write(audio(20_000));
     track.demand(true);
-    expect(await writer.write(audio(40_000))).toEqual({ kind: 'sent', groupId: 1 });
+    // The frame that opens a group says which namespace it went out on; one that joins it does not.
+    expect(await writer.write(audio(40_000))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(await writer.write(audio(60_000))).toEqual({ kind: 'sent', groupId: 1 });
     expect(track.groups.map((group) => group.objects.length)).toEqual([2, 2]);
   });
@@ -475,7 +480,7 @@ describe('duration grouping', () => {
     const interrupted = await writer.write(audio(20_000));
     expect([interrupted.kind, interrupted.groupId]).toEqual(['interrupted', 0]);
     expect(interrupted.error).toBeInstanceOf(RelayError);
-    expect(await writer.write(audio(40_000))).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await writer.write(audio(40_000))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(writer.keyframeNeeded).toBe(false);
   });
 
@@ -516,6 +521,15 @@ describe('duration grouping', () => {
     unbounded.release();
     expect(kinds(await Promise.all(pending)).every((kind) => kind === 'sent')).toBe(true);
     expect(unbounded.groups).toHaveLength(10);
+  });
+
+  it('names the reset group and its namespace for a frame stale once its group opened', async () => {
+    const track = slotTrack();
+    const answers = [false, true];
+    const writer = createFrameWriter(track.writer, { grouping: 'duration', stale: () => answers.shift() ?? false });
+    expect(await writer.write(audio(0))).toEqual({ kind: 'stale', groupId: 0, namespace: ['test'] });
+    expect(track.groups[0]?.aborted).toBe(true);
+    expect(await writer.write(audio(20_000))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
   });
 
   it('FINs the open group on close', async () => {

@@ -1,3 +1,4 @@
+import { intProperty } from '@caprid/moq-core';
 import type { Diagnostics } from './client-diagnostics.js';
 import { diagnosticsOption, gapJudge, mediaTimeMs } from './diagnostics-report.js';
 import { RelayError } from './errors.js';
@@ -155,13 +156,30 @@ const SLOW_WRITE_MS = 100;
 /** A media timestamp this far behind the latest one starts a new timeline, rather than being a reordered frame. */
 const TIMELINE_RESET_MS = 1_000;
 
-/** A frame's media time in microseconds: `timestampUs`, else its LOC Timestamp; `undefined` when it has neither. */
+/** LOC Timestamp and Timescale property types (draft-ietf-moq-loc), and LOC's default timescale. */
+const LOC_TIMESTAMP = 0x10;
+const LOC_TIMESCALE = 0x08;
+const MICROSECONDS = 1_000_000;
+
+/**
+ * A frame's media time in microseconds: `timestampUs`, else its LOC Timestamp in its LOC Timescale, in whole
+ * microseconds rounded down and computed exactly; `undefined` when it has neither. Exact, because duration grouping
+ * compares it against group boundaries.
+ */
 const mediaTimeUs = (frame: Frame): number | undefined => {
   if (frame.timestampUs !== undefined) {
     return typeof frame.timestampUs === 'number' && Number.isFinite(frame.timestampUs) ? frame.timestampUs : undefined;
   }
-  const ms = Array.isArray(frame.properties) ? mediaTimeMs(frame.properties) : undefined;
-  return ms !== undefined && Number.isFinite(ms) ? ms * 1000 : undefined;
+  const properties = Array.isArray(frame.properties) ? frame.properties : [];
+  const timestamp = intProperty(properties, LOC_TIMESTAMP);
+  if (timestamp === undefined || !Number.isSafeInteger(timestamp)) return undefined;
+  const given = intProperty(properties, LOC_TIMESCALE);
+  const timescale = given !== undefined && Number.isSafeInteger(given) && given > 0 ? given : MICROSECONDS;
+  if (timescale === MICROSECONDS) return timestamp;
+  // Split so no product leaves the safe integers: the remainder is below the timescale.
+  const whole = Math.floor(timestamp / timescale);
+  const rest = timestamp - whole * timescale;
+  return whole * MICROSECONDS + Math.floor((rest * MICROSECONDS) / timescale);
 };
 
 /** A failure ends the track exactly when the SDK says so: `CLOSED`, or the track is closed afterwards. */
@@ -451,6 +469,8 @@ export function createFrameWriter<F extends Frame = Frame>(
   const intoSpan = async (frame: F): Promise<FrameOutcome> => {
     // Checked when the frame was handed over.
     const timeUs = mediaTimeUs(frame) as number;
+    /** Set when this frame opened its group: the namespace that group went out on. */
+    let namespace: readonly string[] | undefined;
     // Every frame stands alone: a stale one leaves the open group as it is.
     if (stale(frame)) return { kind: 'stale' };
     // The write slot ended the group when relay demand changed: nothing is left to FIN.
@@ -482,11 +502,13 @@ export function createFrameWriter<F extends Frame = Frame>(
       objects++;
       bytes += frame.payload.byteLength;
       group = opened;
+      namespace = opened.namespace;
       groupStartUs = timeUs;
       groupLatestUs = undefined;
       if (stale(frame)) {
         // Opening the group took long enough that the frame is too old; a reset costs less than late audio.
-        return withGroup('stale', resetGroup());
+        resetGroup();
+        return { kind: 'stale', groupId: opened.groupId, namespace: opened.namespace };
       }
     } else {
       const target = group as RelayGroupWriter;
@@ -514,7 +536,7 @@ export function createFrameWriter<F extends Frame = Frame>(
       return { kind: 'sent', groupId };
     }
     groupLatestUs = timeUs;
-    return { kind: 'sent', groupId };
+    return namespace === undefined ? { kind: 'sent', groupId } : { kind: 'sent', groupId, namespace };
   };
 
   const serve = async (frame: F): Promise<FrameOutcome> => {

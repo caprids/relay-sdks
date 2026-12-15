@@ -1,5 +1,5 @@
 {
-  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale], its LOC Timestamp (0x10) and Timescale (0x08) properties and no timestampUs, or neither. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector.",
+  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector.",
   "cases": [
     {
       "name": "20 ms Opus at the default 100 ms: five frames a group, the fifth FINs it at once",
@@ -146,6 +146,38 @@
       "groups": [
         {"frames": [0, 1, 2, 3, 4], "finished": true},
         {"frames": [5], "finished": false}
+      ]
+    },
+    {
+      "name": "LOC Timestamps in microseconds (no Timescale) off a nonzero origin, compared exactly",
+      "frames": [
+        {"loc": ["944003"]},
+        {"loc": ["964003"]},
+        {"loc": ["984003"]},
+        {"loc": ["1004003"]},
+        {"loc": ["1024003"]},
+        {"loc": ["1044003"]},
+        {"loc": ["1064003"]}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6], "finished": false}
+      ]
+    },
+    {
+      "name": "48 kHz LOC Timestamps off a nonzero origin, converted exactly and rounded down to whole microseconds",
+      "frames": [
+        {"loc": ["4531211", "48000"]},
+        {"loc": ["4532171", "48000"]},
+        {"loc": ["4533131", "48000"]},
+        {"loc": ["4534091", "48000"]},
+        {"loc": ["4535051", "48000"]},
+        {"loc": ["4536011", "48000"]},
+        {"loc": ["4536971", "48000"]}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6], "finished": false}
       ]
     },
     {

@@ -59,10 +59,9 @@ async def test_vector(case: dict[str, Any]) -> None:
     for index, vector in enumerate(case["frames"]):
         properties: tuple[KeyValuePair, ...] = ()
         if "loc" in vector:
-            properties = (
-                KeyValuePair(LOC_TIMESTAMP, int(vector["loc"][0])),
-                KeyValuePair(LOC_TIMESCALE, int(vector["loc"][1])),
-            )
+            properties = (KeyValuePair(LOC_TIMESTAMP, int(vector["loc"][0])),)
+            if len(vector["loc"]) > 1:
+                properties += (KeyValuePair(LOC_TIMESCALE, int(vector["loc"][1])),)
         timestamp = int(vector["timestampUs"]) if "timestampUs" in vector else None
         frame = Audio(bytes([index]), timestamp, properties, discontinuity=bool(vector.get("discontinuity")))
 
@@ -116,7 +115,7 @@ async def test_no_keyframe_is_ever_needed_and_frames_without_demand_are_skipped(
     assert not writer.keyframe_needed
     assert await writer.write(audio(0, key=False)) == FrameOutcome("skipped")
     track.bind(True)
-    assert await writer.write(audio(20_000, key=False)) == FrameOutcome("sent", group_id=0)
+    assert await writer.write(audio(20_000, key=False)) == FrameOutcome("sent", group_id=0, namespace=("test",))
     assert not writer.keyframe_needed
     assert called == []
 
@@ -129,7 +128,8 @@ async def test_the_next_frame_opens_a_new_group_after_a_demand_change() -> None:
     await writer.write(audio(20_000))
     track.bind(True)
 
-    assert await writer.write(audio(40_000)) == FrameOutcome("sent", group_id=1)
+    # The frame that opens a group says which namespace it went out on; one that joins it does not.
+    assert await writer.write(audio(40_000)) == FrameOutcome("sent", group_id=1, namespace=("test",))
     assert await writer.write(audio(60_000)) == FrameOutcome("sent", group_id=1)
     assert [len(group.objects) for group in track.groups] == [2, 2]
 
@@ -152,9 +152,9 @@ async def test_an_interruption_is_reported_and_the_next_frame_opens_a_new_group(
     track.fail("group-write", error, on=1)
     writer: FrameWriter[Audio] = FrameWriter(track, grouping="duration")
 
-    assert await writer.write(audio(0)) == FrameOutcome("sent", group_id=0)
+    assert await writer.write(audio(0)) == FrameOutcome("sent", group_id=0, namespace=("test",))
     assert await writer.write(audio(20_000)) == FrameOutcome("interrupted", error=error, group_id=0)
-    assert await writer.write(audio(40_000)) == FrameOutcome("sent", group_id=1)
+    assert await writer.write(audio(40_000)) == FrameOutcome("sent", group_id=1, namespace=("test",))
     assert not writer.keyframe_needed
 
 
@@ -224,3 +224,13 @@ async def test_close_fins_the_open_group() -> None:
     assert not track.groups[0].finished
     await writer.close()
     assert track.groups[0].finished
+
+
+async def test_a_frame_stale_once_its_group_opened_names_the_reset_group_and_its_namespace() -> None:
+    track = FakeTrackWriter()
+    answers = iter([False, True])
+    writer: FrameWriter[Audio] = FrameWriter(track, grouping="duration", stale=lambda _: next(answers, False))
+
+    assert await writer.write(audio(0)) == FrameOutcome("stale", group_id=0, namespace=("test",))
+    assert track.groups[0].aborts == [None]
+    assert await writer.write(audio(20_000)) == FrameOutcome("sent", group_id=1, namespace=("test",))
