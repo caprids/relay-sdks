@@ -14,9 +14,10 @@ The video plays, and the audio waits for the Sound button, because a browser kee
 until the user clicks something.
 
 Without `--namespace`, the room is `RELAY_NAMESPACE_PREFIX` (or `relay-sdk-example`) plus `webcodecs`.
-The room is inside your token's root. If you set `RELAY_URL`, include the root in it
+By default the room is inside your token's root. If you set `RELAY_URL`, include the root in it
 (`https://relay.mux.global/<root>`) or start the namespace with it. Otherwise the tabs connect but do not see each
-other. `--port` picks another port, and `--room` roots the endpoint with `roomEndpoint`. With `RELAY_TOKEN` set, the
+other. `--room` roots the endpoint with `roomEndpoint` at the fields you give, so start those with the token's root
+too. `--port` picks another port. With `RELAY_TOKEN` set, the
 page holds the token. The server listens on the loopback interface only and never prints the token. Without
 `RELAY_TOKEN`, paste a token into the page.
 

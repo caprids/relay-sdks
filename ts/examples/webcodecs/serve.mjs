@@ -91,5 +91,5 @@ const server = await startModuleServer({
   port: Number(values.port),
 });
 console.log(
-  `WebCodecs example page: http://127.0.0.1:${server.address().port}/ (${namespace.join('/')} on ${config.url})`,
+  `WebCodecs example page: http://127.0.0.1:${server.address().port}/ (${namespace.join('/')} on ${url ?? 'the default relay'})`,
 );
