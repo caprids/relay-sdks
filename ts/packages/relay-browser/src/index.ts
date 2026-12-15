@@ -1,8 +1,9 @@
 /**
- * `@caprid/relay-browser`: browser media on Relay (spec/media-layer.md, "Browser broadcasts"). `watchBroadcast` plays
- * a broadcast back: it reads the broadcast's catalog, lists its feeds and their renditions, and plays the feeds the
- * application asks for with WebCodecs and Web Audio on one playout clock, across restarts, generations and rendition
- * switches. It borrows a supervised subscriber from `@caprid/relay`, which the application installs alongside.
+ * `@caprid/relay-browser` provides browser media on Relay (spec/media-layer.md, "Browser broadcasts").
+ * `watchBroadcast` plays a broadcast back. It reads the broadcast's catalog, lists its feeds and their renditions, and
+ * plays the feeds the application asks for with WebCodecs and Web Audio on one playout clock, across restarts,
+ * generations and rendition switches. It borrows a supervised subscriber from `@caprid/relay`, which the application
+ * installs alongside.
  *
  * ```ts
  * import { canvasRenderer } from '@caprid/moq-media';
