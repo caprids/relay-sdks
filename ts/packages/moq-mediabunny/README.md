@@ -7,8 +7,8 @@ frames. Install it alongside `@caprid/moq-media` and Mediabunny 1.58.1 or later.
 Mediabunny parses the file, and this adapter maps its encoded packets. The decoder config mappers in
 `@caprid/moq-media` support length-prefixed AVC (H.264) and HEVC (H.265) with four-byte NAL lengths, Opus, and AAC. The adapter uses only
 public Mediabunny APIs. It never rebuilds SPS or PPS, converts Annex B, decodes, or re-encodes media. For other codecs,
-use `@caprid/moq-media` directly. For live capture, `@caprid/moq-media` also provides the
-[direct WebCodecs publishing path](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md).
+use `@caprid/moq-media` directly. For live capture, use
+[`@caprid/relay-browser`](https://github.com/caprids/relay-sdks/blob/main/ts/packages/relay-browser/README.md).
 
 ```ts
 import { packetToLocFrame, videoTrackFromInputTrack } from '@caprid/moq-mediabunny';

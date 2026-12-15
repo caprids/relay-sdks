@@ -117,6 +117,17 @@ first frame, frame sizes, waiting for a gesture, restarts with their reason, and
 they were fatal. `feed.stats` holds the video player and audio input counters and join phases. `feed.positionUs`
 reports the time played since the first frame and pauses while the feed stalls.
 
+## Limits
+
+- **Background tabs.** Browsers throttle timers in a background tab, and video capture runs on a timer. The video a
+  hidden tab publishes can slow to about a frame a second. Microphone capture runs on the audio thread and goes on.
+- **Safari.** Configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport` in Safari, on
+  the publisher and the subscriber. Safari's WebTransport stops receiving after some minutes, with no error.
+
+The [WebCodecs example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md) is a small room
+built on both halves, with a roster and mute. To run your own encoder, see the
+[bring-your-own-encoder example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/own-encoder/README.md).
+
 The players run on the main thread. The package declares no side effects, so a bundler keeps only what you import.
 
 ## Stability

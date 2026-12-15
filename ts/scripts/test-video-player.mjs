@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_ENDPOINT } from '@caprid/relay';
 import { startModuleServer } from './module-server.js';
 
-// The live video player test (issue #478): scripts/video-player/scenario.ts publishes the WebCodecs example's canvas
+// The live video player test (issue #478): scripts/video-player/scenario.ts publishes a canvas
 // and microphone and plays the video back through createVideoPlayer in headless Chromium: on a wall-paced clock, on
 // the audio listener's clock, and in a dedicated worker. VIDEO_PLAYER_RUNS lists the transports, default "hub" (the
 // in-memory relay hub inside the page); "relay" is the production Relay (RELAY_URL, RELAY_TOKEN,

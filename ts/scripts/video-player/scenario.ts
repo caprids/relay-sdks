@@ -1,5 +1,5 @@
 /**
- * The video player scenario, run inside one browser page (issue #478). The WebCodecs example publishes a canvas, a
+ * The video player scenario, run inside one browser page (issue #478). The test publishes a canvas, a
  * picture of two colored halves and a moving square, with a synthetic microphone. Three players play the video back
  * with `createVideoPlayer` and `canvasRenderer`:
  *

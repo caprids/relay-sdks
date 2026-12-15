@@ -139,7 +139,7 @@ it('switches microphones in the same context and replaces the context with a fre
   expect((nodes[0] as FakeWorkletNode).port.postMessage).toHaveBeenCalledWith('stop');
   expect((nodes[0] as FakeWorkletNode).port.close).toHaveBeenCalled();
   expect((nodes[0] as FakeWorkletNode).disconnect).toHaveBeenCalled();
-  expect(nodes[1]?.options.processorOptions).toEqual({ blockFrames: 882 });
+  expect(nodes[1]?.options.processorOptions).toEqual({ blockFrames: 882, channels: 1 });
   expect(second.sources[0]?.stream).toEqual({ tracks: [{ name: 'earbuds' }] });
   (nodes[1] as FakeWorkletNode).post(0, 882);
   expect(blocks[1]?.sampleRate).toBe(44_100);
