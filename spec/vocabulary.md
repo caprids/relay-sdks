@@ -901,7 +901,7 @@ sequencer as an argument.
 | Take the ready frames and the next wait | `poll(maxFrames?)` → `SequencerPoll { frames, waitUs }` | `poll(max_frames=None)` → `SequencerPoll(frames, wait_us)` |
 | One frame in decode order | `SequencedFrame { groupId, objectId, timestampUs, key, payload, properties, discontinuity?, missingGroups? }` | `SequencedFrame(group_id, object_id, timestamp_us, key, payload, properties, discontinuity)` |
 | Groups of which nothing was delivered before this frame | `missingGroups`: `MissingGroups { firstGroupId, lastGroupId }`, inclusive | not yet (TypeScript only) |
-| One track's delivery policy | `catchUpAfterUs` on either grouping's options, a number or `(targetLatencyUs) => number` read at each poll; `lateDropUs` and `reorderWindowUs` on `FrameGroupingSequencerOptions` only | not yet (TypeScript only) |
+| One track's delivery policy | `catchUpAfterUs` on either grouping's options, a number or `(targetLatencyUs) => number` read while judging a late streak; `lateDropUs` and `reorderWindowUs` on `FrameGroupingSequencerOptions` only | not yet (TypeScript only) |
 | Hold early frames and release each at its timestamp, off unless used | `timestampPlayout: true` or `TimestampPlayoutOptions { horizonUs?, leadUs? }` on `FrameGroupingSequencerOptions` (frame grouping only; `leadUs` a number or a function read at every poll) | — |
 | The sequencer asks for its subscription to be replaced | `SequencerPoll.catchUp`; the reader's `onCatchUp()` on `FrameReaderOptions` | not yet (TypeScript only) |
 | Why this frame does not follow the last one decoded (video decodes again from a keyframe; the audio player keeps its decoder through a gap of up to 1 s) | `FrameDiscontinuity`: `'gap'`, `'resync'`, `'restart'` | `FrameDiscontinuity`: `"gap"`, `"resync"`, `"restart"` |
@@ -1166,11 +1166,12 @@ TypeScript package's export test. TypeScript uses factories that return interfac
 | Serve a state-shaped track whose document the application replaces | `createDocumentService(track, document?, { retryDelayMs })` → `DocumentService` (`DocumentServiceOptions`); `serve`, `sends`, `failures` as above | `DocumentService(track, document=None, retry_delay=1.0)`; `serve()`, `sends`, `failures` as above |
 | Replace the document and send it while the relay is subscribed; the latest | `service.update(document)`; `service.document` | `service.update(document)`; `service.document` |
 | A track the publisher replaces mid-stream, listed in the catalog in the old one's place | `createReplaceableTrack(publisher, { track, catalog: { service, build }, name?, trackProperties?, writeTimeoutMs?, writer?, demandWaitMs? })` → `ReplaceableTrack { track, replacements, closed, write(frame), replace(), close() }` (`ReplaceableTrackOptions`, `ReplaceableTrackCatalog`); `replace()` → `TrackReplacement { from, to, replacements }` | `ReplaceableTrack(publisher, *, track, catalog_service, build_catalog, name=None, track_properties=None, write_timeout=None, writer_options=None, demand_wait=2.0)`: `track`, `replacements`, `closed`, `await write(frame)`, `await replace()` → `TrackReplacement(from_track, to_track, replacements)`, `await close()` |
-| Map encoded frames onto a track's groups | `createFrameWriter(track, { grouping, stale, maxBacklog, onKeyframeNeeded })` → `FrameWriter` (`FrameWriterOptions`); `grouping: 'frame'` for one group per frame (`FrameGrouping`) | `FrameWriter(track, grouping="keyframe", stale=None, max_backlog=None, on_keyframe_needed=None)`; `grouping="frame"` for one group per frame |
+| Map encoded frames onto a track's groups | `createFrameWriter(track, { grouping, groupDurationUs, stale, maxBacklog, onKeyframeNeeded })` → `FrameWriter` (`FrameWriterOptions`); `grouping: 'duration'` for audio, `'frame'` for one group per frame (`FrameGrouping`) | `FrameWriter(track, grouping="keyframe", group_duration_us=None, stale=None, max_backlog=None, on_keyframe_needed=None)`; `grouping="duration"` for audio, `"frame"` for one group per frame |
+| A duration group's default length, in microseconds (100 ms) | `DEFAULT_GROUP_DURATION_US` | `DEFAULT_GROUP_DURATION_US` |
 | Send one frame if the relay wants it | `writer.write(frame)` → `Promise<FrameOutcome>`, callable without awaiting | `await writer.write(frame)` returns a `FrameOutcome`; concurrent calls are served in order |
 | What became of a frame | `FrameOutcome { kind, error?, groupId?, namespace? }`, `kind` a `FrameOutcomeKind`: `'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, `'ended'`; `namespace` set when the frame opened its group | `FrameOutcome` with `kind` (a `FrameOutcomeKind`: `sent`, `skipped`, `stale`, `dropped`, `interrupted`, `ended`), `error`, `group_id`, `namespace` (`None` unless the frame opened its group) |
 | One encoded frame as the writer sees it | `Frame { payload, key, properties?, discontinuity?, timestampUs? }`; `@caprid/moq-media`'s `LocFrame` qualifies. Only diagnostics read `timestampUs`, falling back to the LOC Timestamp in `properties` | `Frame`, a protocol: `payload`, `key`, `properties`, `discontinuity`; diagnostics also read a `timestamp_us` attribute when the frame has one, else the LOC Timestamp in `properties` |
-| Frames waiting behind the one being written; their bound | `writer.backlog`; `maxBacklog` (default 8; none under frame grouping) | `writer.backlog`; `max_backlog` (same defaults) |
+| Frames waiting behind the one being written; their bound | `writer.backlog`; `maxBacklog` (default 8; none under duration and frame grouping) | `writer.backlog`; `max_backlog` (same defaults) |
 | The next frame sent must be a keyframe; told on each entry | `writer.keyframeNeeded`; `onKeyframeNeeded()` | `writer.keyframe_needed`; `on_keyframe_needed()` |
 | FIN the open group and refuse further frames | `await writer.close()` | `await writer.close()` |
 | A subscription's or a want's handlers that deliver only the newest value of a latest-wins track | `createLatestValueReader({ onValue, late?, onCatchUp? })` → `LatestValueReader` (`LatestValueReaderOptions`); spread into `subscribe` or `want` handlers | `LatestValueReader(on_value, *, late=None, on_catch_up=None)`; `subscription_handlers(on_error=, on_publisher_done=)`, `want_handlers(...)` |
@@ -1185,12 +1186,13 @@ says this write can decline (skip, drop, report) instead of waiting for demand o
 failures it reports are data because an encoder loop keeps producing after any of them; catching an
 exception per frame would be the caller's whole loop.
 
-`DocumentBuilder`, not `DocumentFactory` or a `perSubscription` option: the function builds bytes, as
-`buildMsfCatalog` does, and the services tell it from bytes by its type, so neither service grows a
-second argument or option. It takes the namespace alone, the one fact a subscription's document
-depends on. `namespace` on a group and on a frame outcome, not `generation`: a plain publisher has no
-generation, and under `generations: false` every generation serves the root, while the namespace is
-what a catalog names in every case.
+We chose `DocumentBuilder` over `DocumentFactory` or a `perSubscription` option because the
+function builds bytes, as `buildMsfCatalog` does, and the services distinguish it from bytes by
+type, so neither service grows a second argument or option. It takes the namespace alone, which is
+the only fact a subscription's document depends on. We chose `namespace` over `generation` on a
+group and on a frame outcome because a plain publisher has no generation and under
+`generations: false` every generation serves the root, while the namespace is what a catalog names
+in every case.
 
 `Frame` is a protocol, not a class. The application's own encoded-sample type qualifies once it
 carries the frame's object properties, so nothing is converted between the encoder and the writer.

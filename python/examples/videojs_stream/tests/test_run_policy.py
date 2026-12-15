@@ -72,9 +72,9 @@ async def drive(
     """Run the example's publish loop for each track over a scripted sample list and report what it counted."""
     stats = Stats()
     ended: Ended = []
-    tracks: list[tuple[str, FakeTrackWriter | None, Literal["keyframe", "frame"]]] = [
+    tracks: list[tuple[str, FakeTrackWriter | None, Literal["keyframe", "duration"]]] = [
         ("video", video, "keyframe"),
-        ("audio", audio, "frame"),
+        ("audio", audio, "duration"),
     ]
 
     for kind, track, grouping in tracks:
@@ -102,13 +102,14 @@ class TestCounting:
         # #32: a 30-minute run reported skippedAudio=0 while ~74,700 frames were never sent.
         rebind = changed_error()
         audio = FakeTrackWriter()
-        audio.fail("open", rebind, on=3, retire=True)
+        # Audio goes out in 100 ms groups: the second group's open, at the sixth frame, ends the track.
+        audio.fail("open", rebind, on=1, retire=True)
         stats, ended = await drive(audio_samples(10), audio=audio)
 
-        assert (stats.audio_objects, stats.dropped_audio, stats.skipped_audio) == (3, 7, 0)
+        assert (stats.audio_objects, stats.dropped_audio, stats.skipped_audio) == (5, 5, 0)
         assert ended == [("audio", rebind)]
-        assert len(audio.groups) == 3
-        assert summarize(stats)["droppedAudio"] == 7
+        assert len(audio.groups) == 1
+        assert summarize(stats)["droppedAudio"] == 5
 
     async def test_frames_with_no_subscription_stay_skipped_not_dropped(self) -> None:
         stats, ended = await drive(audio_samples(4), audio=FakeTrackWriter(demand=False))
@@ -122,10 +123,11 @@ class TestCounting:
             "Relay subscription ended before the write started", code="SUBSCRIPTION_CHANGED", phase="waiting-for-demand"
         )
         audio = FakeTrackWriter()
+        # The sixth frame opens the second 100 ms group, and that open fails; the seventh opens one again.
         audio.fail("open", vanished, on=1)
-        stats, ended = await drive(audio_samples(3), audio=audio)
+        stats, ended = await drive(audio_samples(7), audio=audio)
 
-        assert (stats.audio_objects, stats.skipped_audio, stats.dropped_audio) == (2, 1, 0)
+        assert (stats.audio_objects, stats.skipped_audio, stats.dropped_audio) == (6, 1, 0)
         assert ended == []
 
     async def test_a_closed_video_track_is_reported_once_and_its_frames_counted_as_dropped(self) -> None:
@@ -249,7 +251,7 @@ class TestStopPolicy:
         audio.fail("open", rebind, retire=True)
         handler = make_track_end_handler("stop", stats, lambda event, fields: None, stop)
         queue = queue_of(audio_samples(3), "audio", stats)
-        await publish_media(queue, FrameWriter(audio, grouping="frame"), stats, lambda *_: None, handler, lifetime)
+        await publish_media(queue, FrameWriter(audio, grouping="duration"), stats, lambda *_: None, handler, lifetime)
 
         assert stats.ended_tracks == {"audio": f"RelayError: {rebind}"}
         assert [type(reason).__name__ for reason in reasons] == ["TrackEnded"]

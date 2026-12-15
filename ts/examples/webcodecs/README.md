@@ -187,7 +187,7 @@ worklet cuts the input into 20 ms blocks stamped with context time. A source tim
 the broadcast clock. It is calibrated on every block from the context's render clock
 ([`createRenderClock`](render-clock.ts) from `@caprid/moq-media`): the block that reached the main thread soonest after its
 render, over the last second. The catalog lists the audio beside the video in one render group, and
-every Opus frame is its own group.
+the Opus frames go out in 100 ms groups (duration grouping), five 20 ms frames each.
 
 - **Switching microphones.** `microphone.useStream(otherStream)` reconnects the context. The context
   resamples whatever rate the device has, and its count runs on, so the timeline does not move.

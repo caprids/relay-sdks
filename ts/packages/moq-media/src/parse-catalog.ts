@@ -298,25 +298,27 @@ export function groupMsfTracks(tracks: readonly MsfCatalogTrack[]): MsfTrackGrou
   return groups;
 }
 
-/** A track name's base name and revision: `video-360p-2` is revision 2 of `video-360p`, and a name without a trailing
- * `-<n>` is revision 1 of itself. */
+/**
+ * Return a track name's base name and revision. For example, `video-360p-2` is revision 2 of `video-360p`, and a name
+ * without a trailing `-<n>` is revision 1 of itself.
+ */
 function trackRevision(name: string): { base: string; revision: bigint } {
   const match = /^(.+)-([0-9]+)$/s.exec(name);
   return match ? { base: match[1]!, revision: BigInt(match[2]!) } : { base: name, revision: 1n };
 }
 
 /**
- * The track in a newer catalog that replaces `current`, a track of an older one: a publisher that replaces a track
- * lists a new name in its place (msf-01 §5.3: a changed track is a new Namespace|Name tuple), as a voice agent does to
- * interrupt its own reply. `undefined` while the catalog still lists `current`'s namespace and name. Otherwise, in
- * this order:
+ * The track in a newer catalog that replaces `current`, a track of an older one. A publisher that replaces a track
+ * lists a new name in its place (msf-01 §5.3 says a changed track is a new Namespace|Name tuple), as a voice agent
+ * does to interrupt its own reply. Returns `undefined` while the catalog still lists `current`'s namespace and name.
+ * Otherwise, checks in this order:
  *
  * 1. the first track listed with `current`'s namespace and role whose name is `current`'s base name (its name without
- *    a trailing `-<n>`) followed by a higher revision: `video-360p` → `video-360p-2`, `audio-2` → `audio-3`;
+ *    a trailing `-<n>`) followed by a higher revision, such as `video-360p` to `video-360p-2` or `audio-2` to `audio-3`;
  * 2. when `current` has no `altGroup`, the first track listed with `current`'s namespace, role and render group, for
  *    publishers that name replacements another way;
- * 3. otherwise `undefined`: the track was removed, not replaced. A rendition (a track with an `altGroup`) never
- *    resolves to a sibling.
+ * 3. otherwise `undefined`, meaning the track was removed rather than replaced. A rendition (a track with an
+ *    `altGroup`) never resolves to a sibling.
  */
 export function findReplacementTrack(
   current: MsfCatalogTrack,

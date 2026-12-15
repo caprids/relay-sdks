@@ -7,13 +7,26 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- **Breaking** (behavior), `@caprid/relay`: audio now goes out in 100 ms groups instead of one group per frame. One
+  group per 20 ms Opus frame meant 50 QUIC streams a second per audio track, which cost relays real CPU; 100 ms groups
+  are 10 a second. The frame writer has a new `grouping: 'duration'`: frames append to the open group until it holds
+  `groupDurationUs` of media (default `DEFAULT_GROUP_DURATION_US`, 100 ms), and the frame that brings it there FINs
+  the group at once. Each frame needs `timestampUs` or a LOC Timestamp property, and `write` rejects one with neither
+  with a `TypeError`. `createReplaceableTrack` now defaults its writers to `{ grouping: 'duration' }`, so frames you
+  write to it need timestamps (`LocFrame` has them); pass `writer: { grouping: 'frame' }` to keep one group per frame.
+  For your own audio frame writers, change `grouping: 'frame'` to `grouping: 'duration'`. `grouping: 'frame'` keeps
+  its meaning, for standalone values such as events. Subscribers need no change: the frame sequencer's
+  `grouping: 'frame'` already plays groups of several frames. A longer group has costs: a reset or a delivery timeout
+  loses up to a group of audio rather than one frame, and a late joiner, which moq-relay starts at the beginning of
+  its latest group, receives up to 100 ms of older audio first.
+
 - New package `@caprid/relay-browser`, which plays broadcasts in a browser. `watchBroadcast(subscriber, namespace,
   options)` reads the broadcast's catalog and lists its feeds and renditions. It plays the feeds you ask for with
   WebCodecs and Web Audio, on one playout clock. It switches renditions make-before-break at a keyframe, follows
   catalog updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind
   and whether it was fatal) and the end of the broadcast. A viewer that falls behind catches up to the live edge
   unless you pass `catchUp: false`, which keeps every frame and stays behind. It holds audio back until your
-  `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only ever unwants its own keys.
+  `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only unwants its own keys.
   `{ render, audio }` plays the first feed with video. Install it at the same version as `@caprid/relay`, which it
   takes as a peer dependency.
 - `@caprid/relay-browser`: `publishBroadcast(publisher, { video, audio, presence })` publishes camera, screen or
@@ -27,11 +40,12 @@ each section says what changed and what to do about it. How to cut a release is 
   Microphone capture (`captureMicrophone`), `voiceConstraints` and `voiceEncoderConfig` are exported on their own.
   `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch` import one half alone.
 - `@caprid/moq-media`: the frame sequencer's `catchUpAfterUs` also takes a function of the clock's current target
-  latency, `(targetLatencyUs) => us`, read at each poll. The target latency follows the keyframe interval, and a
-  fixed threshold above it never fires, because the sequencer resyncs on the late frames first. Pass
-  `(t) => Math.min(1_000_000, t / 2)` to stay below it. The function's result must be positive and finite, as the
-  number is; the sequencer calls it once when created to check it. `watchBroadcast` uses this, so it catches up with
-  keyframes less than a second apart too.
+  latency, `(targetLatencyUs) => us`. The target latency follows the keyframe interval, and a fixed threshold at or
+  above it rarely fires, because the sequencer resyncs on the late frames first. Pass
+  `(t) => Math.min(1_000_000, t / 2)` to stay below it. The sequencer calls the function once when created, to check
+  it, and again at each poll that finds frames arriving late with none delivered and no catch-up signalled yet. Its
+  result must be positive and finite, as the number is. `watchBroadcast` uses this, so it catches up with keyframes
+  less than a second apart too.
 - `@caprid/moq-media`: `buildMsfCatalog` now fixes an H.264 level that the standard doesn't define. Chrome on macOS
   can encode small renditions with `level_idc` 1, and viewers' decoders refused the resulting `avc1.420001` codec
   string. The advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the
@@ -52,13 +66,13 @@ each section says what changed and what to do about it. How to cut a release is 
   that generation, however far a rotation has got: `createCatalogService(track, (namespace) => buildMsfCatalog({
   ...input, namespace }))`. Fixed bytes work as before. `service.document` is `undefined` while the latest is a builder.
 - `@caprid/relay/media`: a frame outcome for a frame that opened its group carries `namespace`, the namespace that
-  group went out on: under a supervised publisher, its generation. A media timeline can keep its entries per
+  group went out on, which is the generation under a supervised publisher. A media timeline can keep its entries per
   generation with it.
-- **Breaking** (types only), `@caprid/relay`, for code that implements `RelayGroupWriter` itself, such as a test
-  double: it gained `namespace`, the namespace the group goes out on. A supervised publisher's group reports the
-  generation it was opened on.
+- **Breaking** (types only), `@caprid/relay`: `RelayGroupWriter` gained `namespace`, the namespace the group goes out
+  on. This affects code that implements `RelayGroupWriter` directly, such as a test double. A supervised publisher's
+  group reports the generation it was opened on.
 - `@caprid/moq-media`: `findReplacementTrack` follows a higher revision of the current track's name first
-  (`video-360p` → `video-360p-2`, `audio-9` → `audio-10`). It falls back to the first track with the same namespace,
+  (`video-360p` to `video-360p-2`, `audio-9` to `audio-10`). It falls back to the first track with the same namespace,
   role and render group only when the current track has no `altGroup`, and otherwise finds none, so a replaced
   rendition no longer resolves to a sibling rendition.
 

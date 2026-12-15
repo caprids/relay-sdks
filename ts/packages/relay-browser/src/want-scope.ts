@@ -8,7 +8,7 @@ import type { SupervisedSubscriber, WantHandlers, WantOptions } from '@caprid/re
 export type BroadcastSubscriber = Pick<SupervisedSubscriber, 'want' | 'unwant' | 'catchUp' | 'closed'> &
   Partial<Pick<SupervisedSubscriber, 'publishingRoots'>>;
 
-/** One watcher's wants on a borrowed subscriber: every key is prefixed, and only keys it holds are unwanted. */
+/** One watcher's wants on a borrowed subscriber. Every key is prefixed, and only keys this scope holds are unwanted. */
 export interface WantScope {
   /** Want a track, or move the key's want to another track make-before-break. */
   want(name: string, options: WantOptions, handlers: WantHandlers): void;

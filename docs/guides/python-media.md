@@ -14,7 +14,7 @@ uv add "caprid-moq-media[opus]"
 
 - **`CatalogService(track, document)`**: re-sends the MSF catalog on every relay subscription and retries failed sends while demand persists.
 - **`DocumentService(track)`**: re-sends a mutable document (such as an MSF `MediaTimeline` or telemetry snapshot) on each `update()` and on every new relay subscription.
-- **`FrameWriter(track)`**: maps encoded frames onto MOQT groups (one group per GOP by default, or `grouping="frame"` for audio), skips frames when there is no relay demand, drops waiting frames past `max_backlog`, and signals `keyframe_needed` / `on_keyframe_needed`.
+- **`FrameWriter(track)`**: maps encoded frames onto MOQT groups (one group per GOP by default, or 100 ms groups with `grouping="duration"` for audio), skips frames when there is no relay demand, drops waiting frames past `max_backlog`, and signals `keyframe_needed` / `on_keyframe_needed`.
 
 ```python
 import asyncio
@@ -83,7 +83,7 @@ A bot that only decodes audio without anchoring `clock` via `report_audio()` tre
 With `caprid-moq-media[opus]`, `moq_media.opus` provides `OpusEncoder` and `OpusDecoder` for 20 ms voice packets stamped on the shared `BroadcastClock`:
 
 - **Decode user speech**: feed received `audio` frames into `OpusDecoder` to get PCM audio for VAD and STT.
-- **Encode agent speech**: pass TTS PCM audio into `OpusEncoder`, publish each packet with `FrameWriter(audio_track, grouping="frame")`, and send timestamped text segments on `TRANSCRIPT_TRACK` with `build_transcript_segment(...)`.
+- **Encode agent speech**: pass TTS PCM audio into `OpusEncoder`, publish each packet with `FrameWriter(audio_track, grouping="duration")`, and send timestamped text segments on `TRANSCRIPT_TRACK` with `build_transcript_segment(...)`.
 - **Handle barge-in**: when the user speaks over the bot, publish `build_interrupt(until_us=last_end_us)` on `INTERRUPT_TRACK` so browser listeners call `input.cut(interrupt)` and stop playback immediately.
 
 See the runnable examples in the repository:

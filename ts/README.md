@@ -44,7 +44,7 @@ Optional companion packages (install matching versions):
 | `@caprid/relay-websocket` | Opt-in QMux over WebSocket on TCP 443, for UDP-blocked networks or Safari |
 | `@caprid/moq-media` | Live browser audio/video players, LOC framing, MSF catalogs |
 | `@caprid/moq-mediabunny` | Publish existing media files with Mediabunny |
-| `@caprid/relay-browser` | Publish a broadcast from `MediaStreamTrack`s with `publishBroadcast`, and play one with `watchBroadcast`: encoders, catalogs, reconnects, renditions and audio handled for you |
+| `@caprid/relay-browser` | Publish a broadcast from `MediaStreamTrack`s with `publishBroadcast` and play one with `watchBroadcast`, covering encoders, catalogs, reconnects, renditions and audio |
 
 ## Publish and subscribe
 

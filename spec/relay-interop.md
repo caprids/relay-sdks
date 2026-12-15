@@ -1167,6 +1167,7 @@ timeout (10 s from moq-relay 0.17.0, 30 s before), waits out the full connect de
   | Streams per second | Lasts, at 2,800 | Lasts, at 7,400 |
   | --- | --- | --- |
   | 47 (one group per AAC frame, `grouping: 'frame'`) | about 1 min | about 2.6 min |
+  | 10 (100 ms audio groups, `grouping: 'duration'`, the audio default) | about 4.7 min | about 12 min |
   | 1 (1 s audio groups, audio only) | about 47 min | about 2 h |
 
   Longer groups postpone the stall without removing it, and the publisher chooses the grouping, not

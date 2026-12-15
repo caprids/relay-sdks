@@ -166,7 +166,7 @@ showTransport(subscriber.framing);
 
 #### Safari
 
-The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with one audio group per frame. The connection stays `ready`, with no error and no close.
+The SDK uses WebTransport in Safari unless you configure otherwise, and it does not detect the browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()` as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a connection, and the relay sends each group on a stream of its own, so a subscriber stops receiving once that limit is used up: after about 5 to 12 minutes with 100 ms audio groups, or a minute or two with one audio group per frame. The connection stays `ready`, with no error and no close.
 
 `withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or is slow to connect, and here WebTransport connects and works before it stalls. Measured on Mac Safari 27.2 only: [Browser QUIC limits](../../spec/relay-interop.md#browser-quic-limits) has the figures.
 

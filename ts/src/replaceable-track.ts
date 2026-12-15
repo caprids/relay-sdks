@@ -37,7 +37,7 @@ export interface ReplaceableTrackOptions<F extends Frame = Frame> {
   trackProperties?: readonly PublishProperty[];
   /** Every track's write timeout, as `registerTrack` takes it. */
   writeTimeoutMs?: number;
-  /** Every track's frame writer options. Default `{ grouping: 'frame' }`, the mapping for audio. */
+  /** Every track's frame writer options. Default `{ grouping: 'duration' }`, the mapping for audio. */
   writer?: FrameWriterOptions<F>;
   /** The catalog to list the current track in. */
   catalog: ReplaceableTrackCatalog;
@@ -153,7 +153,7 @@ export function createReplaceableTrack<F extends Frame = Frame>(
   if (!Number.isFinite(demandWaitMs) || demandWaitMs < 0 || demandWaitMs > MAX_TIMEOUT_MS)
     throw new RangeError(`demandWaitMs must be between 0 and ${MAX_TIMEOUT_MS} milliseconds`);
   if (options.writer != null && typeof options.writer !== 'object') throw new TypeError('writer must be an object');
-  const writerOptions: FrameWriterOptions<F> = { grouping: 'frame', ...options.writer };
+  const writerOptions: FrameWriterOptions<F> = { grouping: 'duration', ...options.writer };
   let closed = false;
   let closing: Promise<void> | undefined;
   // Old tracks still closing, each settled whatever its outcome, so close() can wait for every one.

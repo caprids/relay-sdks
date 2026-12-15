@@ -6,6 +6,19 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- **Breaking** (behavior), `caprid-relay`: audio now goes out in 100 ms groups instead of one group per frame. One
+  group per 20 ms Opus frame meant 50 QUIC streams a second per audio track, which cost relays real CPU; 100 ms groups
+  are 10 a second. `FrameWriter` has a new `grouping="duration"`: frames append to the open group until it holds
+  `group_duration_us` of media (default `DEFAULT_GROUP_DURATION_US`, 100 ms), and the frame that brings it there FINs
+  the group at once. Each frame needs a `timestamp_us` attribute or a LOC Timestamp property, and `write` raises
+  `TypeError` for one with neither. `ReplaceableTrack` now defaults its writers to `grouping="duration"`, so frames
+  you write to it need timestamps (`OpusPacket` has one, and `loc_properties` carries one); pass
+  `writer_options={"grouping": "frame"}` to keep one group per frame. For your own audio frame writers, change
+  `grouping="frame"` to `grouping="duration"`. `grouping="frame"` keeps its meaning, for standalone values such as
+  events. Subscribers need no change: `FrameSequencer(grouping="frame")` already plays groups of several frames. A
+  longer group has costs: a reset or a delivery timeout loses up to a group of audio rather than one frame, and a late
+  joiner, which moq-relay starts at the beginning of its latest group, receives up to 100 ms of older audio first.
+
 - `caprid-moq-media`: `build_msf_catalog` now fixes an H.264 level that the standard doesn't define, such as the
   `level_idc` 1 that Chrome on macOS can write for small renditions. Viewers' decoders refuse those codec strings. The
   advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the track's
@@ -19,10 +32,10 @@ is in [docs/releasing.md](../docs/releasing.md).
   `CatalogService(track, lambda namespace: build_msf_catalog(namespace, video=video))`. Fixed bytes work as before.
   `service.document` is `None` while the latest is a builder.
 - `caprid-relay`, `caprid_relay.media`: a `FrameOutcome` for a frame that opened its group carries `namespace`, the
-  namespace that group went out on: under a supervised publisher, its generation. `RelayGroupWriter` and
+  namespace that group went out on, which is the generation under a supervised publisher. `RelayGroupWriter` and
   `TypedGroupWriter` gained `namespace` too.
 - `caprid-moq-media`: `find_replacement_track` follows a higher revision of the current track's name first
-  (`video-360p` → `video-360p-2`, `audio-9` → `audio-10`). It falls back to the first track with the same namespace,
+  (`video-360p` to `video-360p-2`, `audio-9` to `audio-10`). It falls back to the first track with the same namespace,
   role and render group only when the current track has no `alt_group`, and otherwise finds none, so a replaced
   rendition no longer resolves to a sibling rendition.
 
