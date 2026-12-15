@@ -381,7 +381,8 @@ class KindState {
       this.track,
       this.kind === 'video'
         ? { ...(this.onKeyframeNeeded ? { onKeyframeNeeded: this.onKeyframeNeeded } : {}) }
-        : { grouping: 'frame' },
+        : // A few groups a second rather than one per 20 ms packet, each group a stream the relay keeps.
+          { grouping: 'duration' },
     );
   }
 

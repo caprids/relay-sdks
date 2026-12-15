@@ -488,6 +488,16 @@ describe('publishBroadcast on a plain publisher', () => {
     expect(broadcast.stats.feeds['main']?.audio).toMatchObject({ track: 'audio', state: 'on', sent: 3 });
   });
 
+  it('groups audio by duration, five 20 ms packets to a 100 ms group, not one group per packet', async () => {
+    const { publisher, demand } = plain();
+    start(publishBroadcast(publisher, { audio: microphone() }));
+    demand('audio');
+    await until(() => fakes.microphones[0] !== undefined, 'the microphone');
+    fakes.microphones[0]?.push(10);
+    await until(() => (publisher.tracks.get('audio')?.writes.length ?? 0) >= 10, 'audio frames');
+    expect(publisher.tracks.get('audio')?.groupProperties).toHaveLength(2);
+  });
+
   it('mutes with replace(kind, null), keeping the catalog entry, and switches devices without a new encoder', async () => {
     const { publisher, demand, catalogs } = plain();
     const broadcast = start(

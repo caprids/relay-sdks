@@ -2963,7 +2963,9 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   Firefox's lookahead and an encoder that stamps every packet with the first input's time (Firefox 155 does with
   inputs stamped near the Unix epoch). The place maps back through the block it started in onto the broadcast clock,
   and an audio processor's delay, read per block, adds to the block's capture latency. A packet is written only while
-  the track has demand, as its own group.
+  the track has demand, under duration grouping: 100 ms groups (`DEFAULT_GROUP_DURATION_US`) of five 20 ms packets,
+  10 groups a second while talking. With DTX on, a silence's sparse packets each open a group, about 2.5 a second;
+  with DTX off (Chromium), a silence goes out as 10 groups a second of small packets.
 - `replace(kind, track)` gives the kind a new source on the same encoder, track name and configured size, and
   `replace(kind, null)` mutes it: no frames are encoded or sent, and output the encoder still held is not sent after
   an unmute either (video drops output stamped at or before the last frame encoded before the mute, frame timestamps
