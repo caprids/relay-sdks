@@ -33,7 +33,7 @@
     }
   },
   "scripts": {
-    "build": "pnpm --filter @caprid/moq-core build && pnpm --filter @caprid/moq-media build && pnpm --filter @caprid/moq-mediabunny build && pnpm --filter @caprid/relay-quic build && pnpm --filter @caprid/relay-websocket build && tsc -p tsconfig.build.json",
+    "build": "pnpm --filter @caprid/moq-core build && pnpm --filter @caprid/moq-media build && pnpm --filter @caprid/moq-mediabunny build && pnpm --filter @caprid/relay-quic build && pnpm --filter @caprid/relay-websocket build && tsc -p tsconfig.build.json && pnpm --filter @caprid/relay-browser build",
     "test": "pnpm --filter @caprid/moq-core build && pnpm --filter @caprid/moq-media build && pnpm --filter @caprid/moq-mediabunny build && pnpm --filter @caprid/relay-quic build && pnpm --filter @caprid/relay-websocket build && vitest run",
     "typecheck": "pnpm --filter @caprid/moq-core build && pnpm --filter @caprid/moq-media build && pnpm --filter @caprid/moq-mediabunny build && pnpm --filter @caprid/relay-quic build && pnpm --filter @caprid/relay-websocket build && tsc --noEmit -p tsconfig.json",
     "lint": "biome check --error-on-warnings .",
@@ -51,6 +51,7 @@
     "test:audio-processing": "pnpm build && node scripts/test-audio-processing.mjs",
     "test:watch-video": "pnpm build && node scripts/test-watch-video.mjs",
     "test:video-player": "pnpm build && node scripts/test-video-player.mjs",
+    "test:watch-broadcast": "pnpm build && node scripts/test-watch-broadcast.mjs",
     "test:conformance": "pnpm build && node scripts/test-conformance.mjs",
     "example:voice-bot": "pnpm build && node examples/voice-bot/serve.mjs",
     "example:webcodecs": "pnpm build && node examples/webcodecs/serve.mjs",

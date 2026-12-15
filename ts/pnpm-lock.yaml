@@ -79,6 +79,16 @@ importers:
         specifier: 1.58.1
         version: 1.58.1
 
+  packages/relay-browser:
+    dependencies:
+      '@caprid/moq-media':
+        specifier: workspace:*
+        version: link:../moq-media
+    devDependencies:
+      '@caprid/relay':
+        specifier: workspace:*
+        version: link:../..
+
   packages/relay-quic:
     dependencies:
       '@caprid/moq-core':

@@ -9,6 +9,7 @@ const media = JSON.parse(await readFile(resolve(root, 'packages/moq-media/packag
 const adapter = JSON.parse(await readFile(resolve(root, 'packages/moq-mediabunny/package.json'), 'utf8'));
 const quic = JSON.parse(await readFile(resolve(root, 'packages/relay-quic/package.json'), 'utf8'));
 const websocket = JSON.parse(await readFile(resolve(root, 'packages/relay-websocket/package.json'), 'utf8'));
+const browser = JSON.parse(await readFile(resolve(root, 'packages/relay-browser/package.json'), 'utf8'));
 const sdk = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
 
 assert.deepEqual(core.dependencies ?? {}, {}, 'Generic MoQ core must have no runtime dependencies');
@@ -33,6 +34,16 @@ assert.deepEqual(
   { '@moq/qmux': '0.4.0', [core.name]: 'workspace:*' },
   'The WebSocket adapter depends on the core and an exact @moq/qmux only',
 );
+// The browser tier (ADR 0010) is the only package that imports both the format package and the product package: it
+// depends on the format package and takes the SDK as a peer, so the application and the package share one copy of it
+// (one RelayError identity). Bundlers may drop whatever an application does not import from it.
+assert.deepEqual(
+  browser.dependencies,
+  { [media.name]: 'workspace:*' },
+  'The browser tier depends on the media formats',
+);
+assert.deepEqual(browser.peerDependencies, { [sdk.name]: 'workspace:*' }, 'The browser tier takes the SDK as a peer');
+assert.equal(browser.sideEffects, false, 'The browser tier declares no side effects');
 // `@caprid/relay/node` loads the adapter when it is installed (#196): an optional peer, never a dependency.
 assert.deepEqual(sdk.peerDependencies, { [quic.name]: 'workspace:*' }, 'The SDK takes only the adapter as a peer');
 assert.deepEqual(sdk.peerDependenciesMeta, { [quic.name]: { optional: true } }, 'The adapter is an optional peer');
@@ -71,7 +82,7 @@ assert.deepEqual(
 
 // Every package releases at one version, under one licence, publicly (#216, ADR 0003). scripts/release.mjs sets the
 // version; the registry rejects a scoped package published without public access.
-const published = [sdk, core, media, adapter, quic, websocket];
+const published = [sdk, core, media, adapter, quic, websocket, browser];
 for (const suffix of platformDirs) {
   published.push(JSON.parse(await readFile(resolve(quicRoot, 'npm', suffix, 'package.json'), 'utf8')));
 }
@@ -119,6 +130,13 @@ await inspect(resolve(root, 'dist'), core.name, { extra: { [resolve(root, 'dist/
 await inspect(resolve(root, 'packages/moq-mediabunny/dist'), media.name);
 await inspect(resolve(root, 'packages/relay-quic/dist'), core.name, { nodeBuiltins: true });
 await inspect(resolve(root, 'packages/relay-websocket/dist'), core.name, { packages: ['@moq/qmux'] });
+await inspect(resolve(root, 'packages/relay-browser/dist'), media.name, { packages: [sdk.name, `${sdk.name}/media`] });
+// Every package's runtime imports are inspected above: a new package must say what it may import.
+assert.deepEqual(
+  (await readdir(resolve(root, 'packages'))).sort(),
+  ['moq-core', 'moq-media', 'moq-mediabunny', 'relay-browser', 'relay-quic', 'relay-websocket'],
+  'Every package under packages/ has its imports inspected',
+);
 const mediaExports = await import('../packages/moq-media/dist/index.js');
 for (const name of [
   'buildMsfCatalog',
@@ -227,5 +245,6 @@ for (const name of ['ConnectRelayOptions', 'ConnectRelaySubscriberOptions', 'Con
 console.log(
   'Built SDK and media formats import only the generic core; core has no runtime package imports; ' +
     'only the native QUIC adapter uses Node built-ins, and only @caprid/relay/node loads it; ' +
-    'only the WebSocket adapter takes a third-party dependency.',
+    'only the WebSocket adapter takes a third-party dependency; only the browser tier imports both the SDK and the ' +
+    'media formats.',
 );

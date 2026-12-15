@@ -44,6 +44,7 @@ Optional companion packages (install matching versions):
 | `@caprid/relay-websocket` | Opt-in QMux over WebSocket on TCP 443, for UDP-blocked networks or Safari |
 | `@caprid/moq-media` | Live browser audio/video players, LOC framing, MSF catalogs |
 | `@caprid/moq-mediabunny` | Publish existing media files with Mediabunny |
+| `@caprid/relay-browser` | Play a broadcast in a browser with `watchBroadcast`: catalog, renditions, restarts and audio handled for you |
 
 ## Publish and subscribe
 
@@ -264,7 +265,7 @@ so plain `@caprid/relay` fails there with `TRANSPORT_UNAVAILABLE`.
 
 Before 1.0, a minor version can break the API, and [CHANGELOG.md](https://github.com/caprids/relay-sdks/blob/main/ts/CHANGELOG.md) says what changed.
 `@caprid/relay`, `@caprid/moq-core`, `@caprid/moq-media`, `@caprid/moq-mediabunny`,
-`@caprid/relay-quic`, and `@caprid/relay-websocket` always release together at the same version, so
+`@caprid/relay-quic`, `@caprid/relay-websocket`, and `@caprid/relay-browser` always release together at the same version, so
 install matching versions. A release supports:
 
 - browsers with WebTransport, and Node 24 or later on the platforms `@caprid/relay-quic` ships

@@ -1,0 +1,1058 @@
+/**
+ * `watchBroadcast`: a broadcast played back in a browser (spec/media-layer.md, "Browser broadcasts" and "Watching").
+ * It owns the wiring every player on the SDK would otherwise repeat: the catalog and its updates, one playout clock,
+ * a frame reader and a video player per feed, renditions, restarts and moves, decoder failures, stalls, the end of the
+ * broadcast, and audio held back until the application's `AudioContext` runs.
+ */
+import {
+  type AudioInputJoinPhases,
+  type AudioInputStats,
+  type AudioPlayerInput,
+  CATALOG_TRACK,
+  createFrameHold,
+  createFrameSequencer,
+  createPlayoutClock,
+  createVideoPlayer,
+  type FrameHold,
+  findReplacementTrack,
+  type MsfCatalogTrack,
+  parseMsfCatalog,
+  type SequencedFrame,
+  type VideoPlayer,
+  type VideoPlayerJoinPhases,
+  type VideoPlayerStats,
+} from '@caprid/moq-media';
+import type { MoqtObject, PublishingRoots, WantHandlers, WantOptions } from '@caprid/relay';
+import {
+  createFrameReader,
+  createLatestValueReader,
+  type FrameReader,
+  mediaSubscribeParameters,
+} from '@caprid/relay/media';
+import { type AudioOutput, createAudioOutput } from './audio-output.js';
+import { type AudioChoice, type FeedLayout, feedsOf, sameDecoding, sameTrack, type VideoChoice } from './feeds.js';
+import { type BroadcastSubscriber, createWantScope } from './want-scope.js';
+
+/**
+ * Where a watched broadcast stands: `loading` until its first catalog, `ready` while it plays or can, `ended` once its
+ * end catalog arrived or its root stopped publishing, and `errored` after a failure the watcher cannot recover from.
+ */
+export type BroadcastState = 'loading' | 'ready' | 'ended' | 'errored';
+
+/**
+ * Where one feed stands: `idle` until `play()` and after `pause()`; `loading` from `play()` until its first frame is
+ * shown; `playing`; `stalled` when no frame was shown for about a second while playing; `ended` once a catalog update
+ * dropped it or the broadcast ended; `errored` after a failure fatal for the feed, which `play()` can retry.
+ */
+export type FeedState = 'idle' | 'loading' | 'playing' | 'stalled' | 'ended' | 'errored';
+
+/**
+ * What failed: `catalog`, a catalog that does not parse; `refused`, a want the relay refused for good; `decode`, a
+ * decoder failure; `unsupported`, a browser that cannot decode the feed; `connection`, the subscriber stopped;
+ * `audio`, the audio player or its loopback could not start; `render`, the application's `render` threw.
+ */
+export type BroadcastErrorKind = 'catalog' | 'refused' | 'decode' | 'unsupported' | 'connection' | 'audio' | 'render';
+
+/** One video rendition of a feed: a video alternate the catalog lists. */
+export interface Rendition {
+  /** The track name, which `select` takes. */
+  readonly name: string;
+  /** The WebCodecs codec string. */
+  readonly codec: string;
+  /** Coded width in pixels, when the catalog says. */
+  readonly width: number | undefined;
+  /** Coded height in pixels, when the catalog says. */
+  readonly height: number | undefined;
+  /** Bits per second, when the catalog says. */
+  readonly bitrate: number | undefined;
+  /** Frames per second, when the catalog says. */
+  readonly framerate: number | undefined;
+}
+
+/** Where a feed's audio plays. */
+export interface FeedAudioOptions {
+  /**
+   * The application's context. Create or resume it from a user gesture: until it runs, the feed holds its audio back
+   * and reports `waitingForGesture`. The watcher never closes it.
+   */
+  context: AudioContext;
+  /**
+   * Route the audio through a local WebRTC loopback so Chromium's echo canceller hears it: set it when the page also
+   * sends a microphone. Other browsers cancel echo from all page output and ignore it. Taken from the first feed that
+   * plays through the context. Default `false`.
+   */
+  echoCancellation?: boolean;
+  /** The audio's gain, from 0 (silent) up. Default 1. */
+  gain?: number;
+}
+
+/** What {@link BroadcastFeed.play} plays. */
+export interface FeedPlayOptions {
+  /**
+   * Show a decoded frame when it is due, such as `canvasRenderer(canvas)` from `@caprid/moq-media`. The frame is
+   * borrowed: keep `frame.clone()` to hold it past the call. Without it, the feed plays its audio only.
+   */
+  render?: (frame: VideoFrame) => void;
+  /** Play the feed's audio through this context. Without it, the feed plays its video only. */
+  audio?: FeedAudioOptions;
+  /** The rendition to play. Default: the one selected last, else the first listed. */
+  rendition?: string;
+}
+
+/** Counters and join phases of one feed's players, for the current `play()`. */
+export interface FeedStats {
+  /** The video player's counters, while one plays. */
+  readonly video: Readonly<VideoPlayerStats> | undefined;
+  /** When each step of the video player's start happened. */
+  readonly videoJoin: Readonly<VideoPlayerJoinPhases> | undefined;
+  /** The audio input's counters, while one plays. */
+  readonly audio: Readonly<AudioInputStats> | undefined;
+  /** When each step of the audio input's start happened. */
+  readonly audioJoin: Readonly<AudioInputJoinPhases> | undefined;
+  /** Times the feed stalled. */
+  readonly stalls: number;
+  /** When `play()` was called, in microseconds on the playout clock's local time source (`performance.now()`). */
+  readonly playUs: number | undefined;
+  /** When the first frame was shown, on the same time source. */
+  readonly firstFrameUs: number | undefined;
+}
+
+/** A broadcast's counters: when it started and got its first catalog, and each feed's. */
+export interface BroadcastStats {
+  /** When `watchBroadcast` was called, in microseconds on `performance.now()`'s time source. */
+  readonly startedUs: number;
+  /** When the first catalog was read, on the same time source. */
+  readonly catalogUs: number | undefined;
+  /** Each listed feed's stats, by name. */
+  readonly feeds: Readonly<Record<string, FeedStats>>;
+}
+
+/** The broadcast's state changed. */
+export interface BroadcastStateEvent {
+  /** Which event this is. */
+  readonly type: 'state';
+  /** The new state. */
+  readonly state: BroadcastState;
+}
+
+/** A catalog update added or dropped feeds. */
+export interface FeedsEvent {
+  /** Which event this is. */
+  readonly type: 'feeds';
+  /** The feeds listed now, in catalog order. */
+  readonly feeds: readonly BroadcastFeed[];
+}
+
+/** The fields every event of one feed has. */
+export interface FeedEventBase {
+  /** The feed's name. */
+  readonly feed: string;
+}
+
+/** A feed's state changed: `stalled`, and back to `playing`, are a stall and its recovery. */
+export interface FeedStateEvent extends FeedEventBase {
+  /** Which event this is. */
+  readonly type: 'feed-state';
+  /** The new state. */
+  readonly state: FeedState;
+}
+
+/** A catalog update changed a feed's renditions. A replaced rendition is followed, and stays selected. */
+export interface RenditionsEvent extends FeedEventBase {
+  /** Which event this is. */
+  readonly type: 'renditions';
+  /** The renditions listed now. */
+  readonly renditions: readonly Rendition[];
+}
+
+/** The rendition delivering changed, at a switch's keyframe. */
+export interface ActiveRenditionEvent extends FeedEventBase {
+  /** Which event this is. */
+  readonly type: 'active';
+  /** The rendition delivering now, or `undefined` once the feed stopped. */
+  readonly rendition: string | undefined;
+}
+
+/** The first frame since `play()` was shown. */
+export interface FirstFrameEvent extends FeedEventBase {
+  /** Which event this is. */
+  readonly type: 'first-frame';
+  /** The frame's timestamp on the broadcast timeline, in microseconds. */
+  readonly timestampUs: number;
+}
+
+/** The shown frames' display size changed. */
+export interface FrameSizeEvent extends FeedEventBase {
+  /** Which event this is. */
+  readonly type: 'frame-size';
+  /** Display width in pixels. */
+  readonly width: number;
+  /** Display height in pixels. */
+  readonly height: number;
+}
+
+/** The feed's audio started or stopped waiting for its `AudioContext` to run, which needs a user gesture. */
+export interface WaitingForGestureEvent extends FeedEventBase {
+  /** Which event this is. */
+  readonly type: 'waiting-for-gesture';
+  /** Whether the audio waits now. */
+  readonly waiting: boolean;
+}
+
+/**
+ * Something failed. A fatal error of a feed stops that feed (`errored`); a fatal error without a feed stops the
+ * broadcast. A recoverable one is reported and played through.
+ */
+export interface BroadcastErrorEvent {
+  /** Which event this is. */
+  readonly type: 'error';
+  /** The feed that failed, or `undefined` for the broadcast. */
+  readonly feed: string | undefined;
+  /** What failed. */
+  readonly kind: BroadcastErrorKind;
+  /** Whether it stopped the feed, or the broadcast. */
+  readonly fatal: boolean;
+  /** The failure. */
+  readonly error: unknown;
+}
+
+/** What `onEvent` receives: narrow on `type`. */
+export type BroadcastEvent =
+  | BroadcastStateEvent
+  | FeedsEvent
+  | FeedStateEvent
+  | RenditionsEvent
+  | ActiveRenditionEvent
+  | FirstFrameEvent
+  | FrameSizeEvent
+  | WaitingForGestureEvent
+  | BroadcastErrorEvent;
+
+/** One feed of a watched broadcast: a render group of its catalog, at most one video (with renditions) and one audio. */
+export interface BroadcastFeed {
+  /** The feed's name: `main` for a single-feed broadcast, from its track names otherwise. */
+  readonly name: string;
+  /** Where the feed stands. */
+  readonly state: FeedState;
+  /** Whether the feed lists a video track. */
+  readonly hasVideo: boolean;
+  /** Whether the feed lists an audio track this browser can be configured to decode. */
+  readonly hasAudio: boolean;
+  /** The video renditions, in catalog order. */
+  readonly renditions: readonly Rendition[];
+  /** The rendition delivering now, or `undefined`. */
+  readonly active: string | undefined;
+  /** The rendition `play` wants: the one selected, else the first listed. */
+  readonly selected: string | undefined;
+  /** Whether the feed's audio waits for its `AudioContext` to run. */
+  readonly waitingForGesture: boolean;
+  /**
+   * Microseconds of broadcast time since the first frame shown after `play()`. It holds still while the feed stalls,
+   * so it never runs ahead of the picture. `undefined` before the first frame.
+   */
+  readonly positionUs: number | undefined;
+  /** The audio's gain, from 0 up. */
+  gain: number;
+  /** The players' counters and join phases. */
+  readonly stats: FeedStats;
+  /**
+   * Want the feed's tracks, joining at the live edge, and play them. While playing, a second call replaces `render` and
+   * the audio options. Throws once the feed or the broadcast ended.
+   */
+  play(options: FeedPlayOptions): void;
+  /** Unwant the feed's tracks and stop its players. The catalog stays wanted: `play()` rejoins at the live edge. */
+  pause(): void;
+  /**
+   * Play another rendition. While playing, the switch is make-before-break: the current one keeps playing until the
+   * new one's next keyframe, and `active` changes then. Throws for a name the feed does not list.
+   */
+  select(rendition: string): void;
+}
+
+/** Options for {@link watchBroadcast}. */
+export interface WatchBroadcastOptions {
+  /**
+   * `namespace` is a supervised publisher's root: follow its newest generation. Pass `false` for a plain publisher, or
+   * a supervised one with `generations: false`, whose broadcast is at `namespace` itself. Default `true`.
+   */
+  generations?: boolean;
+  /**
+   * Prefix of every want key the watcher uses on the subscriber, so the application's own wants and other watchers
+   * never collide with them. Default: a prefix unique to this watcher.
+   */
+  keyPrefix?: string;
+  /** Shorthand: play the first feed with video, with this `render`, as soon as the catalog lists it. */
+  render?: (frame: VideoFrame) => void;
+  /** Shorthand: play that feed's audio through this context. */
+  audio?: FeedAudioOptions;
+  /** Everything that happens, as it happens. An exception from it goes to `console.error`. */
+  onEvent?(event: BroadcastEvent): void;
+}
+
+/** A broadcast being watched. Create one with {@link watchBroadcast}. */
+export interface BroadcastWatcher {
+  /** Where the broadcast stands. */
+  readonly state: BroadcastState;
+  /** The failure that made the broadcast `errored`. */
+  readonly error: unknown;
+  /** The feeds the latest catalog lists, in catalog order. */
+  readonly feeds: readonly BroadcastFeed[];
+  /** The listed feed of that name, or `undefined`. */
+  feed(name: string): BroadcastFeed | undefined;
+  /** When the broadcast started and every feed's counters. */
+  readonly stats: BroadcastStats;
+  /** Whether `close()` was called. */
+  readonly closed: boolean;
+  /**
+   * Stop every feed and unwant every key the watcher holds. The subscriber and any `AudioContext` stay the
+   * application's. Idempotent; no event follows it.
+   */
+  close(): void;
+}
+
+// Playing with no frame shown for this long is a stall.
+const STALL_AFTER_MS = 1_000;
+const TICK_MS = 250;
+
+let watchers = 0;
+
+interface VideoRun {
+  choice: VideoChoice;
+  readonly player: VideoPlayer;
+  readonly reader: FrameReader;
+  readonly handlers: WantHandlers;
+  /** The player's `stats.decoded` at its last decoder failure: none since means the new decoder decoded nothing. */
+  decodedAtFailure: number;
+}
+
+interface AudioRun {
+  readonly choice: AudioChoice;
+  readonly output: AudioOutput;
+  readonly reader: FrameReader;
+  /** Keeps the frames that arrive while the audio player loads. */
+  readonly hold: FrameHold<SequencedFrame>;
+  input: AudioPlayerInput | undefined;
+}
+
+interface Playing {
+  render: ((frame: VideoFrame) => void) | undefined;
+  audio: FeedAudioOptions | undefined;
+  video: VideoRun | undefined;
+  audioRun: AudioRun | undefined;
+  /** The audio player failed to load for this play: the feed plays on without audio. */
+  audioFailed: boolean;
+  playUs: number;
+  firstFrameUs: number | undefined;
+  originUs: number | undefined;
+  lastShownMs: number;
+  size: { width: number; height: number } | undefined;
+}
+
+interface Feed {
+  readonly api: BroadcastFeed;
+  layout: FeedLayout;
+  state: FeedState;
+  selected: string | undefined;
+  active: string | undefined;
+  waitingForGesture: boolean;
+  gain: number;
+  stalls: number;
+  positionUs: number | undefined;
+  playing: Playing | undefined;
+  /** The last play's stats, kept after `pause()`. */
+  lastStats: FeedStats | undefined;
+}
+
+function sameNamespace(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((field, index) => field === b[index]);
+}
+
+function renditionOf({ track }: VideoChoice): Rendition {
+  return {
+    name: track.name,
+    codec: track.codec,
+    width: track.width,
+    height: track.height,
+    bitrate: track.bitrate,
+    framerate: track.framerate,
+  };
+}
+
+function sameRenditions(a: readonly VideoChoice[], b: readonly VideoChoice[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every(
+      (choice, index) => JSON.stringify(renditionOf(choice)) === JSON.stringify(renditionOf(b[index] as VideoChoice)),
+    )
+  );
+}
+
+const errorName = (error: unknown) => (error instanceof Error ? error.name : undefined);
+
+/**
+ * Watch the broadcast whose catalog is published at `namespace`: read its catalog, list its feeds and renditions, and
+ * play the feeds the application asks for on one playout clock. `{ render, audio }` plays the first feed with video at
+ * once. The watcher borrows `subscriber` and never closes or rotates it; `close()` unwants only the keys it holds.
+ *
+ * ```ts
+ * const watcher = watchBroadcast(subscriber, ['room', 'ada'], {
+ *   render: canvasRenderer(canvas),
+ *   audio: { context },
+ *   onEvent: (event) => console.log(event),
+ * });
+ * watcher.feed('main')?.select('video-180p');
+ * watcher.close();
+ * ```
+ */
+export function watchBroadcast(
+  subscriber: BroadcastSubscriber,
+  namespace: readonly string[],
+  options: WatchBroadcastOptions = {},
+): BroadcastWatcher {
+  const root = [...namespace];
+  const generations = options.generations ?? true;
+  const prefix = options.keyPrefix ?? `watch-broadcast/${++watchers}/`;
+  const scope = createWantScope(subscriber, prefix);
+  const clock = createPlayoutClock();
+  const startedUs = clock.localNow();
+  const outputs = new Map<AudioContext, AudioOutput>();
+  let state: BroadcastState = 'loading';
+  let error: unknown;
+  let closed = false;
+  let catalogUs: number | undefined;
+  let feeds: Feed[] = [];
+  let listed: readonly BroadcastFeed[] = [];
+  let tracks: MsfCatalogTrack[] = [];
+  let at = root;
+  let shorthandStarted = !options.render && !options.audio;
+  let ticker: ReturnType<typeof setInterval> | undefined;
+  let roots: PublishingRoots | undefined;
+
+  const emit = (event: BroadcastEvent) => {
+    if (closed || !options.onEvent) return;
+    try {
+      options.onEvent(event);
+    } catch (thrown) {
+      // biome-ignore lint/suspicious/noConsole: the application's handler failed and has no caller to report to
+      console.error(new Error('onEvent threw; the watcher carries on', { cause: thrown }));
+    }
+  };
+
+  const setFeedState = (feed: Feed, next: FeedState) => {
+    if (feed.state === next) return;
+    feed.state = next;
+    emit({ type: 'feed-state', feed: feed.layout.name, state: next });
+  };
+
+  const setActive = (feed: Feed, rendition: string | undefined) => {
+    if (feed.active === rendition) return;
+    feed.active = rendition;
+    emit({ type: 'active', feed: feed.layout.name, rendition });
+  };
+
+  const setWaiting = (feed: Feed, waiting: boolean) => {
+    if (feed.waitingForGesture === waiting) return;
+    feed.waitingForGesture = waiting;
+    emit({ type: 'waiting-for-gesture', feed: feed.layout.name, waiting });
+  };
+
+  const feedError = (feed: Feed, kind: BroadcastErrorKind, fatal: boolean, cause: unknown) => {
+    if (fatal) {
+      stopPlayback(feed);
+      setFeedState(feed, 'errored');
+    }
+    emit({ type: 'error', feed: feed.layout.name, kind, fatal, error: cause });
+  };
+
+  /** Want options for a catalog track: a track served beside the catalog follows the root's generations. */
+  const wantTarget = (track: MsfCatalogTrack): Pick<WantOptions, 'namespace' | 'track' | 'generations'> => ({
+    namespace: track.namespace,
+    track: track.name,
+    generations: generations && sameNamespace(track.namespace, root),
+  });
+
+  const anyPlaying = () => feeds.some((feed) => feed.playing);
+
+  const tick = () => {
+    const now = performance.now();
+    for (const feed of feeds) {
+      const playing = feed.playing;
+      if (!playing?.video || feed.state !== 'playing') continue;
+      if (now - playing.lastShownMs > STALL_AFTER_MS) {
+        feed.stalls++;
+        setFeedState(feed, 'stalled');
+      }
+    }
+  };
+
+  const syncTicker = () => {
+    if (anyPlaying()) ticker ??= setInterval(tick, TICK_MS);
+    else if (ticker !== undefined) {
+      clearInterval(ticker);
+      ticker = undefined;
+    }
+  };
+
+  const desiredVideo = (feed: Feed): VideoChoice | undefined =>
+    feed.layout.video.find((choice) => choice.track.name === feed.selected) ?? feed.layout.video[0];
+
+  const onShown = (feed: Feed, playing: Playing, frame: VideoFrame) => {
+    playing.lastShownMs = performance.now();
+    if (playing.originUs === undefined) {
+      playing.originUs = frame.timestamp;
+      playing.firstFrameUs = clock.localNow();
+      emit({ type: 'first-frame', feed: feed.layout.name, timestampUs: frame.timestamp });
+    }
+    const { displayWidth: width, displayHeight: height } = frame;
+    if (playing.size?.width !== width || playing.size?.height !== height) {
+      playing.size = { width, height };
+      emit({ type: 'frame-size', feed: feed.layout.name, width, height });
+    }
+    if (feed.state !== 'playing') setFeedState(feed, 'playing');
+  };
+
+  const onVideoError = (feed: Feed, run: VideoRun, cause: unknown) => {
+    if (feed.playing?.video !== run) return;
+    const name = errorName(cause);
+    // A frame marked key that is not one: the decoder is intact and the player waits for the next keyframe.
+    if (name === 'DataError') {
+      feedError(feed, 'decode', false, cause);
+      return;
+    }
+    // The player stops for good when a decoder rejects the config or fails before it decodes anything: the same
+    // config would fail the same way. After any other failure it opens another decoder at the next keyframe.
+    const { decoded } = run.player.stats;
+    const fatal = name === 'NotSupportedError' || decoded === run.decodedAtFailure;
+    run.decodedAtFailure = decoded;
+    feedError(feed, name === 'NotSupportedError' ? 'unsupported' : 'decode', fatal, cause);
+  };
+
+  const startVideo = (feed: Feed, playing: Playing, choice: VideoChoice): VideoRun => {
+    const key = `${feed.layout.name}/video`;
+    const player = createVideoPlayer({
+      clock,
+      decoderConfig: choice.config,
+      render: (frame) => {
+        if (feed.playing !== playing || !playing.render) return;
+        try {
+          playing.render(frame);
+        } catch (thrown) {
+          emit({ type: 'error', feed: feed.layout.name, kind: 'render', fatal: false, error: thrown });
+          return;
+        }
+        onShown(feed, playing, frame);
+      },
+      onError: (cause) => onVideoError(feed, run, cause),
+    });
+    const reader = createFrameReader(createFrameSequencer({ clock }), {
+      onFrame: player.push,
+      onCatchUp: () => scope.catchUp(key),
+    });
+    const run: VideoRun = {
+      choice,
+      player,
+      reader,
+      decodedAtFailure: 0,
+      handlers: {
+        ...reader,
+        onSubscribed: (info, context) => {
+          reader.onSubscribed(info, context);
+          setActive(feed, context.track);
+        },
+        onRestarted: () => {
+          reader.onRestarted();
+          // The frames still waiting belong to the subscription that ended, and would look due once the clock moves.
+          player.reset();
+        },
+        onSwitched: (info) => {
+          reader.onSwitched(info);
+          // A rendition switch or a follow of a revision cuts over at the new track's keyframe: decode it with its own
+          // config from there.
+          if (info.to.track === run.choice.track.name) player.configure(run.choice.config);
+          setActive(feed, info.to.track);
+        },
+        onError: (cause) => {
+          if (feed.playing?.video === run) feedError(feed, 'refused', true, cause);
+        },
+      },
+    };
+    scope.want(
+      key,
+      {
+        ...wantTarget(choice.track),
+        parameters: mediaSubscribeParameters('video'),
+        // A switch cuts over at a group's first object, its keyframe, so the new track decodes at once.
+        until: (object: MoqtObject) => object.objectId === 0,
+      },
+      run.handlers,
+    );
+    return run;
+  };
+
+  const stopVideo = (feed: Feed, run: VideoRun) => {
+    scope.unwant(`${feed.layout.name}/video`);
+    run.reader.close();
+    run.player.close();
+  };
+
+  const syncVideo = (feed: Feed, playing: Playing) => {
+    const desired = playing.render ? desiredVideo(feed) : undefined;
+    const run = playing.video;
+    if (!desired) {
+      if (run) {
+        stopVideo(feed, run);
+        playing.video = undefined;
+        setActive(feed, undefined);
+      }
+      return;
+    }
+    if (!run) {
+      if (typeof VideoDecoder === 'undefined') {
+        feedError(feed, 'unsupported', true, new Error('This browser cannot decode video with WebCodecs'));
+        return;
+      }
+      playing.video = startVideo(feed, playing, desired);
+      return;
+    }
+    const current = run.choice;
+    run.choice = desired;
+    if (!sameTrack(desired.track, current.track)) {
+      // Make-before-break: the want moves, and the current track plays until the new one's keyframe.
+      scope.want(
+        `${feed.layout.name}/video`,
+        {
+          ...wantTarget(desired.track),
+          parameters: mediaSubscribeParameters('video'),
+          until: (object: MoqtObject) => object.objectId === 0,
+        },
+        run.handlers,
+      );
+    } else if (!sameDecoding(desired.track, current.track)) {
+      run.player.configure(desired.config);
+    }
+  };
+
+  const outputFor = (audio: FeedAudioOptions): AudioOutput => {
+    let output = outputs.get(audio.context);
+    if (!output) {
+      const created = createAudioOutput(audio.context, {
+        echoCancellation: audio.echoCancellation ?? false,
+        onChange: () => {
+          for (const feed of feeds) {
+            if (feed.playing?.audio?.context === created.context) syncAudio(feed, feed.playing);
+          }
+        },
+        onLoopbackError: (cause) => emit({ type: 'error', feed: undefined, kind: 'audio', fatal: false, error: cause }),
+      });
+      output = created;
+      outputs.set(audio.context, output);
+    }
+    return output;
+  };
+
+  const stopAudio = (feed: Feed, run: AudioRun) => {
+    scope.unwant(`${feed.layout.name}/audio`);
+    run.reader.close();
+    run.hold.clear();
+    run.input?.remove();
+  };
+
+  const syncAudio = (feed: Feed, playing: Playing) => {
+    const choice = feed.layout.audio;
+    const audio = playing.audio;
+    const output = audio && choice ? outputFor(audio) : undefined;
+    const current = playing.audioRun;
+    const keep =
+      current &&
+      output === current.output &&
+      output.running &&
+      choice &&
+      sameTrack(choice.track, current.choice.track) &&
+      sameDecoding(choice.track, current.choice.track);
+    if (current && !keep) {
+      stopAudio(feed, current);
+      playing.audioRun = undefined;
+    }
+    setWaiting(feed, !!output && !output.running);
+    if (!output || !choice || !output.running || playing.audioFailed) return;
+    output.start();
+    if (output.status.state === 'failed') {
+      playing.audioFailed = true;
+      emit({ type: 'error', feed: feed.layout.name, kind: 'audio', fatal: false, error: output.status.error });
+      return;
+    }
+    let run = playing.audioRun;
+    if (!run) {
+      const key = `${feed.layout.name}/audio`;
+      const hold = createFrameHold<SequencedFrame>();
+      const reader = createFrameReader(createFrameSequencer({ clock, grouping: 'frame' }), {
+        onFrame: hold.push,
+        onCatchUp: () => scope.catchUp(key),
+      });
+      const started: AudioRun = { choice, output, reader, hold, input: undefined };
+      run = started;
+      playing.audioRun = started;
+      scope.want(
+        key,
+        { ...wantTarget(choice.track), parameters: mediaSubscribeParameters('audio') },
+        {
+          ...reader,
+          onError: (cause) => {
+            if (playing.audioRun !== started) return;
+            // A feed with video plays on without its audio.
+            if (playing.video) {
+              stopAudio(feed, started);
+              playing.audioRun = undefined;
+              playing.audioFailed = true;
+              emit({ type: 'error', feed: feed.layout.name, kind: 'refused', fatal: false, error: cause });
+            } else feedError(feed, 'refused', true, cause);
+          },
+        },
+      );
+    }
+    if (run.input || output.status.state !== 'ready') return;
+    run.input = output.status.player.addInput({
+      clock,
+      decoderConfig: choice.config,
+      gain: feed.gain,
+      onError: (cause) => emit({ type: 'error', feed: feed.layout.name, kind: 'decode', fatal: false, error: cause }),
+    });
+    run.hold.release(run.input.push);
+    // A feed without video is playing once its audio is.
+    if (!playing.video && feed.state === 'loading') setFeedState(feed, 'playing');
+  };
+
+  const statsOf = (feed: Feed): FeedStats => {
+    const playing = feed.playing;
+    if (!playing) {
+      return (
+        feed.lastStats ?? {
+          video: undefined,
+          videoJoin: undefined,
+          audio: undefined,
+          audioJoin: undefined,
+          stalls: feed.stalls,
+          playUs: undefined,
+          firstFrameUs: undefined,
+        }
+      );
+    }
+    return {
+      video: playing.video?.player.stats,
+      videoJoin: playing.video?.player.joinPhases,
+      audio: playing.audioRun?.input?.stats,
+      audioJoin: playing.audioRun?.input?.joinPhases,
+      stalls: feed.stalls,
+      playUs: playing.playUs,
+      firstFrameUs: playing.firstFrameUs,
+    };
+  };
+
+  function stopPlayback(feed: Feed) {
+    const playing = feed.playing;
+    if (!playing) return;
+    feed.lastStats = { ...statsOf(feed), video: playing.video && { ...playing.video.player.stats } };
+    feed.playing = undefined;
+    if (playing.video) stopVideo(feed, playing.video);
+    if (playing.audioRun) stopAudio(feed, playing.audioRun);
+    setWaiting(feed, false);
+    setActive(feed, undefined);
+    syncTicker();
+  }
+
+  const play = (feed: Feed, playOptions: FeedPlayOptions) => {
+    if (closed || state === 'ended' || state === 'errored')
+      throw new Error(`The broadcast is ${closed ? 'closed' : state}`);
+    if (feed.state === 'ended') throw new Error(`The feed ${feed.layout.name} ended`);
+    if (playOptions.rendition !== undefined) select(feed, playOptions.rendition);
+    const render = playOptions.render;
+    const audio = playOptions.audio;
+    if (audio?.gain !== undefined) feed.gain = audio.gain;
+    let playing = feed.playing;
+    if (!playing) {
+      // The first feed to play starts the broadcast's clock afresh; later ones join it, so they stay in sync.
+      if (!anyPlaying()) clock.reset();
+      playing = {
+        render,
+        audio,
+        video: undefined,
+        audioRun: undefined,
+        audioFailed: false,
+        playUs: clock.localNow(),
+        firstFrameUs: undefined,
+        originUs: undefined,
+        lastShownMs: performance.now(),
+        size: undefined,
+      };
+      feed.playing = playing;
+      feed.positionUs = undefined;
+      setFeedState(feed, 'loading');
+    } else {
+      playing.render = render;
+      if (playing.audio?.context !== audio?.context) playing.audioFailed = false;
+      playing.audio = audio;
+    }
+    syncTicker();
+    syncVideo(feed, playing);
+    if (feed.playing === playing) syncAudio(feed, playing);
+  };
+
+  const select = (feed: Feed, rendition: string) => {
+    if (!feed.layout.video.some((choice) => choice.track.name === rendition)) {
+      throw new RangeError(`The feed ${feed.layout.name} has no rendition ${rendition}`);
+    }
+    feed.selected = rendition;
+    if (feed.playing) syncVideo(feed, feed.playing);
+  };
+
+  const createFeed = (layout: FeedLayout): Feed => {
+    const feed: Feed = {
+      layout,
+      state: 'idle',
+      selected: undefined,
+      active: undefined,
+      waitingForGesture: false,
+      gain: 1,
+      stalls: 0,
+      positionUs: undefined,
+      playing: undefined,
+      lastStats: undefined,
+      api: {
+        get name() {
+          return feed.layout.name;
+        },
+        get state() {
+          return feed.state;
+        },
+        get hasVideo() {
+          return feed.layout.video.length > 0;
+        },
+        get hasAudio() {
+          return feed.layout.audio !== undefined;
+        },
+        get renditions() {
+          return feed.layout.video.map(renditionOf);
+        },
+        get active() {
+          return feed.active;
+        },
+        get selected() {
+          return desiredVideo(feed)?.track.name;
+        },
+        get waitingForGesture() {
+          return feed.waitingForGesture;
+        },
+        get positionUs() {
+          const playing = feed.playing;
+          if (playing?.originUs !== undefined && feed.state === 'playing') {
+            const position = clock.position();
+            if (position !== undefined) {
+              feed.positionUs = Math.max(feed.positionUs ?? 0, position - playing.originUs);
+            }
+          }
+          return feed.positionUs;
+        },
+        get gain() {
+          return feed.gain;
+        },
+        set gain(value: number) {
+          if (!Number.isFinite(value) || value < 0) throw new RangeError('gain must be a number from 0 up');
+          feed.gain = value;
+          const input = feed.playing?.audioRun?.input;
+          if (input) input.gain = value;
+        },
+        get stats() {
+          return statsOf(feed);
+        },
+        play: (playOptions) => play(feed, playOptions),
+        pause: () => {
+          if (!feed.playing) return;
+          stopPlayback(feed);
+          setFeedState(feed, 'idle');
+        },
+        select: (rendition) => select(feed, rendition),
+      },
+    };
+    return feed;
+  };
+
+  /** A catalog update: the feed keeps its selection, following a replaced rendition to its replacement. */
+  const updateFeed = (feed: Feed, layout: FeedLayout) => {
+    const previous = feed.layout;
+    if (feed.selected !== undefined && !layout.video.some((choice) => choice.track.name === feed.selected)) {
+      const old = previous.video.find((choice) => choice.track.name === feed.selected)?.track;
+      const replacement = old && findReplacementTrack(old, tracks);
+      feed.selected = layout.video.some((choice) => choice.track.name === replacement?.name)
+        ? replacement?.name
+        : undefined;
+    }
+    feed.layout = layout;
+    if (!sameRenditions(previous.video, layout.video)) {
+      emit({ type: 'renditions', feed: layout.name, renditions: layout.video.map(renditionOf) });
+    }
+    const playing = feed.playing;
+    if (playing) {
+      syncVideo(feed, playing);
+      if (feed.playing === playing) syncAudio(feed, playing);
+    }
+  };
+
+  const setState = (next: BroadcastState) => {
+    if (state === next) return;
+    state = next;
+    emit({ type: 'state', state: next });
+  };
+
+  /** Stop everything the watcher holds, keeping its state. */
+  const release = () => {
+    for (const feed of feeds) stopPlayback(feed);
+    scope.clear();
+    roots?.close();
+    roots = undefined;
+    for (const output of outputs.values()) output.close();
+    outputs.clear();
+    syncTicker();
+  };
+
+  const end = () => {
+    if (state === 'ended' || state === 'errored' || closed) return;
+    for (const feed of feeds) {
+      stopPlayback(feed);
+      setFeedState(feed, 'ended');
+    }
+    release();
+    setState('ended');
+  };
+
+  const fail = (kind: BroadcastErrorKind, cause: unknown) => {
+    if (state === 'ended' || state === 'errored' || closed) return;
+    error = cause;
+    for (const feed of feeds) {
+      stopPlayback(feed);
+      setFeedState(feed, 'errored');
+    }
+    release();
+    setState('errored');
+    emit({ type: 'error', feed: undefined, kind, fatal: true, error: cause });
+  };
+
+  const onCatalog = (object: MoqtObject) => {
+    if (closed || state === 'ended' || state === 'errored' || object.payload.length === 0) return;
+    let parsed: ReturnType<typeof parseMsfCatalog>;
+    try {
+      parsed = parseMsfCatalog(object.payload, { catalogNamespace: at });
+    } catch (cause) {
+      // Before any catalog the broadcast cannot be played; after one, the last good catalog stands.
+      if (state === 'loading') fail('catalog', cause);
+      else emit({ type: 'error', feed: undefined, kind: 'catalog', fatal: false, error: cause });
+      return;
+    }
+    if (parsed.isComplete) {
+      end();
+      return;
+    }
+    // A track served beside the catalog is named by the root, so following a new generation changes no track.
+    tracks = parsed.tracks.map((track) => (sameNamespace(track.namespace, at) ? { ...track, namespace: root } : track));
+    catalogUs ??= clock.localNow();
+    const layouts = feedsOf(tracks);
+    const kept: Feed[] = [];
+    for (const feed of feeds) {
+      const layout = layouts.find((candidate) => candidate.name === feed.layout.name);
+      if (layout) {
+        kept.push(feed);
+        continue;
+      }
+      stopPlayback(feed);
+      setFeedState(feed, 'ended');
+    }
+    const next = layouts.map((layout) => kept.find((feed) => feed.layout.name === layout.name) ?? createFeed(layout));
+    const changed = next.length !== feeds.length || next.some((feed, index) => feed !== feeds[index]);
+    feeds = next;
+    if (changed) listed = feeds.map((feed) => feed.api);
+    setState('ready');
+    for (const feed of feeds) {
+      const layout = layouts.find((candidate) => candidate.name === feed.layout.name) as FeedLayout;
+      if (layout !== feed.layout) updateFeed(feed, layout);
+    }
+    if (changed) emit({ type: 'feeds', feeds: listed });
+    if (!shorthandStarted) {
+      const first = feeds.find((feed) => (options.render ? feed.layout.video.length > 0 : feed.layout.audio));
+      if (first) {
+        shorthandStarted = true;
+        play(first, {
+          ...(options.render ? { render: options.render } : {}),
+          ...(options.audio ? { audio: options.audio } : {}),
+        });
+      }
+    }
+  };
+
+  // Groups can arrive out of order: an older catalog must not undo a newer one.
+  const catalog = createLatestValueReader({ onValue: onCatalog, onCatchUp: () => scope.catchUp('catalog') });
+  scope.want(
+    'catalog',
+    { namespace: root, track: CATALOG_TRACK, generations },
+    {
+      ...catalog,
+      onSubscribed: (_info, context) => {
+        at = context.namespace;
+        catalog.onSubscribed();
+      },
+      onSwitched: (info) => {
+        at = info.to.namespace;
+        catalog.onSwitched(info);
+      },
+      onError: (cause) => fail('refused', cause),
+    },
+  );
+
+  void subscriber.closed.then(({ error: cause }) => fail('connection', cause ?? new Error('The subscriber closed')));
+
+  // The broadcast ends when its root stops publishing, as when its publisher closed without an end catalog.
+  const id = root.at(-1);
+  if (subscriber.publishingRoots && id !== undefined) {
+    let seen = false;
+    try {
+      roots = subscriber.publishingRoots(
+        { prefix: root.slice(0, -1) },
+        {
+          onChanged(change) {
+            if (change.present.has(id)) seen = true;
+            else if (seen && change.removed.some((removed) => removed.id === id)) end();
+          },
+        },
+      );
+    } catch {
+      // A subscriber that cannot discover the prefix: the end catalog is the only end the watcher sees.
+    }
+  }
+
+  return {
+    get state() {
+      return state;
+    },
+    get error() {
+      return error;
+    },
+    get feeds() {
+      return listed;
+    },
+    feed: (name) => feeds.find((feed) => feed.layout.name === name)?.api,
+    get stats() {
+      return {
+        startedUs,
+        catalogUs,
+        feeds: Object.fromEntries(feeds.map((feed) => [feed.layout.name, statsOf(feed)])),
+      };
+    },
+    get closed() {
+      return closed;
+    },
+    close() {
+      if (closed) return;
+      // Closed first, so that stopping the feeds reports nothing.
+      closed = true;
+      release();
+    },
+  };
+}

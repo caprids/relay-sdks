@@ -1,0 +1,41 @@
+{
+  "name": "@caprid/relay-browser",
+  "version": "0.10.0",
+  "description": "Browser media on Relay: play a broadcast back with WebCodecs and Web Audio",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/caprids/relay-sdks.git",
+    "directory": "ts/packages/relay-browser"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@caprid/moq-media": "workspace:*"
+  },
+  "peerDependencies": {
+    "@caprid/relay": "workspace:*"
+  },
+  "devDependencies": {
+    "@caprid/relay": "workspace:*"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

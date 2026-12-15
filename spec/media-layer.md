@@ -2213,6 +2213,12 @@ flags and audio levels are not part of this convention
 
 ### Watching
 
+Built in the package's first release, playing one feed at a time in its tests; the rules it is tested against are in
+[behavior.md](behavior.md#watching-a-broadcast). Two points of this sketch are narrower there: a feed is named from
+its track names only, since `parseMsfCatalog` does not read `label` yet, and the Chromium loopback is on when the
+application passes `audio: { context, echoCancellation: true }`, until `publishBroadcast` can tell the watcher that
+the page sends a microphone.
+
 ```ts
 const watcher = watchBroadcast(subscriber, namespace, { onEvent });
 watcher.feeds;                                    // from the catalog's render groups, kept current

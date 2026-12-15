@@ -1,0 +1,82 @@
+# Browser media on Relay
+
+`@caprid/relay-browser` plays a Relay broadcast in a browser. `watchBroadcast` reads the broadcast's catalog, lists
+its feeds and their renditions, and plays the feeds you ask for with WebCodecs and Web Audio. It handles catalog
+updates, rendition switches, publisher restarts and generations, decoder failures, stalls and the end of the
+broadcast, so a player maps one object onto its own API instead of wiring readers, sequencers and players itself.
+
+Install it next to `@caprid/relay`, at the same version. The package takes `@caprid/relay` as a peer dependency, so
+your application and the package share one copy.
+
+```sh
+npm install @caprid/relay @caprid/relay-browser
+```
+
+```ts
+import { canvasRenderer } from '@caprid/moq-media';
+import { connectSupervisedSubscriber } from '@caprid/relay';
+import { watchBroadcast } from '@caprid/relay-browser';
+
+const subscriber = await connectSupervisedSubscriber({ getToken });
+const context = new AudioContext();
+const watcher = watchBroadcast(subscriber, ['room', 'ada'], {
+  render: canvasRenderer(canvas),
+  audio: { context },
+  onEvent(event) {
+    if (event.type === 'error' && event.fatal) showError(event.error);
+  },
+});
+
+// Later, from a click: the audio waits until the context runs.
+button.onclick = () => context.resume();
+
+const main = watcher.feed('main');
+main?.renditions; // [{ name: 'video-360p', width: 640, height: 360, ... }, ...]
+main?.select('video-180p'); // switches at the next keyframe; `main.active` follows
+main?.pause(); // stops the media; the catalog stays followed
+watcher.close(); // unwants only the watcher's own keys
+```
+
+## What it does
+
+- **Feeds.** A broadcast is one MSF catalog. Each render group in it is a feed: at most one video track, with its
+  alternates as renditions, and one audio track. A single-feed broadcast's feed is `main`. `watcher.feeds` follows the
+  catalog, and a feed a catalog update drops is `ended`.
+- **Playing.** `feed.play({ render, audio })` wants the feed's tracks at the live edge. `render` gets each decoded
+  frame when the playout clock says it is due. Every feed of a broadcast plays on one clock, so feeds shown together
+  stay in sync, and video follows the audio. The `{ render, audio }` options of `watchBroadcast` play the first feed
+  with video as soon as the catalog lists it.
+- **Renditions.** The watcher lists renditions and switches when you call `select`. It never picks one by itself. A
+  switch is make-before-break: the current rendition plays until the new one's keyframe. A rendition the publisher
+  replaces with a new track is followed, and stays selected.
+- **Restarts and failures.** A restarted subscription resets the players, and a move to a newer generation switches
+  at a keyframe. A decoder `DataError` is reported and played through. A `NotSupportedError`, or a
+  decoder that fails before its first frame, stops the feed (`errored`), and `play()` tries again.
+- **Stalled and ended.** A feed is `stalled` when no frame was shown for about a second while playing, and returns to
+  `playing` with the next frame. The broadcast is `ended` when its end catalog arrives, or when its root stops
+  publishing (with a subscriber that has `publishingRoots`).
+- **Audio.** You own the `AudioContext` and the user gesture that starts it. Until the context runs, the feed holds its
+  audio back and reports `waitingForGesture`. Set `echoCancellation` when the page also sends a microphone, so
+  Chromium's echo canceller hears the audio.
+- **A borrowed subscriber.** Pass a `SupervisedSubscriber`, or a `Pick` of its `want`, `unwant`, `catchUp`, `closed`
+  and, optionally, `publishingRoots`. Every want key has a prefix (`keyPrefix`), and the watcher never closes or
+  rotates the subscriber.
+- **Generations.** By default `namespace` is a supervised publisher's root, and the watcher follows its newest
+  generation. Pass `generations: false` for a plain publisher, or a supervised one with `generations: false`.
+
+Everything that happens arrives at `onEvent`: the broadcast's and each feed's state, rendition lists and the active
+rendition, the first frame, frame sizes, waiting for a gesture, and errors with their kind and whether they were fatal.
+`feed.stats` has the video player's and audio input's counters and join phases, and `feed.positionUs` the time played
+since the first frame, which holds still while the feed stalls.
+
+The players run on the main thread. The package declares no side effects, so a bundler keeps only what you import.
+
+## Stability
+
+Before 1.0, a minor version can break the API. This package releases together with `@caprid/relay` at the same version.
+See the [changelog](https://github.com/caprids/relay-sdks/blob/main/ts/CHANGELOG.md).
+
+## Documentation
+
+- [TypeScript API reference](https://www.caprid.com/docs/reference/typescript/caprid/relay-browser/readme/): generated
+  from the source with TypeDoc.
