@@ -102,6 +102,12 @@ depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:watch-broadcast"
 
+[tasks."ts:test:publish-broadcast"]
+description = "Opt-in browser test of @caprid/relay-browser's publishBroadcast: Chromium publishes a canvas and a tone and plays them with watchBroadcast through a rotation, dropped connections, a mute and a device switch, through an in-memory hub, or the Relay with PUBLISH_BROADCAST_TRANSPORT=relay (RELAY_TOKEN); PUBLISH_BROADCAST_BROWSER=firefox for Firefox"
+depends = ["ts:install"]
+dir = "ts"
+run = "pnpm test:publish-broadcast"
+
 [tasks."ts:test:conformance"]
 description = "Run the transport adapter conformance suite in headless Chromium against the Python accepting end"
 depends = ["ts:install", "python:install"]

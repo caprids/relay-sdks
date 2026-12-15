@@ -2880,6 +2880,62 @@ is a subscription's or a want's handlers that deliver only values newer than the
   predicate that raises counts as false, so the value is delivered.
 - Counters: delivered, superseded, late, catch-ups, undecodable.
 
+## Publishing a broadcast
+
+`publishBroadcast` in `@caprid/relay-browser` captures `MediaStreamTrack`s, encodes them with WebCodecs and publishes
+them as one broadcast ([media-layer.md](media-layer.md#browser-broadcasts),
+[ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md)). TypeScript only, one feed (`main`) for now.
+Tested over a fake publisher, a supervised one and the in-memory relay hub (`ts/tests/publish-broadcast.test.ts`), and
+in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast.mjs`).
+
+- It takes the `registerTrack` and `closed` slice of a publisher, a `RelayPublisher` or a `SupervisedPublisher`, and
+  never closes it. `{ video, audio }` is the `main` feed; `{ feeds: { main } }` names it. Another feed name is a
+  `RangeError`. A kind given as `null` is in the feed, muted. A browser without the encoder, frame and canvas (video)
+  or encoder and audio data (audio) classes a given kind needs gets a `NotSupportedError` naming what is missing, and
+  bad options a `TypeError` or `RangeError`, before anything is registered.
+- `main`'s tracks are `video` and `audio`, in render group 1. The catalog is served on every relay subscription with a
+  `DocumentBuilder`, so each names the namespace it arrived on: the generation under a supervised publisher. The
+  first catalog waits until every kind with a track knows its decoder configuration, for 2 s at most; a muted kind does
+  not hold it back. Later changes update it at once.
+- Video defaults: H.264 Constrained Baseline at the lowest level `correctAvcLevel` fits to the coded size and frame
+  rate; the coded size from the track's settings, rounded down to even; the frame rate from the settings, at most 30;
+  `40 × (w·h)^0.75 × fps/30` bits per second; `latencyMode: 'realtime'`; avcC framing. Every decoder configuration the
+  encoder emits has its avcC level corrected before it reaches the catalog and the keyframes' LOC Video Config. Each
+  default gives way to the feed's `videoEncoding`.
+- Video pacing: one frame per frame interval, drawn at the configured size whatever the track's size, centred with its
+  aspect ratio kept. A keyframe at least every 2 s, on the frame writer's `onKeyframeNeeded` or `keyframeNeeded`, and
+  at the first frame after a track is given. A frame is not encoded while the encoder has two queued or a flush runs,
+  while the writer has a backlog, or, once the catalog lists the track, while the track has no demand.
+- An encoder that has taken three frames, put none out and queues none is holding its output (Firefox's H.264
+  encoder): from then on each frame is flushed out after it is encoded.
+- Audio defaults: Opus `voip`, 20 ms frames, DTX on, in-band FEC off, 32 kbps mono (`voiceEncoderConfig`), or with
+  `audioProfile: 'music'` Opus `audio`, DTX off, 96 kbps, stereo when the track's settings say two channels. The
+  configuration is checked with `isConfigSupported` at the capture context's rate, then the minimal Opus
+  configuration with the same rate, channels and bitrate, else a `NotSupportedError` ends the broadcast. The catalog
+  entry comes from the configuration, before the first packet.
+- Audio capture is the audio worklet of [browser capture](media-layer.md#browser-capture), in 20 ms blocks on the
+  `audioContext` option or a 48 kHz context the broadcast creates and closes. Each packet's place in the encoder's own
+  sample count is the later of its timestamp and the previous packet's end, so an encoder that stamps every packet
+  with the first input's time (Firefox 155) still gets consecutive timestamps; the place maps back through the block it
+  started in onto the broadcast clock. A packet is written only while the track has demand, as its own group.
+- `replace(kind, track)` gives the kind a new source on the same encoder, track name and configured size, and
+  `replace(kind, null)` mutes it: no frames are encoded or sent, a muted microphone is disconnected from the capture
+  graph, and the catalog entry stays. A track whose `readyState` is `ended`, given or found when the next frame or
+  block is due, counts as `null`. A kind the feed was created without is added.
+- An encoder error builds a new encoder. Its first decoder configuration keeps the track name when the codec, size and
+  init data match the listed one; otherwise the track moves to its next revision: `video-2` is registered, listed in
+  the catalog in place of `video`, then the old writer and track close. Revision numbers count from 2 and are never
+  reused. Three encoder errors with no output between them end the broadcast with the last error. Each is reported to
+  `onEvent` (`rebuild`, `revision`).
+- With `presence`, the document is published with `publishPresence` plus the reserved key `media`:
+  `{ "main": { "video": "on" | "muted", "audio": … } }`, a kind present only if the feed has it, updated on every
+  change. A document with its own `media` key is a `RangeError`. When the broadcast ends, the document goes on
+  without `media`, since the presence track lasts as long as the publisher.
+- The broadcast ends at `close()`, the signal, the publisher's `closed`, a track that ends under a writer, or a fatal
+  failure. It stops the encoders and capture, sends an end catalog when the catalog track is open and was served,
+  waiting up to 1 s while the relay subscribes, and closes every track it registered. `closed` resolves with the
+  failure, if any, and never rejects.
+
 ## Watching a broadcast
 
 `watchBroadcast` in `@caprid/relay-browser` plays a broadcast in a browser

@@ -52,6 +52,7 @@
     "test:watch-video": "pnpm build && node scripts/test-watch-video.mjs",
     "test:video-player": "pnpm build && node scripts/test-video-player.mjs",
     "test:watch-broadcast": "pnpm build && node scripts/test-watch-broadcast.mjs",
+    "test:publish-broadcast": "pnpm build && node scripts/test-publish-broadcast.mjs",
     "test:conformance": "pnpm build && node scripts/test-conformance.mjs",
     "example:voice-bot": "pnpm build && node examples/voice-bot/serve.mjs",
     "example:webcodecs": "pnpm build && node examples/webcodecs/serve.mjs",

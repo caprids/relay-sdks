@@ -57,6 +57,17 @@ const consumers = [
       export { canvasRenderer } from '@caprid/moq-media';
       export { watchBroadcast } from './packages/relay-browser/dist/index.js';`,
   },
+  {
+    // The browser tier's publish half alone (ADR 0010): capture, encoders and publishing, but no player, decoder or
+    // watcher. Through its own entry point: esbuild turns every dynamic import it finds into an entry, even one in a
+    // module it then drops, so the watch half's lazy audio player would land in a chunk this bundle loads.
+    name: 'Publish-only browser application',
+    budget: 54_000,
+    players: true,
+    publishOnly: true,
+    contents: `export { connectSupervisedPublisher } from '@caprid/relay';
+      export { publishBroadcast, voiceConstraints } from './packages/relay-browser/dist/publish.js';`,
+  },
 ];
 
 // What a watch-only bundle must not hold: the browser tier's publish and capture modules, the media formats' capture
@@ -65,8 +76,13 @@ const PUBLISHING = /\/(publish|publish-session|write-slot|subgroup-writer|frame-
 const CAPTURE =
   /\/relay-browser\/dist\/(publish|capture|encode)[\w-]*\.js$|\/moq-media\/dist\/(audio-processing|gtcrn|sonora)[\w-]*\.js$/;
 const ENCODERS = /\b(VideoEncoder|AudioEncoder|getUserMedia|MediaStreamTrackProcessor)\b/;
+// What a publish-only bundle must not hold: the browser tier's watch modules, the media formats' players and
+// sequencer, and the SDK's frame and latest-value readers.
+const PLAYBACK =
+  /\/relay-browser\/dist\/(watch|feeds|audio-output|audio-modules|want-scope)\.js$|\/moq-media\/dist\/(audio-player|video-player|sequencer|opus-decoder|frame-hold|echo-loopback|parse-catalog)[\w-]*\.js$|\/(frame-reader|latest-value-reader)\.js$/;
+const DECODERS = /\b(VideoDecoder|AudioDecoder)\b/;
 
-for (const { name, budget, contents, subscriber, players, watchOnly } of consumers) {
+for (const { name, budget, contents, subscriber, players, watchOnly, publishOnly } of consumers) {
   const { metafile, outputFiles } = await build({
     stdin: { contents, resolveDir: process.cwd() },
     bundle: true,
@@ -104,8 +120,10 @@ for (const { name, budget, contents, subscriber, players, watchOnly } of consume
       if (subscriber && /\/(publish|publish-session|write-slot|subgroup-writer)\.js$/.test(input))
         violations.push(input);
       if (watchOnly && (PUBLISHING.test(input) || CAPTURE.test(input))) violations.push(input);
+      if (publishOnly && PLAYBACK.test(input)) violations.push(input);
     }
     if (watchOnly && ENCODERS.test(file.text)) violations.push(`${path} (names ${file.text.match(ENCODERS)[0]})`);
+    if (publishOnly && DECODERS.test(file.text)) violations.push(`${path} (names ${file.text.match(DECODERS)[0]})`);
   }
   if (!gzip) throw new Error(`${name}: missing entry bundle`);
   console.log(`${name}: ${gzip} / ${budget} gzip bytes`);

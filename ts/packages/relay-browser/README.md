@@ -1,9 +1,11 @@
 # Browser media on Relay
 
-`@caprid/relay-browser` plays a Relay broadcast in a browser. `watchBroadcast` reads the broadcast's catalog, lists
-its feeds and their renditions, and plays the feeds you ask for with WebCodecs and Web Audio. It handles catalog
-updates, rendition switches, publisher restarts and generations, decoder failures, stalls and the end of the
-broadcast, so a player maps one object onto its own API instead of wiring readers, sequencers and players itself.
+`@caprid/relay-browser` publishes and plays Relay broadcasts in a browser. `publishBroadcast` captures
+`MediaStreamTrack`s, encodes them with WebCodecs and publishes them as one broadcast that survives reconnects.
+`watchBroadcast` reads a broadcast's catalog, lists its feeds and their renditions, and plays the feeds you ask for
+with WebCodecs and Web Audio. It handles catalog updates, rendition switches, publisher restarts and generations,
+decoder failures, stalls and the end of the broadcast, so a player maps one object onto its own API instead of wiring
+readers, sequencers and players itself.
 
 Install it next to `@caprid/relay`, at the same version. The package takes `@caprid/relay` as a peer dependency, so
 your application and the package share one copy.
@@ -11,6 +13,42 @@ your application and the package share one copy.
 ```sh
 npm install @caprid/relay @caprid/relay-browser
 ```
+
+## Publishing
+
+```ts
+import { connectSupervisedPublisher } from '@caprid/relay';
+import { publishBroadcast, voiceConstraints } from '@caprid/relay-browser';
+
+const media = await navigator.mediaDevices.getUserMedia({ video: true, audio: voiceConstraints });
+const publisher = await connectSupervisedPublisher({ getToken, namespace: ['room', 'ada'] });
+const broadcast = publishBroadcast(publisher, {
+  video: media.getVideoTracks()[0],
+  audio: media.getAudioTracks()[0],
+  presence: { name: 'Ada' }, // published with a `media` key: { main: { video: 'on', audio: 'on' } }
+});
+
+const main = broadcast.feed('main');
+await main?.replace('video', null); // mute: encoding stops, the catalog entry stays
+await main?.replace('video', otherCamera); // device switch: same encoder and track name, scaled to the same size
+await broadcast.close(); // an end catalog, then every track closes; the publisher stays yours
+```
+
+- **Defaults.** H.264 Constrained Baseline at the size of the track, at most 30 fps, with a keyframe every 2 s and the
+  bitrate scaled to the size and frame rate. Opus voice settings for a microphone, or `audioProfile: 'music'` for tab
+  audio. `videoEncoding` and `audioEncoder` override any of them.
+- **Reconnects.** Pass a `SupervisedPublisher` and the encoders keep running across reconnects and rotations. Each
+  viewer gets a catalog naming the generation it is watching, and video resumes at a keyframe.
+- **Failures.** A failed encoder is rebuilt. If the new one encodes differently, the track moves to a new name
+  (`video-2`) and the catalog follows, so watchers switch to it.
+- **Yours to own.** `getUserMedia`, device choice, the user gesture and the publisher. Microphone capture runs in the
+  `audioContext` you pass, or in one the broadcast creates. `captureMicrophone`, `voiceConstraints` and
+  `voiceEncoderConfig` are exported for applications that encode on their own.
+
+Import `@caprid/relay-browser/publish` or `@caprid/relay-browser/watch` for one half alone: some bundlers, esbuild
+among them, otherwise keep the watch half's lazily loaded audio player in a publish-only bundle.
+
+## Watching
 
 ```ts
 import { canvasRenderer } from '@caprid/moq-media';
@@ -36,8 +74,6 @@ main?.select('video-180p'); // switches at the next keyframe; `main.active` foll
 main?.pause(); // stops the media; the catalog stays followed
 watcher.close(); // unwants only the watcher's own keys
 ```
-
-## What it does
 
 - **Feeds.** A broadcast is one MSF catalog. Each render group in it is a feed: at most one video track, with its
   alternates as renditions, and one audio track. A single-feed broadcast's feed is `main`. `watcher.feeds` follows the

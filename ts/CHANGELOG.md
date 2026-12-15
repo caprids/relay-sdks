@@ -16,6 +16,16 @@ each section says what changed and what to do about it. How to cut a release is 
   `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only ever unwants its own keys.
   `{ render, audio }` plays the first feed with video. Install it at the same version as `@caprid/relay`, which it
   takes as a peer dependency.
+- `@caprid/relay-browser`: `publishBroadcast(publisher, { video, audio, presence })` publishes camera, screen or
+  microphone `MediaStreamTrack`s as one broadcast. It encodes H.264 Constrained Baseline at a level and bitrate scaled
+  to the size and frame rate (at most 30 fps, a keyframe every 2 s), and Opus voice settings (voip, 20 ms, DTX, 32 kbps
+  mono), or `audioProfile: 'music'` for tab audio. Every default can be overridden. It takes a `RelayPublisher` or a
+  `SupervisedPublisher`: the encoders keep running across reconnects and rotations, and each relay subscription gets
+  a catalog naming the namespace it arrived on. `feed('main').replace(kind, track | null)` mutes and switches devices
+  on the same encoder and track name; a failed encoder is rebuilt, and moves to a new track name (`video-2`) only if
+  its decoding changed. With `presence`, your document is published with a `media` key holding each kind's state.
+  Microphone capture (`captureMicrophone`), `voiceConstraints` and `voiceEncoderConfig` are exported on their own.
+  `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch` import one half alone.
 - `@caprid/moq-media`: `buildMsfCatalog` now fixes an H.264 level that the standard doesn't define. Chrome on macOS
   can encode small renditions with `level_idc` 1, and viewers' decoders refused the resulting `avc1.420001` codec
   string. The advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the

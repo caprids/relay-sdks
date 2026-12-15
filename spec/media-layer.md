@@ -2053,14 +2053,16 @@ is worth raising on the MSF or LOC draft. Until then, this repository's answer i
 
 ## Browser broadcasts
 
-Designed, not built ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md);
+Built for one feed ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md);
 issues [#656](https://github.com/muxinc/relay-sdks/issues/656) and
-[#597](https://github.com/muxinc/relay-sdks/issues/597)). `@caprid/relay-browser` is the browser
+[#597](https://github.com/muxinc/relay-sdks/issues/597)): `publishBroadcast` and `watchBroadcast` ship with the `main`
+feed; several feeds and renditions are still designed, not built. `@caprid/relay-browser` is the browser
 tier: it captures `MediaStreamTrack`s, encodes them with WebCodecs, publishes a broadcast that
 survives reconnects, and plays one back. It is TypeScript only. The wire conventions below are the
 part another language must follow to interoperate. The names are fixed in
-[vocabulary.md](vocabulary.md#browser-media-publishbroadcast-watchbroadcast-feed). The signatures are
-sketches until the first slice ships.
+[vocabulary.md](vocabulary.md#browser-media-publishbroadcast-watchbroadcast-feed). `addFeed`, `removeFeed` and
+renditions below are sketches until their slices ship. The rules the shipped parts are tested against are in
+[behavior.md](behavior.md#publishing-a-broadcast).
 
 ### Broadcasts and feeds
 
@@ -2087,6 +2089,15 @@ The application owns `getUserMedia`, `getDisplayMedia`, device choice and permis
 tracks, not a `MediaStream`. The package exports the microphone constraints it recommends
 (`echoCancellation`, `noiseSuppression` and `autoGainControl` all on), since the echo canceller only
 works when they are set. Stopping a `MediaStreamTrack` the broadcast holds acts as `replace(kind, null)`.
+
+Built for the `main` feed alone ([#672](https://github.com/muxinc/relay-sdks/issues/672)); the rules it is tested
+against are in [behavior.md](behavior.md#publishing-a-broadcast). Three points of this sketch are narrower there: the
+options are one object, `publishBroadcast(publisher, { video, audio, presence, ... })`, as above; tracks carry no
+`label` yet, since `buildMsfCatalog` has no field for it, so viewers name `main` from its track names; and the
+broadcast publishes no media timeline track. A video kind muted from the start enters the catalog once it has a track
+and its encoder's first decoder configuration. `audioProcessing` takes a processor the application made with
+`createAudioProcessor` on the broadcast's `audioContext`, rather than its options, so the processor stays out of
+bundles that do not use it.
 
 ### Track names
 
