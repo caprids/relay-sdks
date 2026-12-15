@@ -179,12 +179,12 @@ export async function runWatchVideoScenario(options: ScenarioOptions) {
       if (bright && !wasBright) flashes.push({ timestampUs, shownAtUs });
       wasBright = bright;
     };
-    // The watcher keeps its player to itself: whatever it plays to the speakers goes to the tap too.
+    // The watcher keeps its player to itself: the player's worklet goes to the tap too. That is ahead of the feed's gain,
+    // so the tap still hears a muted feed.
     let tap: AudioWorkletNode | undefined;
-    let tapOut: GainNode | undefined;
     const connect = AudioNode.prototype.connect as (this: AudioNode, ...target: unknown[]) => AudioNode;
     AudioNode.prototype.connect = function (this: AudioNode, ...target: unknown[]) {
-      if (tap && target[0] === context.destination && this !== tapOut) connect.call(this, tap);
+      if (tap && this.context === context && this instanceof AudioWorkletNode && this !== tap) connect.call(this, tap);
       return connect.apply(this, target);
     } as typeof AudioNode.prototype.connect;
     closers.push(() => {
@@ -221,7 +221,7 @@ export async function runWatchVideoScenario(options: ScenarioOptions) {
     const tapUrl = URL.createObjectURL(new Blob([TAP_SOURCE], { type: 'text/javascript' }));
     await context.audioWorklet.addModule(tapUrl);
     tap = new AudioWorkletNode(context, 'output-tap');
-    tapOut = new GainNode(context, { gain: 0 });
+    const tapOut = new GainNode(context, { gain: 0 });
     tap.connect(tapOut).connect(context.destination);
     const outputRenders = createRenderClock();
     const outputOnsets = createOnsetDetector();

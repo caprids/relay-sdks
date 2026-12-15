@@ -32,6 +32,12 @@ const MAX_STALL_MS = 100;
 // When audio takes over from wall pacing, video holds once by how far audio is behind it: at most the audio player's
 // 400 ms jitter ceiling plus the output delay. A longer pause after resume is a stall.
 const MAX_TAKEOVER_STALL_MS = 500;
+const inSync = (sync) =>
+  sync !== undefined &&
+  sync.count >= 5 &&
+  sync.max <= LIMIT_MS &&
+  sync.min >= -LIMIT_MS &&
+  sync.mean >= -EARLY_MEAN_LIMIT_MS;
 const verdicts = {
   // No audio reaches the clock while the context is suspended: wall pacing, and video moves.
   suspended: (phase) =>
@@ -44,14 +50,12 @@ const verdicts = {
   resumed: (phase) =>
     !phase.waitingForGesture &&
     phase.audio.decoded > 0 &&
-    phase.sync !== undefined &&
-    phase.sync.count >= 5 &&
-    phase.sync.max <= LIMIT_MS &&
-    phase.sync.min >= -LIMIT_MS &&
-    phase.sync.mean >= -EARLY_MEAN_LIMIT_MS &&
+    inSync(phase.sync) &&
     phase.longestGapMs <= MAX_TAKEOVER_STALL_MS,
-  // Muted by gain: audio keeps playing, so audio stays the master, and video keeps moving.
-  muted: (phase) => phase.audio.decoded > 0 && phase.shown > 0 && phase.longestGapMs <= MAX_STALL_MS,
+  // Muted by gain: audio keeps playing, so audio stays the master. The tap hears it before the gain, so the flashes and
+  // beeps must still line up.
+  muted: (phase) =>
+    phase.audio.decoded > 0 && phase.shown > 0 && phase.longestGapMs <= MAX_STALL_MS && inSync(phase.sync),
 };
 
 const server = await startModuleServer({

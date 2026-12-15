@@ -17,7 +17,7 @@ import {
   type VideoTrackInfo,
   videoTrackFromDecoderConfig,
 } from '@caprid/moq-media';
-import type { RelayPublisher, SupervisedPublisher } from '@caprid/relay';
+import type { RelayPublisher, RelayTrackWriter, SupervisedPublisher } from '@caprid/relay';
 import { createCatalogService, createFrameWriter, mediaTrackProperties } from '@caprid/relay/media';
 
 /** The longest stretch between keyframes; the frame writer asks for one sooner when it needs it. */
@@ -65,13 +65,19 @@ export async function publishCanvas(
 
   // 2. Register the tracks. The video track's delivery timeouts follow the keyframe interval.
   const catalogTrack = publisher.registerTrack({ track: CATALOG_TRACK, trackProperties: locTrackProperties() });
-  const videoTrack = publisher.registerTrack({
-    track: VIDEO_TRACK,
-    trackProperties: [
-      ...locTrackProperties(),
-      ...mediaTrackProperties('video', { keyframeIntervalUs: KEYFRAME_INTERVAL_US }),
-    ],
-  });
+  let videoTrack: RelayTrackWriter;
+  try {
+    videoTrack = publisher.registerTrack({
+      track: VIDEO_TRACK,
+      trackProperties: [
+        ...locTrackProperties(),
+        ...mediaTrackProperties('video', { keyframeIntervalUs: KEYFRAME_INTERVAL_US }),
+      ],
+    });
+  } catch (error) {
+    catalogTrack.close(); // the name may be taken: leave no half of a broadcast behind
+    throw error;
+  }
   void publisher.closed.then(({ error }) => fail(error ?? new Error('The publisher closed')));
 
   // 3. The frame writer opens a group at each keyframe. It bounds its backlog, and asks for a keyframe after it drops

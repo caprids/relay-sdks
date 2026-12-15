@@ -53,6 +53,9 @@ each section says what changed and what to do about it. How to cut a release is 
   | `read-catalog.ts` | `watchBroadcast`'s `feeds`; for the catalog itself, the same file in `examples/voice-bot` |
   | `render-clock.ts` | `createRenderClock` from `@caprid/moq-media` |
 
+  `watchBroadcast` follows a supervised publisher's generations by default, which `watchVideo` and `listenAudio` did not.
+  If your publisher is still a plain `connectRelayPublisher`, pass `generations: false`, or no broadcast is found.
+
   `publishBroadcast` publishes no media timeline track and lists no data tracks, which `publishCanvas` did. An
   application that needs either builds its own catalog, as `examples/own-encoder` does.
 - Examples: `talkToBot` in the voice bot example publishes with `publishBroadcast` and takes a supervised publisher. Pass

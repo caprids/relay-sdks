@@ -1747,9 +1747,11 @@ A viewer can fall behind, for example when its network stalls and the relay then
 - **If you're building a call or a live chat, leave `catchUp` on.** It is the default. The viewer skips what it
   missed and is live again. The picture freezes until the next keyframe, at most 2 s with the package's publishing
   defaults, and the words said in between are lost. People can go on talking to each other without a delay.
-- **If you're building one-to-many viewing, such as a live stream player, pass `catchUp: false`.** After the stall,
-  playback goes on from where it stopped, and nothing is skipped. The viewer then stays that far behind
-  live for the rest of the session, and each later stall can add to it.
+- **If you're building one-to-many viewing, such as a live stream player, pass `catchUp: false`.** The viewer
+  never jumps ahead to live. If frames keep arriving late, the picture can freeze for up to the clock's target
+  latency, 2 s to start with, and the frames that arrive meanwhile are dropped. Playback then goes on from the late
+  frames with no more cuts. The viewer stays that far behind live for the rest of the session, and a longer delay later
+  adds to it.
 
 ```ts
 watchBroadcast(subscriber, namespace, { render, audio, catchUp: false });

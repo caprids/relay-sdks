@@ -196,10 +196,21 @@ function parseParticipant(value: unknown): Participant {
   return { name: document.name.slice(0, 40), media: { ...document.media?.main } };
 }
 
+/** The options a tile plays its audio with. The watcher reads `gain` when it starts to play, after the catalog. */
+function roomAudio(room: Watching) {
+  return {
+    context: room.context,
+    echoCancellation: true,
+    get gain() {
+      return room.muted ? 0 : 1;
+    },
+  };
+}
+
 function createTile(
   subscriber: Parameters<typeof watchBroadcast>[0],
   first: PresenceMember<Participant>,
-  { context, muted }: Watching,
+  room: Watching,
 ): Tile {
   let member = first;
   const root = document.createElement('article');
@@ -215,7 +226,7 @@ function createTile(
     render: canvasRenderer(canvas),
     // Your own tile shows what the others see, without your own voice. The loopback lets Chromium's echo canceller hear
     // the others, so they do not hear themselves back through this page's microphone.
-    ...(own ? {} : { audio: { context, echoCancellation: true, gain: muted ? 0 : 1 } }),
+    ...(own ? {} : { audio: roomAudio(room) }),
     onEvent(event) {
       const who = member.document.name;
       // The publisher said goodbye, which is not the same as frames that stop arriving (a stall).
@@ -261,6 +272,11 @@ function createTile(
   };
   tile.show(member);
   return tile;
+}
+
+/** Give every playing feed the room's gain. */
+function setSound({ tiles, muted }: Watching) {
+  for (const tile of tiles.values()) for (const feed of tile.watcher.feeds) feed.gain = muted ? 0 : 1;
 }
 
 function showSound({ context, muted }: Watching) {
@@ -338,10 +354,10 @@ stopWatching.addEventListener('click', () => watching?.stop.abort(new Error('Sto
 // A suspended context needs a gesture to run. After that the button mutes by gain, so audio still drives the clock.
 sound.addEventListener('click', async () => {
   if (!watching) return;
-  const { context, tiles } = watching;
+  const { context } = watching;
   const running = context.state === 'running';
   watching.muted = running && !watching.muted;
-  for (const tile of tiles.values()) for (const feed of tile.watcher.feeds) feed.gain = watching.muted ? 0 : 1;
+  setSound(watching);
   if (!running) await context.resume();
   if (watching) showSound(watching);
 });

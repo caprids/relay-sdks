@@ -334,6 +334,20 @@ it('rejects unsupported encoding and pre-aborted calls before registering tracks
   expect(session.tracks.size).toBe(0);
 });
 
+it('closes the catalog track when the video track cannot be registered', async () => {
+  const { publisher, tracks } = recordingPublisher();
+  const taken: typeof publisher = {
+    ...publisher,
+    registerTrack: typedRegister((options) => {
+      if (options.track === 'video') throw new Error('video is registered already');
+      return publisher.registerTrack(options);
+    }),
+  };
+  const signal = new AbortController().signal;
+  await expect(publishCanvas(canvas, taken, { signal })).rejects.toThrow('registered already');
+  expect(tracks.get('catalog')?.writer.closed).toBe(true);
+});
+
 it('stops on decoder configuration changes instead of publishing a stale catalog', async () => {
   const session = run();
   const completion = expect(session.result).rejects.toThrow('configuration changed');
