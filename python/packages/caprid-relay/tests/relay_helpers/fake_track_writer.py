@@ -23,6 +23,7 @@ class FakeGroupWriter:
     def __init__(self, track: FakeTrackWriter, group_id: int) -> None:
         self._track = track
         self.group_id = group_id
+        self.namespace: tuple[str, ...] = ("test",)
         self.objects: list[tuple[bytes, tuple[KeyValuePair, ...]]] = []
         self.finished = False
         self.aborts: list[object] = []

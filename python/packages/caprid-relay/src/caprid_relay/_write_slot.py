@@ -180,6 +180,8 @@ class WriteSlotDependencies:
     """
     write_timeout: float
     """Deadline in seconds for waiting for demand and for each stream step."""
+    namespace: tuple[str, ...]
+    """The publisher connection's namespace, which every group of the track goes out on."""
     track_properties: Sequence[KeyValuePair] = ()
     """The track's properties as registered: its 0x02 and 0x06 are the publisher's delivery timeouts."""
     clock: Callable[[], float] | None = None
@@ -492,6 +494,15 @@ class RelayGroupWriter:
     def closed(self) -> bool:
         """True once the group was FINed or reset; no further objects can be written."""
         return self._complete or self._operation.cancelled
+
+    @property
+    def namespace(self) -> tuple[str, ...]:
+        """The namespace the group goes out on: the publisher's.
+
+        A supervised publisher's group goes out on the generation it was opened on, which a rotation
+        does not change.
+        """
+        return self._operation._slot._deps.namespace
 
     @property
     def object_count(self) -> int:

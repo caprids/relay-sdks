@@ -3,6 +3,14 @@ import type { RelayTrackWriter } from './publish.js';
 import { type TypedTrackWriter, typedTrackOf } from './typed-track.js';
 import { payloadBytes } from './validation.js';
 
+/**
+ * Builds a document for one relay subscription from the namespace it arrived on, so each subscription gets a document
+ * naming where it is served: under a supervised publisher, the generation its group goes out on. Called for each
+ * write, synchronously, with the namespace of the group the document goes out in. A throw, or a result that is not an
+ * `ArrayBufferView`, ends {@link CatalogService.serve} with that failure.
+ */
+export type DocumentBuilder = (namespace: readonly string[]) => ArrayBufferView;
+
 /** Options for {@link createCatalogService}. */
 export interface CatalogServiceOptions {
   /** Pause before retrying a write that failed while the track stayed open. Default 1000 ms. */
@@ -39,9 +47,12 @@ export interface CatalogService {
  * {@link createDocumentService}.
  */
 export interface DocumentService extends CatalogService {
-  /** Replace the document, and send it if the relay is subscribed. Returns at once. */
-  update(document: ArrayBufferView): void;
-  /** The latest document, or `undefined` before the first. */
+  /**
+   * Replace the document, and send it if the relay is subscribed. Returns at once. A {@link DocumentBuilder} builds each
+   * subscription's document from the namespace it is served on.
+   */
+  update(document: ArrayBufferView | DocumentBuilder): void;
+  /** The latest document, or `undefined` before the first and while the latest is a {@link DocumentBuilder}. */
   readonly document: Uint8Array | undefined;
 }
 
@@ -60,11 +71,16 @@ export interface TypedDocumentService<T> extends Omit<DocumentService, 'update'>
 }
 
 interface State {
-  document: Uint8Array | undefined;
+  document: Uint8Array | DocumentBuilder | undefined;
   due: boolean;
   sends: number;
   failures: number;
   notify: (() => void) | undefined;
+}
+
+/** A document as the service keeps it: bytes copied now, a builder as given. */
+function documentOf(document: unknown): Uint8Array | DocumentBuilder {
+  return typeof document === 'function' ? (document as DocumentBuilder) : payloadBytes(document);
 }
 
 function retryDelay(options: CatalogServiceOptions): number {
@@ -97,6 +113,36 @@ function sleep(
     signal?.addEventListener('abort', abort, { once: true });
     onCut(done);
   });
+}
+
+/** A builder's own failure, which ends the service with the builder's error. */
+class BuildFailure {
+  readonly error: unknown;
+  constructor(error: unknown) {
+    this.error = error;
+  }
+}
+
+/**
+ * Send one document built for the namespace its group goes out on. The group is opened first, because only it says
+ * where it goes: a supervised track can move to another generation between any check and the write.
+ */
+async function writeBuilt(track: RelayTrackWriter, build: DocumentBuilder, signal: AbortSignal | undefined) {
+  const group = await track.openGroup(signal ? { signal } : {});
+  try {
+    let bytes: Uint8Array;
+    try {
+      bytes = payloadBytes(build(group.namespace));
+    } catch (error) {
+      // The application's failure, never retried as a transport one, even when it is a RelayError.
+      throw new BuildFailure(error);
+    }
+    await group.write(bytes);
+    await group.close();
+  } catch (error) {
+    group.abort();
+    throw error;
+  }
 }
 
 /** Send the latest document on every relay subscription and on every update while the relay is subscribed. */
@@ -153,9 +199,11 @@ async function serveDocument(
       }
       state.due = false;
       try {
-        await track.write(document, signal ? { signal } : {});
+        if (typeof document === 'function') await writeBuilt(track, document, signal);
+        else await track.write(document, signal ? { signal } : {});
         state.sends++;
       } catch (error) {
+        if (error instanceof BuildFailure) throw error.error;
         signal?.throwIfAborted();
         if (!(error instanceof RelayError) || error.code === 'CLOSED' || track.closed) throw error;
         state.failures++;
@@ -185,14 +233,21 @@ async function serveDocument(
  * const catalog = createCatalogService(publisher.registerTrack({ track: CATALOG_TRACK }), buildMsfCatalog(input));
  * void catalog.serve({ signal });
  * ```
+ *
+ * `document` may instead be a {@link DocumentBuilder}: each relay subscription then gets the document it builds from
+ * the namespace the subscription arrived on, such as a catalog naming a supervised publisher's generation:
+ *
+ * ```ts
+ * createCatalogService(supervised.registerTrack({ track: CATALOG_TRACK }), (namespace) => buildMsfCatalog({ ...input, namespace }));
+ * ```
  */
 export function createCatalogService(
   track: RelayTrackWriter,
-  document: ArrayBufferView,
+  document: ArrayBufferView | DocumentBuilder,
   options: CatalogServiceOptions = {},
 ): CatalogService {
   // Arguments first, as everywhere in the SDK: a bad document never reaches the track.
-  const state: State = { document: payloadBytes(document), due: false, sends: 0, failures: 0, notify: undefined };
+  const state: State = { document: documentOf(document), due: false, sends: 0, failures: 0, notify: undefined };
   const delayMs = retryDelay(options);
   return {
     serve: (serveOptions = {}) => serveDocument(track, state, delayMs, serveOptions),
@@ -211,6 +266,9 @@ export function createCatalogService(
  * every `update()` while the relay is subscribed. Nothing is sent before the first document, and an update without
  * relay demand only replaces it.
  *
+ * `document` and each `update()` may be a {@link DocumentBuilder} instead of bytes, as {@link createCatalogService}
+ * takes: each relay subscription then gets the document it builds from the namespace the subscription arrived on.
+ *
  * On the writer of a typed track the document is a value, encoded with the track's codec. An omitted or `undefined`
  * value means no document yet, as it does for bytes. The codec comes from the writer itself, so a typed writer
  * passed on as a plain `RelayTrackWriter` still encodes what it is given with its codec.
@@ -222,7 +280,7 @@ export function createDocumentService<T>(
 ): TypedDocumentService<T>;
 export function createDocumentService(
   track: RelayTrackWriter & { track?: never },
-  document?: ArrayBufferView,
+  document?: ArrayBufferView | DocumentBuilder,
   options?: DocumentServiceOptions,
 ): DocumentService;
 export function createDocumentService(
@@ -232,7 +290,7 @@ export function createDocumentService(
 ): DocumentService | TypedDocumentService<unknown> {
   // A typed track's writer carries its codec: the service then takes values, and keeps the latest beside its bytes.
   const typed = typedTrackOf((track as Partial<TypedTrackWriter<unknown>> | undefined)?.track);
-  const encode = (next: unknown) => (typed ? payloadBytes(typed.codec.encode(next)) : payloadBytes(next));
+  const encode = (next: unknown) => (typed ? payloadBytes(typed.codec.encode(next)) : documentOf(next));
   let value = document;
   const state: State = {
     document: document === undefined ? undefined : encode(document),
@@ -251,7 +309,7 @@ export function createDocumentService(
       state.notify?.();
     },
     get document() {
-      return state.document;
+      return typeof state.document === 'function' ? undefined : state.document;
     },
     get sends() {
       return state.sends;

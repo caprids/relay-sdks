@@ -95,6 +95,19 @@ interface Vectors {
     linesAt: { positionUs: string | null; seqs: string[] }[];
   }[];
   transcriptCutErrors: { name: string; cut: { fromUs?: string; untilUs: string }; positionUs?: string }[];
+  trackReplacements: {
+    name: string;
+    current: RawReplacementTrack;
+    tracks: RawReplacementTrack[];
+    replacement: number | null;
+  }[];
+}
+interface RawReplacementTrack {
+  namespace: string[];
+  name: string;
+  role?: string;
+  renderGroup?: number;
+  altGroup?: number;
 }
 interface RawSegment {
   seq: string;
@@ -539,8 +552,8 @@ describe('findReplacementTrack', () => {
 
   it('finds nothing when the other tracks differ in role, render group or namespace, or there are none', () => {
     expect(media.findReplacementTrack(current, [track('video', { role: 'video' })])).toBeUndefined();
-    expect(media.findReplacementTrack(current, [track('audio-2', { renderGroup: 2 })])).toBeUndefined();
-    expect(media.findReplacementTrack(current, [ungrouped('audio-2')])).toBeUndefined();
+    expect(media.findReplacementTrack(current, [track('speech', { renderGroup: 2 })])).toBeUndefined();
+    expect(media.findReplacementTrack(current, [ungrouped('speech')])).toBeUndefined();
     expect(media.findReplacementTrack(current, [track('audio-2', { namespace: ['other'] })])).toBeUndefined();
     expect(media.findReplacementTrack(current, [track('audio-2', { namespace: ['room', 'x'] })])).toBeUndefined();
     expect(media.findReplacementTrack(current, [])).toBeUndefined();
@@ -557,6 +570,18 @@ describe('findReplacementTrack', () => {
     const noGroup = ungrouped('audio');
     const replacement = ungrouped('audio-2');
     expect(media.findReplacementTrack(noGroup, [replacement])).toBe(replacement);
+  });
+
+  const catalogTrack = (raw: RawReplacementTrack): media.MsfOtherCatalogTrack => ({
+    kind: 'other',
+    packaging: 'loc',
+    isLive: true,
+    ...raw,
+  });
+  it.each(vectors.trackReplacements.map((vector) => [vector.name, vector] as const))('vector: %s', (_, vector) => {
+    const tracks = vector.tracks.map(catalogTrack);
+    const found = media.findReplacementTrack(catalogTrack(vector.current), tracks);
+    expect(found).toBe(vector.replacement === null ? undefined : tracks[vector.replacement]);
   });
 });
 

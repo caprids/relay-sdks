@@ -57,6 +57,8 @@ export type ResetCode = (typeof RESET_CODE)[keyof typeof RESET_CODE];
 
 /** What the slot borrows from the publisher connection and the core session. */
 export interface WriteSlotDependencies {
+  /** The publisher connection's namespace, which every group of the track goes out on. */
+  namespace: readonly string[];
   /** Open a subgroup stream for one group of this track. Rejects when the transport refuses. */
   openSubgroup(trackAlias: number, groupId: number): Promise<SubgroupWriter>;
   /** The connection's settling groups: an operation waits for room before opening its stream. */
@@ -599,6 +601,7 @@ export function createWriteSlot(deps: WriteSlotDependencies): WriteSlot {
       };
       const groupWriter: RelayGroupWriter = {
         groupId: subgroup.groupId,
+        namespace: deps.namespace,
         get objectCount() {
           return objectCount;
         },

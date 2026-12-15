@@ -605,8 +605,8 @@ def test_find_replacement_track_takes_the_first_of_several_candidates() -> None:
 def test_find_replacement_track_ignores_other_roles_render_groups_and_namespaces() -> None:
     current = _track("audio")
     assert media.find_replacement_track(current, [_track("video", role="video")]) is None
-    assert media.find_replacement_track(current, [_track("audio-2", render_group=2)]) is None
-    assert media.find_replacement_track(current, [_track("audio-2", render_group=None)]) is None
+    assert media.find_replacement_track(current, [_track("speech", render_group=2)]) is None
+    assert media.find_replacement_track(current, [_track("speech", render_group=None)]) is None
     assert media.find_replacement_track(current, [_track("audio-2", namespace=("other",))]) is None
     assert media.find_replacement_track(current, []) is None
 
@@ -616,6 +616,26 @@ def test_find_replacement_track_does_not_count_a_same_named_track_of_another_nam
     current = _track("audio")
     replacement = _track("audio-2")
     assert media.find_replacement_track(current, [_track("audio", namespace=("other",)), replacement]) is replacement
+
+
+def _replacement_track(raw: dict[str, Any]) -> media.MsfOtherCatalogTrack:
+    return media.MsfOtherCatalogTrack(
+        namespace=tuple(raw["namespace"]),
+        name=raw["name"],
+        packaging="loc",
+        is_live=True,
+        role=raw.get("role"),
+        render_group=raw.get("renderGroup"),
+        alt_group=raw.get("altGroup"),
+    )
+
+
+@pytest.mark.parametrize("vector", VECTORS["trackReplacements"], ids=lambda v: v["name"])
+def test_find_replacement_track_vectors(vector: dict[str, Any]) -> None:
+    tracks = [_replacement_track(raw) for raw in vector["tracks"]]
+    found = media.find_replacement_track(_replacement_track(vector["current"]), tracks)
+    expected = vector["replacement"]
+    assert found is (None if expected is None else tracks[expected])
 
 
 _KINDS = b"""{"version":"draft-01","tracks":[

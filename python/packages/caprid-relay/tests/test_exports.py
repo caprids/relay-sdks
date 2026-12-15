@@ -124,6 +124,7 @@ PUBLIC_NAMES = [
 
 MEDIA_NAMES = [
     "CatalogService",
+    "DocumentBuilder",
     "DocumentService",
     "Frame",
     "FrameOutcome",

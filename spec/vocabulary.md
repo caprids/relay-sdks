@@ -57,6 +57,7 @@ without a row here is a bug.
 | Property types the SDK uses by name | `DEFAULT_PUBLISHER_PRIORITY`, `OBJECT_DELIVERY_TIMEOUT`, `SUBGROUP_DELIVERY_TIMEOUT` | the same names |
 | SDK failure with a stable code and operation phase | `RelayError`, `RelayErrorCode`, `RelayErrorPhase` | `RelayError`, `RelayErrorCode`, `RelayErrorPhase` |
 | Send several objects in one group | `writer.openGroup()` returns `RelayGroupWriter`; `openGroup({ payload, properties })` opens it with object 0 | `await writer.open_group()` returns `RelayGroupWriter`; `open_group(payload, properties=...)` opens it with object 0 |
+| The namespace a group goes out on: the publisher's, or a supervised publisher's generation the group was opened on | `group.namespace` (`readonly string[]`) | `group.namespace` (`tuple[str, ...]`) |
 | Does the relay currently want this track | `writer.hasDemand` | `writer.has_demand` |
 | Follow every change in relay demand | `writer.demandChanges()` | `writer.demand_changes()` |
 | End a track that is complete (PUBLISH_DONE `TRACK_ENDED`) | `writer.close()` | `writer.close()` |
@@ -761,7 +762,7 @@ language-specific names of the original examples, and the table maps them.
 | A track description as read with role `audio` and a codec (`kind: 'audio'`) | `MsfAudioCatalogTrack` | `MsfAudioCatalogTrack` |
 | Any other track description as read, including a media track without a codec (`kind: 'other'`) | `MsfOtherCatalogTrack` | `MsfOtherCatalogTrack` |
 | Sets of tracks a viewer picks one of | `groupMsfTracks` / `MsfTrackGroup` | `group_msf_tracks` / `MsfTrackGroup` |
-| The track a newer catalog lists in place of one playing (a track replacement) | `findReplacementTrack(current, tracks)` → `MsfCatalogTrack \| undefined` | `find_replacement_track(current, tracks)` → `MsfCatalogTrack \| None` |
+| The track a newer catalog lists in place of one playing (a track replacement): a higher revision of its name first, then for a track without an `altGroup` the same role and render group | `findReplacementTrack(current, tracks)` → `MsfCatalogTrack \| undefined` | `find_replacement_track(current, tracks)` → `MsfCatalogTrack \| None` |
 | Reader options | `ParseMsfCatalogOptions` | `parse_msf_catalog` keyword arguments |
 | LOC track properties | `locTrackProperties` | `loc_track_properties` |
 | LOC object properties from microseconds | `locProperties` / `LocPropertiesOptions` | `loc_properties` keyword arguments |
@@ -1159,6 +1160,7 @@ TypeScript package's export test. TypeScript uses factories that return interfac
 | Concept | TypeScript | Python |
 | --- | --- | --- |
 | Serve a state-shaped track: send its document on every relay subscription | `createCatalogService(track, document, { retryDelayMs })` → `CatalogService` (`CatalogServiceOptions`; default 1000) | `CatalogService(track, document, retry_delay=1.0)` |
+| Build each relay subscription's document from the namespace its group goes out on, given as a service's `document` or to `update` | `DocumentBuilder`: `(namespace: readonly string[]) => ArrayBufferView` | `DocumentBuilder`: `Callable[[tuple[str, ...]], bytes]` |
 | Run the service until cancelled or the track ends | `await service.serve({ signal })` (`ServeOptions`) | `await service.serve()` |
 | Documents accepted, and failures that were retried | `service.sends`, `service.failures` | `service.sends`, `service.failures` |
 | Serve a state-shaped track whose document the application replaces | `createDocumentService(track, document?, { retryDelayMs })` → `DocumentService` (`DocumentServiceOptions`); `serve`, `sends`, `failures` as above | `DocumentService(track, document=None, retry_delay=1.0)`; `serve()`, `sends`, `failures` as above |
@@ -1166,7 +1168,7 @@ TypeScript package's export test. TypeScript uses factories that return interfac
 | A track the publisher replaces mid-stream, listed in the catalog in the old one's place | `createReplaceableTrack(publisher, { track, catalog: { service, build }, name?, trackProperties?, writeTimeoutMs?, writer?, demandWaitMs? })` → `ReplaceableTrack { track, replacements, closed, write(frame), replace(), close() }` (`ReplaceableTrackOptions`, `ReplaceableTrackCatalog`); `replace()` → `TrackReplacement { from, to, replacements }` | `ReplaceableTrack(publisher, *, track, catalog_service, build_catalog, name=None, track_properties=None, write_timeout=None, writer_options=None, demand_wait=2.0)`: `track`, `replacements`, `closed`, `await write(frame)`, `await replace()` → `TrackReplacement(from_track, to_track, replacements)`, `await close()` |
 | Map encoded frames onto a track's groups | `createFrameWriter(track, { grouping, stale, maxBacklog, onKeyframeNeeded })` → `FrameWriter` (`FrameWriterOptions`); `grouping: 'frame'` for one group per frame (`FrameGrouping`) | `FrameWriter(track, grouping="keyframe", stale=None, max_backlog=None, on_keyframe_needed=None)`; `grouping="frame"` for one group per frame |
 | Send one frame if the relay wants it | `writer.write(frame)` → `Promise<FrameOutcome>`, callable without awaiting | `await writer.write(frame)` returns a `FrameOutcome`; concurrent calls are served in order |
-| What became of a frame | `FrameOutcome { kind, error?, groupId? }`, `kind` a `FrameOutcomeKind`: `'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, `'ended'` | `FrameOutcome` with `kind` (a `FrameOutcomeKind`: `sent`, `skipped`, `stale`, `dropped`, `interrupted`, `ended`), `error`, `group_id` |
+| What became of a frame | `FrameOutcome { kind, error?, groupId?, namespace? }`, `kind` a `FrameOutcomeKind`: `'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, `'ended'`; `namespace` set when the frame opened its group | `FrameOutcome` with `kind` (a `FrameOutcomeKind`: `sent`, `skipped`, `stale`, `dropped`, `interrupted`, `ended`), `error`, `group_id`, `namespace` (`None` unless the frame opened its group) |
 | One encoded frame as the writer sees it | `Frame { payload, key, properties?, discontinuity?, timestampUs? }`; `@caprid/moq-media`'s `LocFrame` qualifies. Only diagnostics read `timestampUs`, falling back to the LOC Timestamp in `properties` | `Frame`, a protocol: `payload`, `key`, `properties`, `discontinuity`; diagnostics also read a `timestamp_us` attribute when the frame has one, else the LOC Timestamp in `properties` |
 | Frames waiting behind the one being written; their bound | `writer.backlog`; `maxBacklog` (default 8; none under frame grouping) | `writer.backlog`; `max_backlog` (same defaults) |
 | The next frame sent must be a keyframe; told on each entry | `writer.keyframeNeeded`; `onKeyframeNeeded()` | `writer.keyframe_needed`; `on_keyframe_needed()` |
@@ -1182,6 +1184,13 @@ TypeScript package's export test. TypeScript uses factories that return interfac
 says this write can decline (skip, drop, report) instead of waiting for demand or raising. The
 failures it reports are data because an encoder loop keeps producing after any of them; catching an
 exception per frame would be the caller's whole loop.
+
+`DocumentBuilder`, not `DocumentFactory` or a `perSubscription` option: the function builds bytes, as
+`buildMsfCatalog` does, and the services tell it from bytes by its type, so neither service grows a
+second argument or option. It takes the namespace alone, the one fact a subscription's document
+depends on. `namespace` on a group and on a frame outcome, not `generation`: a plain publisher has no
+generation, and under `generations: false` every generation serves the root, while the namespace is
+what a catalog names in every case.
 
 `Frame` is a protocol, not a class. The application's own encoded-sample type qualifies once it
 carries the frame's object properties, so nothing is converted between the encoder and the writer.

@@ -517,6 +517,10 @@ class _SupervisedGroupWriter(RelayGroupWriter):
         return self._group.closed
 
     @property
+    def namespace(self) -> tuple[str, ...]:
+        return self._group.namespace
+
+    @property
     def _moved_off(self) -> bool:
         """True once a rotation moved the track to another generation: the group finishes, but no longer
         reaches the track's subscribers. Read by the frame writer."""

@@ -136,6 +136,7 @@ function recordingPublisher(
           let groupClosed = false;
           const group: RelayGroupWriter = {
             groupId: groups.length - 1,
+            namespace: ['test'],
             get objectCount() {
               return frames.length;
             },

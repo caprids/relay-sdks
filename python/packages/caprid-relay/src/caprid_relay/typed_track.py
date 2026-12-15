@@ -149,6 +149,11 @@ class TypedGroupWriter(Generic[T]):
         return self._group.closed
 
     @property
+    def namespace(self) -> tuple[str, ...]:
+        """The namespace the group goes out on, as :attr:`RelayGroupWriter.namespace` says."""
+        return self._group.namespace
+
+    @property
     def object_count(self) -> int:
         """Objects accepted by the transport so far."""
         return self._group.object_count

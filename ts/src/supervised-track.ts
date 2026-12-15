@@ -490,6 +490,9 @@ export function supervisedGroup(
     get groupId() {
       return group.groupId;
     },
+    get namespace() {
+      return group.namespace;
+    },
     get objectCount() {
       return group.objectCount;
     },

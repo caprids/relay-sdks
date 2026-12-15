@@ -118,6 +118,11 @@ export interface RegisterTypedTrackOptions<T> extends Omit<RegisterTrackOptions,
 export interface RelayGroupWriter {
   /** The group's ID. Group IDs start at 0 on each track and increase by one per group the track opens. */
   readonly groupId: number;
+  /**
+   * The namespace the group goes out on: the publisher's. A supervised publisher's group goes out on the generation it
+   * was opened on, which a rotation does not change.
+   */
+  readonly namespace: readonly string[];
   /** How many objects this group has written; the next `write()` uses it as the object ID. */
   readonly objectCount: number;
   /** True once `close()` completed, or the group was aborted, failed, or lost its track or connection. */
@@ -647,6 +652,8 @@ function createPublishHost(onNamespaceEnded: (namespace: readonly string[], erro
           });
           const sendOptions = trackSendOptions(properties);
           const slot = createWriteSlot({
+            // Frozen, since every group of the track hands it to the application.
+            namespace: Object.freeze([...namespace]),
             openSubgroup: async (trackAlias, groupId) =>
               reportingObjects(
                 createSubgroupWriter(await session.openUniStream(trackAlias, sendOptions), {

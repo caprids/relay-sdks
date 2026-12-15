@@ -35,6 +35,7 @@ export function slotTrack(
   let failNext: Error | undefined;
   let alias = 1;
   const slot = createWriteSlot({
+    namespace: ['test'],
     settlingGroups: createSettlingGroups(),
     namespaceSolicited: () => true,
     assertOpen() {},

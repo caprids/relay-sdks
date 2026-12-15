@@ -32,7 +32,7 @@ import sys
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeAlias, TypeVar, overload
 
 from moq_core import KeyValuePair, MessageParameters, ObjectStatus
 
@@ -90,6 +90,9 @@ class _GroupWriter(Protocol):
     def group_id(self) -> int: ...
 
     @property
+    def namespace(self) -> tuple[str, ...]: ...
+
+    @property
     def closed(self) -> bool: ...
 
     async def write(
@@ -132,6 +135,12 @@ class FrameOutcome:
     """The failure behind ``interrupted`` or ``ended``."""
     group_id: int | None = None
     """The group the frame was written to, or the one opened or reset on its behalf."""
+    namespace: tuple[str, ...] | None = None
+    """Set when the frame opened its group: the namespace the group went out on.
+
+    Under a supervised publisher that is the generation the group was opened on, so Group IDs from
+    different generations can be told apart.
+    """
 
 
 def _first_payload(frame: Frame) -> bytes:
@@ -780,7 +789,7 @@ class FrameWriter(Generic[F]):
             if self._drop_epoch != epoch:
                 # The overflow came as the open completed: the transport took the keyframe, but it will not arrive.
                 group.abort()
-                return FrameOutcome("dropped", group_id=group.group_id)
+                return FrameOutcome("dropped", group_id=group.group_id, namespace=group.namespace)
 
             # Held before the predicate runs, so a predicate that raises still has the group reset.
             self._group = group
@@ -791,16 +800,16 @@ class FrameWriter(Generic[F]):
 
                 if self._drop_epoch != epoch:
                     # A callback whose keyframe write ran at once overflowed the backlog, which reset this group.
-                    return FrameOutcome("dropped", group_id=group.group_id)
+                    return FrameOutcome("dropped", group_id=group.group_id, namespace=group.namespace)
 
             if self._stale(frame):
                 # Opening the group took long enough that its keyframe is too old: a reset costs less than a late GOP.
                 self._recovering = True
-                reset = self._reset_group()
+                self._reset_group()
                 self._need_keyframe()
-                return FrameOutcome("stale", group_id=reset)
+                return FrameOutcome("stale", group_id=group.group_id, namespace=group.namespace)
 
-            return FrameOutcome("sent", group_id=group.group_id)
+            return FrameOutcome("sent", group_id=group.group_id, namespace=group.namespace)
 
         if self._group is None:
             # No demand when the GOP started, or the group was lost: wait for the next keyframe.
@@ -905,17 +914,17 @@ class FrameWriter(Generic[F]):
                 # Opening the group took long enough that the frame is too old; a reset costs less
                 # than a late frame.
                 group.abort()
-                return FrameOutcome("stale", group_id=group.group_id)
+                return FrameOutcome("stale", group_id=group.group_id, namespace=group.namespace)
 
             await group.close()
         except RelayError as error:
             group.abort()
-            return self._failed(error, group_id=group.group_id)
+            return dataclasses.replace(self._failed(error, group_id=group.group_id), namespace=group.namespace)
         except BaseException:
             group.abort()
             raise
 
-        return FrameOutcome("sent", group_id=group.group_id)
+        return FrameOutcome("sent", group_id=group.group_id, namespace=group.namespace)
 
     # ------------------------------------------------------------------ failures
 
@@ -929,6 +938,23 @@ class FrameWriter(Generic[F]):
         return FrameOutcome("interrupted", error=error, group_id=group_id)
 
 
+DocumentBuilder: TypeAlias = Callable[[tuple[str, ...]], bytes]
+"""Builds a document for one relay subscription from the namespace it arrived on.
+
+Each subscription then gets a document naming where it is served: under a supervised publisher, the
+generation its group goes out on. Called for each write, synchronously, with the namespace of the
+group the document goes out in. An exception, or a result that is not bytes-like, ends ``serve()``
+with that failure.
+"""
+
+
+def _document_of(document: object) -> bytes | DocumentBuilder:
+    """A document as a service keeps it: bytes copied now, a builder as given."""
+    if callable(document):
+        return document  # ty: ignore[invalid-return-type]  # any callable is taken as a builder
+    return payload_bytes(document)
+
+
 class CatalogService:
     """Serve a state-shaped track: send its document on every relay subscription.
 
@@ -939,13 +965,19 @@ class CatalogService:
     to serve from cache. A write that fails while the track stays open is retried after
     ``retry_delay`` seconds for as long as demand remains, keeping only this document.
     A failure that ends the track ends the service.
+
+    ``document`` may instead be a :data:`DocumentBuilder`: each relay subscription then gets the
+    document it builds from the namespace the subscription arrived on, such as a catalog naming a
+    supervised publisher's generation::
+
+        CatalogService(writer, lambda namespace: build_msf_catalog(namespace, video=video))
     """
 
     __slots__ = ("_service",)
 
-    def __init__(self, track: _TrackWriter, document: bytes, *, retry_delay: float = 1.0) -> None:
+    def __init__(self, track: _TrackWriter, document: bytes | DocumentBuilder, *, retry_delay: float = 1.0) -> None:
         # The document service's loop with a document that never changes, as in the TypeScript SDK.
-        self._service = DocumentService(track, payload_bytes(document), retry_delay=retry_delay)
+        self._service = DocumentService(track, _document_of(document), retry_delay=retry_delay)
 
     @property
     def sends(self) -> int:
@@ -979,13 +1011,19 @@ class DocumentService:
     The msf-01 media timeline is this shape: each new entry is a new independent document. One service
     serves one broadcast; a supervised publisher's next generation registers a new track and a new
     service.
+
+    ``document`` and each :meth:`update` may be a :data:`DocumentBuilder` instead of bytes, as
+    :class:`CatalogService` takes: each relay subscription then gets the document it builds from the
+    namespace the subscription arrived on.
     """
 
     __slots__ = ("_document", "_due", "_failures", "_retry_delay", "_sends", "_track", "_wake")
 
-    def __init__(self, track: _TrackWriter, document: bytes | None = None, *, retry_delay: float = 1.0) -> None:
+    def __init__(
+        self, track: _TrackWriter, document: bytes | DocumentBuilder | None = None, *, retry_delay: float = 1.0
+    ) -> None:
         # Arguments first, as everywhere in the SDK: a bad document never reaches the track.
-        self._document = None if document is None else payload_bytes(document)
+        self._document = None if document is None else _document_of(document)
 
         if isinstance(retry_delay, bool) or not isinstance(retry_delay, int | float):
             raise TypeError("retry_delay must be a number of seconds")
@@ -1002,8 +1040,8 @@ class DocumentService:
 
     @property
     def document(self) -> bytes | None:
-        """The latest document, or ``None`` before the first."""
-        return self._document
+        """The latest document, or ``None`` before the first and while the latest is a :data:`DocumentBuilder`."""
+        return self._document if isinstance(self._document, bytes) else None
 
     @property
     def sends(self) -> int:
@@ -1015,9 +1053,12 @@ class DocumentService:
         """Writes that failed while the track stayed open, each followed by a retry or by lost demand."""
         return self._failures
 
-    def update(self, document: bytes) -> None:
-        """Replace the document, and send it if the relay is subscribed. Returns at once."""
-        self._document = payload_bytes(document)
+    def update(self, document: bytes | DocumentBuilder) -> None:
+        """Replace the document, and send it if the relay is subscribed. Returns at once.
+
+        A :data:`DocumentBuilder` builds each subscription's document from the namespace it is served on.
+        """
+        self._document = _document_of(document)
         self._due = True
         self._wake.set()
 
@@ -1060,7 +1101,12 @@ class DocumentService:
             document = self._document
 
             try:
-                await self._track.write(document)
+                if isinstance(document, bytes):
+                    await self._track.write(document)
+                else:
+                    await self._write_built(document)
+            except _BuildFailure as failure:
+                raise failure.error from None
             except RelayError as error:
                 if _retired(self._track, error):
                     raise
@@ -1081,6 +1127,33 @@ class DocumentService:
                     return
             else:
                 self._sends += 1
+
+    async def _write_built(self, build: DocumentBuilder) -> None:
+        """Send one document built for the namespace its group goes out on.
+
+        The group is opened first, because only it says where it goes: a supervised track can move to
+        another generation between any check and the write.
+        """
+        group = await self._track.open_group()
+        try:
+            try:
+                document = payload_bytes(build(group.namespace))
+            except Exception as error:
+                # The application's failure, never retried as a transport one, even when it is a RelayError.
+                raise _BuildFailure(error) from error
+            await group.write(document)
+            await group.close()
+        except BaseException:
+            group.abort()
+            raise
+
+
+class _BuildFailure(Exception):
+    """A document builder's own failure, which ends the service with the builder's error."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
 
 
 class _Missing:
@@ -1651,6 +1724,7 @@ def _check_microseconds(value: object, name: str) -> None:
 
 __all__ = [
     "CatalogService",
+    "DocumentBuilder",
     "DocumentService",
     "Frame",
     "FrameOutcome",
