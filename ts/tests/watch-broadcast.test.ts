@@ -586,6 +586,58 @@ describe('watchBroadcast without a relay', () => {
     ).toMatchObject({ namespace: NAMESPACE, generations: true });
   });
 
+  it('plays the first audio alternate a decoder can be configured for', async () => {
+    const fake = fakeSubscriber();
+    const context = new GestureContext();
+    await context.resume();
+    const { watcher } = watch(fake.subscriber, { audio: { context: context as unknown as AudioContext } });
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(
+      catalogKey,
+      buildMsfCatalog({
+        namespace: NAMESPACE,
+        media: [
+          video('video', 640, 360),
+          { role: 'audio', name: 'audio-surround', channelConfig: '5.1', altGroup: 2 },
+          { role: 'audio', name: 'audio', channelConfig: '2', altGroup: 2 },
+        ],
+      }),
+    );
+    expect(watcher.feed('main')?.hasAudio).toBe(true);
+    expect(fake.log.filter((line) => line.includes('/main/audio'))).toEqual([
+      expect.stringMatching(/\/main\/audio audio$/),
+    ]);
+  });
+
+  it('creates nothing after the application closes the watcher from an event', () => {
+    const fake = fakeSubscriber();
+    let watcher: ReturnType<typeof watchBroadcast> | undefined;
+    ({ watcher } = watch(fake.subscriber, {
+      onEvent: (event) => {
+        if (event.type === 'feed-state' && event.state === 'loading') watcher?.close();
+      },
+    }));
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(catalogKey, buildMsfCatalog({ namespace: NAMESPACE, media: [video('video', 640, 360)] }));
+    expect(watcher.closed).toBe(true);
+    expect(fake.wants.size).toBe(0);
+    expect(fake.log.some((line) => line.includes('/main/video'))).toBe(false);
+  });
+
+  it('applies the gain a second play passes', async () => {
+    const fake = fakeSubscriber();
+    const context = new GestureContext();
+    await context.resume();
+    const audioOptions = { context: context as unknown as AudioContext };
+    const { watcher } = watch(fake.subscriber, { audio: audioOptions });
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    fake.deliver(catalogKey, buildMsfCatalog({ namespace: NAMESPACE, media: [video('video', 640, 360), audio] }));
+    const main = watcher.feed('main');
+    expect(() => main?.play({ audio: { ...audioOptions, gain: -1 } })).toThrow(RangeError);
+    main?.play({ render: () => {}, audio: { ...audioOptions, gain: 0 } });
+    expect(main?.gain).toBe(0);
+  });
+
   it('fails the broadcast when the first catalog does not parse', () => {
     const fake = fakeSubscriber();
     const { watcher, events } = watch(fake.subscriber);

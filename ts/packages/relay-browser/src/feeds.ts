@@ -75,8 +75,11 @@ export function feedsOf(tracks: readonly MsfCatalogTrack[]): FeedLayout[] {
     }
     const video = media.filter((track): track is MsfVideoCatalogTrack => track.kind === 'video');
     if (video.length > 0 && !feed.video) feed.video = video;
-    const audio = media.find((track): track is MsfAudioCatalogTrack => track.kind === 'audio');
-    if (audio && !feed.audio && audioChoice(audio)) feed.audio = audio;
+    // The first audio track a decoder can be configured for: an alternate the browser cannot play does not hide the next.
+    const audio = media.find(
+      (track): track is MsfAudioCatalogTrack => track.kind === 'audio' && audioChoice(track) !== undefined,
+    );
+    if (audio && !feed.audio) feed.audio = audio;
   }
   const feeds: FeedLayout[] = [];
   const taken = new Set<string>();

@@ -323,6 +323,8 @@ interface VideoRun {
   readonly handlers: WantHandlers;
   /** The player's `stats.decoded` at its last decoder failure: none since means the new decoder decoded nothing. */
   decodedAtFailure: number;
+  /** The choice whose config the player decodes with. */
+  configured: VideoChoice;
 }
 
 interface AudioRun {
@@ -473,9 +475,18 @@ export function watchBroadcast(
 
   const anyPlaying = () => feeds.some((feed) => feed.playing);
 
+  /** Moves a playing feed's position up to the clock's; it holds still while the feed is not playing. */
+  const updatePosition = (feed: Feed) => {
+    const playing = feed.playing;
+    if (playing?.originUs === undefined || feed.state !== 'playing') return;
+    const position = clock.position();
+    if (position !== undefined) feed.positionUs = Math.max(feed.positionUs ?? 0, position - playing.originUs);
+  };
+
   const tick = () => {
     const now = performance.now();
     for (const feed of feeds) {
+      updatePosition(feed);
       const playing = feed.playing;
       if (!playing?.video || feed.state !== 'playing') continue;
       if (now - playing.lastShownMs > STALL_AFTER_MS) {
@@ -509,6 +520,7 @@ export function watchBroadcast(
       emit({ type: 'frame-size', feed: feed.layout.name, width, height });
     }
     if (feed.state !== 'playing') setFeedState(feed, 'playing');
+    else updatePosition(feed);
   };
 
   const onVideoError = (feed: Feed, run: VideoRun, cause: unknown) => {
@@ -553,10 +565,16 @@ export function watchBroadcast(
       player,
       reader,
       decodedAtFailure: 0,
+      configured: choice,
       handlers: {
         ...reader,
         onSubscribed: (info, context) => {
           reader.onSubscribed(info, context);
+          // A move to another namespace subscribes afresh rather than switching: decode the new track with its config.
+          if (context.track === run.choice.track.name && run.configured !== run.choice) {
+            run.configured = run.choice;
+            player.configure(run.choice.config);
+          }
           setActive(feed, context.track);
         },
         onRestarted: () => {
@@ -568,7 +586,10 @@ export function watchBroadcast(
           reader.onSwitched(info);
           // A rendition switch or a follow of a revision cuts over at the new track's keyframe: decode it with its own
           // config from there.
-          if (info.to.track === run.choice.track.name) player.configure(run.choice.config);
+          if (info.to.track === run.choice.track.name) {
+            run.configured = run.choice;
+            player.configure(run.choice.config);
+          }
           setActive(feed, info.to.track);
         },
         onError: (cause) => {
@@ -628,7 +649,10 @@ export function watchBroadcast(
         run.handlers,
       );
     } else if (!sameDecoding(desired.track, current.track)) {
+      run.configured = desired;
       run.player.configure(desired.config);
+    } else if (run.configured === current) {
+      run.configured = desired;
     }
   };
 
@@ -657,6 +681,18 @@ export function watchBroadcast(
     run.input?.remove();
   };
 
+  /** The feed's audio fails for good: a feed with video plays on without it, a feed without video errors. */
+  const failAudio = (feed: Feed, playing: Playing, kind: BroadcastErrorKind, cause: unknown) => {
+    if (!playing.video) {
+      feedError(feed, kind, true, cause);
+      return;
+    }
+    if (playing.audioRun) stopAudio(feed, playing.audioRun);
+    playing.audioRun = undefined;
+    playing.audioFailed = true;
+    emit({ type: 'error', feed: feed.layout.name, kind, fatal: false, error: cause });
+  };
+
   const syncAudio = (feed: Feed, playing: Playing) => {
     const choice = feed.layout.audio;
     const audio = playing.audio;
@@ -674,11 +710,12 @@ export function watchBroadcast(
       playing.audioRun = undefined;
     }
     setWaiting(feed, !!output && !output.running);
+    // The application's handler may have paused the feed or closed the watcher.
+    if (closed || feed.playing !== playing) return;
     if (!output || !choice || !output.running || playing.audioFailed) return;
     output.start();
     if (output.status.state === 'failed') {
-      playing.audioFailed = true;
-      emit({ type: 'error', feed: feed.layout.name, kind: 'audio', fatal: false, error: output.status.error });
+      failAudio(feed, playing, 'audio', output.status.error);
       return;
     }
     let run = playing.audioRun;
@@ -698,14 +735,7 @@ export function watchBroadcast(
         {
           ...reader,
           onError: (cause) => {
-            if (playing.audioRun !== started) return;
-            // A feed with video plays on without its audio.
-            if (playing.video) {
-              stopAudio(feed, started);
-              playing.audioRun = undefined;
-              playing.audioFailed = true;
-              emit({ type: 'error', feed: feed.layout.name, kind: 'refused', fatal: false, error: cause });
-            } else feedError(feed, 'refused', true, cause);
+            if (playing.audioRun === started) failAudio(feed, playing, 'refused', cause);
           },
         },
       );
@@ -715,7 +745,12 @@ export function watchBroadcast(
       clock,
       decoderConfig: choice.config,
       gain: feed.gain,
-      onError: (cause) => emit({ type: 'error', feed: feed.layout.name, kind: 'decode', fatal: false, error: cause }),
+      onError: (cause) => {
+        if (playing.audioRun !== run) return;
+        // A decoder that refuses the config refuses it every time; anything else is played through.
+        if (errorName(cause) === 'NotSupportedError') failAudio(feed, playing, 'unsupported', cause);
+        else emit({ type: 'error', feed: feed.layout.name, kind: 'decode', fatal: false, error: cause });
+      },
     });
     run.hold.release(run.input.push);
     // A feed without video is playing once its audio is.
@@ -751,6 +786,7 @@ export function watchBroadcast(
   function stopPlayback(feed: Feed) {
     const playing = feed.playing;
     if (!playing) return;
+    updatePosition(feed);
     feed.lastStats = { ...statsOf(feed), video: playing.video && { ...playing.video.player.stats } };
     feed.playing = undefined;
     if (playing.video) stopVideo(feed, playing.video);
@@ -767,7 +803,7 @@ export function watchBroadcast(
     if (playOptions.rendition !== undefined) select(feed, playOptions.rendition);
     const render = playOptions.render;
     const audio = playOptions.audio;
-    if (audio?.gain !== undefined) feed.gain = audio.gain;
+    if (audio?.gain !== undefined) feed.api.gain = audio.gain;
     let playing = feed.playing;
     if (!playing) {
       // The first feed to play starts the broadcast's clock afresh; later ones join it, so they stay in sync.
@@ -787,6 +823,8 @@ export function watchBroadcast(
       feed.playing = playing;
       feed.positionUs = undefined;
       setFeedState(feed, 'loading');
+      // The application's handler may have paused the feed or closed the watcher.
+      if (closed || feed.playing !== playing) return;
     } else {
       playing.render = render;
       if (playing.audio?.context !== audio?.context) playing.audioFailed = false;
@@ -843,13 +881,7 @@ export function watchBroadcast(
           return feed.waitingForGesture;
         },
         get positionUs() {
-          const playing = feed.playing;
-          if (playing?.originUs !== undefined && feed.state === 'playing') {
-            const position = clock.position();
-            if (position !== undefined) {
-              feed.positionUs = Math.max(feed.positionUs ?? 0, position - playing.originUs);
-            }
-          }
+          updatePosition(feed);
           return feed.positionUs;
         },
         get gain() {
