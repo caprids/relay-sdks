@@ -1,5 +1,5 @@
 {
-  "source": "LOC draft-04, MSF draft-01; derived from the Python Video.js example and Video.js media/moq. Boundary cases derived from encoding rules. Numeric inputs and LOC integer values are decimal strings; catalog json is the exact expected UTF-8 document. parsed is what both catalog readers return for a json document: camelCase fields, a kind on every track ('video' or 'audio' only for that role with a non-empty codec, else 'other'), namespaces as tuples, init data as hex, absent optional fields omitted. Every catalogs document must read back as its parsed value with the input namespace as the catalog namespace; endCatalogs are msf-01 \u00a711.3 end-of-broadcast documents, read back the same way; catalogReads are parse-only documents from other producers or edge cases, and where one has groups, groupMsfTracks / group_msf_tracks must return those sets (render group, alternate group, member names) in that order; catalog media entries name their role, and their renderGroup and altGroup are decimal strings (issue #351); catalogReadErrors must be rejected by both readers. Media Timeline vectors (msf-01 \u00a77, issue #291): timelineEntries map a broadcast-timeline timestamp, a location and an optional wall-clock time that defaults to the timestamp (decimal strings) to one record; timelines are records in, exact json out, read back as the same records; timelineReads are parse-only payloads; timelineEntryErrors, timelineErrors and timelineReadErrors must be rejected by both languages. Records are written as msf-01 writes them, [mediaTimeMs, [group, object], wallclockMs], with plain JSON numbers. locTimestamps (issue #290) read an object's LOC Timestamp in microseconds from its properties ([type, decimal value] pairs) and optional track properties (never the catalog's timescale, which MSF does not tie to the LOC Timestamp); timestampUs null means no usable Timestamp. Transcript vectors (issue #320): transcriptSegments build one segment from decimal-string inputs into exact json; transcriptSegmentReads are parse-only payloads, parsed with decimal strings; transcriptSegmentErrors and transcriptSegmentReadErrors must be rejected by both languages. transcripts run steps against an empty Transcript: apply a segment (and whether it changed anything) or cut an interrupt's range at an optional playout position, then compare every line held and the seqs shown at each position (null: idle); transcriptCutErrors must be rejected.",
+  "source": "LOC draft-04, MSF draft-01; derived from the Python Video.js example and Video.js media/moq. Boundary cases derived from encoding rules. Numeric inputs and LOC integer values are decimal strings; catalog json is the exact expected UTF-8 document. parsed is what both catalog readers return for a json document: camelCase fields, a kind on every track ('video' or 'audio' only for that role with a non-empty codec, else 'other'), namespaces as tuples, init data as hex, absent optional fields omitted. Every catalogs document must read back as its parsed value with the input namespace as the catalog namespace; endCatalogs are msf-01 \u00a711.3 end-of-broadcast documents, read back the same way; catalogReads are parse-only documents from other producers or edge cases, and where one has groups, groupMsfTracks / group_msf_tracks must return those sets (render group, alternate group, member names) in that order; catalog media entries name their role, and their renderGroup and altGroup are decimal strings (issue #351); catalogReadErrors must be rejected by both readers. Media Timeline vectors (msf-01 \u00a77, issue #291): timelineEntries map a broadcast-timeline timestamp, a location and an optional wall-clock time that defaults to the timestamp (decimal strings) to one record; timelines are records in, exact json out, read back as the same records; timelineReads are parse-only payloads; timelineEntryErrors, timelineErrors and timelineReadErrors must be rejected by both languages. Records are written as msf-01 writes them, [mediaTimeMs, [group, object], wallclockMs], with plain JSON numbers. locTimestamps (issue #290) read an object's LOC Timestamp in microseconds from its properties ([type, decimal value] pairs) and optional track properties (never the catalog's timescale, which MSF does not tie to the LOC Timestamp); timestampUs null means no usable Timestamp. Transcript vectors (issue #320): transcriptSegments build one segment from decimal-string inputs into exact json; transcriptSegmentReads are parse-only payloads, parsed with decimal strings; transcriptSegmentErrors and transcriptSegmentReadErrors must be rejected by both languages. transcripts run steps against an empty Transcript: apply a segment (and whether it changed anything) or cut an interrupt's range at an optional playout position, then compare every line held and the seqs shown at each position (null: idle); transcriptCutErrors must be rejected. trackReplacements (issue #671, media-layer.md \"Following a revision\"): findReplacementTrack / find_replacement_track take current and tracks (catalog tracks reduced to namespace, name, role, renderGroup and altGroup, absent fields omitted) and return the index in tracks of the replacement, or null for none.",
   "catalogs": [
     {
       "name": "h264-opus",
@@ -4540,6 +4540,517 @@
         "untilUs": "5"
       },
       "positionUs": "-1"
+    }
+  ],
+  "trackReplacements": [
+    {
+      "name": "still listed",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "audio",
+        "role": "audio",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "audio",
+          "role": "audio",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "audio-2",
+          "role": "audio",
+          "renderGroup": 1
+        }
+      ],
+      "replacement": null
+    },
+    {
+      "name": "a rendition follows its own revision, not the sibling listed first",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video-360p",
+        "role": "video",
+        "renderGroup": 1,
+        "altGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-720p",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-360p-2",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        }
+      ],
+      "replacement": 1
+    },
+    {
+      "name": "a rendition without a revision has no replacement",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video-360p",
+        "role": "video",
+        "renderGroup": 1,
+        "altGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-720p",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-180p",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        }
+      ],
+      "replacement": null
+    },
+    {
+      "name": "a lower revision of a rendition is not a replacement",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video-360p-3",
+        "role": "video",
+        "renderGroup": 1,
+        "altGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-360p-2",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-720p",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        }
+      ],
+      "replacement": null
+    },
+    {
+      "name": "a revision of a revision",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video-2",
+        "role": "video",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "audio-2",
+          "role": "audio",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-3",
+          "role": "video",
+          "renderGroup": 1
+        }
+      ],
+      "replacement": 1
+    },
+    {
+      "name": "revisions compare as numbers",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "audio-9",
+        "role": "audio",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "audio-10",
+          "role": "audio",
+          "renderGroup": 1
+        }
+      ],
+      "replacement": 0
+    },
+    {
+      "name": "the first higher revision listed",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "audio",
+        "role": "audio",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "audio-3",
+          "role": "audio",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "audio-2",
+          "role": "audio",
+          "renderGroup": 1
+        }
+      ],
+      "replacement": 0
+    },
+    {
+      "name": "a revision before an earlier track of the same role and render group",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video",
+        "role": "video",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "camera",
+          "role": "video",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-2",
+          "role": "video",
+          "renderGroup": 1
+        }
+      ],
+      "replacement": 1
+    },
+    {
+      "name": "a revision in another render group",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video",
+        "role": "video",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-2",
+          "role": "video",
+          "renderGroup": 2
+        }
+      ],
+      "replacement": 0
+    },
+    {
+      "name": "a feed's rendition revision",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "screen-video-720p",
+        "role": "video",
+        "renderGroup": 2,
+        "altGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "screen-video-360p",
+          "role": "video",
+          "renderGroup": 2,
+          "altGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "screen-video-720p-2",
+          "role": "video",
+          "renderGroup": 2,
+          "altGroup": 1
+        }
+      ],
+      "replacement": 1
+    },
+    {
+      "name": "a revision of another role is not a replacement",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video-360p",
+        "role": "video",
+        "renderGroup": 1,
+        "altGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-360p-2",
+          "role": "audio",
+          "renderGroup": 1,
+          "altGroup": 1
+        }
+      ],
+      "replacement": null
+    },
+    {
+      "name": "a revision in another namespace is not a replacement",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video-360p",
+        "role": "video",
+        "renderGroup": 1,
+        "altGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "other"
+          ],
+          "name": "video-360p-2",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        },
+        {
+          "namespace": [
+            "room",
+            "x"
+          ],
+          "name": "video-360p-2",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        }
+      ],
+      "replacement": null
+    },
+    {
+      "name": "a rendition name is not a revision",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video",
+        "role": "video",
+        "renderGroup": 1,
+        "altGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video-360p",
+          "role": "video",
+          "renderGroup": 1,
+          "altGroup": 1
+        }
+      ],
+      "replacement": null
+    },
+    {
+      "name": "without an altGroup, the first track of the same role and render group",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "audio",
+        "role": "audio",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "video",
+          "role": "video",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "speech",
+          "role": "audio",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "speech-2",
+          "role": "audio",
+          "renderGroup": 1
+        }
+      ],
+      "replacement": 1
+    },
+    {
+      "name": "without an altGroup, another render group is not a replacement",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "audio",
+        "role": "audio",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "speech",
+          "role": "audio",
+          "renderGroup": 2
+        }
+      ],
+      "replacement": null
+    },
+    {
+      "name": "without render groups, a track without one",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "audio",
+        "role": "audio"
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "speech",
+          "role": "audio",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "speech-2",
+          "role": "audio"
+        }
+      ],
+      "replacement": 1
+    },
+    {
+      "name": "a same-named track in another namespace does not count as still listed",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "audio",
+        "role": "audio",
+        "renderGroup": 1
+      },
+      "tracks": [
+        {
+          "namespace": [
+            "other"
+          ],
+          "name": "audio",
+          "role": "audio",
+          "renderGroup": 1
+        },
+        {
+          "namespace": [
+            "room"
+          ],
+          "name": "audio-2",
+          "role": "audio",
+          "renderGroup": 1
+        }
+      ],
+      "replacement": 1
+    },
+    {
+      "name": "an empty catalog",
+      "current": {
+        "namespace": [
+          "room"
+        ],
+        "name": "video",
+        "role": "video",
+        "renderGroup": 1
+      },
+      "tracks": [],
+      "replacement": null
     }
   ]
 }

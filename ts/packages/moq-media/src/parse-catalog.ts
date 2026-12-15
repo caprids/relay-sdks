@@ -298,22 +298,42 @@ export function groupMsfTracks(tracks: readonly MsfCatalogTrack[]): MsfTrackGrou
   return groups;
 }
 
+/** A track name's base name and revision: `video-360p-2` is revision 2 of `video-360p`, and a name without a trailing
+ * `-<n>` is revision 1 of itself. */
+function trackRevision(name: string): { base: string; revision: bigint } {
+  const match = /^(.+)-([0-9]+)$/s.exec(name);
+  return match ? { base: match[1]!, revision: BigInt(match[2]!) } : { base: name, revision: 1n };
+}
+
 /**
  * The track in a newer catalog that replaces `current`, a track of an older one: a publisher that replaces a track
  * lists a new name in its place (msf-01 §5.3: a changed track is a new Namespace|Name tuple), as a voice agent does to
- * interrupt its own reply. `undefined` while the catalog still lists `current`'s namespace and name; otherwise the
- * first track listed with `current`'s namespace, role and render group, or `undefined` when there is none (the track
- * was removed, not replaced).
+ * interrupt its own reply. `undefined` while the catalog still lists `current`'s namespace and name. Otherwise, in
+ * this order:
+ *
+ * 1. the first track listed with `current`'s namespace and role whose name is `current`'s base name (its name without
+ *    a trailing `-<n>`) followed by a higher revision: `video-360p` → `video-360p-2`, `audio-2` → `audio-3`;
+ * 2. when `current` has no `altGroup`, the first track listed with `current`'s namespace, role and render group, for
+ *    publishers that name replacements another way;
+ * 3. otherwise `undefined`: the track was removed, not replaced. A rendition (a track with an `altGroup`) never
+ *    resolves to a sibling.
  */
 export function findReplacementTrack(
   current: MsfCatalogTrack,
   tracks: readonly MsfCatalogTrack[]
 ): MsfCatalogTrack | undefined {
-  const sameNamespace = (track: MsfCatalogTrack) =>
-    track.namespace.length === current.namespace.length &&
-    track.namespace.every((field, index) => field === current.namespace[index]);
-  if (tracks.some((track) => sameNamespace(track) && track.name === current.name)) return undefined;
-  return tracks.find(
-    (track) => sameNamespace(track) && track.role === current.role && track.renderGroup === current.renderGroup
+  const here = tracks.filter(
+    (track) =>
+      track.namespace.length === current.namespace.length &&
+      track.namespace.every((field, index) => field === current.namespace[index])
   );
+  if (here.some((track) => track.name === current.name)) return undefined;
+  const { base, revision } = trackRevision(current.name);
+  const revised = here.find((track) => {
+    if (track.role !== current.role) return false;
+    const next = trackRevision(track.name);
+    return next.base === base && next.revision > revision;
+  });
+  if (revised !== undefined || current.altGroup !== undefined) return revised;
+  return here.find((track) => track.role === current.role && track.renderGroup === current.renderGroup);
 }
