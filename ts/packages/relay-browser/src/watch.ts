@@ -317,10 +317,9 @@ export interface WatchBroadcastOptions {
    *
    * If you are building a video call, leave it on; if you are building a player for a live stream, turn it off.
    *
-   * A track counts as behind once its frames have arrived late for `min(1 s, target latency / 2)`, taken from the
-   * playout clock when the feed starts playing. It stays below the target latency, so the watcher catches up before
-   * the clock would re-anchor on the late frames. A broadcast with keyframes less than a second apart lowers the
-   * clock's target latency below 2 s once playing, and there a re-anchor can still come first.
+   * A track counts as behind once its frames have arrived late for `min(1 s, target latency / 2)`, read from the
+   * playout clock's current target latency, which follows the broadcast's keyframe interval. It stays below the
+   * target latency, so the watcher catches up before the clock would re-anchor on the late frames.
    */
   catchUp?: boolean;
   /** Shorthand: play the first feed with video, with this `render`, as soon as the catalog lists it. */
@@ -390,8 +389,6 @@ interface Playing {
   originUs: number | undefined;
   lastShownMs: number;
   size: { width: number; height: number } | undefined;
-  /** The sequencers' `catchUpAfterUs`, set when the feed starts playing, or `undefined` with `catchUp: false`. */
-  catchUpAfterUs: number | undefined;
 }
 
 interface Feed {
@@ -519,9 +516,14 @@ export function watchBroadcast(
     generations: generations && sameNamespace(track.namespace, root),
   });
 
-  /** The sequencer option that turns catch-up on, or nothing with `catchUp: false`. */
-  const catchUpOf = (playing: Playing) =>
-    playing.catchUpAfterUs === undefined ? {} : { catchUpAfterUs: playing.catchUpAfterUs };
+  /**
+   * The sequencer option that turns catch-up on, or nothing with `catchUp: false`. Half the clock's current target
+   * latency, at most 1 s: below the target latency, so a track catches up before the clock re-anchors on its late
+   * frames, however short the keyframe interval makes the target.
+   */
+  const catchUpOption = catchUp
+    ? { catchUpAfterUs: (targetLatencyUs: number) => Math.min(1_000_000, targetLatencyUs / 2) }
+    : {};
 
   const restarted = (feed: Feed, media: 'video' | 'audio', reason: RestartReason) => {
     if (reason === 'catch-up') feed.catchUps++;
@@ -611,7 +613,7 @@ export function watchBroadcast(
       },
       onError: (cause) => onVideoError(feed, run, cause),
     });
-    const reader = createFrameReader(createFrameSequencer({ clock, ...catchUpOf(playing) }), {
+    const reader = createFrameReader(createFrameSequencer({ clock, ...catchUpOption }), {
       onFrame: player.push,
       onCatchUp: () => scope.catchUp(key),
     });
@@ -778,7 +780,7 @@ export function watchBroadcast(
     if (!run) {
       const key = `${feed.layout.name}/audio`;
       const hold = createFrameHold<SequencedFrame>();
-      const reader = createFrameReader(createFrameSequencer({ clock, grouping: 'frame', ...catchUpOf(playing) }), {
+      const reader = createFrameReader(createFrameSequencer({ clock, grouping: 'frame', ...catchUpOption }), {
         onFrame: hold.push,
         onCatchUp: () => scope.catchUp(key),
       });
@@ -881,8 +883,6 @@ export function watchBroadcast(
         originUs: undefined,
         lastShownMs: performance.now(),
         size: undefined,
-        // Below the clock's target latency, so a track catches up before the clock re-anchors on its late frames.
-        catchUpAfterUs: catchUp ? Math.min(1_000_000, clock.targetLatencyUs / 2) : undefined,
       };
       feed.playing = playing;
       feed.positionUs = undefined;

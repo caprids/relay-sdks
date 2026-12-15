@@ -2712,7 +2712,11 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     the target latency (while no audio report paces the clock) resyncs at once, as a frame that
     ends a silence does (below), and that resync does not re-arm it either. The TypeScript reader calls `onCatchUp`, whose owner replaces the subscription at the
     live edge (a want's [catch-up](#supervised-subscriber)). Set it below the target latency, or a
-    resync re-anchors on the late frames first.
+    resync re-anchors on the late frames first. In TypeScript it may be a function of the clock's
+    current target latency, read at each poll and held to the same rules, so it can follow a target
+    that the keyframe interval lowers. A poll judges it before the resync, and after
+    `catchUp: true` the replacement has the target latency less the threshold before a resync falls
+    back, even when a dropped target had made the resync overdue.
 - A delivered frame whose group ID is more than one past the previous delivered frame's carries
   `missingGroups` (TypeScript only): the inclusive range of group IDs of which nothing was
   delivered, whether never received, reset, or dropped as late or behind. It is the gap report an
@@ -2971,8 +2975,8 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   `findReplacementTrack`, and the selection moves with it.
 - A want restart resets the video player. A decoder `DataError` is reported as recoverable. A `NotSupportedError`, or a
   failure with no frame decoded since the last one, stops the feed (`errored`); `play` again retries it.
-- With `catchUp` (default `true`), each media track's sequencer gets `catchUpAfterUs = min(1 s, target latency / 2)`,
-  from the clock's target latency when the feed starts playing, and its `onCatchUp` calls the subscriber's
+- With `catchUp` (default `true`), each media track's sequencer gets `catchUpAfterUs = (t) => min(1 s, t / 2)`, of the
+  clock's current target latency at each poll, and its `onCatchUp` calls the subscriber's
   `catchUp(key)`. With `catchUp: false` the sequencers have no catch-up, and a late track resyncs. Every want restart
   of a feed's track is a `restart` event with the subscriber's reason; one with reason `'catch-up'` also counts in
   `stats.catchUps`.

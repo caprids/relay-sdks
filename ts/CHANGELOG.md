@@ -26,6 +26,12 @@ each section says what changed and what to do about it. How to cut a release is 
   its decoding changed. With `presence`, your document is published with a `media` key holding each kind's state.
   Microphone capture (`captureMicrophone`), `voiceConstraints` and `voiceEncoderConfig` are exported on their own.
   `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch` import one half alone.
+- `@caprid/moq-media`: the frame sequencer's `catchUpAfterUs` also takes a function of the clock's current target
+  latency, `(targetLatencyUs) => us`, read at each poll. The target latency follows the keyframe interval, and a
+  fixed threshold above it never fires, because the sequencer resyncs on the late frames first. Pass
+  `(t) => Math.min(1_000_000, t / 2)` to stay below it. The function's result must be positive and finite, as the
+  number is; the sequencer calls it once when created to check it. `watchBroadcast` uses this, so it catches up with
+  keyframes less than a second apart too.
 - `@caprid/moq-media`: `buildMsfCatalog` now fixes an H.264 level that the standard doesn't define. Chrome on macOS
   can encode small renditions with `level_idc` 1, and viewers' decoders refused the resulting `avc1.420001` codec
   string. The advertised avcC header, each SPS inside it and the codec string now carry the lowest level that fits the

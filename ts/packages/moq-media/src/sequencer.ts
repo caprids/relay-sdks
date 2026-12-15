@@ -69,10 +69,13 @@ export interface FrameSequencerBaseOptions {
    * relay's backlog, and restarts the sequencer. The replacement starts at the live edge: under frame grouping, until a
    * frame of it is judged against a position, one late by less than a quarter of the target latency (while no audio
    * report paces the clock) is the clock's offset, not a backlog, and resyncs at once without arming the catch-up
-   * again. Set it below the clock's target
-   * latency, or a resync re-anchors on the late frames first. Default: never. Positive and finite.
+   * again. Keep it below the clock's target latency, or a resync re-anchors on the late frames first. The target
+   * latency follows the keyframe interval, so a fixed number can end up above it; a function of the current target
+   * latency, `(targetLatencyUs) => us`, is read again at each poll that judges lateness, as
+   * `(t) => Math.min(1_000_000, t / 2)`. Default: never. Positive and finite, as is every value the function returns;
+   * the function is also called once with the clock's target latency when the sequencer is created, to check it.
    */
-  catchUpAfterUs?: number;
+  catchUpAfterUs?: number | ((targetLatencyUs: number) => number);
 }
 
 /**
@@ -240,8 +243,7 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
   let trackProperties: readonly KeyValuePair[] = options.trackProperties ?? [];
   const lateDropOption = optionalDuration(options.lateDropUs, 'lateDropUs', { infinite: true });
   const reorderWindowUs = optionalDuration(options.reorderWindowUs, 'reorderWindowUs') ?? 0;
-  const catchUpAfterUs = optionalDuration(options.catchUpAfterUs, 'catchUpAfterUs');
-  if (catchUpAfterUs === 0) throw new RangeError('catchUpAfterUs must be positive');
+  const catchUpAfterUs = catchUpThreshold(options.catchUpAfterUs, clock);
   if (keyframeGrouping && (lateDropOption !== undefined || reorderWindowUs > 0)) {
     throw new RangeError('lateDropUs and reorderWindowUs apply to frame grouping only');
   }
@@ -964,18 +966,24 @@ export function createFrameSequencer(options: FrameSequencerOptions): FrameSeque
       revisit();
       let waitUs: number | undefined;
       waitUs = keyframeGrouping ? pollKeyframes(frames) : pollFrames(frames);
-      waitUs = minWait(waitUs, resyncWait(frames));
       let catchUp = false;
-      // Judged at the latest late frame: lateness that stopped arriving (a talker who went quiet) is no backlog.
-      if (
-        catchUpAfterUs !== undefined &&
-        lateSinceUs !== undefined &&
-        !caughtUp &&
-        lateLatestUs - lateSinceUs >= catchUpAfterUs
-      ) {
+      // Judged at the latest late frame: lateness that stopped arriving (a talker who went quiet) is no backlog. Judged
+      // before the resync, which would deliver a late frame first.
+      const thresholdUs =
+        catchUpAfterUs !== undefined && lateSinceUs !== undefined && !caughtUp ? catchUpAfterUs() : undefined;
+      if (thresholdUs !== undefined && lateSinceUs !== undefined && lateLatestUs - lateSinceUs >= thresholdUs) {
         catchUp = true;
         caughtUp = true;
+        // The replacement gets as long before a resync as when the catch-up comes in time, the target latency less the
+        // threshold, even when a target that dropped mid-streak has made the resync overdue already.
+        if (starve !== undefined) {
+          const shiftUs = clock.localNow() - thresholdUs - starve.sinceLocalUs;
+          if (shiftUs > 0) {
+            starve = { ...starve, sinceUs: starve.sinceUs + shiftUs, sinceLocalUs: starve.sinceLocalUs + shiftUs };
+          }
+        }
       }
+      waitUs = minWait(waitUs, resyncWait(frames));
       // Held frames wait on deadlines that only exist once the clock has a position.
       if (waitUs === undefined && clock.position() === undefined && (groups.size > 0 || newestLate)) {
         waitUs = IDLE_RECHECK_US;
@@ -1010,6 +1018,29 @@ function timestampPlayout(value: boolean | TimestampPlayoutOptions | undefined) 
     leadUs = () => fixed;
   }
   return { horizonUs, leadUs };
+}
+
+/**
+ * `catchUpAfterUs` as a reading of the clock's current target latency, `undefined` when off. A function's result is
+ * held to the number form's rules, at creation and at every read.
+ */
+function catchUpThreshold(
+  value: FrameSequencerBaseOptions['catchUpAfterUs'],
+  clock: PlayoutClock
+): (() => number) | undefined {
+  if (typeof value === 'function') {
+    const read = () => {
+      const us = optionalDuration(value(clock.targetLatencyUs), 'catchUpAfterUs()');
+      if (us === undefined) throw new TypeError('catchUpAfterUs() must return a number');
+      if (us === 0) throw new RangeError('catchUpAfterUs() must return a positive number');
+      return us;
+    };
+    read();
+    return read;
+  }
+  const fixed = optionalDuration(value, 'catchUpAfterUs');
+  if (fixed === 0) throw new RangeError('catchUpAfterUs must be positive');
+  return fixed === undefined ? undefined : () => fixed;
 }
 
 /** An optional duration option in microseconds: not negative, and finite unless `infinite` allows it. */

@@ -842,6 +842,16 @@ package, so the reader takes the sequencer as an argument.
   across a layer change through none (video-mid, unwanted, then video-hi wanted) judged video-hi's
   groups, about 150 below video-mid's, as behind, and dropped all 8,427 of its frames for 5 min
   until they passed (call wxj-qbcb-amj, 2026-12-03).
+- **Catch-up (TypeScript only).** A resync re-anchors on the newest late frames and leaves the relay's
+  backlog in place, so the delay behind a stall becomes lasting latency. With `catchUpAfterUs`, a sequencer whose frames keep arriving late with
+  none delivered for that long asks its owner to replace the subscription at the live edge instead,
+  which drops the backlog. The threshold has to stay below the target latency, or the resync comes
+  first. Since the target latency follows the keyframe interval, `catchUpAfterUs` is a number or a
+  function of the current target latency, read at each poll and held to the same rules (positive,
+  finite) (#682). A poll judges the catch-up before the resync, and the replacement then has the target
+  latency less the threshold before a resync falls back, even when a dropped target had made the
+  resync overdue. Python's sequencer
+  has no catch-up.
 
 Measured live on 2026-10-15: the A/V test (`mise run ts:test:av-sync`) in Chromium 147 against
 `sjc.relay.mux.global`, through a UDP impairment proxy that, 4 s into playback, either blacked out
@@ -2278,13 +2288,12 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     suits one-to-many viewing such as a broadcast or watch-along stream, where continuity matters more
     than being live. The Video.js-style player usually wants this.
   - Building a video call: leave it on. Building a player for a live stream: turn it off.
-  - Each media track's sequencer gets `catchUpAfterUs = min(1 s, target latency / 2)`, from the
-    clock's target latency when the feed starts playing. It has to stay below the target latency,
+  - Each media track's sequencer gets `catchUpAfterUs = (t) => min(1 s, t / 2)`, read from the
+    clock's current target latency `t` at each poll. It has to stay below the target latency,
     because a sequencer that starves for the target latency resyncs, and a resync re-anchors on the
-    late frames before a catch-up can drop them (`catchUpAfterUs` in `sequencer.ts`). The clock starts
-    at a 2 s target, so the threshold is 1 s. A broadcast whose keyframe interval is under 1 s later
-    lowers the clock's target below 2 s while the threshold stays at 1 s, and there the resync can
-    come first.
+    late frames before a catch-up can drop them (see [Frame reader](#frame-reader)). The threshold is
+    1 s at the clock's starting 2 s target, and follows the target down when the keyframe interval
+    is under 1 s: a 330 ms GOP gives a target of about 660 ms and a threshold of about 330 ms.
 - **Ended is not stalled.** A feed is `stalled` when no frame was shown for about 1 s while
   playing. The broadcast is `ended` when its end catalog arrives or its root leaves the publishing
   roots. A feed is `ended` when a catalog update drops it.
