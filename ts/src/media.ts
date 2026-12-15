@@ -29,6 +29,7 @@ export {
   type CatalogServiceOptions,
   createCatalogService,
   createDocumentService,
+  type DocumentBuilder,
   type DocumentService,
   type DocumentServiceOptions,
   type ServeOptions,

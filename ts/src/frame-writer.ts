@@ -47,6 +47,11 @@ export interface FrameOutcome {
   readonly error?: RelayError;
   /** The group the frame was written to, or the one opened or reset on its behalf. */
   readonly groupId?: number;
+  /**
+   * Set when the frame opened its group: the namespace the group went out on. Under a supervised publisher that is the
+   * generation the group was opened on, so Group IDs from different generations can be told apart.
+   */
+  readonly namespace?: readonly string[];
 }
 
 /** Options for {@link createFrameWriter}. */
@@ -315,7 +320,7 @@ export function createFrameWriter<F extends Frame = Frame>(
       if (droppedUnder()) {
         // The backlog overflowed while the group opened: the transport took the keyframe, but it will not arrive.
         opened.abort();
-        return { kind: 'dropped', groupId: opened.groupId };
+        return { kind: 'dropped', groupId: opened.groupId, namespace: opened.namespace };
       }
       // Held before the predicate runs, so a predicate that throws still has the group reset.
       group = opened;
@@ -324,16 +329,16 @@ export function createFrameWriter<F extends Frame = Frame>(
       if (!reaching(opened) && !waiting.some(({ frame }) => frame.key)) {
         needKeyframe();
         // A callback that wrote its keyframe at once can overflow the backlog, which resets this group.
-        if (droppedUnder()) return { kind: 'dropped', groupId: opened.groupId };
+        if (droppedUnder()) return { kind: 'dropped', groupId: opened.groupId, namespace: opened.namespace };
       }
       if (stale(frame)) {
         // Opening the group took long enough that its keyframe is too old: a reset costs less than a late GOP.
         recovering = 'stale';
-        const groupId = resetGroup();
+        resetGroup();
         needKeyframe();
-        return withGroup('stale', groupId);
+        return { kind: 'stale', groupId: opened.groupId, namespace: opened.namespace };
       }
-      return { kind: 'sent', groupId: opened.groupId };
+      return { kind: 'sent', groupId: opened.groupId, namespace: opened.namespace };
     }
 
     // No demand when the GOP started, or the group was lost: wait for the next keyframe.
@@ -381,15 +386,15 @@ export function createFrameWriter<F extends Frame = Frame>(
       if (stale(frame)) {
         // Opening the group took long enough that the frame is too old; a reset costs less than a late frame.
         opened.abort();
-        return { kind: 'stale', groupId: opened.groupId };
+        return { kind: 'stale', groupId: opened.groupId, namespace: opened.namespace };
       }
       await opened.close();
     } catch (error) {
       opened.abort();
-      if (error instanceof RelayError) return failed(error, opened.groupId);
+      if (error instanceof RelayError) return { ...failed(error, opened.groupId), namespace: opened.namespace };
       throw error;
     }
-    return { kind: 'sent', groupId: opened.groupId };
+    return { kind: 'sent', groupId: opened.groupId, namespace: opened.namespace };
   };
 
   const serve = async (frame: F): Promise<FrameOutcome> => {

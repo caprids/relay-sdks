@@ -164,3 +164,90 @@ describe('document service', () => {
     await serving.catch(() => {});
   });
 });
+
+describe('a document built per relay subscription', () => {
+  const named = (namespace: readonly string[]) => new TextEncoder().encode(namespace.join('/'));
+  const text = (track: ReturnType<typeof slotTrack>) =>
+    track.groups.filter((group) => group.finished).map((group) => new TextDecoder().decode(group.objects[0]?.bytes));
+
+  it('builds each subscription’s document from the namespace its group goes out on', async () => {
+    const track = slotTrack({ demand: false });
+    const seen: (readonly string[])[] = [];
+    const catalog = createCatalogService(track.writer, (namespace) => {
+      seen.push(namespace);
+      return named(namespace);
+    });
+    const stop = new AbortController();
+    const serving = catalog.serve({ signal: stop.signal });
+    await settle();
+    expect(seen).toEqual([]);
+    track.demand(true);
+    await settle();
+    track.demand(true);
+    await settle();
+    expect(text(track)).toEqual(['test', 'test']);
+    expect(seen).toEqual([['test'], ['test']]);
+    expect(track.groups.every((group) => group.objects.length === 1)).toBe(true);
+    expect(catalog.sends).toBe(2);
+    stop.abort();
+    await serving.catch(() => {});
+  });
+
+  it('takes a builder or bytes in update, and reports no document while the latest is a builder', async () => {
+    const track = slotTrack();
+    const service = createDocumentService(track.writer, (namespace) => named(['built', ...namespace]));
+    expect(service.document).toBeUndefined();
+    const stop = new AbortController();
+    const serving = service.serve({ signal: stop.signal });
+    await settle();
+    service.update(bytes(0x41));
+    await settle();
+    expect(Array.from(service.document ?? [])).toEqual([0x41]);
+    service.update((namespace) => named(['again', ...namespace]));
+    await settle();
+    expect(service.document).toBeUndefined();
+    expect(text(track)).toEqual(['built/test', 'A', 'again/test']);
+    stop.abort();
+    await serving.catch(() => {});
+  });
+
+  it('ends serve with a builder’s throw or a result that is not bytes, resetting the group it opened', async () => {
+    const failure = new Error('cannot build');
+    const throwing = slotTrack();
+    await expect(
+      createCatalogService(throwing.writer, () => {
+        throw failure;
+      }).serve(),
+    ).rejects.toBe(failure);
+    expect(throwing.groups.map((group) => group.aborted)).toEqual([true]);
+    expect(throwing.writer.closed).toBe(false);
+
+    const wrong = slotTrack();
+    await expect(createCatalogService(wrong.writer, () => 'catalog' as never).serve()).rejects.toThrow(TypeError);
+    expect(wrong.groups.map((group) => group.aborted)).toEqual([true]);
+  });
+
+  it('retries a failed write with the builder, building again', async () => {
+    vi.useFakeTimers();
+    const track = slotTrack();
+    let builds = 0;
+    const catalog = createCatalogService(
+      track.writer,
+      (namespace) => {
+        builds++;
+        return named(namespace);
+      },
+      { retryDelayMs: 100 },
+    );
+    track.failNextWrite(new Error('reset'));
+    const stop = new AbortController();
+    const serving = catalog.serve({ signal: stop.signal });
+    await settle();
+    expect(catalog.failures).toBe(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(text(track)).toEqual(['test']);
+    expect(builds).toBe(2);
+    stop.abort();
+    await serving.catch(() => {});
+  });
+});

@@ -183,6 +183,7 @@ export function fakePublisher(
             });
             const group = {
               groupId: track.writes.length,
+              namespace,
               objectCount: 0,
               get closed() {
                 return closed || track.closed;

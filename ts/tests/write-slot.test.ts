@@ -125,6 +125,7 @@ function harness(options: HarnessOptions = {}) {
   const connection: { closed: boolean; error?: unknown } = { closed: false };
   const endTrack = vi.fn();
   const slot = createWriteSlot({
+    namespace: ['test'],
     async openSubgroup(trackAlias, groupId) {
       if (options.open === 'reject') throw openFailure;
       // Only the first stream stalls, so the recovery write after a failure can complete.

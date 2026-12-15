@@ -95,7 +95,12 @@ interface Vectors {
     linesAt: { positionUs: string | null; seqs: string[] }[];
   }[];
   transcriptCutErrors: { name: string; cut: { fromUs?: string; untilUs: string }; positionUs?: string }[];
-  trackReplacements: { name: string; current: RawReplacementTrack; tracks: RawReplacementTrack[]; replacement: number | null }[];
+  trackReplacements: {
+    name: string;
+    current: RawReplacementTrack;
+    tracks: RawReplacementTrack[];
+    replacement: number | null;
+  }[];
 }
 interface RawReplacementTrack {
   namespace: string[];

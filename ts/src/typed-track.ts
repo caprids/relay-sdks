@@ -180,6 +180,9 @@ function typedGroupWriter<T>(group: RelayGroupWriter, track: TypedTrack<T>): Typ
     get groupId() {
       return group.groupId;
     },
+    get namespace() {
+      return group.namespace;
+    },
     get objectCount() {
       return group.objectCount;
     },

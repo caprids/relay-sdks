@@ -86,7 +86,7 @@ describe('keyframe grouping', () => {
     expect(onKeyframeNeeded).toHaveBeenCalledTimes(1);
     expect((await writer.write(delta())).kind).toBe('skipped');
     const resumed = await writer.write(key());
-    expect(resumed).toEqual({ kind: 'sent', groupId: 1 });
+    expect(resumed).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(writer.keyframeNeeded).toBe(false);
   });
 
@@ -154,7 +154,7 @@ describe('keyframe grouping', () => {
     await writer.write(key());
     await new Promise((resolve) => setTimeout(resolve, 5));
     track.demand(true);
-    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     await new Promise((resolve) => setTimeout(resolve, 5));
     // The keyframe already recovered from the change the watcher reports late.
     expect(writer.keyframeNeeded).toBe(false);
@@ -228,7 +228,7 @@ describe('backlog', () => {
     track.release();
     // Deltas until the next keyframe are casualties of the drop too.
     expect(await writer.write(delta())).toEqual({ kind: 'dropped' });
-    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(await writer.write(delta())).toEqual({ kind: 'sent', groupId: 1 });
   });
 
@@ -247,7 +247,7 @@ describe('backlog', () => {
     expect(track.groups[0]?.aborted).toBe(true);
     expect((await finning).kind).toBe('dropped');
     track.release();
-    expect(await recovery).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await recovery).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
   });
 
   it('lets an overflowing keyframe open the next group, without asking for another', async () => {
@@ -263,7 +263,7 @@ describe('backlog', () => {
     expect((await waiting).kind).toBe('dropped');
     expect((await writing).kind).toBe('dropped');
     track.release();
-    expect(await next).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await next).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(onKeyframeNeeded).not.toHaveBeenCalled();
     expect(payloads(track.groups[1] as never)).toHaveLength(1);
   });
@@ -282,7 +282,7 @@ describe('backlog', () => {
     expect(await first).toEqual({ kind: 'dropped' });
     expect(track.groups[0]?.aborted).toBe(true);
     expect(track.groups[0]?.objects).toEqual([]);
-    expect(await third).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await third).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
   });
 
   it('drops a group whose keyframe the stalled transport was still taking when the backlog overflowed', async () => {
@@ -297,7 +297,7 @@ describe('backlog', () => {
     expect(await first).toEqual({ kind: 'dropped' });
     expect(track.groups[0]?.aborted).toBe(true);
     track.release();
-    expect(await third).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await third).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
   });
 
   it('drops the oldest waiting frame under frame grouping', async () => {
@@ -357,7 +357,7 @@ describe('failures', () => {
     expect(interrupted.groupId).toBe(0);
     expect(onKeyframeNeeded).toHaveBeenCalledTimes(1);
     expect((await writer.write(delta())).kind).toBe('skipped');
-    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(writer.closed).toBe(false);
   });
 
@@ -440,7 +440,7 @@ describe('lateness and discontinuity', () => {
     const track = slotTrack();
     const writer = createFrameWriter(track.writer, { onKeyframeNeeded });
     await writer.write(key());
-    expect(await writer.write(key({ discontinuity: true }))).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await writer.write(key({ discontinuity: true }))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(track.groups[0]?.aborted).toBe(true);
     expect(onKeyframeNeeded).not.toHaveBeenCalled();
     expect((await writer.write(delta({ discontinuity: true }))).kind).toBe('stale');
@@ -451,7 +451,7 @@ describe('lateness and discontinuity', () => {
     const track = slotTrack();
     const writer = createFrameWriter(track.writer);
     const properties = [{ type: 0x02, value: 500 }];
-    expect(await writer.write(key({ properties }))).toEqual({ kind: 'sent', groupId: 0 });
+    expect(await writer.write(key({ properties }))).toEqual({ kind: 'sent', groupId: 0, namespace: ['test'] });
     expect(track.groups[0]?.objects).toEqual([expect.objectContaining({ properties })]);
     expect(writer.objects).toBe(1);
   });
@@ -462,11 +462,11 @@ describe('lateness and discontinuity', () => {
     const track = slotTrack();
     // A keyframe is checked on arrival, after the previous group's FIN, and once its own group has opened.
     const writer = createFrameWriter(track.writer, { stale: () => ++calls === 3, onKeyframeNeeded });
-    expect(await writer.write(key())).toEqual({ kind: 'stale', groupId: 0 });
+    expect(await writer.write(key())).toEqual({ kind: 'stale', groupId: 0, namespace: ['test'] });
     expect(track.groups[0]?.aborted).toBe(true);
     expect(onKeyframeNeeded).toHaveBeenCalledTimes(1);
     expect((await writer.write(delta())).kind).toBe('stale');
-    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1 });
+    expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
   });
 
   it.each(['keyframe', 'frame'] as const)(
@@ -486,7 +486,7 @@ describe('lateness and discontinuity', () => {
       track.release();
       await vi.advanceTimersByTimeAsync(0);
       expect(track.groups[0]?.aborted).toBe(true);
-      expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1 });
+      expect(await writer.write(key())).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     },
   );
 
@@ -494,7 +494,7 @@ describe('lateness and discontinuity', () => {
     let calls = 0;
     const track = slotTrack();
     const writer = createFrameWriter(track.writer, { grouping: 'frame', stale: () => ++calls > 1 });
-    expect(await writer.write(key())).toEqual({ kind: 'stale', groupId: 0 });
+    expect(await writer.write(key())).toEqual({ kind: 'stale', groupId: 0, namespace: ['test'] });
     expect(track.groups[0]?.aborted).toBe(true);
   });
 });

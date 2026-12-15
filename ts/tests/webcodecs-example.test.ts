@@ -175,6 +175,7 @@ function recordingPublisher(
       const objects: RecordedObject[][] = [];
       let alias = 1;
       const slot = createWriteSlot({
+        namespace: ['test'],
         settlingGroups,
         namespaceSolicited: () => true,
         assertOpen() {},
