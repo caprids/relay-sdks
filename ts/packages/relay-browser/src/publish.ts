@@ -131,9 +131,9 @@ export interface BroadcastOptions<P extends object = Record<string, unknown>> {
   presence?: P;
   /**
    * The context microphone capture runs in. Create or resume it from a user gesture. Default: a new 48 kHz context,
-   * which the broadcast resumes (from suspended or interrupted) whenever it is given an audio track and closes when it ends. A browser may keep it
-   * suspended outside a user gesture; pass a context resumed from one to be sure. One the application passes stays
-   * the application's.
+   * which the broadcast resumes (when suspended or interrupted) whenever it is given an audio track, and closes when it
+   * ends. A browser may keep it suspended outside a user gesture; pass a context resumed from one to be sure. One the
+   * application passes stays the application's.
    */
   audioContext?: AudioContext;
   /** The broadcast clock every track is stamped from. Default: a new one. */
