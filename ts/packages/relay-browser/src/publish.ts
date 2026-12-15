@@ -464,11 +464,13 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
   let lastKeyframeUs = Number.NEGATIVE_INFINITY;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  /** The timestamp of the last frame handed to the encoder. Frame timestamps strictly increase, even on a coarse clock. */
+  let lastEncodedUs = Number.NEGATIVE_INFINITY;
   /**
-   * Chunks stamped before this go unsent: infinite while muted, the unmute's time after it, so a frame the encoder
+   * Chunks stamped at or before this go unsent: the last frame encoded before the latest mute, so a frame the encoder
    * still held at the mute is not sent after an unmute either.
    */
-  let sendFromUs = Number.NEGATIVE_INFINITY;
+  let dropThroughUs = Number.NEGATIVE_INFINITY;
   const { keyframeIntervalMs } = resolveVideoEncoding(input.videoEncoding ?? {}, {});
   const state = new KindState(broadcast, feed, 'video', {
     keyframeIntervalUs: Math.max(1, Math.round(keyframeIntervalMs * 1000)),
@@ -500,7 +502,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
     }
     const frame = chunkToLocFrame(chunk, { videoConfig: info.initData as Uint8Array });
     state.failures = 0;
-    if (chunk.timestamp >= sendFromUs) state.write(frame);
+    if (source && chunk.timestamp > dropThroughUs) state.write(frame);
   };
   const build = () => {
     encoder = createVideoEncoding({
@@ -524,7 +526,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
     // Before the first catalog entry the encoder runs to learn its decoder configuration; after, only with demand.
     if (info && !state.track.hasDemand) return void state.skipped++;
     if (!handle.ready || state.writer.backlog > 0) return void state.skipped++;
-    const timestampUs = broadcast.clock.now();
+    const timestampUs = Math.max(broadcast.clock.now(), lastEncodedUs + 1);
     const frame = capture.grab(timestampUs);
     if (!frame) return;
     try {
@@ -537,6 +539,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
         lastKeyframeUs = timestampUs;
         state.keyframes++;
       }
+      lastEncodedUs = timestampUs;
       handle.encode(frame, keyFrame);
       state.encoded++;
     } finally {
@@ -573,8 +576,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       return state.stats(source, info);
     },
     async setSource(track) {
-      if (!track) sendFromUs = Number.POSITIVE_INFINITY;
-      else if (!source) sendFromUs = broadcast.clock.now();
+      if (!track) dropThroughUs = lastEncodedUs;
       source = track;
       // The first track sets the coded size; later ones are scaled into it.
       if (track && !starting) starting = start(track);

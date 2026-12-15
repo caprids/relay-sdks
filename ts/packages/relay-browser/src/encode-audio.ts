@@ -55,10 +55,13 @@ const PROBE_TIMEOUT_MS = 1_000;
 async function dtxKeepsTime(config: AudioEncoderConfig): Promise<boolean> {
   const frames = Math.round((config.sampleRate * OPUS_FRAME_US) / 1_000_000);
   const channels = config.numberOfChannels;
-  const stamps: number[] = [];
+  /** Where the packets put out so far end, by their own timestamps and durations. */
+  let endUs = 0;
   let failed = false;
   const encoder = new AudioEncoder({
-    output: (chunk) => stamps.push(chunk.timestamp),
+    output: (chunk) => {
+      endUs = Math.max(endUs, chunk.timestamp + (chunk.duration || 0));
+    },
     error: () => {
       failed = true;
     },
@@ -93,10 +96,9 @@ async function dtxKeepsTime(config: AudioEncoderConfig): Promise<boolean> {
       timer = setTimeout(() => resolve('timeout'), PROBE_TIMEOUT_MS);
     });
     if ((await Promise.race([encoder.flush(), timeout])) === 'timeout' || failed) return false;
-    // Nothing dropped: no silence to lose.
-    if (stamps.length >= inputs) return true;
-    // The last packet is the last tone input's, less at most a frame of lookahead.
-    return (stamps.at(-1) ?? 0) >= (inputs - 2) * OPUS_FRAME_US;
+    // The packets reach into the last input, less a lookahead shorter than it, only when the silence kept its length.
+    // Compared by time, not by count: a frameDuration shorter than an input puts out several packets per input.
+    return endUs > (inputs - 1) * OPUS_FRAME_US;
   } catch {
     return false;
   } finally {

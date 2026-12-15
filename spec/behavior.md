@@ -2916,8 +2916,8 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   `audioEncoder` replaces the profile's configuration, its `numberOfChannels` deciding the capture's channels. The
   configuration is checked with `isConfigSupported` at the capture context's rate, then the minimal Opus
   configuration with the same rate, channels and bitrate, else a `NotSupportedError` ends the broadcast. DTX is
-  turned off when a probe (40 silent frames, then 3 of tone) shows the encoder stamping the packet after the silence
-  short of its input's place, as Chromium's does. The catalog entry comes from the configuration, before the first
+  turned off when a probe (40 silent frames, then 3 of tone) shows the packets' timestamps and durations ending short
+  of the last input, as Chromium's do. The catalog entry comes from the configuration, before the first
   packet.
 - Audio capture is the audio worklet of [browser capture](media-layer.md#browser-capture), in 20 ms blocks on the
   `audioContext` option or a 48 kHz context the broadcast creates, resumes with each audio track it is given, and
@@ -2929,8 +2929,8 @@ in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast
   the track has demand, as its own group.
 - `replace(kind, track)` gives the kind a new source on the same encoder, track name and configured size, and
   `replace(kind, null)` mutes it: no frames are encoded or sent, and output the encoder still held is not sent after
-  an unmute either (a video frame stamped before the unmute is dropped; the audio encoder is closed and the next block
-  builds another). A muted microphone is disconnected from the capture graph, and the catalog entry stays. A track whose `readyState` is `ended`, given or found when the next frame or
+  an unmute either (video drops output stamped at or before the last frame encoded before the mute, frame timestamps
+  increasing strictly even on a coarse clock; the audio encoder is closed and the next block builds another). A muted microphone is disconnected from the capture graph, and the catalog entry stays. A track whose `readyState` is `ended`, given or found when the next frame or
   block is due, counts as `null`. A kind the feed was created without is added.
 - An encoder error builds a new encoder. Its first decoder configuration keeps the track name when the codec, size and
   init data match the listed one; otherwise the track moves to its next revision: `video-2` is registered, listed in
