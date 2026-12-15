@@ -45,11 +45,12 @@ export async function launchSafari({ report }) {
   });
   failed.catch(() => {});
 
-  const command = async (method, path, body) => {
+  const command = async (method, path, body, signal) => {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
     const { value } = await response.json();
     if (!response.ok) throw new Error(`safaridriver: ${value?.error}: ${value?.message}`);
@@ -57,12 +58,26 @@ export async function launchSafari({ report }) {
   };
 
   let session;
+  // Shutdown is bounded: a driver that stalls the session's deletion or ignores SIGTERM must not hang the test run.
+  const exitWithin = (ms) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), ms);
+      timer.unref();
+      driver.once('exit', () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
   const close = async () => {
-    if (session) await command('DELETE', `/session/${session}`).catch(() => {});
+    if (session) await command('DELETE', `/session/${session}`, undefined, AbortSignal.timeout(5_000)).catch(() => {});
     if (!exited && driver.pid !== undefined && driver.exitCode === null && driver.signalCode === null) {
-      const gone = new Promise((resolve) => driver.once('exit', resolve));
-      driver.kill();
-      await gone;
+      const gone = exitWithin(5_000);
+      // kill() returns false, and may emit 'error', when the signal cannot be sent.
+      if (driver.kill() && (await gone)) return;
+      const killed = exitWithin(2_000);
+      if (driver.kill('SIGKILL') && (await killed)) return;
+      console.error(`safaridriver (pid ${driver.pid}) did not exit; leaving it`);
+      driver.unref();
     }
   };
 
