@@ -2697,7 +2697,8 @@ that drive a sequencer and poll it when a wait ends. It knows no format. Impleme
     live edge (a want's [catch-up](#supervised-subscriber)). Set it below the target latency, or a
     resync re-anchors on the late frames first. In TypeScript it may be a function of the clock's
     current target latency, read at each poll and held to the same rules, so it can follow a target
-    that the keyframe interval lowers.
+    that the keyframe interval lowers. A poll judges it before the resync: when both are due at
+    once, the poll returns `catchUp: true` and the resync waits for the next poll.
 - A delivered frame whose group ID is more than one past the previous delivered frame's carries
   `missingGroups` (TypeScript only): the inclusive range of group IDs of which nothing was
   delivered, whether never received, reset, or dropped as late or behind. It is the gap report an

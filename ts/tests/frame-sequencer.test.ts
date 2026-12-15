@@ -880,6 +880,44 @@ describe('createFrameSequencer: catchUpAfterUs', () => {
     },
   );
 
+  // A late streak that began under the 2 s default: when keyframes 330 ms apart then lower the target to 660 ms, both
+  // the catch-up and the resync are overdue at the next poll, and the catch-up comes first.
+  it.each(['keyframe', 'frame'] as const)('reads a target latency that drops mid-streak, %s grouping', (grouping) => {
+    const state = { now: 0 };
+    const clock = createPlayoutClock({ now: () => state.now });
+    clock.due(0);
+    const seen: number[] = [];
+    const sequencer = createFrameSequencer({
+      clock,
+      grouping,
+      catchUpAfterUs: (t) => {
+        seen.push(t);
+        return Math.min(1_000_000, t / 2);
+      },
+    });
+    // 2.5 s late, past the 2 s target. Keyframe groups two IDs apart report no interval of their own.
+    const lateFrame = (k: number) => {
+      const [groupId, objectId] = grouping === 'frame' ? [k, 0] : [2 * Math.floor(k / 10), k % 10];
+      sequencer.object(object(groupId, objectId, [{ type: LOC_TIMESTAMP, value: state.now - 2_500_000 }]));
+    };
+    state.now = 10_000_000;
+    let k = 0;
+    for (; state.now < 10_700_000; state.now += 33_000) {
+      lateFrame(k++);
+      const poll = sequencer.poll();
+      expect(poll.frames).toEqual([]);
+      expect(poll.catchUp).toBeUndefined();
+    }
+    expect(seen.at(-1)).toBe(2_000_000);
+    for (let i = 0; i < 4; i++) clock.reportKeyframeInterval(330_000);
+    lateFrame(k);
+    const poll = sequencer.poll();
+    expect(poll.catchUp).toBe(true);
+    expect(poll.frames).toEqual([]);
+    expect(seen.at(-1)).toBe(660_000);
+    expect(sequencer.stats.resyncs).toBe(0);
+  });
+
   it('signals a catch-up once frames have kept arriving late for that long with none delivered', () => {
     const { state, sequencer, put } = harness({ grouping: 'frame', catchUpAfterUs: 200_000 });
     put(0, 0);

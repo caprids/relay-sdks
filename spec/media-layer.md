@@ -840,13 +840,15 @@ package, so the reader takes the sequencer as an argument.
   across a layer change through none (video-mid, unwanted, then video-hi wanted) judged video-hi's
   groups, about 150 below video-mid's, as behind, and dropped all 8,427 of its frames for 5 min
   until they passed (call wxj-qbcb-amj, 2026-12-03).
-- **Catch-up (TypeScript only).** A resync keeps every late frame, so a relay backlog after a stall
-  becomes lasting latency. With `catchUpAfterUs`, a sequencer whose frames keep arriving late with
+- **Catch-up (TypeScript only).** A resync re-anchors on the newest late frames and leaves the relay's
+  backlog in place, so the delay behind a stall becomes lasting latency. With `catchUpAfterUs`, a sequencer whose frames keep arriving late with
   none delivered for that long asks its owner to replace the subscription at the live edge instead,
   which drops the backlog. The threshold has to stay below the target latency, or the resync comes
   first. Since the target latency follows the keyframe interval, `catchUpAfterUs` is a number or a
   function of the current target latency, read at each poll and held to the same rules (positive,
-  finite) (#682). Python's sequencer has no catch-up.
+  finite) (#682). A poll judges the catch-up before the resync, so when a dropped target makes both
+  due at once, the catch-up is signalled and the resync waits for the next poll. Python's sequencer
+  has no catch-up.
 
 Measured live on 2026-10-15: the A/V test (`mise run ts:test:av-sync`) in Chromium 147 against
 `sjc.relay.mux.global`, through a UDP impairment proxy that, 4 s into playback, either blacked out
