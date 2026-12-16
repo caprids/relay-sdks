@@ -39,8 +39,14 @@ export type { BroadcastSubscriber } from './want-scope.js';
 
 /**
  * Lifecycle state of a watched broadcast: `loading` until its first catalog, `ready` while it plays or can play,
- * `ended` once its end catalog arrived or its root stopped publishing, and `errored` after a failure the watcher
+ * `ended` once its end catalog arrived or its root has been gone for 30 s, and `errored` after a failure the watcher
  * cannot recover from.
+ *
+ * A publisher that drops its connection leaves without an end catalog. The broadcast stays `ready` meanwhile, its
+ * playing feeds become `stalled`, and they play on by themselves if the root publishes again within the 30 s. After a
+ * crash, a feed therefore stays `stalled` for up to 30 s after the relay notices. To remove a participant sooner, follow
+ * the presence roster (`createPresenceView` in `@caprid/relay/media`). The 30 s do not run while the subscriber's own
+ * connection is down, and start again in full once it is back.
  */
 export type BroadcastState = 'loading' | 'ready' | 'ended' | 'errored';
 
@@ -48,7 +54,8 @@ export type BroadcastState = 'loading' | 'ready' | 'ended' | 'errored';
  * Lifecycle state of one feed: `idle` until `play()` and after `pause()`; `loading` from `play()` until its first
  * frame is shown; `playing`; `stalled` when no frame was shown for about a second while playing; `ended` once a
  * catalog update dropped it or the broadcast ended; `errored` after a failure fatal for the feed, which `play()` can
- * retry.
+ * retry. A feed that plays only audio can be silent while live, so it is `stalled` only while the broadcast's root is
+ * gone and no audio arrives, and `playing` again with the next audio or once the root is back.
  */
 export type FeedState = 'idle' | 'loading' | 'playing' | 'stalled' | 'ended' | 'errored';
 
@@ -370,6 +377,8 @@ export interface BroadcastWatcher {
 // Playing with no frame shown for this long is a stall.
 const STALL_AFTER_MS = 1_000;
 const TICK_MS = 250;
+// How long a root can be gone before its broadcast ends: a publisher that lost its connection reconnects, with backoff.
+const ROOT_GONE_MS = 30_000;
 // Room held audio leaves under a lower target latency before it applies: the 40 ms the audio player keeps free, and as
 // much again for audio that reached the worklet since its last report.
 const AUDIO_MARGIN_US = 80_000;
@@ -409,6 +418,8 @@ interface Playing {
   firstFrameUs: number | undefined;
   originUs: number | undefined;
   lastShownMs: number;
+  /** When audio last arrived, or `play()`. */
+  lastHeardMs: number;
   size: { width: number; height: number } | undefined;
 }
 
@@ -536,6 +547,8 @@ export function watchBroadcast(
   let shorthandStarted = !options.render && !options.audio;
   let ticker: ReturnType<typeof setInterval> | undefined;
   let roots: PublishingRoots | undefined;
+  /** Set while the root is gone: since when, and the timer that ends the broadcast if it stays gone. */
+  let gone: { readonly sinceMs: number; readonly timer: ReturnType<typeof setInterval> } | undefined;
 
   const emit = (event: BroadcastEvent) => {
     if (closed || !options.onEvent) return;
@@ -625,8 +638,10 @@ export function watchBroadcast(
     for (const feed of feeds) {
       updatePosition(feed);
       const playing = feed.playing;
-      if (!playing?.video || feed.state !== 'playing') continue;
-      if (now - playing.lastShownMs > STALL_AFTER_MS) {
+      if (!playing || feed.state !== 'playing') continue;
+      // Audio alone can be silent while live, so without video only a root that is gone makes a stall.
+      const lastMs = playing.video ? playing.lastShownMs : gone && Math.max(playing.lastHeardMs, gone.sinceMs);
+      if (lastMs !== undefined && now - lastMs > STALL_AFTER_MS) {
         feed.stalls++;
         setFeedState(feed, 'stalled');
       }
@@ -658,6 +673,13 @@ export function watchBroadcast(
     }
     if (feed.state !== 'playing') setFeedState(feed, 'playing');
     else updatePosition(feed);
+  };
+
+  /** A feed that plays only audio plays again: its root is back, or audio arrived while it was gone. */
+  const audioResumed = (feed: Feed) => {
+    const playing = feed.playing;
+    if (!playing?.audioRun?.input || playing.video) return;
+    if (feed.state === 'loading' || feed.state === 'stalled') setFeedState(feed, 'playing');
   };
 
   const onVideoError = (feed: Feed, run: VideoRun, cause: unknown) => {
@@ -865,7 +887,11 @@ export function watchBroadcast(
       const reader = createFrameReader(
         createFrameSequencer({ clock: audioClock, grouping: 'frame', ...catchUpOption }),
         {
-          onFrame: hold.push,
+          onFrame: (frame) => {
+            playing.lastHeardMs = performance.now();
+            hold.push(frame);
+            audioResumed(feed);
+          },
           onCatchUp: () => scope.catchUp(key),
         },
       );
@@ -900,8 +926,8 @@ export function watchBroadcast(
       },
     });
     run.hold.release(run.input.push);
-    // A feed without video is playing once its audio is.
-    if (!playing.video && feed.state === 'loading') setFeedState(feed, 'playing');
+    // A feed without video is playing once its audio is. With its root gone, that takes audio that had arrived.
+    if (!gone || run.hold.stats.released > 0) audioResumed(feed);
   };
 
   const statsOf = (feed: Feed): FeedStats => {
@@ -967,6 +993,7 @@ export function watchBroadcast(
         firstFrameUs: undefined,
         originUs: undefined,
         lastShownMs: performance.now(),
+        lastHeardMs: performance.now(),
         size: undefined,
       };
       feed.playing = playing;
@@ -1085,8 +1112,37 @@ export function watchBroadcast(
     emit({ type: 'state', state: next });
   };
 
+  const stopWaiting = () => {
+    if (gone) clearInterval(gone.timer);
+    gone = undefined;
+  };
+
+  const rootReturned = () => {
+    if (!gone) return;
+    stopWaiting();
+    for (const feed of feeds) audioResumed(feed);
+  };
+
+  /**
+   * The root stopped publishing with no end catalog. Its publisher may only have lost its connection: the wants stay,
+   * and the broadcast ends if the root is gone for `ROOT_GONE_MS`. While the subscriber itself is not connected it
+   * cannot see the root return, so the wait starts again from when it is back.
+   */
+  const rootLeft = () => {
+    if (gone || closed || state === 'ended' || state === 'errored') return;
+    const sinceMs = performance.now();
+    let connectedMs = sinceMs;
+    const timer = setInterval(() => {
+      const now = performance.now();
+      if ((subscriber.status ?? 'live') !== 'live') connectedMs = now;
+      else if (now - connectedMs >= ROOT_GONE_MS) end();
+    }, TICK_MS);
+    gone = { sinceMs, timer };
+  };
+
   /** Stop everything the watcher holds, keeping its state. */
   const release = () => {
+    stopWaiting();
     for (const feed of feeds) stopPlayback(feed);
     scope.clear();
     roots?.close();
@@ -1194,7 +1250,7 @@ export function watchBroadcast(
 
   void subscriber.closed.then(({ error: cause }) => fail('connection', cause ?? new Error('The subscriber closed')));
 
-  // The broadcast ends when its root stops publishing, as when its publisher closed without an end catalog.
+  // A publisher that leaves without an end catalog shows only as its root no longer publishing.
   const id = root.at(-1);
   if (subscriber.publishingRoots && id !== undefined) {
     let seen = false;
@@ -1203,9 +1259,13 @@ export function watchBroadcast(
         { prefix: root.slice(0, -1) },
         {
           onChanged(change) {
-            if (change.present.has(id)) seen = true;
-            else if (seen && change.removed.some((removed) => removed.id === id)) end();
+            if (change.present.has(id)) {
+              seen = true;
+              rootReturned();
+            } else if (seen && change.removed.some((removed) => removed.id === id)) rootLeft();
           },
+          // The view closed and cannot show the root returning, so the root being gone no longer ends the broadcast.
+          onError: stopWaiting,
         },
       );
     } catch {

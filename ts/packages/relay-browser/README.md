@@ -89,8 +89,13 @@ watcher.close(); // unwants only the watcher's own keys
   at a keyframe. The watcher reports a decoder `DataError` and continues playback. A `NotSupportedError`, or a
   decoder that fails before its first frame, stops the feed (`errored`), and `play()` tries again.
 - **Stalled and ended.** A feed is `stalled` when no frame was shown for about a second while playing, and returns to
-  `playing` with the next frame. The broadcast is `ended` when its end catalog arrives, or when its root stops
-  publishing (with a subscriber that has `publishingRoots`).
+  `playing` with the next frame. The broadcast is `ended` when its end catalog arrives, or when its root has been gone
+  for 30 s (with a subscriber that has `publishingRoots`).
+- **A publisher that drops out.** A publisher that loses its connection sends no end catalog. Its playing feeds become
+  `stalled`, and they play on by themselves when it reconnects. After a crash, a tile therefore stays `stalled` for up
+  to 30 s after the relay notices. To remove it sooner, follow the presence roster with `createPresenceView` and close
+  the watcher when the member leaves. The 30 s don't run while your own connection is down (with a subscriber that has
+  `status`), and start again once it is back.
 - **Audio.** You own the `AudioContext` and the user gesture that starts it. Until the context runs, the feed holds its
   audio back and reports `waitingForGesture`. Set `echoCancellation` when the page also sends a microphone, so
   Chromium's echo canceller hears the audio.
@@ -114,8 +119,8 @@ watcher.close(); // unwants only the watcher's own keys
   as the clock's target latency, so late audio catches up after 250 ms instead of 1 s. Adding or dropping video changes
   the target without interrupting the audio. Muted video is still listed, so it doesn't count as dropped.
 - **A borrowed subscriber.** Pass a `SupervisedSubscriber`, or a `Pick` of its `want`, `unwant`, `catchUp`, `closed`
-  and, optionally, `publishingRoots`. Every want key has a prefix (`keyPrefix`), and the watcher never closes or
-  rotates the subscriber.
+  and, optionally, `publishingRoots` and `status`. Make `status` a getter, so the watcher reads its current value. Every
+  want key has a prefix (`keyPrefix`), and the watcher never closes or rotates the subscriber.
 - **Generations.** By default `namespace` is a supervised publisher's root, and the watcher follows its newest
   generation. Pass `generations: false` for a plain publisher, or a supervised one with `generations: false`.
 

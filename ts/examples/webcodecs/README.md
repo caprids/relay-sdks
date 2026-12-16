@@ -34,7 +34,9 @@ page holds the token. The server listens on the loopback interface only and neve
 - **Watching.** Each participant in the roster gets a tile with a `watchBroadcast` of its own. All of them borrow
   one supervised subscriber.
 - **Leaving.** Stop closes the broadcast before the publisher. The broadcast sends an end catalog, so a viewer
-  gets `ended`. A viewer whose network stalls gets `stalled` instead. The roster then reports that the participant left.
+  gets `ended`. The roster then reports that the participant left. A viewer whose network stalls gets `stalled`
+  instead. So does a viewer of a participant whose connection drops. The roster removes that participant's tile, and
+  adds a new one when the participant is back.
 
 Both connections are supervised. When one drops, it comes back, and the page goes on publishing and watching.
 The page only logs it.

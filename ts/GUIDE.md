@@ -1739,9 +1739,15 @@ const watcher = watchBroadcast(subscriber, ['room', roomId, theirId], {
 });
 ```
 
-`ended` means that the publisher finished or left. `stalled` means that no frame was shown for about a second. The
-publisher may have a bad network, or may have switched its video off, which its [presence](#publish-a-camera-and-a-microphone)
-says.
+`ended` means that the publisher closed its broadcast, or has been gone for 30 s. `stalled` means that no frame was
+shown for about a second. The publisher may have a bad network, or may have switched its video off, which its
+[presence](#publish-a-camera-and-a-microphone) says.
+
+When a publisher loses its connection, its feeds are `stalled`, and they play on by themselves once it reconnects.
+You don't need to watch the broadcast again. The watcher can't tell a lost connection from a crash, so after a crash
+the tile stays `stalled` for up to 30 s after the relay notices. If you want it gone sooner, remove the tile and close
+its watcher when the [presence roster](#presence-a-document-and-a-heartbeat-for-each-root) reports that the member left.
+A member whose connection drops also leaves the roster, and joins again when it is back.
 
 A viewer can fall behind, for example when its network stalls and the relay then delivers everything it held. The
 `catchUp` option decides what the viewer gets next:
