@@ -950,6 +950,105 @@
       }
     },
     {
+      "name": "track-labels",
+      "input": {
+        "namespace": [
+          "room",
+          "ada"
+        ],
+        "video": {
+          "codec": "vp8",
+          "label": "main"
+        },
+        "audio": {
+          "channelConfig": "1",
+          "label": "main"
+        },
+        "media": [
+          {
+            "role": "video",
+            "name": "screen-video",
+            "codec": "vp8",
+            "label": "screen",
+            "renderGroup": "2"
+          },
+          {
+            "role": "audio",
+            "name": "screen-audio",
+            "label": "Vidéo d’écran",
+            "renderGroup": "2"
+          }
+        ]
+      },
+      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"namespace\":\"room/ada\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"video\",\"role\":\"video\",\"label\":\"main\",\"renderGroup\":1,\"codec\":\"vp8\"},{\"namespace\":\"room/ada\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"audio\",\"role\":\"audio\",\"label\":\"main\",\"renderGroup\":1,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"1\"},{\"namespace\":\"room/ada\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"screen-video\",\"role\":\"video\",\"label\":\"screen\",\"renderGroup\":2,\"codec\":\"vp8\"},{\"namespace\":\"room/ada\",\"packaging\":\"loc\",\"isLive\":true,\"name\":\"screen-audio\",\"role\":\"audio\",\"label\":\"Vidéo d’écran\",\"renderGroup\":2,\"codec\":\"opus\",\"samplerate\":48000,\"channelConfig\":\"2\"}]}",
+      "parsed": {
+        "version": "draft-01",
+        "isComplete": false,
+        "tracks": [
+          {
+            "kind": "video",
+            "namespace": [
+              "room",
+              "ada"
+            ],
+            "name": "video",
+            "packaging": "loc",
+            "isLive": true,
+            "role": "video",
+            "label": "main",
+            "renderGroup": 1,
+            "codec": "vp8"
+          },
+          {
+            "kind": "audio",
+            "namespace": [
+              "room",
+              "ada"
+            ],
+            "name": "audio",
+            "packaging": "loc",
+            "isLive": true,
+            "role": "audio",
+            "label": "main",
+            "renderGroup": 1,
+            "codec": "opus",
+            "samplerate": 48000,
+            "channelConfig": "1"
+          },
+          {
+            "kind": "video",
+            "namespace": [
+              "room",
+              "ada"
+            ],
+            "name": "screen-video",
+            "packaging": "loc",
+            "isLive": true,
+            "role": "video",
+            "label": "screen",
+            "renderGroup": 2,
+            "codec": "vp8"
+          },
+          {
+            "kind": "audio",
+            "namespace": [
+              "room",
+              "ada"
+            ],
+            "name": "screen-audio",
+            "packaging": "loc",
+            "isLive": true,
+            "role": "audio",
+            "label": "Vidéo d’écran",
+            "renderGroup": 2,
+            "codec": "opus",
+            "samplerate": 48000,
+            "channelConfig": "2"
+          }
+        ]
+      }
+    },
+    {
       "name": "shorthand-before-media",
       "input": {
         "namespace": [
@@ -1566,6 +1665,22 @@
       }
     },
     {
+      "name": "label-not-a-string",
+      "input": {
+        "namespace": [
+          "room"
+        ],
+        "media": [
+          {
+            "role": "video",
+            "name": "v",
+            "codec": "vp8",
+            "label": 7
+          }
+        ]
+      }
+    },
+    {
       "name": "negative-render-group",
       "input": {
         "namespace": [
@@ -2118,6 +2233,63 @@
           ]
         }
       ]
+    },
+    {
+      "name": "track-labels",
+      "source": "Synthetic: label (msf-01 §5.2.10) is read as declared on any track, an empty string included, and ignored when it is not a string.",
+      "catalogNamespace": [
+        "room"
+      ],
+      "json": "{\"version\":\"draft-01\",\"tracks\":[{\"name\":\"v\",\"role\":\"video\",\"codec\":\"vp8\",\"label\":\"Overhead camera view\"},{\"name\":\"a\",\"role\":\"audio\",\"codec\":\"opus\",\"label\":\"\"},{\"name\":\"d\",\"label\":\"Chat\"},{\"name\":\"n\",\"label\":7}]}",
+      "parsed": {
+        "version": "draft-01",
+        "isComplete": false,
+        "tracks": [
+          {
+            "kind": "video",
+            "namespace": [
+              "room"
+            ],
+            "name": "v",
+            "packaging": "",
+            "isLive": false,
+            "role": "video",
+            "codec": "vp8",
+            "label": "Overhead camera view"
+          },
+          {
+            "kind": "audio",
+            "namespace": [
+              "room"
+            ],
+            "name": "a",
+            "packaging": "",
+            "isLive": false,
+            "role": "audio",
+            "codec": "opus",
+            "label": ""
+          },
+          {
+            "kind": "other",
+            "namespace": [
+              "room"
+            ],
+            "name": "d",
+            "packaging": "",
+            "isLive": false,
+            "label": "Chat"
+          },
+          {
+            "kind": "other",
+            "namespace": [
+              "room"
+            ],
+            "name": "n",
+            "packaging": "",
+            "isLive": false
+          }
+        ]
+      }
     },
     {
       "name": "track-kinds",
