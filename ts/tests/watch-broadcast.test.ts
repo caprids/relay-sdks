@@ -1189,7 +1189,21 @@ describe("watchBroadcast's target latency", () => {
     });
     /** The jitter-buffer ceiling in force: the last one posted, or the one the worklet was created with. */
     const ceiling = () => posted('ceiling').at(-1)?.maxTargetFrames;
-    return { watcher, feed, events, wants, catchUp, setCatalog, deliver, nowUs, playAudio, fallBehind, cuts, ceiling };
+    return {
+      watcher,
+      feed,
+      events,
+      wants,
+      catchUp,
+      setCatalog,
+      deliver,
+      nowUs,
+      report,
+      playAudio,
+      fallBehind,
+      cuts,
+      ceiling,
+    };
   }
 
   const within = (ms: number, target: number) => {
@@ -1224,6 +1238,57 @@ describe("watchBroadcast's target latency", () => {
     await playAudio(1_000);
     expect(shown).toEqual([]);
     within(await fallBehind(3_000, () => catchUp.mock.calls.length > 0), 1_000);
+  });
+
+  it('plays audio that is late against the picture that anchored the clock, at the join and after a restart', async () => {
+    const shown: number[] = [];
+    const { feed, wants, catchUp, deliver, nowUs, report } = await room([CAMERA, audio], {
+      play: { render: (frame) => shown.push(frame.timestamp) },
+    });
+    const decoded = () => feed.stats.audio?.decoded ?? 0;
+    let group = 0;
+    /** Video as it is captured, and audio 60 ms older: more than the clock's 40 ms late-drop limit. */
+    const play = async (ms: number, hears: boolean) => {
+      for (let at = 0; at < ms; at += STEP_MS) {
+        if (at % 40 === 0) deliver('main/video', 0, at / 40, nowUs());
+        deliver('main/audio', group++, 0, nowUs() - 60_000);
+        report(hears);
+        await vi.advanceTimersByTimeAsync(STEP_MS);
+      }
+    };
+    // Nothing is heard yet, so the picture alone paces the clock.
+    await play(600, false);
+    expect(shown.length).toBeGreaterThan(10);
+    expect(decoded()).toBeGreaterThanOrEqual(29);
+    // Heard, then both wants restart, as when the publisher rotates its token.
+    await play(400, true);
+    const before = decoded();
+    for (const key of ['main/video', 'main/audio']) {
+      wants.get(key)?.onRestarted?.({ reason: 'publisher-done', namespace: NAMESPACE });
+    }
+    group = 0;
+    await play(1_500, false);
+    expect(decoded() - before).toBeGreaterThanOrEqual(74);
+    expect(catchUp).not.toHaveBeenCalled();
+    expect(feed.stats.audio?.late ?? 0).toBe(0);
+  });
+
+  it('still drops audio a backlog made later than a quarter of the target, and any late audio once it was heard', async () => {
+    const { feed, deliver, nowUs, report } = await room([CAMERA, audio], { play: { render: () => {} } });
+    deliver('main/video', 0, 0, nowUs());
+    await vi.advanceTimersByTimeAsync(STEP_MS);
+    let group = 1_000;
+    const decodes = async (lateMs: number) => {
+      const before = feed.stats.audio?.decoded ?? 0;
+      deliver('main/audio', group++, 0, nowUs() - lateMs * 1000);
+      await vi.advanceTimersByTimeAsync(STEP_MS);
+      return (feed.stats.audio?.decoded ?? 0) > before;
+    };
+    expect(await decodes(600)).toBe(false);
+    expect(await decodes(400)).toBe(true);
+    group += 1_000;
+    report(true);
+    expect(await decodes(80)).toBe(false);
   });
 
   it('moves to the video rule without a cut when video joins playing audio, and plays the video', async () => {

@@ -1569,6 +1569,8 @@ upstream—a pacing loop that stalls (for example during a GC pause) and bursts 
 frames to catch up will drop the backlog and open GOP; skip missed ticks instead of bursting, raise
 `maxBacklog` for multi-channel server publishers, and monitor event-loop lag. `writer.keyframeNeeded` and
 `onKeyframeNeeded` say when the next frame must be a keyframe, so an encoder can force one. That happens after a demand change, a failure, a stale frame, or a drop.
+The writer needs it until a keyframe is written, so ask once and wait while the encoder still holds that frame.
+Keyframes a frame apart give players a target latency too short for the audio.
 `@caprid/moq-media`'s `LocFrame` is a frame in the shape the writer takes.
 
 ```ts

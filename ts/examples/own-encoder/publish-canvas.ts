@@ -80,14 +80,12 @@ export async function publishCanvas(
   }
   void publisher.closed.then(({ error }) => fail(error ?? new Error('The publisher closed')));
 
-  // 3. The frame writer opens a group at each keyframe. It bounds its backlog, and asks for a keyframe after it drops
-  // one and for each new relay subscription.
-  let forceKeyframe = true;
-  const writer = createFrameWriter<LocFrame>(videoTrack, {
-    onKeyframeNeeded: () => {
-      forceKeyframe = true;
-    },
-  });
+  // 3. The frame writer opens a group at each keyframe. It bounds its backlog. `keyframeNeeded` is true from the start,
+  // after it drops a group and after each new relay subscription, until a keyframe is written.
+  const writer = createFrameWriter<LocFrame>(videoTrack);
+  // The keyframe the encoder still holds. The writer needs one until it comes out, so asking at every frame meanwhile
+  // would send several a frame apart, and players size their buffers from the time between keyframes.
+  let pendingKeyframeUs: number | undefined;
 
   // 4. Each chunk becomes a LOC frame. The first one brings the decoder configuration, and with it the catalog.
   let video: (VideoTrackInfo & { codec: string; initData: Uint8Array }) | undefined;
@@ -112,6 +110,7 @@ export async function publishCanvas(
     error: fail,
     output(chunk, metadata) {
       if (signal.aborted) return;
+      if (pendingKeyframeUs !== undefined && chunk.timestamp >= pendingKeyframeUs) pendingKeyframeUs = undefined;
       try {
         if (metadata?.decoderConfig) onDecoderConfig(metadata.decoderConfig);
         if (!video) throw new Error('The first chunk came without a decoder configuration');
@@ -131,9 +130,10 @@ export async function publishCanvas(
   const capture = () => {
     if ((video && !videoTrack.hasDemand) || encoder.encodeQueueSize >= 2 || writer.backlog > 0) return;
     const timestamp = clock.now();
-    const keyFrame = forceKeyframe || timestamp - lastKeyframeUs >= KEYFRAME_INTERVAL_US;
+    const needed = writer.keyframeNeeded && pendingKeyframeUs === undefined;
+    const keyFrame = needed || timestamp - lastKeyframeUs >= KEYFRAME_INTERVAL_US;
     if (keyFrame) {
-      forceKeyframe = false;
+      pendingKeyframeUs = timestamp;
       lastKeyframeUs = timestamp;
     }
     const frame = new VideoFrame(canvas, { timestamp });
