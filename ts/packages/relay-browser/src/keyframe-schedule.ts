@@ -7,12 +7,15 @@
 /** One encoder output, as {@link KeyframeSchedule.output} reads it. */
 type Output = Pick<EncodedVideoChunk, 'type' | 'timestamp'>;
 
+/** A requested keyframe the encoder has not output after this long, or after the interval if longer, is lost. */
+const LOST_AFTER_US = 2_000_000;
+
 /** The keyframes of one video track. Create one with {@link createKeyframeSchedule}. */
 export interface KeyframeSchedule {
   /**
    * Whether to encode the frame at `timestampUs` as a keyframe, given whether the frame writer needs one. Call it once
    * for each frame handed to the encoder: a `true` is the request. Encoding takes time, and the writer needs a keyframe
-   * until one is written, so a need makes no second request while the first is still in the encoder.
+   * until one is written, so neither a need nor the interval makes a second request while one is still in the encoder.
    */
   request(timestampUs: number, needed: boolean): boolean;
   /**
@@ -36,7 +39,8 @@ export function createKeyframeSchedule(intervalUs: number): KeyframeSchedule {
   let latestUs = Number.NEGATIVE_INFINITY;
   return {
     request(timestampUs, needed) {
-      const due = forced || (needed && pendingUs === undefined) || timestampUs - latestUs >= intervalUs;
+      const waiting = pendingUs !== undefined && timestampUs - pendingUs < Math.max(LOST_AFTER_US, intervalUs);
+      const due = forced || (!waiting && (needed || timestampUs - latestUs >= intervalUs));
       if (due) {
         forced = false;
         pendingUs = timestampUs;

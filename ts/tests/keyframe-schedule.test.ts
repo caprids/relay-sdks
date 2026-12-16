@@ -28,6 +28,18 @@ describe('createKeyframeSchedule', () => {
     expect(schedule.request(250_000, false)).toBe(true);
   });
 
+  it('opens a group at each requested keyframe when the encoder takes longer than the interval', () => {
+    const schedule = createKeyframeSchedule(FRAME);
+    expect(schedule.request(0, true)).toBe(true);
+    const opened: number[] = [];
+    // Each frame's output comes one frame after it went in, and every frame comes out as a keyframe.
+    for (let frame = 1; frame <= 6; frame++) {
+      schedule.request(frame * FRAME, frame === 1);
+      if (schedule.output(key((frame - 1) * FRAME), frame === 1)) opened.push(frame - 1);
+    }
+    expect(opened).toEqual([0, 2, 4]);
+  });
+
   it('requests again when a need arises after the requested keyframe came out', () => {
     const schedule = createKeyframeSchedule(2_000_000);
     schedule.request(0, true);
@@ -47,6 +59,13 @@ describe('createKeyframeSchedule', () => {
     expect(dropped.request(2 * FRAME, true)).toBe(false); // the frame asked for may still come
     expect(dropped.output(delta(2 * FRAME), true)).toBe(false);
     expect(dropped.request(3 * FRAME, true)).toBe(true);
+  });
+
+  it('requests again after 2 s when the encoder outputs nothing at all', () => {
+    const schedule = createKeyframeSchedule(100_000);
+    schedule.request(0, true);
+    expect(schedule.request(1_999_999, true)).toBe(false);
+    expect(schedule.request(2_000_000, true)).toBe(true);
   });
 
   it('requests at the next frame after force(), and keeps waiting for that one when the old one comes out', () => {
