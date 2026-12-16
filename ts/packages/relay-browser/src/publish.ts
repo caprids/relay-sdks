@@ -46,6 +46,7 @@ import {
   type VideoEncoding,
   videoEncoderConfig,
 } from './encode-video.js';
+import { createKeyframeSchedule } from './keyframe-schedule.js';
 
 export {
   type CaptureMicrophoneOptions,
@@ -414,14 +415,12 @@ class KindState {
   readonly kind: FeedKind;
   readonly broadcast: Broadcast;
   readonly properties: RegisterTrackOptions['trackProperties'];
-  readonly onKeyframeNeeded: (() => void) | undefined;
 
-  constructor(feed: LaneOwner, kind: FeedKind, video?: { keyframeIntervalUs: number; onKeyframeNeeded: () => void }) {
+  constructor(feed: LaneOwner, kind: FeedKind, video?: { keyframeIntervalUs: number }) {
     this.broadcast = feed.broadcast;
     this.feed = feed;
     this.kind = kind;
     this.revision = this.broadcast.nextRevision(this.base);
-    this.onKeyframeNeeded = video?.onKeyframeNeeded;
     // The delivery timeouts are sized from the keyframe interval the encoder runs at.
     this.properties = video
       ? [...locTrackProperties(), ...mediaTrackProperties('video', { keyframeIntervalUs: video.keyframeIntervalUs })]
@@ -448,10 +447,8 @@ class KindState {
   #writer(): FrameWriter<LocFrame> {
     return createFrameWriter<LocFrame>(
       this.track,
-      this.kind === 'video'
-        ? { ...(this.onKeyframeNeeded ? { onKeyframeNeeded: this.onKeyframeNeeded } : {}) }
-        : // A few groups a second rather than one per 20 ms packet, each group a stream the relay keeps.
-          { grouping: 'duration' },
+      // Audio: a few groups a second rather than one per 20 ms packet, each group a stream the relay keeps.
+      { grouping: this.kind === 'video' ? 'keyframe' : 'duration' },
     );
   }
 
@@ -533,8 +530,6 @@ function videoLane(feed: LaneOwner, input: FeedInput): Lane {
   let capture: VideoCapture | undefined;
   let encoder: VideoEncoderHandle | undefined;
   let info: MediaTrackInfo | undefined;
-  let forceKeyframe = true;
-  let lastKeyframeUs = Number.NEGATIVE_INFINITY;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   /** The timestamp of the last frame handed to the encoder. Frame timestamps strictly increase, even on a coarse clock. */
@@ -545,11 +540,9 @@ function videoLane(feed: LaneOwner, input: FeedInput): Lane {
    */
   let dropThroughUs = Number.NEGATIVE_INFINITY;
   const { keyframeIntervalMs } = resolveVideoEncoding(input.videoEncoding ?? {}, {});
+  const keyframes = createKeyframeSchedule(keyframeIntervalMs * 1000);
   const state = new KindState(feed, 'video', {
     keyframeIntervalUs: Math.max(1, Math.round(keyframeIntervalMs * 1000)),
-    onKeyframeNeeded() {
-      forceKeyframe = true;
-    },
   });
 
   const onChunk = ({ chunk, config }: EncodedVideo) => {
@@ -574,9 +567,11 @@ function videoLane(feed: LaneOwner, input: FeedInput): Lane {
         void revised.retire();
       }
     }
-    const frame = chunkToLocFrame(chunk, { videoConfig: info.initData as Uint8Array });
+    // Read after a revision: its writer needs a keyframe of its own.
+    const key = keyframes.output(chunk, state.writer.keyframeNeeded);
+    const frame = chunkToLocFrame(chunk, key ? { videoConfig: info.initData as Uint8Array } : {});
     state.failures = 0;
-    if (source && chunk.timestamp > dropThroughUs) state.write(frame);
+    if (source && chunk.timestamp > dropThroughUs) state.write({ ...frame, key });
   };
   const build = () => {
     encoder = createVideoEncoding({
@@ -584,7 +579,7 @@ function videoLane(feed: LaneOwner, input: FeedInput): Lane {
       onChunk,
       onError(error) {
         encoder = undefined;
-        if (!closed && state.failed(error)) forceKeyframe = true;
+        if (!closed && state.failed(error)) keyframes.force();
       },
     });
   };
@@ -604,15 +599,8 @@ function videoLane(feed: LaneOwner, input: FeedInput): Lane {
     const frame = capture.grab(timestampUs);
     if (!frame) return;
     try {
-      const keyFrame =
-        forceKeyframe ||
-        state.writer.keyframeNeeded ||
-        timestampUs - lastKeyframeUs >= encoding.keyframeIntervalMs * 1000;
-      if (keyFrame) {
-        forceKeyframe = false;
-        lastKeyframeUs = timestampUs;
-        state.keyframes++;
-      }
+      const keyFrame = keyframes.request(timestampUs, state.writer.keyframeNeeded);
+      if (keyFrame) state.keyframes++;
       lastEncodedUs = timestampUs;
       handle.encode(frame, keyFrame);
       state.encoded++;
@@ -658,7 +646,7 @@ function videoLane(feed: LaneOwner, input: FeedInput): Lane {
       if (closed) return;
       capture?.useTrack(source);
       // A picture after a mute starts at a keyframe.
-      if (track) forceKeyframe = true;
+      if (track) keyframes.force();
     },
     async close() {
       closed = true;

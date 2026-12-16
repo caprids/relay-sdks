@@ -2,7 +2,8 @@
  * The watchBroadcast scenario, run inside one browser page. A hand-wired WebCodecs publisher sends a two-rendition
  * broadcast (640x360 and 320x180 H.264 in one alternate group) with Opus audio, and `watchBroadcast` plays it with the
  * `{ render, audio }` shorthand, switching to the small rendition and back. Every phase must keep frames coming at the
- * rendition's size, with audio decoded on the same clock and no fatal error.
+ * rendition's size, with audio decoded on the same clock and no fatal error. `runAudioOnlyScenario` plays the same
+ * broadcast with its video left out of the catalog, adds it and drops it again, then sends the audio late.
  */
 import {
   buildMsfCatalog,
@@ -22,9 +23,14 @@ import {
   type RelayTransportFactory,
   type SupervisedSubscriber,
 } from '@caprid/relay';
-import { createCatalogService, createFrameWriter, type FrameWriter, mediaTrackProperties } from '@caprid/relay/media';
+import { createDocumentService, createFrameWriter, type FrameWriter, mediaTrackProperties } from '@caprid/relay/media';
 // The package's sources, which the module server transpiles, as the other browser tests load the examples.
-import { type BroadcastEvent, watchBroadcast } from '../../packages/relay-browser/src/index.js';
+import {
+  type BroadcastEvent,
+  type BroadcastSubscriber,
+  watchBroadcast,
+} from '../../packages/relay-browser/src/index.js';
+import { createKeyframeSchedule } from '../../packages/relay-browser/src/keyframe-schedule.js';
 
 /** Options for {@link runWatchBroadcastScenario}. */
 export interface ScenarioOptions {
@@ -32,6 +38,8 @@ export interface ScenarioOptions {
   token: string | undefined;
   /** Connect through the in-memory relay hub instead of the Relay at `endpoint`. */
   hub?: { publisher: RelayTransportFactory; subscriber: RelayTransportFactory } | undefined;
+  /** The transport each side dials the Relay with, when there is no `hub`. Default: WebTransport. */
+  createTransport?: { publisher: RelayTransportFactory; subscriber: RelayTransportFactory } | undefined;
   namespace: string[];
   /** Seconds per phase. Default 4. */
   phaseSeconds?: number;
@@ -67,8 +75,13 @@ const RENDITIONS = [
 const FLUSH_EACH_FRAME = navigator.userAgent.includes('Firefox');
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Publish a moving pattern as two renditions and a tone as Opus, on one broadcast clock. Returns its stop. */
-async function publishBroadcast(publisher: RelayPublisher, namespace: string[], fail: (error: unknown) => void) {
+/** Publish a moving pattern as two renditions and a tone as Opus, on one broadcast clock. */
+async function publishBroadcast(
+  publisher: RelayPublisher,
+  namespace: string[],
+  fail: (error: unknown) => void,
+  { listVideo = true } = {},
+) {
   const clock = createBroadcastClock();
   const controller = new AbortController();
   const { signal } = controller;
@@ -91,18 +104,13 @@ async function publishBroadcast(publisher: RelayPublisher, namespace: string[], 
   const videos = RENDITIONS.map((rendition) => {
     const canvas = new OffscreenCanvas(rendition.width, rendition.height);
     const track = register(rendition.name, 'video');
-    const writer: FrameWriter<LocFrame> = createFrameWriter<LocFrame>(track, {
-      onKeyframeNeeded: () => {
-        state.forceKeyframe = true;
-      },
-    });
+    const writer: FrameWriter<LocFrame> = createFrameWriter<LocFrame>(track);
     const state = {
       ...rendition,
       canvas,
       track,
       writer,
-      forceKeyframe: false,
-      lastKeyframeUs: Number.NEGATIVE_INFINITY,
+      keyframes: createKeyframeSchedule(KEYFRAME_INTERVAL_US),
       initData: undefined as Uint8Array | undefined,
       encoder: undefined as unknown as VideoEncoder,
     };
@@ -125,7 +133,9 @@ async function publishBroadcast(publisher: RelayPublisher, namespace: string[], 
           serveCatalog();
         }
         if (!state.initData) return;
-        writer.write(chunkToLocFrame(chunk, { videoConfig: state.initData })).catch(fail);
+        // Firefox makes a keyframe after each flush: only the ones asked for open a group.
+        const key = state.keyframes.output(chunk, writer.keyframeNeeded);
+        writer.write({ ...chunkToLocFrame(chunk, { videoConfig: state.initData }), key }).catch(fail);
       },
     });
     state.encoder.configure({
@@ -145,28 +155,39 @@ async function publishBroadcast(publisher: RelayPublisher, namespace: string[], 
   // Each 20 ms input comes out as one packet. Firefox 155 stamps every packet with the first input's timestamp, so
   // the packets are stamped here, in order, from the inputs'.
   const audioTimestamps: number[] = [];
+  let audioDelayMs = 0;
   const audioEncoder = new AudioEncoder({
     error: fail,
     output(chunk) {
       const timestampOffsetUs = (audioTimestamps.shift() ?? chunk.timestamp) - chunk.timestamp;
-      audioWriter.write(chunkToLocFrame(chunk, { timestampOffsetUs })).catch(fail);
+      const audioFrame = chunkToLocFrame(chunk, { timestampOffsetUs });
+      const write = () => {
+        if (!signal.aborted) audioWriter.write(audioFrame).catch(fail);
+      };
+      if (audioDelayMs > 0) setTimeout(write, audioDelayMs);
+      else write();
     },
   });
   audioEncoder.configure(audioConfig);
   tracks.push({ role: 'audio', name: 'audio', channelConfig: '1', bitrate: audioConfig.bitrate });
 
   let catalogServed = false;
+  const catalog = createDocumentService(catalogTrack);
+  // Renditions in size order, then the audio, all in one render group; the audio alone without video.
+  const updateCatalog = (withVideo: boolean) => {
+    const ordered = [
+      ...(withVideo
+        ? RENDITIONS.map((rendition) => tracks.find((track) => track.name === rendition.name) as MediaTrackInfo)
+        : []),
+      ...tracks.filter((track) => track.role === 'audio'),
+    ];
+    catalog.update(buildMsfCatalog({ namespace, media: ordered }));
+  };
   function serveCatalog() {
     if (catalogServed || tracks.filter((track) => track.role === 'video').length < RENDITIONS.length) return;
     catalogServed = true;
-    // Renditions in size order, then the audio, all in one render group.
-    const ordered = [
-      ...RENDITIONS.map((rendition) => tracks.find((track) => track.name === rendition.name) as MediaTrackInfo),
-      ...tracks.filter((track) => track.role === 'audio'),
-    ];
-    createCatalogService(catalogTrack, buildMsfCatalog({ namespace, media: ordered }))
-      .serve({ signal })
-      .catch((error) => signal.aborted || fail(error));
+    updateCatalog(listVideo);
+    catalog.serve({ signal }).catch((error) => signal.aborted || fail(error));
   }
 
   let frame = 0;
@@ -184,11 +205,7 @@ async function publishBroadcast(publisher: RelayPublisher, namespace: string[], 
         if (video.encoder.encodeQueueSize > 1 || video.writer.backlog > 0) continue;
         const context = video.canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
         context.drawImage(source, 0, 0, video.width, video.height);
-        const keyFrame = video.forceKeyframe || timestamp - video.lastKeyframeUs >= KEYFRAME_INTERVAL_US;
-        if (keyFrame) {
-          video.forceKeyframe = false;
-          video.lastKeyframeUs = timestamp;
-        }
+        const keyFrame = video.keyframes.request(timestamp, video.writer.keyframeNeeded);
         const picture = new VideoFrame(video.canvas, { timestamp });
         try {
           video.encoder.encode(picture, { keyFrame });
@@ -233,12 +250,21 @@ async function publishBroadcast(publisher: RelayPublisher, namespace: string[], 
     }
   })();
 
-  return async () => {
+  const stop = async () => {
     controller.abort();
     await Promise.allSettled([videoLoop, audioLoop]);
     for (const video of videos) if (video.encoder.state !== 'closed') video.encoder.close();
     if (audioEncoder.state !== 'closed') audioEncoder.close();
     await Promise.allSettled([...videos.map((video) => video.writer.close()), audioWriter.close()]);
+  };
+  return {
+    stop,
+    /** List the video in the catalog, or leave it out. */
+    updateCatalog,
+    /** Send every later audio frame this long after it is encoded. */
+    delayAudio(ms: number) {
+      audioDelayMs = ms;
+    },
   };
 }
 
@@ -254,23 +280,23 @@ export async function runWatchBroadcastScenario(options: ScenarioOptions) {
   let subscriber: SupervisedSubscriber | undefined;
   try {
     const getToken = () => options.token;
-    const { hub } = options;
+    const transports = options.hub ?? options.createTransport;
     const publisher = await connectRelayPublisher({
       url: options.endpoint,
       namespace: options.namespace,
       getToken,
-      ...(hub ? { createTransport: hub.publisher } : {}),
+      ...(transports ? { createTransport: transports.publisher } : {}),
     });
     closers.push(() => publisher.close());
-    const stopPublishing = await publishBroadcast(publisher, options.namespace, fail);
-    closers.push(stopPublishing);
+    const { stop } = await publishBroadcast(publisher, options.namespace, fail);
+    closers.push(stop);
     await publisher.announced;
     await options.report({ phase: 'publishing' });
 
     subscriber = await connectSupervisedSubscriber({
       url: options.endpoint,
       getToken,
-      ...(hub ? { createTransport: hub.subscriber } : {}),
+      ...(transports ? { createTransport: transports.subscriber } : {}),
     });
     const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
     await context.resume();
@@ -373,5 +399,140 @@ export async function runWatchBroadcastScenario(options: ScenarioOptions) {
       } catch {}
     }
     subscriber?.close();
+  }
+}
+
+/** One phase of {@link runAudioOnlyScenario}: what its audio and video did. */
+export interface AudioOnlyPhaseResult {
+  phase: string;
+  /** Audio frames decoded, and the input's counters that mark an audible cut. */
+  audioDecoded: number;
+  decoderResets: number;
+  underruns: number;
+  trimmedMs: number;
+  bufferedMs: number;
+  /** Video frames shown, stalls, and restarts of either track. */
+  shown: number;
+  stalls: number;
+  restarts: number;
+}
+
+/** How late the last phase sends its audio. */
+const AUDIO_DELAY_MS = 1_500;
+
+/**
+ * Play a broadcast that lists no video, add its video, drop it, then send the audio late. Resolves with each phase's
+ * counters, how long after the first late frame was sent the watcher asked to catch up, and when audio decoded again.
+ * The publisher itself is late, so a catch-up's replacement is as late, and audio returns by the sequencer's resync.
+ */
+export async function runAudioOnlyScenario(options: ScenarioOptions) {
+  const phaseMs = (options.phaseSeconds ?? 4) * 1000;
+  const failures: unknown[] = [];
+  const fail = (error: unknown) => failures.push(error);
+  const closers: (() => unknown)[] = [];
+  try {
+    const getToken = () => options.token;
+    const transports = options.hub ?? options.createTransport;
+    const publisher = await connectRelayPublisher({
+      url: options.endpoint,
+      namespace: options.namespace,
+      getToken,
+      ...(transports ? { createTransport: transports.publisher } : {}),
+    });
+    closers.push(() => publisher.close());
+    const broadcast = await publishBroadcast(publisher, options.namespace, fail, { listVideo: false });
+    closers.push(broadcast.stop);
+    await publisher.announced;
+    const subscriber = await connectSupervisedSubscriber({
+      url: options.endpoint,
+      getToken,
+      ...(transports ? { createTransport: transports.subscriber } : {}),
+    });
+    closers.push(() => subscriber.close());
+    const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
+    await context.resume();
+    closers.push(() => context.close());
+    const events: BroadcastEvent[] = [];
+    let catchUpAt: number | undefined;
+    const view: BroadcastSubscriber = {
+      want: subscriber.want.bind(subscriber),
+      unwant: (key) => subscriber.unwant(key),
+      catchUp(key) {
+        catchUpAt ??= performance.now();
+        subscriber.catchUp(key);
+      },
+      closed: subscriber.closed,
+    };
+    let shown = 0;
+    const draw = canvasRenderer(document.createElement('canvas'));
+    const watcher = watchBroadcast(view, options.namespace, {
+      generations: false,
+      onEvent(event) {
+        events.push(event);
+        if (event.type === 'error') fail(event.error);
+      },
+    });
+    closers.push(() => watcher.close());
+    const until = async (what: string, done: () => boolean, limitMs = 20_000) => {
+      for (const deadline = performance.now() + limitMs; !done(); await sleep(20)) {
+        if (failures.length > 0) throw failures[0];
+        if (performance.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      }
+    };
+    await until('the main feed', () => watcher.feed('main') !== undefined);
+    const main = watcher.feed('main') as NonNullable<ReturnType<typeof watcher.feed>>;
+    const listedVideo = main.hasVideo;
+    main.play({
+      render(frame) {
+        draw(frame);
+        shown++;
+      },
+      audio: { context },
+    });
+    await until('audio', () => main.stats.audio?.playing === true);
+    // The join itself may settle its buffer.
+    await sleep(1_500);
+
+    const read = () => ({
+      audioDecoded: main.stats.audio?.decoded ?? 0,
+      decoderResets: main.stats.audio?.decoderResets ?? 0,
+      underruns: main.stats.audio?.underruns ?? 0,
+      trimmedMs: Math.round((main.stats.audio?.trimmedUs ?? 0) / 1000),
+      shown,
+      stalls: main.stats.stalls,
+      restarts: events.filter((event) => event.type === 'restart').length,
+    });
+    const phases: AudioOnlyPhaseResult[] = [];
+    const runPhase = async (phase: string, withVideo?: boolean) => {
+      const from = read();
+      if (withVideo !== undefined) broadcast.updateCatalog(withVideo);
+      const endAt = performance.now() + phaseMs;
+      await until('the phase', () => performance.now() >= endAt, phaseMs + 5_000);
+      const to = read();
+      const moved = Object.fromEntries(
+        Object.entries(to).map(([key, value]) => [key, value - from[key as keyof typeof from]]),
+      ) as unknown as typeof to;
+      const result = { phase, ...moved, bufferedMs: Math.round((main.stats.audio?.bufferedUs ?? 0) / 1000) };
+      phases.push(result);
+      await options.report(result);
+    };
+    await runPhase('audio only');
+    await runPhase('video added', true);
+    await runPhase('video dropped', false);
+    const lateFrom = performance.now() + AUDIO_DELAY_MS;
+    broadcast.delayAudio(AUDIO_DELAY_MS);
+    // Past what was on its way when the delay began.
+    await sleep(AUDIO_DELAY_MS - 500);
+    const decoded = main.stats.audio?.decoded ?? 0;
+    await until('audio to come back', () => (main.stats.audio?.decoded ?? 0) > decoded);
+    const audioBackMs = Math.round(performance.now() - lateFrom);
+    const catchUpMs = catchUpAt === undefined ? undefined : Math.round(catchUpAt - lateFrom);
+    return { listedVideo, phases, catchUpMs, audioBackMs, state: watcher.state, feedState: main.state };
+  } finally {
+    for (const close of closers.reverse()) {
+      try {
+        await close();
+      } catch {}
+    }
   }
 }

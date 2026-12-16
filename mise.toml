@@ -97,7 +97,7 @@ dir = "ts"
 run = "pnpm test:video-player"
 
 [tasks."ts:test:watch-broadcast"]
-description = "Opt-in browser test of @caprid/relay-browser's watchBroadcast: Chromium plays a two-rendition broadcast with audio, switching renditions, through an in-memory hub, or the Relay with WATCH_BROADCAST_TRANSPORT=relay (RELAY_TOKEN); WATCH_BROADCAST_BROWSER=firefox for Firefox"
+description = "Opt-in browser test of @caprid/relay-browser's watchBroadcast: Chromium plays a two-rendition broadcast with audio, switching renditions, through an in-memory hub, or the Relay with WATCH_BROADCAST_TRANSPORT=relay (RELAY_TOKEN); WATCH_BROADCAST_BROWSER=firefox for Firefox; WATCH_BROADCAST_SCENARIO=audio-only for a broadcast whose video comes and goes"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:watch-broadcast"

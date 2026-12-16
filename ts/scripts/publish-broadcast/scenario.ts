@@ -2,8 +2,8 @@
  * The publishBroadcast scenario, run inside one browser page: `publishBroadcast` publishes an animated canvas and a
  * tone from `MediaStreamTrack`s on a supervised publisher, and `watchBroadcast` plays them on a supervised subscriber
  * in the same page. The phases play steadily, rotate the publisher's generation, drop both sides' connections with
- * both still running, mute the video, and switch it to a track of another size. Every phase is measured by what the
- * watcher shows and decodes.
+ * both still running, drop only the publisher's, mute the video, and switch it to a track of another size. Every phase
+ * is measured by what the watcher shows and decodes.
  */
 import { canvasRenderer, locTimestampUs } from '@caprid/moq-media';
 import {
@@ -41,6 +41,8 @@ export interface ScenarioOptions {
    * then says how far the audio timestamps drifted from the wall clock over the run: silence must not shorten it.
    */
   toneGaps?: boolean;
+  /** How long the publisher's connections keep failing after only its connection is dropped, in seconds. Default 0. */
+  outageSeconds?: number;
   /** Progress lines for the launcher. */
   report(value: object): unknown;
 }
@@ -93,14 +95,17 @@ export function animatedTrack(width: number, height: number, signal: AbortSignal
 /** A transport factory whose open transports the scenario can drop, as a network change would. */
 export function droppable(factory: RelayTransportFactory) {
   const open = new Set<MoqtTransport>();
+  let outUntil = 0;
   const create: RelayTransportFactory = (url, protocols) => {
     const connection = factory(url, protocols);
+    if (performance.now() < outUntil) connection.transport.close({ closeCode: 0, reason: 'kept down by the test' });
     open.add(connection.transport);
     return connection;
   };
   return {
     create,
-    drop() {
+    drop(outageMs = 0) {
+      outUntil = performance.now() + outageMs;
       for (const transport of open) transport.close({ closeCode: 0, reason: 'dropped by the test' });
       open.clear();
     },
@@ -110,6 +115,7 @@ export function droppable(factory: RelayTransportFactory) {
 /** Run the scenario; resolves with the measurements, rejects on the first failure. */
 export async function runPublishBroadcastScenario(options: ScenarioOptions) {
   const phaseMs = (options.phaseSeconds ?? 4) * 1000;
+  const outageMs = (options.outageSeconds ?? 0) * 1000;
   const failures: unknown[] = [];
   const fail = (error: unknown) => failures.push(error);
   const check = () => {
@@ -136,7 +142,7 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
     const toneOut = captureContext.createMediaStreamDestination();
     const gate = captureContext.createGain();
     if (options.toneGaps) {
-      for (let second = 0; second < 5 * (phaseMs / 1000) + 60; second++) {
+      for (let second = 0; second < (6 * phaseMs + outageMs) / 1000 + 60; second++) {
         gate.gain.setValueAtTime(second % 2 === 0 ? 1 : 0, captureContext.currentTime + second);
       }
     }
@@ -221,7 +227,8 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
         if (event.type === 'error') {
           options.report({ event: event.type, kind: event.kind, fatal: event.fatal, error: String(event.error) });
           if (event.fatal) fail(event.error);
-        } else if (event.type === 'restart' || event.type === 'state') options.report({ event });
+        } else if (event.type === 'restart' || event.type === 'state' || event.type === 'feed-state')
+          options.report({ event });
       },
     });
     closers.push(() => watcher.close());
@@ -247,14 +254,14 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
     await options.report({ phase: 'watching', catalogTracks, contextState: context.state });
 
     const phases: PhaseResult[] = [];
-    const runPhase = async (phase: string, action: () => unknown) => {
+    const runPhase = async (phase: string, action: () => unknown, lengthMs = phaseMs) => {
       const from = shown.length;
       const audioFrom = main.stats.audio?.decoded ?? 0;
       const stampsFrom = audioStamps.length;
       const positionFrom = main.positionUs ?? 0;
       const startedAt = performance.now();
       await action();
-      for (const until = startedAt + phaseMs; performance.now() < until; ) {
+      for (const until = startedAt + lengthMs; performance.now() < until; ) {
         check();
         await sleep(100);
       }
@@ -294,6 +301,8 @@ export async function runPublishBroadcastScenario(options: ScenarioOptions) {
       publishing.drop();
       watching.drop();
     });
+    // The watcher stays connected and sees the root go. It must play on when the publisher is back, not end.
+    await runPhase('publisher connection dropped', () => publishing.drop(outageMs), outageMs + phaseMs);
     await runPhase('video muted', () => feed?.replace('video', null));
     // A camera of another size and shape: scaled into the configured size, on the same encoder and track name.
     await runPhase('video switched', () => feed?.replace('video', animatedTrack(320, 240, stop.signal)));

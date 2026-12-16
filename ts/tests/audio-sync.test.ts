@@ -171,3 +171,31 @@ it('gives the lead to a follower that stays behind, which nothing else could wai
   expect(clock.position()).toBe(1_840_000);
   expect(voice.input.playbackRate).toBe(0.97);
 });
+
+it('counts an input as settled once it is level with the clock, until the clock resets, and says how far ahead it holds', () => {
+  const { clock, join, advance } = setup();
+  const voice = join();
+  const tab = join();
+  expect([voice.member.settled, tab.member.settled]).toEqual([false, false]);
+  voice.report(1_000_000);
+  tab.report(900_000);
+  expect([voice.member.settled, tab.member.settled]).toEqual([true, false]);
+  // Behind for long enough, the tab leads.
+  advance(300_000);
+  voice.report(1_300_000);
+  tab.report(1_200_000);
+  advance(300_000);
+  voice.report(1_600_000);
+  tab.report(1_500_000);
+  expect(tab.member.settled).toBe(true);
+  clock.reset();
+  expect([voice.member.settled, tab.member.settled]).toEqual([false, false]);
+  tab.report(2_000_000);
+  voice.push(2_300_000);
+  voice.push(2_320_000);
+  expect(voice.member.waitingAheadUs).toBe(320_000);
+  // Taken out before or after its player loaded, it holds nothing, and the rest play on.
+  voice.member.leave();
+  expect(voice.member.waitingAheadUs).toBe(0);
+  expect(clock.mode).toBe('audio');
+});

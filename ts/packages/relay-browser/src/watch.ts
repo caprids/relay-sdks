@@ -5,6 +5,7 @@
  * broadcast, and audio held back until the application's `AudioContext` runs.
  */
 import {
+  AUDIO_ONLY_TARGET_LATENCY_US,
   type AudioInputJoinPhases,
   type AudioInputStats,
   type AudioPlayerInput,
@@ -16,6 +17,7 @@ import {
   type FrameHold,
   findReplacementTrack,
   type MsfCatalogTrack,
+  type PlayoutClock,
   parseMsfCatalog,
   type SequencedFrame,
   type VideoPlayer,
@@ -38,8 +40,14 @@ export type { BroadcastSubscriber } from './want-scope.js';
 
 /**
  * Lifecycle state of a watched broadcast: `loading` until its first catalog, `ready` while it plays or can play,
- * `ended` once its end catalog arrived or its root stopped publishing, and `errored` after a failure the watcher
+ * `ended` once its end catalog arrived or its root has been gone for 30 s, and `errored` after a failure the watcher
  * cannot recover from.
+ *
+ * A publisher that drops its connection leaves without an end catalog. The broadcast stays `ready` meanwhile, its
+ * playing feeds become `stalled`, and they play on by themselves if the root publishes again within the 30 s. After a
+ * crash, a feed therefore stays `stalled` for up to 30 s after the relay notices. To remove a participant sooner, follow
+ * the presence roster (`createPresenceView` in `@caprid/relay/media`). The 30 s do not run while the subscriber's own
+ * connection is down, and start again in full once it is back.
  */
 export type BroadcastState = 'loading' | 'ready' | 'ended' | 'errored';
 
@@ -47,7 +55,8 @@ export type BroadcastState = 'loading' | 'ready' | 'ended' | 'errored';
  * Lifecycle state of one feed: `idle` until `play()` and after `pause()`; `loading` from `play()` until its first
  * frame is shown; `playing`; `stalled` when no frame was shown for about a second while playing; `ended` once a
  * catalog update dropped it or the broadcast ended; `errored` after a failure fatal for the feed, which `play()` can
- * retry.
+ * retry. A feed that plays only audio can be silent while live, so it is `stalled` only while the broadcast's root is
+ * gone and no audio arrives, and `playing` again with the next audio or once the root is back.
  */
 export type FeedState = 'idle' | 'loading' | 'playing' | 'stalled' | 'ended' | 'errored';
 
@@ -331,8 +340,8 @@ export interface WatchBroadcastOptions {
    *   at the next keyframe, so the picture cuts briefly, but the viewer stays live. This fits interactive applications
    *   such as calls and live chat, where lag breaks the conversation.
    * - `false`: do not skip to live because the viewer fell behind. Frames that arrive too late are dropped, so the
-   *   picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with). Playback
-   *   then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If the
+   *   picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with, or 500 ms
+   *   while the broadcast has no video). Playback then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If the
    *   backlog clears, the viewer jumps forward. This suits one-to-many viewing such as a broadcast or a watch-along
    *   stream, where being live matters less than not skipping ahead after each stall. A Video.js-style live player
    *   usually wants this.
@@ -340,8 +349,11 @@ export interface WatchBroadcastOptions {
    * Leave it on for a video call, and turn it off for a live-stream player.
    *
    * A track counts as behind once its frames have arrived late for `min(1 s, target latency / 2)`, read from the
-   * playout clock's current target latency, which follows the broadcast's keyframe interval. It stays below the
-   * target latency, so the watcher catches up before the clock would re-anchor on the late frames.
+   * playout clock's current target latency. It stays below the target latency, so the watcher catches up before the
+   * clock would re-anchor on the late frames. The target latency follows the broadcast's keyframe interval. While the
+   * catalog lists no video, it is `AUDIO_ONLY_TARGET_LATENCY_US` (500 ms), so audio catches up after 250 ms. It changes
+   * without interrupting the audio when video is added or removed. Muted video is still listed, and so is video that
+   * no feed plays.
    */
   catchUp?: boolean;
   /** Shorthand to play the first feed with video, with this `render`, as soon as the catalog lists it. */
@@ -376,6 +388,13 @@ export interface BroadcastWatcher {
 // Playing with no frame shown for this long is a stall.
 const STALL_AFTER_MS = 1_000;
 const TICK_MS = 250;
+// How long a root can be gone before its broadcast ends: a publisher that lost its connection reconnects, with backoff.
+const ROOT_GONE_MS = 30_000;
+// Room held audio leaves under a lower target latency before it applies: the 40 ms the audio player keeps free, and as
+// much again for audio that reached the worklet since its last report.
+const AUDIO_MARGIN_US = 80_000;
+// A new audio input's counters say nothing of the frames it was just given until they decode and the worklet reports.
+const AUDIO_SETTLE_US = 200_000;
 
 let watchers = 0;
 
@@ -397,7 +416,7 @@ interface AudioRun {
   /** Keeps the frames that arrive while the audio player loads. */
   readonly hold: FrameHold<SequencedFrame>;
   /** Keeps the input on the clock the broadcast's other audio plays on. */
-  sync: AudioSyncMember | undefined;
+  readonly sync: AudioSyncMember;
   input: AudioPlayerInput | undefined;
 }
 
@@ -412,6 +431,8 @@ interface Playing {
   firstFrameUs: number | undefined;
   originUs: number | undefined;
   lastShownMs: number;
+  /** When audio last arrived, or `play()`. */
+  lastHeardMs: number;
   size: { width: number; height: number } | undefined;
 }
 
@@ -483,8 +504,43 @@ export function watchBroadcast(
   const catchUp = options.catchUp ?? true;
   const prefix = options.keyPrefix ?? `watch-broadcast/${++watchers}/`;
   const scope = createWantScope(subscriber, prefix);
-  const clock = createPlayoutClock();
+  const playout = createPlayoutClock();
+  /** Whether the latest catalog lists video, muted or not, and whether or not a feed plays it. */
+  let hasVideo = false;
+  /** Whether any catalog so far listed no video: from then on, a lower target latency waits for the audio to fit it. */
+  let guardAudio = false;
+  let targetLatencyUs = playout.targetLatencyUs;
+  /**
+   * The broadcast's clock, with the audio-only target latency while the catalog lists no video. Only this reading
+   * changes: `due` still judges video by the clock's own target, and only video that plays asks it.
+   */
+  const clock: PlayoutClock = Object.create(playout, {
+    targetLatencyUs: {
+      get: () => {
+        const next = hasVideo ? playout.targetLatencyUs : AUDIO_ONLY_TARGET_LATENCY_US;
+        // Cutting the buffer down to a lower target, or resyncing on a frame further ahead than it, would be heard. The
+        // clock's own can be the lower one too: video that joins often starts with two keyframes a frame apart, which
+        // makes it a few tens of milliseconds until the next.
+        if (!guardAudio || next >= targetLatencyUs || heldAudioFits(next)) targetLatencyUs = next;
+        return targetLatencyUs;
+      },
+    },
+  });
   const audioSync = createAudioSync(clock);
+  /**
+   * The clock as one audio run's sequencer judges lateness by it. Audio arrives some tens of milliseconds older than the
+   * picture captured with it, so against a clock the picture anchored first every audio frame can be past the late-drop
+   * limit. So can one feed's audio against a clock that another's paces. Dropped, it would never reach the player whose
+   * report puts the clock on it. So until this run's own audio has settled on the clock since its last reset, audio late
+   * by up to a quarter of the target latency is let through, the bound the sequencer takes for audio that resumes after
+   * a silence.
+   */
+  const audioClockFor = (member: AudioSyncMember): PlayoutClock =>
+    Object.create(clock, {
+      lateDropUs: {
+        get: () => (member.settled ? playout.lateDropUs : Math.max(playout.lateDropUs, clock.targetLatencyUs / 4)),
+      },
+    });
   const startedUs = clock.localNow();
   const outputs = new Map<AudioContext, AudioOutput>();
   let state: BroadcastState = 'loading';
@@ -498,6 +554,8 @@ export function watchBroadcast(
   let shorthandStarted = !options.render && !options.audio;
   let ticker: ReturnType<typeof setInterval> | undefined;
   let roots: PublishingRoots | undefined;
+  /** Set while the root is gone: since when, and the timer that ends the broadcast if it stays gone. */
+  let gone: { readonly sinceMs: number; readonly timer: ReturnType<typeof setInterval> } | undefined;
 
   const emit = (event: BroadcastEvent) => {
     if (closed || !options.onEvent) return;
@@ -556,6 +614,22 @@ export function watchBroadcast(
     emit({ type: 'restart', feed: feed.layout.name, media, reason });
   };
 
+  /**
+   * Whether every feed's output delay and held audio, in its player or waiting for the clock, fit a target latency.
+   * Audio whose player still loads, or that was only just handed to it, does not fit yet. A feed whose audio is paused,
+   * failed, or waiting for its context has no run, and holds nothing.
+   */
+  const heldAudioFits = (targetUs: number) =>
+    feeds.every(({ playing }) => {
+      const run = playing?.audioRun;
+      if (!run) return true;
+      const { input } = run;
+      if (!input || clock.localNow() - input.joinPhases.addedUs < AUDIO_SETTLE_US) return false;
+      const { bufferedUs, jitterTargetUs } = input.stats;
+      const aheadUs = Math.max(input.playoutLeadUs + Math.max(0, bufferedUs - jitterTargetUs), run.sync.waitingAheadUs);
+      return aheadUs <= targetUs - AUDIO_MARGIN_US;
+    });
+
   const anyPlaying = () => feeds.some((feed) => feed.playing);
 
   /** Moves a playing feed's position up to the clock's; it holds still while the feed is not playing. */
@@ -571,8 +645,10 @@ export function watchBroadcast(
     for (const feed of feeds) {
       updatePosition(feed);
       const playing = feed.playing;
-      if (!playing?.video || feed.state !== 'playing') continue;
-      if (now - playing.lastShownMs > STALL_AFTER_MS) {
+      if (!playing || feed.state !== 'playing') continue;
+      // Audio alone can be silent while live, so without video only a root that is gone makes a stall.
+      const lastMs = playing.video ? playing.lastShownMs : gone && Math.max(playing.lastHeardMs, gone.sinceMs);
+      if (lastMs !== undefined && now - lastMs > STALL_AFTER_MS) {
         feed.stalls++;
         setFeedState(feed, 'stalled');
       }
@@ -604,6 +680,13 @@ export function watchBroadcast(
     }
     if (feed.state !== 'playing') setFeedState(feed, 'playing');
     else updatePosition(feed);
+  };
+
+  /** A feed that plays only audio plays again: its root is back, or audio arrived while it was gone. */
+  const audioResumed = (feed: Feed) => {
+    const playing = feed.playing;
+    if (!playing?.audioRun?.input || playing.video) return;
+    if (feed.state === 'loading' || feed.state === 'stalled') setFeedState(feed, 'playing');
   };
 
   const onVideoError = (feed: Feed, run: VideoRun, cause: unknown) => {
@@ -716,6 +799,8 @@ export function watchBroadcast(
         feedError(feed, 'unsupported', true, new Error('This browser cannot decode video with WebCodecs'));
         return;
       }
+      // Video can join audio that has played for a while: a stall counts from here.
+      playing.lastShownMs = performance.now();
       playing.video = startVideo(feed, playing, desired);
       return;
     }
@@ -763,6 +848,7 @@ export function watchBroadcast(
     run.reader.close();
     run.hold.clear();
     run.input?.remove();
+    run.sync.leave();
   };
 
   /** The feed's audio fails for good: a feed with video plays on without it, a feed without video errors. */
@@ -806,11 +892,19 @@ export function watchBroadcast(
     if (!run) {
       const key = `${feed.layout.name}/audio`;
       const hold = createFrameHold<SequencedFrame>();
-      const reader = createFrameReader(createFrameSequencer({ clock, grouping: 'frame', ...catchUpOption }), {
-        onFrame: hold.push,
-        onCatchUp: () => scope.catchUp(key),
-      });
-      const started: AudioRun = { choice, output, reader, hold, sync: undefined, input: undefined };
+      const sync = audioSync.join();
+      const reader = createFrameReader(
+        createFrameSequencer({ clock: audioClockFor(sync), grouping: 'frame', ...catchUpOption }),
+        {
+          onFrame: (frame) => {
+            playing.lastHeardMs = performance.now();
+            hold.push(frame);
+            audioResumed(feed);
+          },
+          onCatchUp: () => scope.catchUp(key),
+        },
+      );
+      const started: AudioRun = { choice, output, reader, hold, sync, input: undefined };
       run = started;
       playing.audioRun = started;
       scope.want(
@@ -820,7 +914,7 @@ export function watchBroadcast(
           ...reader,
           onRestarted: (info) => {
             reader.onRestarted();
-            started.sync?.reset();
+            started.sync.reset();
             if (playing.audioRun === started) restarted(feed, 'audio', info.reason);
           },
           onError: (cause) => {
@@ -830,7 +924,6 @@ export function watchBroadcast(
       );
     }
     if (run.input || output.status.state !== 'ready') return;
-    run.sync = audioSync.join();
     run.input = output.status.player.addInput({
       clock: run.sync.clock,
       decoderConfig: choice.config,
@@ -844,8 +937,8 @@ export function watchBroadcast(
     });
     run.sync.attach(run.input);
     run.hold.release(run.sync.push);
-    // A feed without video is playing once its audio is.
-    if (!playing.video && feed.state === 'loading') setFeedState(feed, 'playing');
+    // A feed without video is playing once its audio is. With its root gone, that takes audio that had arrived.
+    if (!gone || run.hold.stats.released > 0) audioResumed(feed);
   };
 
   const statsOf = (feed: Feed): FeedStats => {
@@ -911,6 +1004,7 @@ export function watchBroadcast(
         firstFrameUs: undefined,
         originUs: undefined,
         lastShownMs: performance.now(),
+        lastHeardMs: performance.now(),
         size: undefined,
       };
       feed.playing = playing;
@@ -1029,8 +1123,37 @@ export function watchBroadcast(
     emit({ type: 'state', state: next });
   };
 
+  const stopWaiting = () => {
+    if (gone) clearInterval(gone.timer);
+    gone = undefined;
+  };
+
+  const rootReturned = () => {
+    if (!gone) return;
+    stopWaiting();
+    for (const feed of feeds) audioResumed(feed);
+  };
+
+  /**
+   * The root stopped publishing with no end catalog. Its publisher may only have lost its connection: the wants stay,
+   * and the broadcast ends if the root is gone for `ROOT_GONE_MS`. While the subscriber itself is not connected it
+   * cannot see the root return, so the wait starts again from when it is back.
+   */
+  const rootLeft = () => {
+    if (gone || closed || state === 'ended' || state === 'errored') return;
+    const sinceMs = performance.now();
+    let connectedMs = sinceMs;
+    const timer = setInterval(() => {
+      const now = performance.now();
+      if ((subscriber.status ?? 'live') !== 'live') connectedMs = now;
+      else if (now - connectedMs >= ROOT_GONE_MS) end();
+    }, TICK_MS);
+    gone = { sinceMs, timer };
+  };
+
   /** Stop everything the watcher holds, keeping its state. */
   const release = () => {
+    stopWaiting();
     for (const feed of feeds) stopPlayback(feed);
     scope.clear();
     roots?.close();
@@ -1081,6 +1204,8 @@ export function watchBroadcast(
     tracks = parsed.tracks.map((track) => (sameNamespace(track.namespace, at) ? { ...track, namespace: root } : track));
     catalogUs ??= clock.localNow();
     const layouts = feedsOf(tracks);
+    hasVideo = layouts.some(({ video }) => video.length > 0);
+    guardAudio ||= !hasVideo;
     const kept: Feed[] = [];
     for (const feed of feeds) {
       const layout = layouts.find((candidate) => candidate.name === feed.layout.name);
@@ -1097,6 +1222,8 @@ export function watchBroadcast(
     const removed = feeds.filter((feed) => !kept.includes(feed)).map((feed) => feed.api);
     feeds = next;
     if (changed) listed = feeds.map((feed) => feed.api);
+    // Read once before any feed plays on this catalog, so a first one that lists no video takes effect at once.
+    void clock.targetLatencyUs;
     setState('ready');
     // The application's handler may have closed the watcher, here and below.
     if (closed) return;
@@ -1138,7 +1265,7 @@ export function watchBroadcast(
 
   void subscriber.closed.then(({ error: cause }) => fail('connection', cause ?? new Error('The subscriber closed')));
 
-  // The broadcast ends when its root stops publishing, as when its publisher closed without an end catalog.
+  // A publisher that leaves without an end catalog shows only as its root no longer publishing.
   const id = root.at(-1);
   if (subscriber.publishingRoots && id !== undefined) {
     let seen = false;
@@ -1147,9 +1274,13 @@ export function watchBroadcast(
         { prefix: root.slice(0, -1) },
         {
           onChanged(change) {
-            if (change.present.has(id)) seen = true;
-            else if (seen && change.removed.some((removed) => removed.id === id)) end();
+            if (change.present.has(id)) {
+              seen = true;
+              rootReturned();
+            } else if (seen && change.removed.some((removed) => removed.id === id)) rootLeft();
           },
+          // The view closed and cannot show the root returning, so the root being gone no longer ends the broadcast.
+          onError: stopWaiting,
         },
       );
     } catch {

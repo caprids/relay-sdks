@@ -13,9 +13,9 @@ import { launchSafari } from './safari.js';
 // The publishBroadcast browser test: scripts/publish-broadcast/scenario.ts publishes a canvas and a tone with
 // @caprid/relay-browser's publishBroadcast and plays them with watchBroadcast in the same page, in headless Chromium
 // (PUBLISH_BROADCAST_BROWSER=firefox or webkit for another engine, or safari for the Safari installed on this Mac,
-// driven through safaridriver: see safari.js), through a publisher rotation, both connections dropped, a mute and a
-// switch to a track of another size. It runs through the in-memory relay hub inside the page by default, or through the
-// Relay with PUBLISH_BROADCAST_TRANSPORT=relay (RELAY_URL, RELAY_TOKEN, RELAY_NAMESPACE_PREFIX: with a bare-host
+// driven through safaridriver: see safari.js), through a publisher rotation, both connections dropped, only the
+// publisher's dropped, a mute and a switch to a track of another size. It runs through the in-memory relay hub inside the
+// page by default, or through the Relay with PUBLISH_BROADCAST_TRANSPORT=relay (RELAY_URL, RELAY_TOKEN, RELAY_NAMESPACE_PREFIX: with a bare-host
 // RELAY_URL, the prefix starts with the token's root). A relay run uses WebTransport, or @caprid/relay-websocket's QMux
 // over WebSocket with PUBLISH_BROADCAST_WIRE=websocket, which is the transport to configure for Safari.
 // PUBLISH_BROADCAST_PHASE_SECONDS sets each phase's length; PUBLISH_BROADCAST_OUT writes the full result as JSON.
@@ -24,6 +24,8 @@ import { launchSafari } from './safari.js';
 // PUBLISH_BROADCAST_SCENARIO=feeds runs scripts/publish-broadcast/feeds.ts instead: a camera with a microphone and a
 // screen share with its audio in one broadcast, played picture-in-picture on one clock, with the share added, removed
 // and added again while the camera plays on.
+// PUBLISH_BROADCAST_OUTAGE_SECONDS keeps the publisher from reconnecting for that long after only its connection is
+// dropped (default 0). The watcher must play on when it is back, so keep it under the watcher's 30 s.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const transport = process.env.PUBLISH_BROADCAST_TRANSPORT ?? 'hub';
@@ -44,6 +46,7 @@ const scenario = process.env.PUBLISH_BROADCAST_SCENARIO ?? 'main';
 assert(['main', 'feeds'].includes(scenario), `Unknown PUBLISH_BROADCAST_SCENARIO: ${scenario}`);
 const phaseSeconds = Number(process.env.PUBLISH_BROADCAST_PHASE_SECONDS ?? 4);
 const toneGaps = process.env.PUBLISH_BROADCAST_TONE_GAPS === '1';
+const outageSeconds = Number(process.env.PUBLISH_BROADCAST_OUTAGE_SECONDS ?? 0);
 const redact = (value) => (token ? String(value).replaceAll(token, '[redacted]') : String(value));
 const report = (value) => console.log(redact(typeof value === 'string' ? value : JSON.stringify(value)));
 
@@ -55,6 +58,8 @@ const verdicts = {
   steady: (phase) => phase.shownAtSize >= phaseSeconds * FPS && phase.longestGapMs <= 500,
   'publisher rotation': (phase) => phase.shownAtSize >= phaseSeconds * FPS && phase.longestGapMs <= 1_000,
   'both connections dropped': (phase) => phase.shownAtSize >= (phaseSeconds - 3) * FPS && phase.longestGapMs <= 3_000,
+  'publisher connection dropped': (phase) =>
+    phase.shownAtSize >= (phaseSeconds - 3) * FPS && phase.longestGapMs <= outageSeconds * 1_000 + 3_000,
   'video muted': (phase) => phase.shown <= 30 && phase.video?.state === 'muted',
   'video switched': (phase) =>
     phase.shownAtSize >= (phaseSeconds - 1.5) * FPS &&
@@ -73,7 +78,7 @@ const MAX_AUDIO_DRIFT_MS = 100;
 const verdict = (phase) =>
   verdicts[phase.phase](phase) &&
   (phase.medianLatencyMs === undefined || phase.medianLatencyMs <= MAX_LATENCY_MS) &&
-  phase.audioDecoded >= (phase.phase === 'both connections dropped' ? 1 : audioWanted) &&
+  phase.audioDecoded >= (phase.phase.endsWith('dropped') ? 1 : audioWanted) &&
   phase.positionMs >= (phase.phase === 'video muted' ? 0 : phaseSeconds * 500);
 
 // The two-feed scenario. A feed that plays shows half its frames or more; one being added or reconnected, less.
@@ -155,7 +160,17 @@ if (browserName === 'firefox') {
   }
 }
 /** The scenario, run inside the page. Only the error's message crosses back, so its name, code and cause go in it. */
-const inPage = async ({ scenario, transport, wire, endpoint, token, namespace, phaseSeconds, toneGaps }) => {
+const inPage = async ({
+  scenario,
+  transport,
+  wire,
+  endpoint,
+  token,
+  namespace,
+  phaseSeconds,
+  toneGaps,
+  outageSeconds,
+}) => {
   const run =
     scenario === 'feeds'
       ? (await import('/scripts/publish-broadcast/feeds.js')).runFeedsScenario
@@ -180,6 +195,7 @@ const inPage = async ({ scenario, transport, wire, endpoint, token, namespace, p
       generations: transport === 'relay',
       phaseSeconds,
       toneGaps,
+      outageSeconds,
       report: window.reportPhase,
     });
   } catch (error) {
@@ -229,7 +245,7 @@ const browser = await openBrowser();
 try {
   const namespace = [...prefix, `publish-broadcast-${randomUUID()}`];
   // A page that stops responding would otherwise hang the run forever.
-  const budgetMs = ((scenario === 'feeds' ? 8 : 5) * phaseSeconds + 60) * 1000;
+  const budgetMs = ((scenario === 'feeds' ? 8 : 6) * phaseSeconds + outageSeconds + 60) * 1000;
   let watchdog;
   const expired = new Promise((_, reject) => {
     watchdog = setTimeout(() => reject(new Error(`No result within ${budgetMs / 1000} s`)), budgetMs);
@@ -243,6 +259,7 @@ try {
     namespace,
     phaseSeconds,
     toneGaps,
+    outageSeconds,
   });
   evaluation.catch(() => {});
   const result = await Promise.race([evaluation, expired]).finally(() => clearTimeout(watchdog));

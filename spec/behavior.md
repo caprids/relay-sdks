@@ -2958,11 +2958,18 @@ runs both halves in two tabs on the Relay (`ts/scripts/test-webcodecs-page.mjs`)
   default gives way to the feed's `videoEncoding`.
 - Video pacing: one frame per frame interval, drawn at the configured size whatever the track's size, centred with its
   aspect ratio kept. A keyframe at least every `keyframeIntervalMs` (2 s by default, which also sizes the track's
-  delivery timeouts in `mediaTrackProperties`), on the frame writer's `onKeyframeNeeded` or `keyframeNeeded`, and
-  at the first frame after a track is given. A frame is not encoded while the encoder has two queued or a flush runs,
-  while the writer has a backlog, or, once the catalog lists the track, while the track has no demand.
+  delivery timeouts in `mediaTrackProperties`), on the frame writer's `keyframeNeeded`, and at the first frame after a
+  track is given or an encoder is rebuilt. While a requested keyframe is still in the encoder, neither the writer's
+  need nor the interval asks for another. The request is over once the encoder outputs that frame or a later one, or
+  after 2 s (or the interval, if longer) with neither, so a need that stands then, or arises later, asks again at the
+  next frame. A frame is not encoded while the encoder has two queued or a flush runs, while the writer has a backlog,
+  or, once the catalog lists the track, while the track has no demand.
 - An encoder that has taken three frames, put none out and queues none is holding its output (Firefox's H.264
   encoder): from then on each frame is flushed out after it is encoded.
+- A video group opens at a keyframe the broadcast requested, or at any keyframe while the frame writer needs one. A
+  keyframe the encoder makes on its own, at a scene cut or after a flush (Firefox 155 after every flush), goes into the
+  open group as a delta does. Viewers set their target latency from the spacing of the groups, and a group per frame
+  would leave the audio about 67 ms.
 - Audio defaults: Opus `voip`, 20 ms frames, DTX on, in-band FEC off, 32 kbps mono (`voiceEncoderConfig`), or with
   `audioProfile: 'music'` Opus `audio`, DTX off, 96 kbps, stereo when the track's settings say two channels. An
   `audioEncoder` replaces the profile's configuration, its `numberOfChannels` deciding the capture's channels. The
@@ -3024,9 +3031,11 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
 - All feeds play on one playout clock, reset when the first of them starts to play. One audio input leads it: the first
   to report, until it is removed or quiet for the clock's audio timeout. Another input's frames wait until they are no
   more than its `playoutLeadUs` and 20 ms ahead of the position, or are further ahead than the target latency, or no
-  input leads. It plays
-  at rate 0.97 from more than 20 ms ahead until less than 5 ms ahead, and takes the lead after 500 ms of reports
-  more than 40 ms behind (`ts/tests/audio-sync.test.ts`).
+  input leads. It plays at rate 0.97 from more than 20 ms ahead until less than 5 ms ahead, and takes the lead after
+  500 ms of reports more than 40 ms behind (`ts/tests/audio-sync.test.ts`).
+- A feed's audio that is late by up to a quarter of the target latency plays until it has once been at most 40 ms behind
+  the clock, or led it, since the clock's last reset. After that it is dropped when more than 40 ms late. This is judged
+  for each feed, so a feed whose audio joins late is heard while another feed's audio leads the clock.
 - `play` wants the selected rendition (the first listed by default) with `mediaSubscribeParameters('video')` and a
   cutover at object 0, and the audio with `mediaSubscribeParameters('audio')` only while the feed's `AudioContext`
   runs; until then the feed reports `waitingForGesture`. `select` re-wants the same key with the new track, so the
@@ -3040,10 +3049,23 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   `catchUp(key)`. With `catchUp: false` the sequencers have no catch-up, and a late track resyncs. Every want restart
   of a feed's track is a `restart` event with the subscriber's reason; one with reason `'catch-up'` also counts in
   `stats.catchUps`.
+- While the catalog lists no video track in any feed, the target latency the sequencers and the audio player read is
+  `AUDIO_ONLY_TARGET_LATENCY_US`; otherwise it is the clock's own, whether or not the video plays. A catalog update that
+  raises it applies at once. Once a catalog has listed no video, a lower one, also the clock's own, applies once every
+  playing audio input has been added for 200 ms and its output delay plus held audio, frames waiting for the clock
+  included, is at most the new target less 80 ms. Neither restarts, flushes or trims the audio.
 - A playing feed with no frame shown for 1 s is `stalled`, and `playing` again at the next frame shown. Its position
-  holds still meanwhile.
-- The broadcast ends (`ended`) at an end catalog (`isComplete`), or when its root is removed from the subscriber's
-  `publishingRoots` after having been present. A catalog want the relay refuses, a first catalog that does not parse,
+  holds still meanwhile. Video that joins a feed playing audio has 1 s to show its first frame.
+- The broadcast ends (`ended`) at once at an end catalog (`isComplete`), or 30 s after its root is removed from the
+  subscriber's `publishingRoots` after having been present. Until then every want stays. The root being present again,
+  `close`, either final state, or the view's `onError` cancels the 30 s. While the subscriber's `status` is not `live`
+  they do not run, and they start again in full once it is. The watcher reads `status` every 250 ms, so it
+  can miss a shorter outage. A subscriber passed without `status` counts as live.
+- While the root is gone, a playing feed with video stalls by the rule above. One that plays only audio is `stalled`
+  once the root has been gone and no audio has arrived for 1 s, and `playing` at the next audio frame or when the root
+  is back. `play` works while the root is gone: the feed is `loading` until its first frame, or without video until
+  audio arrives or the root is back. A paused or unplayed feed stays `idle`.
+- A catalog want the relay refuses, a first catalog that does not parse,
   or the subscriber's `closed` resolving errors it (`errored`). Either state releases every key the watcher holds. A later
   catalog that does not parse is reported, and the last good one stands.
 - `pause` unwants the feed's media keys and keeps the catalog wanted. `close` unwants every key the watcher holds and

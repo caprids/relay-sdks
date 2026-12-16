@@ -27,17 +27,26 @@ export type SyncedAudioInput = Pick<AudioPlayerInput, 'push' | 'playbackRate' | 
 export interface AudioSyncMember {
   /** The clock to give the input. */
   readonly clock: AudioInputClock;
+  /**
+   * Whether the input has played level with the clock, or led it, since the clock's last reset. Until then its audio may
+   * come late, and has to be played for its reports to bring the two together.
+   */
+  readonly settled: boolean;
+  /** How far ahead of the clock the newest frame waiting here is, in microseconds; 0 when none waits. */
+  readonly waitingAheadUs: number;
   /** Hand over the input, once it exists. Frames may be pushed from then on. */
   attach(input: SyncedAudioInput): void;
   /** Give the input a frame: at once while it leads, and when it is due while it follows. */
   push(frame: AudioPlayerFrame): void;
   /** Drop the frames waiting: their subscription ended. */
   reset(): void;
+  /** Take the input out. Removing it from the player does so too; this is for one that never got that far. */
+  leave(): void;
 }
 
 /** The audio inputs of one broadcast. */
 export interface AudioSync {
-  /** Add an input. It leaves when the input is removed, which calls its clock's `stopAudio`. */
+  /** Add an input, before its player has loaded if need be. */
   join(): AudioSyncMember;
 }
 
@@ -46,6 +55,8 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
     input: SyncedAudioInput | undefined;
     waiting: AudioPlayerFrame[];
     behindSinceUs: number | undefined;
+    /** The clock's `resets` when the input was last level with it, or led it. */
+    settledAt: number | undefined;
   }
   const members = new Set<Member>();
   let leader: Member | undefined;
@@ -92,8 +103,16 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
 
   return {
     join() {
-      const member: Member = { input: undefined, waiting: [], behindSinceUs: undefined };
+      const member: Member = { input: undefined, waiting: [], behindSinceUs: undefined, settledAt: undefined };
       members.add(member);
+      const leave = () => {
+        members.delete(member);
+        member.waiting.length = 0;
+        if (leader !== member) return;
+        leader = undefined;
+        clock.stopAudio();
+        releaseAll();
+      };
       return {
         clock: {
           get targetLatencyUs() {
@@ -107,24 +126,31 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
             } else {
               const now = clock.localNow();
               const aheadUs = timestampUs - (position + atUs - now);
-              if (aheadUs >= -TAKE_OVER_BEHIND_US) member.behindSinceUs = undefined;
-              else member.behindSinceUs ??= now;
+              if (aheadUs >= -TAKE_OVER_BEHIND_US) {
+                member.behindSinceUs = undefined;
+                member.settledAt = clock.resets;
+              } else member.behindSinceUs ??= now;
               if (member.behindSinceUs !== undefined && now - member.behindSinceUs >= TAKE_OVER_AFTER_US) lead(member);
               else if (aheadUs > SLOW_AHEAD_US) setRate(member, SLOW_RATE);
               else if (aheadUs < SLOW_UNTIL_US) setRate(member, 1);
             }
-            if (leader === member) clock.reportAudio(timestampUs, atUs);
+            if (leader === member) {
+              member.settledAt = clock.resets;
+              clock.reportAudio(timestampUs, atUs);
+            }
             // Reports come from the audio thread, so they release frames on time in a hidden tab too, where timers
             // do not.
             releaseAll();
           },
-          stopAudio() {
-            members.delete(member);
-            if (leader !== member) return;
-            leader = undefined;
-            clock.stopAudio();
-            releaseAll();
-          },
+          stopAudio: leave,
+        },
+        get settled() {
+          return member.settledAt === clock.resets;
+        },
+        get waitingAheadUs() {
+          const newest = member.waiting.at(-1);
+          const position = clock.position();
+          return newest && position !== undefined ? Math.max(0, newest.timestampUs - position) : 0;
         },
         attach(input) {
           member.input = input;
@@ -137,6 +163,7 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
         reset() {
           member.waiting.length = 0;
         },
+        leave,
       };
     },
   };

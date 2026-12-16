@@ -52,7 +52,7 @@ TypeScript. Each row is now a helper or SDK behavior:
 | Bitstream contract | Every access unit re-framed from Annex B start codes to 4-byte length prefixes, without SPS, PPS and AUD, because `avc1` promises parameter sets out of band | `H264Config.to_avcc` (Python); WebCodecs outputs AVC format | ISO/IEC 14496-15 |
 | Catalog document | `version`, a namespace per track, `packaging: "loc"`, `isLive`, `role`, codec and dimensions, `initDataList` with inline base64 entries and per-track `initRef`; no `isComplete`, which would declare a live broadcast over | `buildMsfCatalog` | draft-ietf-moq-msf-01 §5, read against the Video.js parser |
 | Catalog track | The document re-sent on every relay subscription, transient failures retried while demand remains | Catalog service | Video.js `parse-source.ts`; the demand semantics in behavior.md |
-| Group mapping | A video group opened on each keyframe, deltas appended; audio in 100 ms groups (duration grouping); after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts`; moq-dev's 100 ms audio groups |
+| Group mapping | A video group opened on each keyframe the package asked for, or any keyframe while the writer needs one; other frames appended, the encoder's own keyframes included ([why](behavior.md#publishing-a-broadcast)); audio in 100 ms groups (duration grouping); after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts`; moq-dev's 100 ms audio groups |
 | Source URL | `moqt://host/path#msf:<ns>--catalog&c4m=<token>`, with every byte outside `[A-Za-z0-9_]` in a namespace field escaped as `.xx` | `composeMoqSource` | msf-01 §11.1; Video.js `parse-source.ts` |
 | Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder rejects an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
 
@@ -1212,7 +1212,8 @@ second. A Bluetooth output delay lowers the ceiling instead: to 260 ms at a 200 
 ITU-T G.114 puts the limit for most conversation at 400 ms one way, so a jitter buffer near the
 ceiling is already the network's failure, not a setting to plan for. The default stays a constant
 the application passes, rather than a clock preset or an automatic default, because the clock's
-behavior is pinned by shared vectors in both SDKs.
+behavior is pinned by shared vectors in both SDKs. `watchBroadcast` reads the catalog, so it applies
+the constant itself while a broadcast lists no video ([Watching](#watching)).
 
 **Cut.** `input.cut({ fromUs, untilUs })` drops received audio in a timeline range: what the
 buffer holds, output still in the decoder, and, when the range has an `untilUs`, frames that arrive
@@ -2227,7 +2228,7 @@ Every default can be overridden per feed.
   constant are a starting point that live tests tune. An explicit `bitrate` wins.
 - **Video pacing.** The encoder runs with `latencyMode: 'realtime'`. The frame rate comes from the
   track's settings, capped at 30. The package requests a keyframe every 2 s and whenever a frame
-  writer needs one, and skips a frame while the encoder is busy, the writer has a backlog, or the
+  writer needs one, unless one is already in the encoder, and skips a frame while the encoder is busy, the writer has a backlog, or the
   track has no demand.
 - **Audio.** Opus, `application: 'voip'`, 20 ms frames, DTX on, in-band FEC off (WebCodecs
   `AudioDecoder` cannot recover it), 32 kbps mono at 48 kHz. The package checks this config with
@@ -2292,6 +2293,42 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
   40 ms behind for 500 ms takes the lead, because the others can wait for it and it cannot catch up with them. When
   the leader is removed or sends nothing for the clock's audio timeout, the next input to report leads. The
   audio worklet's reports release the frames, not timers, so playback goes on in a hidden tab.
+- **Audio that arrives after the picture.** Audio reaches the viewer older than the picture captured
+  with it. In the hub test it is about 60 ms old on arrival and the picture about 5 ms. When a picture
+  anchors the clock before any audio is heard, every audio frame is then later than `lateDropUs` (40 ms),
+  and the sequencer dropped it before the player could hold enough to start and report. Catch-up did not
+  help: the subscription was already at the live edge, so its replacement brought nothing new. The viewer
+  heard nothing until the resync, 2 to 4 s later. So until a feed's audio has played since the
+  clock's last reset, its sequencer reads a `lateDropUs` of a quarter of the target latency, the bound
+  for [audio after a silence](#frame-reader). The audio plays, its first report moves the clock onto it,
+  and the limit is 40 ms again. Each feed's audio has this allowance of its own. One that joins while
+  another's leads does not move the clock. Its limit is 40 ms again once it is at most 40 ms behind the
+  leader, or takes the lead after 500 ms further behind. Later audio than that is still dropped and caught up with. The clock and
+  the sequencer are unchanged, and video is judged as before.
+- **Target latency.** While the catalog lists no video in any feed, the clock's target latency reads
+  `AUDIO_ONLY_TARGET_LATENCY_US`, 500 ms ([Audio player](#audio-player)). Otherwise it is the clock's
+  own: 2 s, then twice the keyframe interval ([#692](https://github.com/muxinc/relay-sdks/issues/692)).
+  - What the catalog lists decides, not what plays. A feed with video played with `audio` alone, and one
+    whose first keyframe interval is not known yet, use the clock's own target. Muted video stays in
+    the catalog, so muting a camera changes nothing.
+  - Video can be added to a playing audio-only broadcast. The target rises at that catalog update. The
+    audio keeps its subscription, decoder and buffer, and only the buffer's ceiling rises.
+  - When the last video is dropped from the catalog, the target returns to 500 ms as soon as each audio
+    input's output delay and held audio come to 420 ms or less: the target less the audio player's 40 ms
+    margin, and 40 ms more for audio that reached the worklet since its last report. Sooner, the lower
+    ceiling would trim held audio, or a frame further ahead than the target would make the sequencer
+    resync, and either is heard. Usually they fit at once. With a Bluetooth output and a deep buffer it
+    waits for the buffer to shrink. A follower's frames that wait for the clock count as held audio. A feed whose audio player still loads, or got its first frames within
+    the last 200 ms, does not fit yet. One that is paused, failed or waiting for its context does not
+    hold the change back. An input that never fits keeps the higher target, such as AAC's 250 ms buffer on
+    a Bluetooth output with a 200 ms delay.
+  - Once a catalog has listed no video, the same wait applies whenever the target would fall, also while
+    video is listed. Video that joins often starts with two keyframes a frame apart, the one the new
+    subscription forces and the scheduled one. The clock's own target is then about 70 ms until the next
+    keyframe, which would resync the audio at the moment the video joins. A broadcast whose catalogs all
+    listed video reads the clock's own target unchanged.
+  - The rule lives in the watcher, which overrides only the clock's `targetLatencyUs` reading. The
+    clock's `due` keeps its own target, which only video asks for.
 - **The watcher picks nothing.** Which feeds play, where they render, and which rendition each uses
   belong to the application or player. The watcher lists, plays, pauses and switches when told,
   make-before-break at a keyframe.
@@ -2310,7 +2347,7 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     breaks the conversation.
   - With `catchUp: false`, the watcher never replaces a subscription because it fell behind. The
     sequencer drops frames that arrive too late, so the picture can freeze, until their lateness has
-    held steady for the clock's target latency (2 s to start with). It then resyncs: the clock
+    held steady for the clock's target latency (2 s to start with, 500 ms with no video). It then resyncs: the clock
     re-anchors on the late frames and playback goes on that far behind live, for as long as frames keep
     arriving that late. If the backlog clears and a keyframe arrives more than the target latency ahead
     of the position, the sequencer resyncs forward and the viewer jumps ahead. This suits one-to-many
@@ -2322,10 +2359,25 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     because a sequencer that starves for the target latency resyncs, and a resync re-anchors on the
     late frames before a catch-up can drop them (see [Frame reader](#frame-reader)). The threshold is
     1 s at the clock's starting 2 s target, and follows the target down when the keyframe interval
-    is under 1 s: a 330 ms GOP gives a target of about 660 ms and a threshold of about 330 ms.
+    is under 1 s: a 330 ms GOP gives a target of about 660 ms and a threshold of about 330 ms. With no
+    video it is 250 ms.
 - **Ended is not stalled.** A feed is `stalled` when no frame was shown for about 1 s while
-  playing. The broadcast is `ended` when its end catalog arrives or its root leaves the publishing
-  roots. A feed is `ended` when a catalog update drops it.
+  playing. The broadcast is `ended` when its end catalog arrives, or when its root has been gone from
+  the publishing roots for 30 s. A feed is `ended` when a catalog update drops it.
+- **A root that leaves without an end catalog may come back.** A publisher that loses its connection
+  looks the same to the watcher as one that quit: the root leaves the roots 100 ms after its last
+  namespace is withdrawn, and a supervised publisher's first reconnect attempt waits 250 to 500 ms.
+  So the watcher keeps its wants and waits 30 s. The feeds that were playing are `stalled`, and they play on when
+  the root returns, under the same generation or a new one.
+  - A feed that plays only audio can be silent while live, so silence alone never stalls it. It is
+    `stalled` once its root has been gone and no audio has arrived for 1 s.
+  - The 30 s count only time the watcher's own connection is up. A connection that was down may have
+    missed the root's return, so the wait starts again in full once it is back. This needs the
+    subscriber's `status`. A root that leaves during the watcher's own outage is reported only by the
+    next connection's discovery, and the 30 s start there.
+  - The cost is that after a crash a viewer sees a stalled tile for up to 30 s after the relay
+    notices. An application that wants the tile gone sooner removes it when the [presence](#media-state-in-presence)
+    roster reports that the member left.
 - **Audio out.** The application owns the `AudioContext` and the gesture that starts it. The watcher
   holds audio input until the context runs, instead of buffering into a suspended context, and
   reports `waitingForGesture`. In Chromium it routes audio through `createEchoCancellationLoopback`

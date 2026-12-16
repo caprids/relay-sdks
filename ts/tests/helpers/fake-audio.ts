@@ -21,6 +21,8 @@ export class FakeNode {
 
 export class FakeWorkletNode extends FakeNode {
   static instances: FakeWorkletNode[] = [];
+  /** The options each instance was created with. */
+  static options: { processorOptions: { maxTargetFrames: number } }[] = [];
   port: {
     onmessage: ((event: { data: unknown }) => void) | null;
     postMessage: ReturnType<typeof vi.fn>;
@@ -30,8 +32,9 @@ export class FakeWorkletNode extends FakeNode {
     postMessage: vi.fn(),
     close: vi.fn(),
   };
-  constructor() {
+  constructor(_context?: unknown, _name?: string, options?: unknown) {
     super();
+    FakeWorkletNode.options.push(options as (typeof FakeWorkletNode.options)[number]);
     FakeWorkletNode.instances.push(this);
   }
 }
@@ -64,6 +67,7 @@ export function stubAudioGlobals(): void {
   FakeContext.instances.length = 0;
   FakeContext.moduleFailure = undefined;
   FakeWorkletNode.instances.length = 0;
+  FakeWorkletNode.options.length = 0;
   vi.stubGlobal('AudioContext', FakeContext);
   vi.stubGlobal('AudioWorkletNode', FakeWorkletNode);
 }

@@ -148,6 +148,8 @@ class FakeVideoEncoder {
   static description: Uint8Array = AVCC;
   /** Hold output until a flush, as Firefox's H.264 encoder does. */
   static holdOutput = false;
+  /** Output every frame as a keyframe, as Firefox's H.264 encoder does when it is flushed after each. */
+  static onlyKeys = false;
   readonly init: VideoEncoderInit;
   readonly description = FakeVideoEncoder.description;
   hold = FakeVideoEncoder.holdOutput;
@@ -170,8 +172,8 @@ class FakeVideoEncoder {
     this.state = 'configured';
   }
   encode(frame: { timestamp: number }, options: { keyFrame?: boolean } = {}) {
-    const key = options.keyFrame === true;
-    this.keyFrames.push(key);
+    this.keyFrames.push(options.keyFrame === true);
+    const key = options.keyFrame === true || FakeVideoEncoder.onlyKeys;
     const chunk = {
       type: key ? 'key' : 'delta',
       timestamp: frame.timestamp,
@@ -344,6 +346,7 @@ beforeEach(() => {
   FakeVideoEncoder.instances.length = 0;
   FakeVideoEncoder.description = AVCC;
   FakeVideoEncoder.holdOutput = false;
+  FakeVideoEncoder.onlyKeys = false;
   FakeAudioEncoder.instances.length = 0;
   FakeAudioEncoder.stuckTimestamps = false;
   FakeAudioEncoder.lookaheadUs = 0;
@@ -1104,7 +1107,185 @@ describe('audio timestamps', () => {
   });
 });
 
+describe('publishBroadcast keyframes', () => {
+  /** A broadcast whose decoding is known, with an encoder that holds its output and the relay about to subscribe. */
+  async function held() {
+    const publisher = fakePublisher(['room', 'ada']);
+    cleanup.push(() => publisher.close());
+    const broadcast = start(publishBroadcast(publisher, { video: camera() }));
+    await until(() => broadcast.stats.feeds['main']?.video?.track === 'video', 'the video decoding');
+    const track = publisher.tracks.get('video') as FakeTrackRecord;
+    const encoder = FakeVideoEncoder.instances[0] as FakeVideoEncoder;
+    encoder.hold = true;
+    return { publisher, broadcast, track, encoder, before: encoder.keyFrames.length };
+  }
+  type FakeTrackRecord = NonNullable<ReturnType<FakePublisher['tracks']['get']>>;
+  const frames = (encoder: FakeVideoEncoder, count: number) =>
+    until(() => encoder.keyFrames.length >= count, `${count} frames encoded`);
+  const keysIn = (encoder: FakeVideoEncoder, from = 0) => encoder.keyFrames.slice(from).filter(Boolean).length;
+
+  it('asks for one keyframe while the encoder still holds it, and opens one group', async () => {
+    const { track, encoder, before } = await held();
+    track.setDemand(true);
+    await frames(encoder, before + 4);
+    expect(encoder.keyFrames.slice(before, before + 4)).toEqual([true, false, false, false]);
+    encoder.hold = false;
+    await encoder.flush();
+    await until(() => track.writes.length >= 6, 'video');
+    expect(track.groupProperties).toHaveLength(1);
+    expect(keysIn(encoder, before)).toBe(1);
+  });
+
+  it('asks for one more when the encoder fails with the keyframe in it', async () => {
+    const { track, encoder, before } = await held();
+    track.setDemand(true);
+    await frames(encoder, before + 2);
+    encoder.fail();
+    await until(() => FakeVideoEncoder.instances.length === 2, 'a rebuilt encoder');
+    await until(() => track.writes.length >= 3, 'video from the rebuilt encoder');
+    const rebuilt = FakeVideoEncoder.instances[1] as FakeVideoEncoder;
+    expect(rebuilt.keyFrames[0]).toBe(true);
+    expect([keysIn(encoder, before), keysIn(rebuilt), track.groupProperties.length]).toEqual([1, 1, 1]);
+  });
+
+  it('asks for one more after an unmute, when the mute discarded the keyframe in the encoder', async () => {
+    const { broadcast, track, encoder, before } = await held();
+    track.setDemand(true);
+    await frames(encoder, before + 2);
+    await broadcast.feed('main')?.replace('video', null);
+    const muted = encoder.keyFrames.length;
+    await broadcast.feed('main')?.replace('video', camera());
+    await frames(encoder, muted + 2);
+    expect(encoder.keyFrames.slice(muted, muted + 2)).toEqual([true, false]);
+    encoder.hold = false;
+    await encoder.flush();
+    await until(() => track.writes.length >= 3, 'video after the unmute');
+    expect([keysIn(encoder, before), track.groupProperties.length]).toEqual([2, 1]);
+  });
+
+  it('asks for one more when demand returns, when the keyframe came out with no demand', async () => {
+    const { track, encoder, before } = await held();
+    track.setDemand(true);
+    await frames(encoder, before + 2);
+    track.setDemand(false);
+    encoder.hold = false;
+    await encoder.flush();
+    expect(track.writes).toHaveLength(0);
+    const idle = encoder.keyFrames.length;
+    encoder.hold = true;
+    track.setDemand(true);
+    await frames(encoder, idle + 2);
+    expect(encoder.keyFrames.slice(idle, idle + 2)).toEqual([true, false]);
+    encoder.hold = false;
+    await encoder.flush();
+    await until(() => track.writes.length >= 3, 'video once demand returned');
+    expect([keysIn(encoder, before), track.groupProperties.length]).toEqual([2, 1]);
+  });
+
+  it('asks for one when a relay subscription replaces the one whose group the last keyframe opened', async () => {
+    const { track, encoder, before } = await held();
+    encoder.hold = false;
+    track.setDemand(true);
+    await until(() => track.writes.length >= 2, 'video');
+    encoder.hold = true;
+    const replaced = encoder.keyFrames.length;
+    track.resetGroups();
+    track.setDemand(true);
+    await frames(encoder, replaced + 4);
+    expect(keysIn(encoder, replaced)).toBe(1);
+    // Within a frame or two of the new subscription, not at the end of the interval.
+    expect(encoder.keyFrames.slice(replaced, replaced + 2)).toContain(true);
+    encoder.hold = false;
+    await encoder.flush();
+    await until(() => track.groupProperties.length === 2, 'a group for the new subscription');
+    expect(keysIn(encoder, before)).toBe(2);
+  });
+
+  it('keeps the keyframes an encoder makes on its own in the open group', async () => {
+    const { track, encoder } = await held();
+    encoder.hold = false;
+    FakeVideoEncoder.onlyKeys = true;
+    track.setDemand(true);
+    await until(() => track.writes.length >= 6, 'video');
+    expect(track.groupProperties).toHaveLength(1);
+    expect(track.writes.every((bytes) => bytes[0] === 0x65)).toBe(true);
+    // A new subscription needs a group, which the encoder's next keyframe opens.
+    track.resetGroups();
+    track.setDemand(true);
+    await until(() => track.groupProperties.length === 2, 'a group for the new subscription');
+  });
+
+  it('keeps a schedule for each feed, and starts a feed added again on a new one', async () => {
+    const { publisher, broadcast, encoder } = await held();
+    encoder.hold = false;
+    const main = publisher.tracks.get('video') as FakeTrackRecord;
+    main.setDemand(true);
+    await until(() => main.writes.length >= 2, 'video');
+    encoder.hold = true;
+    for (const [index, added] of ['screen', 'screen again'].entries()) {
+      const mainFrom = encoder.keyFrames.length;
+      const tracks = publisher.tracks.size;
+      broadcast.addFeed('screen', { video: camera() });
+      await until(() => FakeVideoEncoder.instances.length === index + 2, `an encoder for the ${added}`);
+      const own = FakeVideoEncoder.instances[index + 1] as FakeVideoEncoder;
+      await until(() => broadcast.stats.feeds['screen']?.video?.track !== undefined, 'its decoding');
+      expect(publisher.tracks.size).toBe(tracks + 1);
+      const track = [...publisher.tracks.values()].at(-1) as FakeTrackRecord;
+      own.hold = true;
+      const from = own.keyFrames.length;
+      track.setDemand(true);
+      await frames(own, from + 4);
+      expect(own.keyFrames.slice(from, from + 4)).toEqual([true, false, false, false]);
+      own.hold = false;
+      await own.flush();
+      await until(() => track.writes.length >= 4, 'its video');
+      expect(track.groupProperties).toHaveLength(1);
+      // The screen's demand asks nothing of the camera's encoder.
+      expect(keysIn(encoder, mainFrom)).toBe(0);
+      await broadcast.removeFeed('screen');
+    }
+  });
+});
+
 describe('publishBroadcast across generations', () => {
+  it('asks for one keyframe when the track moves to a new generation with one in the encoder', async () => {
+    const connections: FakePublisher[] = [];
+    const publisher = await superviseRelayPublisher(
+      async (connection: ConnectRelayPublisherOptions) => {
+        const fake = fakePublisher([...connection.namespace]);
+        connections.push(fake);
+        return fake;
+      },
+      {
+        url: 'https://relay.example.com/moq',
+        namespace: ['room', 'ada'],
+        reconnect: { initialDelayMs: 0, maxDelayMs: 0 },
+      },
+    );
+    cleanup.push(() => publisher.close());
+    const broadcast = start(publishBroadcast(publisher, { video: camera() }));
+    await until(() => broadcast.stats.feeds['main']?.video?.track === 'video', 'the video decoding');
+    const encoder = FakeVideoEncoder.instances[0] as FakeVideoEncoder;
+    encoder.hold = true;
+    const before = encoder.keyFrames.length;
+    connections[0]?.tracks.get('video')?.setDemand(true);
+    await until(() => encoder.keyFrames.length >= before + 2, 'a keyframe in the encoder');
+
+    publisher.rotate();
+    await until(() => connections[1]?.tracks.has('video') === true, 'the next generation');
+    const next = connections[1]?.tracks.get('video');
+    next?.setDemand(true);
+    connections[0]?.tracks.get('video')?.setDemand(false);
+    const moved = encoder.keyFrames.length;
+    await until(() => encoder.keyFrames.length >= moved + 3, 'frames after the move');
+    expect(encoder.keyFrames.slice(before).filter(Boolean)).toHaveLength(1);
+    encoder.hold = false;
+    await encoder.flush();
+    await until(() => (next?.writes.length ?? 0) >= 3, 'video on the next generation');
+    expect(next?.writes[0]?.[0]).toBe(0x65);
+    expect(next?.groupProperties).toHaveLength(1);
+  });
+
   it('serves each generation a catalog naming it, and keeps one encoder through a rotation', async () => {
     const connections: FakePublisher[] = [];
     const publisher = await superviseRelayPublisher(

@@ -428,6 +428,43 @@ it('encodes only enough to obtain the catalog before video demand arrives', asyn
   }
 });
 
+it('asks for one keyframe while the encoder still holds it, and again once the encoder lost it', async () => {
+  const encode = TestEncoder.prototype.encode;
+  const held: (() => void)[] = [];
+  let holding = false;
+  const asked: boolean[] = [];
+  vi.spyOn(TestEncoder.prototype, 'encode').mockImplementation(function (this: TestEncoder, frame, options) {
+    asked.push(options.keyFrame === true);
+    if (holding) held.push(() => encode.call(this, frame, options));
+    else encode.call(this, frame, options);
+  });
+  const session = run();
+  const completion = expect(session.result).rejects.toThrow('Stopped');
+  await vi.advanceTimersByTimeAsync(34);
+  const video = session.tracks.get('video')!;
+  // The requests after a new relay subscription, the encoder holding its output from then on.
+  const resubscribe = async () => {
+    holding = true;
+    asked.length = 0;
+    video.demand(true);
+    await vi.advanceTimersByTimeAsync(34);
+    video.demand(true); // another replaces it while the keyframe is in the encoder
+    await vi.advanceTimersByTimeAsync(68);
+    holding = false;
+  };
+  await resubscribe();
+  expect(asked.filter(Boolean)).toHaveLength(1);
+  // The encoder drops the keyframe's frame: the next output shows it will not come.
+  held.shift();
+  for (const output of held.splice(0)) output();
+  asked.length = 0;
+  await vi.advanceTimersByTimeAsync(68);
+  expect(asked).toEqual([true, false]);
+  expect(video.objects.at(-1)?.[0]?.bytes[4]).toBe(0x65);
+  session.stop.abort(new Error('Stopped'));
+  await completion;
+});
+
 it('stamps video from the broadcast clock it is given', async () => {
   const clock = testClock();
   vi.advanceTimersByTime(1000);
