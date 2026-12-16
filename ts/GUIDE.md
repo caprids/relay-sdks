@@ -1745,12 +1745,13 @@ A viewer can fall behind, for example when its network stalls and the relay then
 `catchUp` option decides what the viewer gets next:
 
 - **If you're building a call or a live chat, leave `catchUp` on.** It is the default. Once frames have kept arriving
-  late for about a second (less with short keyframe intervals), the viewer skips what it missed and goes back to live.
+  late for about a second (less with short keyframe intervals, and a quarter of a second while the broadcast has no
+  video), the viewer skips what it missed and goes back to live.
   The picture freezes until the next keyframe after that, and the package publishes one every 2 s by default. The words
   said in between are lost, but people can go on talking to each other without a delay.
 - **If you're building one-to-many viewing, such as a live stream player, pass `catchUp: false`.** The viewer does not
   skip to live because it fell behind. Frames that arrive too late are dropped, so the picture can freeze. Once the
-  delay has held steady for the clock's target latency, 2 s to start with, playback goes on from the late frames. The
+  delay has held steady for the clock's target latency, 2 s to start with or 500 ms with no video, playback goes on from the late frames. The
   viewer then stays that far behind live for as long as frames keep arriving that late. If the backlog clears and
   frames arrive more than the target latency ahead of playback, the viewer does jump forward.
 
@@ -1827,7 +1828,7 @@ sequencer's contract.
 A broadcast with no video never reports a keyframe interval, so its clock would keep the 2 s
 default. A lasting delay increase would then cost 2 s of silence before the reader resyncs. Create
 an audio-only clock with `createPlayoutClock({ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US })`
-(500 ms).
+(500 ms). `watchBroadcast` does this for you, and follows video that is added or dropped later.
 
 ### Playing audio
 

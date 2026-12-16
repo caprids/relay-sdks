@@ -982,7 +982,8 @@ clock moved here from the WebCodecs example, which still re-exports it. Not adop
 issue #314: `addSource(frameReader, …)` (the format package cannot take a frame reader), a player
 method for the loopback (it is a function over any node, so the v10 renderer can use it too), and a
 `createPlayoutClock({ audioOnly: true })` preset or an automatic audio-only default (the clock is
-pinned by shared vectors in both SDKs; the constant changes nothing for Python).
+pinned by shared vectors in both SDKs; the constant changes nothing for Python). `watchBroadcast`
+applies the constant itself, from the catalog.
 
 `playbackRate` is Web Audio's and `HTMLMediaElement`'s name for the same ratio; the Video.js renderer applied its
 latency nudges to `AudioBufferSourceNode.playbackRate` before it used the player. `AudioInputClock`

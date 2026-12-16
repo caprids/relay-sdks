@@ -3016,8 +3016,12 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   `catchUp(key)`. With `catchUp: false` the sequencers have no catch-up, and a late track resyncs. Every want restart
   of a feed's track is a `restart` event with the subscriber's reason; one with reason `'catch-up'` also counts in
   `stats.catchUps`.
+- While the catalog lists no video track in any feed, the target latency the sequencers and the audio player read is
+  `AUDIO_ONLY_TARGET_LATENCY_US`; otherwise it is the clock's own, whether or not the video plays. A catalog update that
+  raises it applies at once. Once a catalog has listed no video, a lower one, also the clock's own, applies once every playing audio input has been added for 200 ms and its
+  output delay plus held audio is at most the new target less 80 ms. Neither restarts, flushes or trims the audio.
 - A playing feed with no frame shown for 1 s is `stalled`, and `playing` again at the next frame shown. Its position
-  holds still meanwhile.
+  holds still meanwhile. Video that joins a feed playing audio has 1 s to show its first frame.
 - The broadcast ends (`ended`) at an end catalog (`isComplete`), or when its root is removed from the subscriber's
   `publishingRoots` after having been present. A catalog want the relay refuses, a first catalog that does not parse,
   or the subscriber's `closed` resolving errors it (`errored`). Either state releases every key the watcher holds. A later
