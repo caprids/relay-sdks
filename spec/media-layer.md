@@ -28,11 +28,11 @@ the SDKs. Everything below is built, except what [Not built](#not-built) lists.
 | Media Timeline format and accumulator, published with the document service | Format packages | [Media Timeline track](#media-timeline-track) |
 | Presence track: `publishPresence`, `createPresenceView`, `PRESENCE_TRACK` | `@caprid/relay/media` only | [Presence track](#presence-track) |
 | Opus encoder and decoder | Python only, `moq_media.opus`, behind the `opus` extra | [Package placement](#package-placement) |
-| Browser capture, encoding and playback: `publishBroadcast`, `watchBroadcast` (designed, not built) | `@caprid/relay-browser` only | [Browser broadcasts](#browser-broadcasts) |
+| Browser capture, encoding and playback: `publishBroadcast`, `watchBroadcast` | `@caprid/relay-browser` only | [Browser broadcasts](#browser-broadcasts) |
 
 The callers in this repository are the Python [Video.js streaming
 example](../python/examples/videojs_stream/README.md) and [voice bot](../python/examples/voice_bot/README.md),
-and the TypeScript [WebCodecs](../ts/examples/webcodecs/README.md) and
+`@caprid/relay-browser`, and the TypeScript [bring-your-own-encoder](../ts/examples/own-encoder/README.md) and
 [Mediabunny](../ts/examples/mediabunny/README.md) examples. The format packages' READMEs show
 current usage.
 
@@ -79,8 +79,8 @@ back Annex B.
 
 `@caprid/moq-media` accepts native WebCodecs chunks and decoder configs: `chunkToLocFrame`,
 `videoTrackFromDecoderConfig` and `audioTrackFromDecoderConfig`, and in the other direction
-`videoDecoderConfigFromTrack` and `audioDecoderConfigFromTrack`. The [direct browser
-example](../ts/examples/webcodecs/README.md) connects `VideoEncoder` output to LOC/MSF and Relay
+`videoDecoderConfigFromTrack` and `audioDecoderConfigFromTrack`. The [bring-your-own-encoder
+example](../ts/examples/own-encoder/README.md) connects `VideoEncoder` output to LOC/MSF and Relay
 without a media engine. The helpers copy chunk bytes without converting the bitstream. Encoding,
 callback buffering and capture remain application concerns.
 
@@ -93,7 +93,7 @@ TypeScript consumes supplied AVC or HEVC configuration and four-byte-length pack
 SPS/PPS reconstruction and conversion are Python-only, for the PyAV example. The config mappers
 support AVC, HEVC, Opus and AAC ([HEVC and AAC](#hevc-and-aac)). Grouping, demand, backlog bounding and catalog serving are SDK code in
 `@caprid/relay/media` (`createFrameWriter`, `createCatalogService`, `createDocumentService`), which
-both TypeScript examples call. Pacing remains example code: the WebCodecs example skips capture
+both TypeScript examples call. Pacing remains example code: the bring-your-own-encoder example skips capture
 while the encoder is busy, the frame writer has a backlog, or video has no demand, and the
 Mediabunny example paces file packets in real time.
 
@@ -441,8 +441,8 @@ default, because Firefox has none and Safari's handles video only, in workers (M
   window the block that arrived soonest after its render gives the pair:
   `calibrate(renderedUs, arrivalUs)`. Messages only ever arrive late, so the earliest is the best
   estimate. Calibrating on every block costs nothing, because a pair re-anchors only when it
-  disagrees by more than the tolerance. The example's `render-clock.ts` and `capture-microphone.ts`
-  implement this.
+  disagrees by more than the tolerance. `createRenderClock` in `@caprid/moq-media` and
+  `captureMicrophone` in `@caprid/relay-browser` implement this.
 - **Not `getOutputTimestamp()`.** The engines disagree on what it returns. Chromium (147) follows
   the Web Audio spec: `contextTime` is reaching the *speaker* at `performanceTime`, so render time
   is `contextTime + baseLatency + outputLatency`. Firefox (148) returns
@@ -1079,7 +1079,7 @@ only in silence rarely finds any in music. A fixed buffer at the ceiling also tr
 frame arrives earlier than any before it, and played clean in that test.
 
 **Joining sooner.** The recommended join for a listener whose time to first audio matters, such as a voice
-conversation; the WebCodecs example's `listenAudio` joins this way. The parts are optional API, and a
+conversation; the voice bot example's `listenAudio` joins this way. The parts are optional API, and a
 player that uses none of them joins as the sections above describe. They exist for relay-dev's voice
 benchmark (relay-3cnp.351, stage 4.3), which found MoQ's first audio about 200 ms behind WebRTC's on
 a clean path, all of it between the catalog and the audio SUBSCRIBE. Profiled in Chromium, that time
@@ -1290,9 +1290,9 @@ subscriber.subscribe({ namespace, track: 'video', parameters: mediaSubscribePara
 Share the clock with the broadcast's audio input and with every frame reader's sequencer. Audio
 then drives the video. Without audio, the clock paces it by the wall clock.
 
-The WebCodecs example's `watchVideo` is built on the player. It subscribes to the video track with
-the catalog, holds the frames until the catalog gives the decoder config, and draws with
-`canvasRenderer`. Before the player existed it kept its own decoder, keyframe wait and paced queue.
+`watchBroadcast` in `@caprid/relay-browser` is built on the player. The WebCodecs example's
+`watchVideo`, which `watchBroadcast` replaced, was its first user. Before the player existed it kept its own
+decoder, keyframe wait and paced queue.
 
 **Presenting.** Decoded frames wait in a queue in the order the decoder outputs them, which is
 presentation order. The player asks the clock about the earliest, `clock.due(frame.timestamp)`. A
@@ -1314,7 +1314,7 @@ meanwhile.
 
 The queue has no bound in frames. The clock bounds it in time. It shows the head within
 `maxVideoDelayUs` (1 s by default), or at once as a re-sync. A hardware decoder whose pool of frames
-is full therefore outputs again as frames are shown. The WebCodecs example's `watchVideo` kept at
+is full therefore outputs again as frames are shown. That first `watchVideo` kept at
 most 16 decoded frames and drew the oldest early past that, for three reasons. The player covers
 each without a frame count:
 
@@ -1330,7 +1330,7 @@ each without a frame count:
 
 Before `watchVideo` moved onto the player, its live test drew no frame early past the bound in any
 phase (`overflowed` 0 through the in-memory hub, 2026-11-06). The move changed one number. Over
-four runs of each through the hub (`WATCH_VIDEO_TRANSPORT=hub mise run ts:test:watch-video`), the
+four runs of each through the hub (`ts:test:watch-video` as it was then), the
 old `watchVideo` drew frames 3.2 to 4.1 ms after the clock said they were due in 10 of 12 samples
 taken at the phase boundaries. Its timers took fractional milliseconds, so the truncation and 4 ms
 clamp above applied. The player drew them 0.1 to 1.0 ms after in all 12. The resumed phase's mean
@@ -1858,8 +1858,7 @@ The rules a publisher follows:
   entries point at locations in a namespace the new catalog does not list, so they are not carried
   over. Wall-clock time is what joins two generations, and both stamp their media with it directly.
 
-The [WebCodecs example](../ts/examples/webcodecs/README.md) and the Python
-[Video.js streaming example](../python/examples/videojs_stream/README.md) publish the track. The
+The Python [Video.js streaming example](../python/examples/videojs_stream/README.md) publishes the track. The
 Mediabunny example does not: a file's media has no capture time to report. Against
 `sjc.relay.mux.global` (2026-10-14), every record the Python example's `--verify` viewer received
 named a received keyframe's group and timestamp, and a subscriber that joined 12 s in got all seven
@@ -2285,18 +2284,22 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
   before the first decoded frame, is fatal for that feed. A catalog update that changes a track's
   decoding reconfigures the decoder. A renamed track is followed as [following a revision](#track-names) describes.
 - **Catch-up or continuity (`catchUp`).** A viewer can fall behind the live edge, for example when the
-  relay delivers a backlog after a stall, and the watcher has to choose between staying live and keeping
-  every frame. It cannot do both.
+  relay delivers a backlog after a stall. The watcher then either goes back to live or plays on from
+  where the late frames are. Both lose some frames.
   - With `catchUp: true` (the default), the watcher catches up any track whose frames keep arriving
     later than the playout clock can use. The watcher calls the subscriber's `catchUp(key)`, the relay
     drops the backlog, and the want rejoins at the live edge (a `restart` event with reason `'catch-up'`,
     counted in `stats.catchUps`). Video resumes at the next keyframe, so the picture cuts briefly, but
     the viewer stays live. This fits interactive applications such as calls and live chat, where lag
     breaks the conversation.
-  - With `catchUp: false`, the sequencer resyncs instead. The clock re-anchors on the late frames and
-    playback carries on with no cut, but it stays that far behind for the rest of the session. This
-    suits one-to-many viewing such as a broadcast or watch-along stream, where continuity matters more
-    than being live. The Video.js-style player usually wants this.
+  - With `catchUp: false`, the watcher never replaces a subscription because it fell behind. The
+    sequencer drops frames that arrive too late, so the picture can freeze, until their lateness has
+    held steady for the clock's target latency (2 s to start with). It then resyncs: the clock
+    re-anchors on the late frames and playback goes on that far behind live, for as long as frames keep
+    arriving that late. If the backlog clears and a keyframe arrives more than the target latency ahead
+    of the position, the sequencer resyncs forward and the viewer jumps ahead. This suits one-to-many
+    viewing such as a broadcast or watch-along stream, where being live matters less than not skipping
+    ahead after each stall. The Video.js-style player usually wants this.
   - Leave it on for a video call, and turn it off for a live-stream player.
   - Each media track's sequencer gets `catchUpAfterUs = (t) => min(1 s, t / 2)`, read from the
     clock's current target latency `t` whenever the sequencer judges a late streak. It has to stay below the target latency,
@@ -2317,8 +2320,8 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
 ### What stays the application's
 
 Layout, UI, device pickers, the gesture, `HTMLMediaElement` semantics (for Video.js), when to switch
-renditions, and bandwidth estimation. The WebCodecs example shows the easy path on the package. A
-bring-your-own-encoder example demonstrates the [format](#format-helpers) and [media
+renditions, and bandwidth estimation. The [WebCodecs example](../ts/examples/webcodecs/README.md) shows the easy path on the package. A
+[bring-your-own-encoder example](../ts/examples/own-encoder/README.md) demonstrates the [format](#format-helpers) and [media
 publishing](#media-publishing) tiers for applications that run their own encoder.
 
 ### Bundles and support

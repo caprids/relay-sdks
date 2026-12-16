@@ -1,8 +1,16 @@
-import { createBroadcastClock, type Interrupt, type TranscriptSegment } from '@caprid/moq-media';
-import type { RelayPublisher, RestartReason, SupervisedSubscriber } from '@caprid/relay';
-import { captureMicrophone } from '../webcodecs/capture-microphone.js';
-import { type AudioListener, listenAudio } from '../webcodecs/listen-audio.js';
-import { publishMicrophone } from '../webcodecs/publish-microphone.js';
+import type { Interrupt, TranscriptSegment } from '@caprid/moq-media';
+import type { RestartReason, SupervisedSubscriber } from '@caprid/relay';
+import { type BroadcastTrackPublisher, publishBroadcast, voiceEncoderConfig } from '@caprid/relay-browser/publish';
+import { type AudioListener, listenAudio } from './listen-audio.js';
+
+/**
+ * The package's voice settings with DTX off. The bot decides that the user stopped talking by counting quiet frames,
+ * and DTX sends only about one frame in twenty of a silence.
+ */
+const TALK_ENCODER: AudioEncoderConfig = {
+  ...voiceEncoderConfig,
+  opus: { ...voiceEncoderConfig.opus, usedtx: false },
+};
 
 /** Options for {@link talkToBot}. */
 export interface TalkToBotOptions {
@@ -14,12 +22,10 @@ export interface TalkToBotOptions {
    * subscriber's wants follow it.
    */
   botNamespace: readonly string[];
-  /** The namespace `publisher` was connected with, where the microphone goes. */
-  userNamespace: readonly string[];
   /** The context to capture and play through: 48 kHz, created or resumed in a user gesture. */
   context: AudioContext;
-  /** The microphone, from `getUserMedia` with echo cancellation on. */
-  stream: MediaStream;
+  /** The microphone, from `getUserMedia({ audio: voiceConstraints })`, which has echo cancellation on. */
+  microphone: MediaStreamTrack;
   /**
    * The bot's audio is playing: its catalog arrived, and the listener started. Called once: the listener follows the
    * bot's newest generation, and `onRestarted` reports each time the bot comes back.
@@ -61,10 +67,10 @@ function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
  * page. The listener's wants follow the bot's newest generation under `botNamespace` (`generations: true`), so when the
  * bot reconnects as a newer generation, the same listener moves to it and `onRestarted` says so. A start that fails
  * (a catalog with no audio track, say) is reported and tried again a second later. Runs until aborted, or until
- * publishing fails.
+ * publishing fails. The user's side outlives its connection too when `publisher` is a supervised one.
  */
 export async function talkToBot(
-  publisher: RelayPublisher,
+  publisher: BroadcastTrackPublisher,
   subscriber: SupervisedSubscriber,
   options: TalkToBotOptions,
 ): Promise<void> {
@@ -72,9 +78,17 @@ export async function talkToBot(
   // Hanging up, or publishing failing, stops both halves.
   const lifetime = new AbortController();
   const signal = AbortSignal.any([options.signal, lifetime.signal]);
-  const microphone = await captureMicrophone(createBroadcastClock(), options.stream, { context });
+  signal.throwIfAborted();
   let listener: AudioListener | undefined;
-  const publishing = publishMicrophone(publisher, options.userNamespace, { signal, microphone });
+  const broadcast = publishBroadcast(publisher, {
+    audio: options.microphone,
+    audioContext: context,
+    audioEncoder: TALK_ENCODER,
+    signal,
+  });
+  const publishing = broadcast.closed.then(({ error }) => {
+    throw error ?? new Error('The broadcast closed');
+  });
   const listening = (async () => {
     for (;;) {
       try {
@@ -109,6 +123,5 @@ export async function talkToBot(
     lifetime.abort(new Error('Hung up'));
     await Promise.allSettled([publishing, listening]);
     await listener?.stop();
-    microphone.close();
   }
 }

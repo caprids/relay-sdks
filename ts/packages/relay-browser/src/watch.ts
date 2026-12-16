@@ -319,10 +319,12 @@ export interface WatchBroadcastOptions {
    *   rejoins the live edge (a `restart` event with reason `'catch-up'`, counted in `stats.catchUps`). Video resumes
    *   at the next keyframe, so the picture cuts briefly, but the viewer stays live. This fits interactive applications
    *   such as calls and live chat, where lag breaks the conversation.
-   * - `false`: keep every frame. The playout clock re-anchors on the late frames and playback carries on with no cut,
-   *   but it stays that far behind for the rest of the session. This suits one-to-many viewing such as a broadcast or a
-   *   watch-along stream, where continuity matters more than being live. A Video.js-style live player usually wants
-   *   this.
+   * - `false`: do not skip to live because the viewer fell behind. Frames that arrive too late are dropped, so the
+   *   picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with). Playback
+   *   then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If the
+   *   backlog clears, the viewer jumps forward. This suits one-to-many viewing such as a broadcast or a watch-along
+   *   stream, where being live matters less than not skipping ahead after each stall. A Video.js-style live player
+   *   usually wants this.
    *
    * Leave it on for a video call, and turn it off for a live-stream player.
    *

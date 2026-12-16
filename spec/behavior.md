@@ -2567,7 +2567,7 @@ object properties and a catalog is bytes. Implemented in both SDKs.
     fires, and audio's 10 groups a second leave the settling limit far more room.
     The timer starts when a frame's FIN is handed over, so the audio from a stall's last 500 ms
     survives and arrives late: after an uplink stall the player's lag can rise by up to about the
-    audio timeout. With the WebCodecs example's defaults, three 2 s uplink blackouts raised it by
+    audio timeout. With the defaults of the WebCodecs example at the time, three 2 s uplink blackouts raised it by
     214, 168 and 511 ms (2170 ms without), so the live bar is a rise below the audio timeout plus
     100 ms, not a fixed jitter allowance.
   - A subgroup timeout resets a settling group the writer has moved past. It reports nothing to the
@@ -2923,7 +2923,8 @@ is a subscription's or a want's handlers that deliver only values newer than the
 them as one broadcast ([media-layer.md](media-layer.md#browser-broadcasts),
 [ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md)). TypeScript only, one feed (`main`) for now.
 Tested over a fake publisher, a supervised one and the in-memory relay hub (`ts/tests/publish-broadcast.test.ts`), and
-in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast.mjs`).
+in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast.mjs`). The WebCodecs example page
+runs both halves in two tabs on the Relay (`ts/scripts/test-webcodecs-page.mjs`).
 
 - It takes the `registerTrack` and `closed` slice of a publisher, a `RelayPublisher` or a `SupervisedPublisher`, and
   never closes it. `{ video, audio }` is the `main` feed; `{ feeds: { main } }` names it. Another feed name is a

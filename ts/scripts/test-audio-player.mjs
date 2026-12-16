@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_ENDPOINT } from '@caprid/relay';
 import { startModuleServer } from './module-server.js';
 
-// The live audio player test (issue #314): scripts/audio-player/scenario.ts publishes the WebCodecs example's
+// The live audio player test (issue #314): scripts/audio-player/scenario.ts publishes a
 // microphone and plays it back through the audio-only listener example, in headless Chromium, then interrupts it
 // over the interrupt track (issue #320). AUDIO_PLAYER_RUNS
 // lists the transports, default "hub" (the in-memory relay hub inside the page); "relay" is the production Relay

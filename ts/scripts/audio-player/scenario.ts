@@ -1,5 +1,5 @@
 /**
- * The live audio player scenario, run inside one browser page: the WebCodecs example publishes a synthetic microphone
+ * The live audio player scenario, run inside one browser page: the test publishes a synthetic microphone
  * (a steady 440 Hz tone) with its canvas, and the example's audio-only listener plays it back through the audio
  * player. Publisher and listener share the page, so they share `performance.now()`'s clock, and the playout delay is
  * the broadcast clock's now less the playout clock's position: capture to audible, less any microphone latency. The
@@ -9,9 +9,9 @@
  */
 import { buildInterrupt, createBroadcastClock, INTERRUPT_TRACK, type Interrupt } from '@caprid/moq-media';
 import { connectRelayPublisher, connectSupervisedSubscriber, type RelayTransportFactory } from '@caprid/relay';
-import { captureMicrophone } from '../../examples/webcodecs/capture-microphone.js';
-import { listenAudio } from '../../examples/webcodecs/listen-audio.js';
-import { publishCanvas } from '../../examples/webcodecs/publish-canvas.js';
+import { listenAudio } from '../../examples/voice-bot/listen-audio.js';
+import { captureMicrophone } from '../../packages/relay-browser/src/capture-audio.js';
+import { publishCanvas } from '../shared/publish-canvas.js';
 
 /** Where the publisher and the listener connect. */
 export type ScenarioTransport =
@@ -57,7 +57,7 @@ export async function runAudioPlayerScenario(options: ScenarioOptions) {
   oscillator.start();
   const captureContext = new AudioContext({ sampleRate: 48_000 });
   const broadcast = createBroadcastClock();
-  const microphone = await captureMicrophone(broadcast, destination.stream, {
+  const microphone = await captureMicrophone(broadcast, destination.stream.getAudioTracks()[0], {
     context: captureContext,
     captureLatencyUs: () => 0,
   });
@@ -66,7 +66,7 @@ export async function runAudioPlayerScenario(options: ScenarioOptions) {
   if (!draw) throw new Error('No 2D canvas context');
   draw.fillRect(0, 0, 320, 180);
   const interrupts = publisher.registerTrack({ track: INTERRUPT_TRACK });
-  const publishing = publishCanvas(canvas, publisher, options.namespace, {
+  const publishing = publishCanvas(canvas, publisher, {
     signal: stop.signal,
     microphone,
     data: [{ name: INTERRUPT_TRACK }],

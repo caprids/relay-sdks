@@ -192,8 +192,8 @@ The same shape applies in every language:
   helpers, H.264 helpers, the broadcast clock, and the frame sequencer. They depend only on the
   core and have no transport dependency. Python's Opus encoder and decoder sit in `moq_media.opus`
   behind the optional `opus` extra ([ADR 0006](docs/adr/0006-opus-codec-behind-an-extra.md)).
-  TypeScript accepts native WebCodecs chunks and configurations. Start with the
-  [live browser example](ts/examples/webcodecs/README.md). `@caprid/moq-mediabunny` is an optional
+  TypeScript accepts native WebCodecs chunks and configurations, as the
+  [bring-your-own-encoder example](ts/examples/own-encoder/README.md) shows. `@caprid/moq-mediabunny` is an optional
   file-input adapter.
 - The product package (`@caprid/relay`, `caprid-relay`) owns the Relay API and the authentication
   convention.

@@ -55,6 +55,7 @@ const server = await startModuleServer({
     '@caprid/relay/media': '/sdk/media.js',
     '@caprid/moq-core': '/packages/moq-core/dist/index.js',
     '@caprid/moq-media': '/packages/moq-media/dist/index.js',
+    '@caprid/relay-browser/publish': '/packages/relay-browser/dist/publish.js',
   },
   transpile: true,
   body,

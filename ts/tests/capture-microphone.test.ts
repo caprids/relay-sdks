@@ -5,7 +5,7 @@ import {
   captureMicrophone,
   estimateCaptureLatencyUs,
   type MicrophoneBlock,
-} from '../examples/webcodecs/capture-microphone.js';
+} from '../packages/relay-browser/src/capture-audio.js';
 
 class FakeNode {
   connect = vi.fn();
@@ -13,6 +13,14 @@ class FakeNode {
   readonly stream: unknown;
   constructor(stream?: unknown) {
     this.stream = stream;
+  }
+}
+
+/** A stream that keeps the tracks it was made of. */
+class FakeMediaStream {
+  readonly tracks: unknown[];
+  constructor(tracks: unknown[]) {
+    this.tracks = tracks;
   }
 }
 
@@ -64,13 +72,14 @@ let nowUs = 0;
 const clock = () => createBroadcastClock({ now: () => nowUs, originUs: 0, originEpochUs: 0 });
 const noLatency = () => 0;
 const asContext = (context: FakeContext) => context as unknown as AudioContext;
-const stream = (name: string) => ({ name }) as unknown as MediaStream;
+const track = (name: string) => ({ name }) as unknown as MediaStreamTrack;
 
 beforeEach(() => {
   nowUs = 0;
   nodes.length = 0;
   workletSources.length = 0;
   vi.stubGlobal('AudioWorkletNode', FakeWorkletNode);
+  vi.stubGlobal('MediaStream', FakeMediaStream);
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -78,14 +87,14 @@ afterEach(() => {
 
 it('stamps each block with context time, calibrated from when blocks arrive', async () => {
   const context = new FakeContext();
-  const capture = await captureMicrophone(clock(), stream('mic'), {
+  const capture = await captureMicrophone(clock(), track('mic'), {
     context: asContext(context),
     captureLatencyUs: noLatency,
   });
   const blocks: MicrophoneBlock[] = [];
   capture.onblock = (block) => blocks.push(block);
   const node = nodes[0] as FakeWorkletNode;
-  expect(node.options.processorOptions).toEqual({ blockFrames: 960 });
+  expect(node.options.processorOptions).toEqual({ blockFrames: 960, channels: 1 });
   expect(context.sources[0]?.connect).toHaveBeenCalledWith(node);
   // Rendered up to 20 ms of context time, observed at 50 ms: context 0 is broadcast 30 ms.
   nowUs = 50_000;
@@ -106,23 +115,23 @@ it('stamps each block with context time, calibrated from when blocks arrive', as
 
 it('switches microphones in the same context and replaces the context with a fresh timeline', async () => {
   const first = new FakeContext();
-  const capture = await captureMicrophone(clock(), stream('laptop'), {
+  const capture = await captureMicrophone(clock(), track('laptop'), {
     context: asContext(first),
     captureLatencyUs: noLatency,
   });
   const blocks: MicrophoneBlock[] = [];
   capture.onblock = (block) => blocks.push(block);
   const [laptop] = first.sources;
-  capture.useStream(stream('earbuds'));
+  capture.useTrack(track('earbuds'));
   expect(laptop?.disconnect).toHaveBeenCalled();
-  expect(first.sources[1]?.stream).toEqual({ name: 'earbuds' });
+  expect(first.sources[1]?.stream).toEqual({ tracks: [{ name: 'earbuds' }] });
   expect(first.sources[1]?.connect).toHaveBeenCalledWith(nodes[0]);
-  capture.useStream(undefined);
+  capture.useTrack(undefined);
   expect(first.sources).toHaveLength(2);
   (nodes[0] as FakeWorkletNode).post(0);
 
   const second = new FakeContext(44_100);
-  capture.useStream(stream('earbuds'));
+  capture.useTrack(track('earbuds'));
   await capture.useContext(asContext(second));
   expect(capture.context).toBe(second);
   expect((nodes[0] as FakeWorkletNode).port.onmessage).toBeNull();
@@ -130,8 +139,8 @@ it('switches microphones in the same context and replaces the context with a fre
   expect((nodes[0] as FakeWorkletNode).port.postMessage).toHaveBeenCalledWith('stop');
   expect((nodes[0] as FakeWorkletNode).port.close).toHaveBeenCalled();
   expect((nodes[0] as FakeWorkletNode).disconnect).toHaveBeenCalled();
-  expect(nodes[1]?.options.processorOptions).toEqual({ blockFrames: 882 });
-  expect(second.sources[0]?.stream).toEqual({ name: 'earbuds' });
+  expect(nodes[1]?.options.processorOptions).toEqual({ blockFrames: 882, channels: 1 });
+  expect(second.sources[0]?.stream).toEqual({ tracks: [{ name: 'earbuds' }] });
   (nodes[1] as FakeWorkletNode).post(0, 882);
   expect(blocks[1]?.sampleRate).toBe(44_100);
   expect(blocks[1]?.timeline).not.toBe(blocks[0]?.timeline);
@@ -141,14 +150,14 @@ it('switches microphones in the same context and replaces the context with a fre
   expect(second.audioWorklet.addModule).toHaveBeenCalledTimes(1);
   capture.close();
   expect((nodes[1] as FakeWorkletNode).port.onmessage).toBeNull();
-  expect(() => capture.useStream(undefined)).toThrow('closed');
+  expect(() => capture.useTrack(undefined)).toThrow('closed');
 });
 
 it('subtracts the capture latency of each microphone, asked again on every switch', async () => {
   const latencies: Record<string, number> = { laptop: 30_000, earbuds: 190_000 };
   const asked: (string | undefined)[] = [];
   const context = new FakeContext();
-  const capture = await captureMicrophone(clock(), stream('laptop'), {
+  const capture = await captureMicrophone(clock(), track('laptop'), {
     context: asContext(context),
     captureLatencyUs: (current) => {
       const name = (current as unknown as { name: string } | undefined)?.name;
@@ -166,7 +175,7 @@ it('subtracts the capture latency of each microphone, asked again on every switc
   expect(blocks[0]?.captureLatencyUs).toBe(30_000);
   // Switched once the context has rendered 40 ms: a laptop block still queued keeps the laptop latency.
   context.currentTime = 0.04;
-  capture.useStream(stream('earbuds'));
+  capture.useTrack(track('earbuds'));
   expect(blocks[0]?.timeline.captureLatencyUs).toBe(190_000);
   expect(blocks[0]?.timeline.timestampUs(200_000)).toBe(40_000);
   node.post(960);
@@ -174,7 +183,7 @@ it('subtracts the capture latency of each microphone, asked again on every switc
   expect(blocks.slice(1).map((block) => block.captureLatencyUs)).toEqual([30_000, 190_000]);
   // The switch frame is rounded: 0.28 s × 48 kHz is 13440.000000000002 in floating point.
   context.currentTime = 0.28;
-  capture.useStream(undefined);
+  capture.useTrack(undefined);
   expect(blocks[0]?.timeline.captureLatencyUs).toBe(0);
   node.post(13_440);
   expect(blocks.at(-1)?.captureLatencyUs).toBe(0);
@@ -182,12 +191,11 @@ it('subtracts the capture latency of each microphone, asked again on every switc
 });
 
 it('estimates capture latency from the microphone label', () => {
-  const labelled = (label: string) => ({ getAudioTracks: () => [{ label }] }) as unknown as MediaStream;
+  const labelled = (label: string) => ({ label }) as unknown as MediaStreamTrack;
   expect(estimateCaptureLatencyUs(labelled('MacBook Air Microphone (Built-in)'))).toBe(30_000);
   expect(estimateCaptureLatencyUs(labelled('AirPods'))).toBe(190_000);
   expect(estimateCaptureLatencyUs(labelled('Jabra Evolve2 (Bluetooth)'))).toBe(190_000);
   expect(estimateCaptureLatencyUs(labelled(''))).toBe(0);
-  expect(estimateCaptureLatencyUs({ getAudioTracks: () => [] } as unknown as MediaStream)).toBe(0);
   expect(estimateCaptureLatencyUs(undefined)).toBe(0);
 });
 
@@ -204,7 +212,7 @@ it('posts contiguous blocks only, starting over where currentFrame jumps', async
     },
   );
   if (!Processor) throw new Error('The worklet registered no processor');
-  const processor = new Processor({ processorOptions: { blockFrames: 256 } }) as unknown as {
+  const processor = new Processor({ processorOptions: { blockFrames: 256, channels: 1 } }) as unknown as {
     process(inputs: Float32Array[][]): boolean;
     port: { postMessage: ReturnType<typeof vi.fn>; onmessage?: () => void };
   };

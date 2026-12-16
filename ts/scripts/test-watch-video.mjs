@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_ENDPOINT } from '@caprid/relay';
 import { startModuleServer } from './module-server.js';
 
-// The live watchVideo test (issue #443): scripts/watch-video/scenario.ts publishes the WebCodecs example's test pattern
-// and a synthetic microphone, and watches them with watchVideo and listenAudio on one clock, in the same page, in
+// The live watchBroadcast sync test: scripts/watch-video/scenario.ts publishes the WebCodecs example's test pattern
+// and a synthetic microphone, and watches them with watchBroadcast, in the same page, in
 // headless Chromium, through the Relay (RELAY_URL, RELAY_TOKEN, RELAY_NAMESPACE_PREFIX), or through the in-memory relay
 // hub inside the page with WATCH_VIDEO_TRANSPORT=hub. The watcher's AudioContext starts suspended, is resumed, and is
 // then muted. WATCH_VIDEO_PHASE_SECONDS sets each phase's length; WATCH_VIDEO_OUT writes the full result as JSON.
@@ -32,30 +32,30 @@ const MAX_STALL_MS = 100;
 // When audio takes over from wall pacing, video holds once by how far audio is behind it: at most the audio player's
 // 400 ms jitter ceiling plus the output delay. A longer pause after resume is a stall.
 const MAX_TAKEOVER_STALL_MS = 500;
-const ticks = (modes) => Object.values(modes).reduce((sum, count) => sum + count, 0);
+const inSync = (sync) =>
+  sync !== undefined &&
+  sync.count >= 5 &&
+  sync.max <= LIMIT_MS &&
+  sync.min >= -LIMIT_MS &&
+  sync.mean >= -EARLY_MEAN_LIMIT_MS;
 const verdicts = {
   // No audio reaches the clock while the context is suspended: wall pacing, and video moves.
   suspended: (phase) =>
     phase.contextState === 'suspended' &&
-    (phase.modes.audio ?? 0) === 0 &&
-    (phase.modes.wall ?? 0) > 0 &&
+    phase.waitingForGesture &&
+    phase.audio.decoded === 0 &&
     phase.shown > 0 &&
     phase.longestGapMs <= MAX_STALL_MS,
   // Audio plays and is the master; flashes and beeps line up.
   resumed: (phase) =>
-    (phase.modes.audio ?? 0) >= 0.9 * ticks(phase.modes) &&
-    phase.sync !== undefined &&
-    phase.sync.count >= 5 &&
-    phase.sync.max <= LIMIT_MS &&
-    phase.sync.min >= -LIMIT_MS &&
-    phase.sync.mean >= -EARLY_MEAN_LIMIT_MS &&
+    !phase.waitingForGesture &&
+    phase.audio.decoded > 0 &&
+    inSync(phase.sync) &&
     phase.longestGapMs <= MAX_TAKEOVER_STALL_MS,
-  // Muted by gain: reports keep flowing, so audio stays the master, and video keeps moving.
+  // Muted by gain: audio keeps playing, so audio stays the master. The tap hears it before the gain, so the flashes and
+  // beeps must still line up.
   muted: (phase) =>
-    (phase.modes.wall ?? 0) === 0 &&
-    (phase.modes.audio ?? 0) > 0 &&
-    phase.shown > 0 &&
-    phase.longestGapMs <= MAX_STALL_MS,
+    phase.audio.decoded > 0 && phase.shown > 0 && phase.longestGapMs <= MAX_STALL_MS && inSync(phase.sync),
 };
 
 const server = await startModuleServer({

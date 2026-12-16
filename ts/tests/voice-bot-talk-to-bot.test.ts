@@ -4,23 +4,27 @@
  * announced until the relay's idle timeout (#404, and Bugbot's finding on #471).
  */
 import { buildMsfCatalog, INTERRUPT_TRACK, LOC_TIMESTAMP, TRANSCRIPT_TRACK } from '@caprid/moq-media';
-import type { RelayPublisher } from '@caprid/relay';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { AudioListener } from '../examples/voice-bot/listen-audio.js';
 import { talkToBot } from '../examples/voice-bot/talk-to-bot.js';
-import type { AudioListener } from '../examples/webcodecs/listen-audio.js';
 import { superviseRelaySubscriber } from '../src/supervised-subscriber.js';
 import { newGeneration } from '../src/supervision.js';
 import { FakeContext, OPUS_PACKETS, stubAudioGlobals } from './helpers/fake-audio.js';
 import { type FakeSubscriber, type FakeSubscription, fakeSubscriber, until } from './helpers/supervision-fakes.js';
 
 // The microphone half needs a browser; these tests are about the listening half.
-vi.mock('../examples/webcodecs/capture-microphone.js', () => ({
-  captureMicrophone: vi.fn(async () => ({ close: vi.fn() })),
-}));
-vi.mock('../examples/webcodecs/publish-microphone.js', () => ({
-  publishMicrophone: vi.fn(
-    (_publisher: unknown, _namespace: unknown, { signal }: { signal: AbortSignal }) =>
-      new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true })),
+const broadcasts = vi.hoisted(() => [] as { signal: AbortSignal; audioEncoder?: AudioEncoderConfig }[]);
+vi.mock('@caprid/relay-browser/publish', () => ({
+  voiceEncoderConfig: { codec: 'opus', sampleRate: 48_000, numberOfChannels: 1, opus: { usedtx: true } },
+  publishBroadcast: vi.fn(
+    (_publisher: unknown, options: { signal: AbortSignal; audioEncoder?: AudioEncoderConfig }) => {
+      broadcasts.push(options);
+      return {
+        closed: new Promise((resolve) =>
+          options.signal.addEventListener('abort', () => resolve({ error: options.signal.reason }), { once: true }),
+        ),
+      };
+    },
   ),
 }));
 // Chromium's echo canceller runs through a WebRTC loopback, which Node has not got.
@@ -65,12 +69,11 @@ async function talk() {
   const listening: AudioListener[] = [];
   const restarts: { reason: string; namespace: string[] }[] = [];
   const errors: unknown[] = [];
-  const call = talkToBot({} as RelayPublisher, subscriber, {
+  const call = talkToBot({} as Parameters<typeof talkToBot>[0], subscriber, {
     signal: hangUp.signal,
     botNamespace: ROOT,
-    userNamespace: ['room', 'user'],
     context: new FakeContext() as unknown as AudioContext,
-    stream: {} as MediaStream,
+    microphone: {} as MediaStreamTrack,
     onListening: (listener) => listening.push(listener),
     onRestarted: (info) => restarts.push(info),
     onError: (error) => errors.push(error),
@@ -194,4 +197,11 @@ it('ends on the newer generation after discovery restarts and replays the older 
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(bot.open().filter((key) => key.startsWith(crashed))).toEqual([]);
   expect(bot.listening).toHaveLength(1);
+});
+
+it('publishes the microphone with DTX off, since the bot hears the end of a turn in quiet frames', async () => {
+  broadcasts.length = 0;
+  await talk();
+  expect(broadcasts).toHaveLength(1);
+  expect(broadcasts[0]?.audioEncoder).toMatchObject({ codec: 'opus', opus: { usedtx: false } });
 });

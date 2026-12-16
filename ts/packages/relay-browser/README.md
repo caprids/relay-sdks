@@ -100,9 +100,12 @@ watcher.close(); // unwants only the watcher's own keys
     short cut, but the viewer stays live. This fits interactive applications such as calls and live chat, where lag
     breaks the conversation. Each catch-up is a `restart` event with reason `'catch-up'`, counted in
     `feed.stats.catchUps`.
-  - `catchUp: false` keeps every frame. The clock re-anchors on the late frames and playback carries on with no cut,
-    but it stays that far behind for the rest of the session. This suits one-to-many viewing, such as a broadcast or a
-    watch-along stream, where continuity matters more than being live. A Video.js-style player usually wants this.
+  - `catchUp: false` does not skip to live because the viewer fell behind. Frames that arrive too late are dropped, so
+    the picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with).
+    Playback then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If
+    the backlog clears, the viewer jumps forward. This suits one-to-many viewing, such as a broadcast or a watch-along
+    stream, where being live matters less than not skipping ahead after each stall. A Video.js-style player usually
+    wants this.
 
   If you're building a video call, leave it on. If you're building a player for a live stream, pass
   `catchUp: false`.
@@ -116,6 +119,17 @@ watcher.close(); // unwants only the watcher's own keys
 first frame, frame sizes, waiting for a gesture, restarts with their reason, and errors with their kind and whether
 they were fatal. `feed.stats` holds the video player and audio input counters and join phases. `feed.positionUs`
 reports the time played since the first frame and pauses while the feed stalls.
+
+## Limits
+
+- **Background tabs.** Browsers throttle timers in a background tab, and video capture runs on a timer. The video a
+  hidden tab publishes can slow to about a frame a second. Microphone capture runs on the audio thread and goes on.
+- **Safari.** Configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport` in Safari, on
+  the publisher and the subscriber. Safari's WebTransport stops receiving after some minutes, with no error.
+
+The [WebCodecs example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md) is a small room
+built on both halves, with a roster and mute. To run your own encoder, see the
+[bring-your-own-encoder example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/own-encoder/README.md).
 
 The players run on the main thread. The package declares no side effects, so a bundler keeps only what you import.
 

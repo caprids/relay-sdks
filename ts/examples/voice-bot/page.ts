@@ -4,8 +4,9 @@
  * the token in `window.voiceBot`.
  */
 import { warmAudioPlayer } from '@caprid/moq-media';
-import { connectRelayPublisher, connectSupervisedSubscriber } from '@caprid/relay';
-import type { AudioListener } from '../webcodecs/listen-audio.js';
+import { connectSupervisedPublisher, connectSupervisedSubscriber } from '@caprid/relay';
+import { voiceConstraints } from '@caprid/relay-browser/publish';
+import type { AudioListener } from './listen-audio.js';
 import { talkToBot } from './talk-to-bot.js';
 
 declare global {
@@ -53,27 +54,33 @@ talk.addEventListener('click', async () => {
   let stats: ReturnType<typeof setInterval> | undefined;
   const release: (() => unknown)[] = [() => context.close()];
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: voiceConstraints });
     release.push(() => {
       for (const track of stream.getTracks()) track.stop();
     });
     stop.signal.throwIfAborted();
     const getToken = () => token.value || undefined;
     const userNamespace = [...namespace, 'user'];
-    // Hanging up while connecting ends the attempts.
-    const publisher = await connectRelayPublisher({ url, namespace: userNamespace, getToken, signal: stop.signal });
+    const reconnecting = (side: string) => (state: string, error: unknown) => {
+      if (state === 'reconnecting') say(`${side} reconnecting${error === undefined ? '' : `: ${describe(error)}`}`);
+    };
+    // Hanging up while connecting ends the attempts. The bot wants the user's tracks on this namespace itself, so each
+    // connection serves it rather than a generation below it.
+    const publisher = await connectSupervisedPublisher({
+      url,
+      namespace: userNamespace,
+      generations: false,
+      getToken,
+      signal: stop.signal,
+      onStatus: reconnecting('publisher'),
+    });
     release.push(() => publisher.close());
     // Supervised: it reconnects, and its wants follow the bot's newest generation.
     const subscriber = await connectSupervisedSubscriber({
       url,
       getToken,
       signal: stop.signal,
-      onStatus: (state, error) => {
-        if (state === 'reconnecting')
-          say(`subscriber reconnecting${error === undefined ? '' : `: ${describe(error)}`}`);
-      },
+      onStatus: reconnecting('subscriber'),
     });
     release.push(() => subscriber.close());
     say('connected; waiting for the bot');
@@ -81,10 +88,9 @@ talk.addEventListener('click', async () => {
     let playing: AudioListener | undefined;
     await talkToBot(publisher, subscriber, {
       signal: stop.signal,
-      userNamespace,
       botNamespace: [...namespace, 'bot'],
       context,
-      stream,
+      microphone: stream.getAudioTracks()[0] as MediaStreamTrack,
       onListening(listener: AudioListener) {
         playing = listener;
         say('the bot is on: say something, pause, and it answers; talk over it and it stops');

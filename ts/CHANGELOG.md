@@ -25,7 +25,7 @@ each section says what changed and what to do about it. How to cut a release is 
   WebCodecs and Web Audio, on one playout clock. It switches renditions make-before-break at a keyframe, follows
   catalog updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind
   and whether it was fatal) and the end of the broadcast. A viewer that falls behind catches up to the live edge
-  unless you pass `catchUp: false`, which keeps every frame and stays behind. It holds audio back until your
+  unless you pass `catchUp: false`, which plays on from the late frames instead. It holds audio back until your
   `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only unwants its own keys.
   `{ render, audio }` plays the first feed with video. Install it at the same version as `@caprid/relay`, which it
   takes as a peer dependency.
@@ -40,6 +40,26 @@ each section says what changed and what to do about it. How to cut a release is 
   its decoding changed. With `presence`, your document is published with a `media` key holding each kind's state.
   Microphone capture (`captureMicrophone`), `voiceConstraints` and `voiceEncoderConfig` are exported on their own.
   `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch` import one half alone.
+- Examples: the WebCodecs example now runs on `@caprid/relay-browser`, and is a small room with a roster, mute buttons
+  and supervised connections on both sides. Its helper files are gone. If you copied them, this is what replaces each:
+
+  | Old file in `examples/webcodecs` | Use |
+  | --- | --- |
+  | `publish-canvas.ts` | `publishBroadcast` with `canvas.captureStream()`; with an encoder of your own, the new `examples/own-encoder` |
+  | `publish-microphone.ts` | `publishBroadcast(publisher, { audio })` |
+  | `capture-microphone.ts` | `captureMicrophone`, or a track passed to `publishBroadcast`; `useStream(stream)` is now `useTrack(track)` |
+  | `watch-video.ts` | `watchBroadcast(subscriber, namespace, { render })` |
+  | `listen-audio.ts` | `watchBroadcast(subscriber, namespace, { audio })`; for interrupts and transcripts, the same file in `examples/voice-bot` |
+  | `read-catalog.ts` | `watchBroadcast`'s `feeds`; for the catalog itself, the same file in `examples/voice-bot` |
+  | `render-clock.ts` | `createRenderClock` from `@caprid/moq-media` |
+
+  `watchBroadcast` follows a supervised publisher's generations by default, which `watchVideo` and `listenAudio` did not.
+  If your publisher is still a plain `connectRelayPublisher`, pass `generations: false`, or no broadcast is found.
+
+  `publishBroadcast` publishes no media timeline track and lists no data tracks, which `publishCanvas` did. An
+  application that needs either builds its own catalog, as `examples/own-encoder` does.
+- Examples: `talkToBot` in the voice bot example publishes with `publishBroadcast` and takes a supervised publisher. Pass
+  `microphone`, a track, in place of `stream`, and drop `userNamespace`. The directory needs no files from another example.
 - `@caprid/moq-media`: the frame sequencer's `catchUpAfterUs` also takes a function of the clock's current target
   latency, `(targetLatencyUs) => us`. The target latency follows the keyframe interval, and a fixed threshold at or
   above it rarely fires, because the sequencer resyncs on the late frames first. Pass

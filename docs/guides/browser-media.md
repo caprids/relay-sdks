@@ -1,14 +1,40 @@
 # Browser audio and video
 
-With `@caprid/relay/media` and `@caprid/moq-media`, a browser page can publish and play live video and audio using WebCodecs and headless players—no Video.js, media server, or WebRTC required.
+`@caprid/relay-browser` publishes and plays live video and audio in a browser page. You need no media server and no WebRTC.
 
 ```sh
-npm install @caprid/relay @caprid/moq-media
+npm install @caprid/relay @caprid/relay-browser @caprid/moq-media
 ```
+
+```ts
+import { canvasRenderer } from '@caprid/moq-media';
+import { connectSupervisedPublisher, connectSupervisedSubscriber } from '@caprid/relay';
+import { publishBroadcast, voiceConstraints, watchBroadcast } from '@caprid/relay-browser';
+
+// Publish a camera and a microphone.
+const media = await navigator.mediaDevices.getUserMedia({ video: true, audio: voiceConstraints });
+const publisher = await connectSupervisedPublisher({ namespace: ['room', roomId, myId], getToken });
+const broadcast = publishBroadcast(publisher, {
+  video: media.getVideoTracks()[0],
+  audio: media.getAudioTracks()[0],
+  presence: { name: 'Ada' },
+});
+
+// Watch somebody else. Create or resume `context` in a click.
+const subscriber = await connectSupervisedSubscriber({ getToken });
+const watcher = watchBroadcast(subscriber, ['room', roomId, theirId], {
+  render: canvasRenderer(canvas),
+  audio: { context, echoCancellation: true },
+});
+```
+
+Both sides go on after a dropped connection. The [GUIDE](../../ts/GUIDE.md#publishing-media) explains the options, publishing voice, and [what a viewer who falls behind sees](../../ts/GUIDE.md#watching-a-broadcast). The [WebCodecs example](../../ts/examples/webcodecs/README.md) is a small room with a roster and mute.
+
+The rest of this guide covers the building blocks, for an application that runs its own encoder or player.
 
 For existing media files rather than live camera/mic capture, add [`@caprid/moq-mediabunny`](../../ts/packages/moq-mediabunny/README.md).
 
-## Publishing media with WebCodecs
+## Publishing with your own encoder
 
 A media broadcast consists of:
 1. A **catalog track** describing available tracks and their decoder configurations (MSF format).
@@ -68,7 +94,7 @@ Live camera and microphone capture is already wall-clock paced upstream, so a br
 - For multi-channel server publishers that can tolerate more queuing, raise `maxBacklog`.
 - Watch event-loop lag (for example with `monitorEventLoopDelay` in Node) so stalls surface before they drop frames across every channel at once.
 
-See the complete [WebCodecs example](../../ts/examples/webcodecs/README.md) for camera, microphone, and catalog wiring.
+The [bring-your-own-encoder example](../../ts/examples/own-encoder/README.md) puts these pieces together in one file.
 
 ## Subscribing and sequencing frames
 
@@ -198,7 +224,9 @@ subscriber.want(
 
 ## Presence and mute state
 
-Do not guess whether a remote camera or microphone is muted by timing gaps between decoded frames; a frame gap looks the same as a network stall. Instead, publish each participant's mute state with `publishPresence` and follow the room roster with `createPresenceView`, both from `@caprid/relay/media`:
+Do not guess whether a remote camera or microphone is muted by timing gaps between decoded frames; a frame gap looks the same as a network stall. Instead, publish each participant's mute state and follow the room roster. `publishBroadcast` publishes it for you: pass `presence: { name: 'Ada' }`, and the document gets a `media` key such as `{ main: { video: 'on', audio: 'muted' } }` that follows every mute. Viewers read it with `createPresenceView`, as the [WebCodecs example](../../ts/examples/webcodecs/README.md) does.
+
+Without `publishBroadcast`, publish the state with `publishPresence` and follow the room roster with `createPresenceView`, both from `@caprid/relay/media`:
 
 ```ts
 import { createPresenceView, publishPresence } from '@caprid/relay/media';

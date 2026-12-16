@@ -10,7 +10,7 @@ Everything between the microphone and the speaker is the SDKs':
 
 ```text
 browser page                          Relay                       bot.py
-captureMicrophone → publishMicrophone ──▶ <namespace>/user/audio ──▶ want → FrameReader → OpusDecoder (16 kHz)
+publishBroadcast (microphone) ────────▶ <namespace>/user/audio ──▶ want → FrameReader → OpusDecoder (16 kHz)
                                                                      → EnergyGate → respond(utterance)
 listenAudio ◀── <namespace>/bot/<gen>/audio ◀── FrameWriter ◀── OpusEncoder, paced in real time
   input.cut ◀── <namespace>/bot/<gen>/interrupt ◀── build_interrupt(until_us=end of what was sent)

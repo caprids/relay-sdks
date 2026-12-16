@@ -1,12 +1,12 @@
 # Optional file input: publish an MP4's video with Mediabunny
 
-For live browser capture, start with the [direct WebCodecs example](../webcodecs/README.md).
+For live browser capture, start with the [WebCodecs example](../webcodecs/README.md).
 
 [publish-video.ts](publish-video.ts) is a type-checked browser integration example. It reads a local
 MP4 with Mediabunny, takes its AVC decoder configuration and encoded packets, and publishes a paced
 LOC video track plus an independent MSF catalog. It does not decode or re-encode the file.
 
-The packets go through `@caprid/relay/media`, as in the [WebCodecs example](../webcodecs/README.md): a
+The packets go through `@caprid/relay/media`, as in the [bring-your-own-encoder example](../own-encoder/README.md): a
 frame writer maps them onto groups (a group per keyframe), and a catalog service serves the catalog
 on every relay subscription. The example keeps only its own pacing. Each write is awaited before the
 next packet is read, because file playback has no encoder callback to keep up with, so the frame

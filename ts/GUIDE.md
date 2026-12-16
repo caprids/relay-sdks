@@ -954,6 +954,11 @@ other transports, wrap `nativeQuicTransport()` from `@caprid/relay-quic` (on Nod
 `withWebSocketFallback()` from `@caprid/relay-websocket` the same way. The Python SDK does the same
 by wrapping `caprid_relay.quic.connect_quic`.
 
+The media helpers take supervised connections too. `publishBroadcast`, `createFrameWriter`, `createCatalogService` and
+`createDocumentService` accept a supervised publisher and its track writers with no adapter. Encoders keep running
+through a reconnect, and a frame writer asks for a keyframe on the new connection. See
+[publishing media](#publishing-media).
+
 ## Discover who is publishing, with no server
 
 A call needs the list of people in it, and a dashboard needs the list of cameras that are up. The
@@ -1530,8 +1535,8 @@ so do not rely on the first objects after demand begins. See
 [relay demand](../spec/relay-interop.md#relay-demand) and
 [a viewer on another relay](../spec/relay-interop.md#a-viewer-on-another-relay).
 
-`@caprid/relay/media` has both loops ready-made. It is the media publishing policy that the
-[WebCodecs example](examples/webcodecs/README.md) runs on:
+`@caprid/relay/media` has both loops ready-made. They are the building blocks of
+`publishBroadcast` and of the [bring-your-own-encoder example](examples/own-encoder/README.md):
 
 - `createCatalogService(track, document)` sends a document again on every relay subscription, and
   retries a failed send while demand remains.
@@ -1583,26 +1588,179 @@ generic `WritableStream` sink that ignores the signal can finish its in-flight c
 
 ## Publishing media
 
+In a browser, [`@caprid/relay-browser`](packages/relay-browser/README.md) captures, encodes and publishes
+for you. Start there. If you have your own encoder, use the [building blocks](#bring-your-own-encoder)
+underneath. For existing media files, the optional
+[Mediabunny adapter](packages/moq-mediabunny/README.md) maps demuxed packets, as the
+[file publishing example](examples/mediabunny/README.md) shows.
+
+### Publish a camera and a microphone
+
+```sh
+npm install @caprid/relay @caprid/relay-browser
+```
+
+```ts
+import { connectSupervisedPublisher } from '@caprid/relay';
+import { publishBroadcast, voiceConstraints } from '@caprid/relay-browser';
+
+const media = await navigator.mediaDevices.getUserMedia({ video: true, audio: voiceConstraints });
+const publisher = await connectSupervisedPublisher({ getToken, namespace: ['room', roomId, myId] });
+const broadcast = publishBroadcast(publisher, {
+  video: media.getVideoTracks()[0],
+  audio: media.getAudioTracks()[0],
+  audioContext, // created or resumed in the user's click
+  presence: { name: 'Ada' },
+});
+
+const main = broadcast.feed('main');
+await main?.replace('audio', null); // mute
+await main?.replace('audio', media.getAudioTracks()[0]); // unmute
+await main?.replace('video', otherCamera); // switch devices
+
+await broadcast.close(); // viewers get `ended`
+await publisher.close(); // and you leave the room
+```
+
+The encoders keep running through a dropped connection, and viewers resume at the next keyframe. With
+`presence`, the broadcast publishes your document and adds a `media` key with the state of each track. A
+[presence view](#presence-a-document-and-a-heartbeat-for-each-root) on the room then shows who is muted.
+Close the broadcast before the publisher. Aborting the `signal` you gave `connectSupervisedPublisher` closes
+the publisher at once, and viewers get no end catalog.
+
+The [WebCodecs example](examples/webcodecs/README.md) is a small room built this way. It has a roster, mute
+buttons, and a log line when somebody leaves.
+
+Two limits to plan for:
+
+- Browsers throttle timers in a background tab, and video capture runs on a timer. The video a hidden tab
+  publishes can slow to about a frame a second. The microphone goes on.
+- In Safari, pass `createWebSocketTransport()` as `createTransport` on both connections. See [Safari](#safari).
+
+### Publishing voice
+
+A voice participant is a broadcast with no video:
+
+```ts
+const media = await navigator.mediaDevices.getUserMedia({ audio: voiceConstraints });
+const broadcast = publishBroadcast(publisher, { audio: media.getAudioTracks()[0], audioContext });
+```
+
+**Constraints.** `voiceConstraints` is `{ echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+channelCount: 1 }`. Pass it to `getUserMedia`, because the browser applies its voice processing at capture and
+no later step can turn it on. For music or tab audio, turn all three off and set `audioProfile: 'music'`.
+
+**Encoder.** `voiceEncoderConfig` is the default, so you pass nothing to use it. It is Opus in `voip` mode at
+32 kbps mono, in 20 ms frames, with DTX on. A browser that refuses the full configuration gets a minimal
+one with the same bitrate. To change a setting, pass a whole configuration as `audioEncoder`:
+
+```ts
+import { publishBroadcast, voiceEncoderConfig } from '@caprid/relay-browser';
+
+publishBroadcast(publisher, {
+  audio: microphone,
+  audioContext,
+  audioEncoder: { ...voiceEncoderConfig, opus: { ...voiceEncoderConfig.opus, usedtx: false } },
+});
+```
+
+- **DTX** sends almost no packets during a silence. Turn it off, as above, when the listener is a program that
+  measures silence by counting frames, such as a voice bot that waits for the end of a sentence. The
+  package turns it off by itself in browsers whose encoder would lose the silence from the timeline, Chromium
+  among them.
+- **In-band FEC** is off. A WebCodecs `AudioDecoder` cannot use it. The SDK's audio player decodes Opus with libopus
+  and can, so if all your listeners play with it, `useinbandfec: true` with `packetlossperc: 10` recovers single
+  lost frames.
+
+**Echo cancellation and the player.** The browser's echo canceller removes what it hears the page play. In Chromium
+it hears only audio that WebRTC plays, so Web Audio output comes back through the microphone. The fix is on the
+listening side of the same page. Pass `echoCancellation: true` with the watcher's `audio`:
+
+```ts
+watchBroadcast(subscriber, ['room', roomId, theirId], { audio: { context, echoCancellation: true } });
+```
+
+The watcher then plays through a local WebRTC loopback in Chromium. Firefox and Safari cancel echo from all page
+output and ignore the option. You need both halves, `echoCancellation` in the microphone's constraints and in the
+watcher's options. If you build your own player, call [`createEchoCancellationLoopback`](#playing-audio) yourself. To replace
+the browser's processing with your own, pass an audio processor as `audioProcessing`. It must be made on the
+`audioContext` you pass.
+
+The [voice bot page](examples/voice-bot/README.md) uses all of this against a bot in Python.
+
+### Bring your own encoder
+
 The optional [@caprid/moq-media format package](packages/moq-media/README.md) provides LOC
 properties, independent MSF catalogs, source URLs, and mapping for native WebCodecs chunks and
-configs. It depends only on `@caprid/moq-core`. Install it beside `@caprid/relay` to publish media.
-For live browser video, start with the [direct WebCodecs example](examples/webcodecs/README.md),
-which turns encoded chunks into LOC payloads without a muxer or media engine. For existing media
-files, the optional [Mediabunny adapter](packages/moq-mediabunny/README.md) maps demuxed packets. See
-the [file publishing example](examples/mediabunny/README.md).
+configs. It depends only on `@caprid/moq-core`. With the frame writer and the catalog service from
+`@caprid/relay/media`, it turns encoded chunks into a broadcast that `watchBroadcast` plays. The
+[bring-your-own-encoder example](examples/own-encoder/README.md) does it in one file, from `VideoEncoder` to
+catalog.
 
 Serve the catalog before you gate encoding on demand. Viewers read the catalog first, and only then
 subscribe to the video track, which is what gives it demand. If the catalog waits for the encoder's
 first output, and the encoder waits for `track.hasDemand`, neither ever starts, and no viewer gets
 video. Either build the catalog from the encoder configuration you already know, or encode
-regardless of demand until the first decoder configuration arrives, as the WebCodecs example does:
+regardless of demand until the first decoder configuration arrives, as the example does:
 
 ```ts
 // Encode until the catalog exists (`video` holds its decoder config), then only while the track has demand.
 if (!video || track.hasDemand) encoder.encode(frame, { keyFrame });
 ```
 
+Some encoders write an H.264 level that does not exist, and decoders refuse it. `buildMsfCatalog` corrects the level it
+lists. Run the avcC through `correctAvcLevel` before you pass it to `chunkToLocFrame`, so each keyframe carries the
+corrected one too.
+
+For audio, pass `grouping: 'duration'` to the frame writer.
+
 ## Subscribing to media
+
+### Watching a broadcast
+
+In a browser, `watchBroadcast` from [`@caprid/relay-browser`](packages/relay-browser/README.md) reads the catalog and
+plays the video and the audio in sync:
+
+```ts
+import { canvasRenderer } from '@caprid/moq-media';
+import { connectSupervisedSubscriber } from '@caprid/relay';
+import { watchBroadcast } from '@caprid/relay-browser';
+
+const subscriber = await connectSupervisedSubscriber({ getToken });
+const watcher = watchBroadcast(subscriber, ['room', roomId, theirId], {
+  render: canvasRenderer(canvas),
+  audio: { context }, // audio waits until the context runs: resume it in a click
+  onEvent(event) {
+    if (event.type === 'state' && event.state === 'ended') showEnded();
+    if (event.type === 'feed-state' && event.state === 'stalled') showSpinner();
+  },
+});
+```
+
+`ended` means that the publisher finished or left. `stalled` means that no frame was shown for about a second. The
+publisher may have a bad network, or may have switched its video off, which its [presence](#publish-a-camera-and-a-microphone)
+says.
+
+A viewer can fall behind, for example when its network stalls and the relay then delivers everything it held. The
+`catchUp` option decides what the viewer gets next:
+
+- **If you're building a call or a live chat, leave `catchUp` on.** It is the default. Once frames have kept arriving
+  late for about a second (less with short keyframe intervals), the viewer skips what it missed and goes back to live.
+  The picture freezes until the next keyframe after that, and the package publishes one every 2 s by default. The words
+  said in between are lost, but people can go on talking to each other without a delay.
+- **If you're building one-to-many viewing, such as a live stream player, pass `catchUp: false`.** The viewer does not
+  skip to live because it fell behind. Frames that arrive too late are dropped, so the picture can freeze. Once the
+  delay has held steady for the clock's target latency, 2 s to start with, playback goes on from the late frames. The
+  viewer then stays that far behind live for as long as frames keep arriving that late. If the backlog clears and
+  frames arrive more than the target latency ahead of playback, the viewer does jump forward.
+
+```ts
+watchBroadcast(subscriber, namespace, { render, audio, catchUp: false });
+```
+
+The rest of this section covers the building blocks, for a player of your own.
+
+### Read the tracks yourself
 
 A player reads the same tracks back. Read the catalog first. `parseMsfCatalog` from
 [@caprid/moq-media](packages/moq-media/README.md) lists the tracks and their decoder configurations.
@@ -1666,10 +1824,6 @@ the wall clock. The [@caprid/moq-media README](packages/moq-media/README.md) sho
 audible timestamp. See [media subscribing](../spec/behavior.md#media-subscribing) for the
 sequencer's contract.
 
-For a complete player to copy, see the [WebCodecs example](examples/webcodecs/README.md#watch-the-video)'s
-`watch-video.ts`. It reads the catalog, plays the video with the [video player](#playing-video), and
-shares the playout clock with `listen-audio.ts`.
-
 A broadcast with no video never reports a keyframe interval, so its clock would keep the 2 s
 default. A lasting delay increase would then cost 2 s of silence before the reader resyncs. Create
 an audio-only clock with `createPlayoutClock({ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US })`
@@ -1729,7 +1883,7 @@ To get rebuilt frames, publish with in-band FEC on and an expected loss above 0.
 codec does. A frame lost or dropped then plays as silence, and the decoder is kept through the gap. It
 is replaced only at a gap over 1 s or after an error. A `resync` or `restart` flushes the buffer.
 
-To join quickly, which is how the WebCodecs example's `listenAudio` starts, build the audio side while the
+To join quickly, which is how the voice bot example's `listenAudio` starts, build the audio side while the
 connection and the catalog are on their way, and subscribe to the audio track before the player exists. Create the
 `AudioContext` inside the user's click and call `warmAudioPlayer(context)` there, before the connect: an
 `AudioContext` created outside a gesture stays suspended, and the warm loads the worklet module and libopus while the
@@ -1814,8 +1968,7 @@ const loopback = await createEchoCancellationLoopback(context, player.output); /
 
 Firefox and Safari cancel echo from all page output, so play directly there. The loopback adds the
 WebRTC receiver's buffering, which no API reports. Set `player.outputDelayUs` if video must stay in
-sync with the audio. The [WebCodecs example](examples/webcodecs/README.md)'s `listen-audio.ts`
-plays its microphone track this way. The [voice bot page](examples/voice-bot/README.md) plays a
+sync with the audio. The [voice bot page](examples/voice-bot/README.md) plays a
 Python bot through the loopback while it publishes the microphone.
 
 **Cleaning up the microphone.** `createAudioProcessor` from `@caprid/moq-media` runs the microphone
@@ -1915,9 +2068,7 @@ that at once. `player.stats` counts the frames decoded, shown, dropped as late, 
 dedicated worker, drawing onto an `OffscreenCanvas` the page transferred to it. Video there follows a clock of the
 worker's own, since the audio clock lives on the main thread. See [spec/media-layer.md](../spec/media-layer.md#video-player) for the rules.
 
-The [WebCodecs example](examples/webcodecs/README.md#watch-the-video)'s `watchVideo` is a complete player built on it.
-It subscribes to the video track with the catalog, holds the frames until the catalog gives the decoder config, and
-draws with `canvasRenderer` on the clock it shares with `listenAudio`.
+`watchBroadcast` is a complete player [built on it](#watching-a-broadcast).
 
 ### Voice: delivery per direction
 

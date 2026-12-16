@@ -136,8 +136,8 @@ not parse the SPS or validate a bitstream, but `avcCodecString` refuses an H.264
 fits; `buildMsfCatalog` calls it for you with the track's `framerate`. TypeScript has no Annex B
 parsing, SPS or PPS reconstruction, or access-unit conversion. Python keeps its Annex B helpers for the PyAV publisher.
 
-See the [direct WebCodecs publishing example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md) for live browser video, catalog
-serving, groups, bounded buffering, and cleanup. For files that need demuxing, use the optional
+To publish a camera or a microphone, use [`@caprid/relay-browser`](https://github.com/caprids/relay-sdks/blob/main/ts/packages/relay-browser/README.md). To run your own
+encoder, see the [bring-your-own-encoder example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/own-encoder/README.md). For files that need demuxing, use the optional
 [Mediabunny packet adapter](https://github.com/caprids/relay-sdks/blob/main/ts/packages/moq-mediabunny/README.md).
 
 ## Shared timeline and playout clock
@@ -153,7 +153,7 @@ The publisher path below works in Chromium, Firefox, and Safari:
   through `clock.sourceTimeline()`. Calibrate the source timeline with the context's render clock, a pair of a context
   time and when it was rendered, taken from the worklet block that reached the main thread soonest after its render. Do
   not calibrate from `getOutputTimestamp()`. Firefox returns that render pair shifted back by the output delay, which
-  stamps audio that much early. The WebCodecs example's `capture-microphone.ts` calibrates this way.
+  stamps audio that much early. `captureMicrophone` in `@caprid/relay-browser` calibrates this way.
 - **Device changes.** The context resamples whatever device is connected and keeps running while devices change, so
   switching microphones does not shift the timeline.
 - **Chromium alternative.** Where `MediaStreamTrackProcessor` exists, its timestamps count from the system's monotonic
@@ -253,8 +253,8 @@ group. On this timeline, media time is already wall-clock time, so a record's tw
 `mediaTimeline: {}` in `buildMsfCatalog`, which lists the video and audio tracks in its `depends`.
 
 `createMediaTimeline` keeps one broadcast's records, 512 by default. Each time a keyframe has opened a video group,
-`add` returns the document to send. Write it as a new timeline group, and again whenever the relay subscribes. The
-[WebCodecs example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md) does this. See
+`add` returns the document to send. Write it as a new timeline group, and again whenever the relay subscribes.
+`createDocumentService` from `@caprid/relay/media` does both. See
 [media timeline track](https://github.com/caprids/relay-sdks/blob/main/spec/media-layer.md#media-timeline-track).
 
 ```ts
@@ -304,7 +304,7 @@ Inputs and helpers:
   `playStarts`, `heldUntilUs`, and `dryAtUs`.
 - For a quick join, `warmAudioPlayer(context)` loads what the player waits for (the worklet module and libopus) ahead of
   it, and `createFrameHold()` keeps a frame reader's frames until the input exists, so the audio can be subscribed with
-  the catalog. `input.joinPhases` and `player.joinPhases` record when each step of the start happened. The WebCodecs
+  the catalog. `input.joinPhases` and `player.joinPhases` record when each step of the start happened. The voice bot
   example's `listenAudio` joins this way.
 - `createRenderClock` times an `AudioContext`'s renders on the `performance.now()` clock, for capture and playout alike.
 

@@ -1,5 +1,5 @@
 /**
- * The video player scenario, run inside one browser page (issue #478). The WebCodecs example publishes a canvas, a
+ * The video player scenario, run inside one browser page (issue #478). The test publishes a canvas, a
  * picture of two colored halves and a moving square, with a synthetic microphone. Three players play the video back
  * with `createVideoPlayer` and `canvasRenderer`:
  *
@@ -37,9 +37,9 @@ import {
   type RelayTransportFactory,
 } from '@caprid/relay';
 import { createFrameReader, type FrameReader } from '@caprid/relay/media';
-import { captureMicrophone } from '../../examples/webcodecs/capture-microphone.js';
-import { listenAudio } from '../../examples/webcodecs/listen-audio.js';
-import { publishCanvas } from '../../examples/webcodecs/publish-canvas.js';
+import { listenAudio } from '../../examples/voice-bot/listen-audio.js';
+import { captureMicrophone } from '../../packages/relay-browser/src/capture-audio.js';
+import { publishCanvas } from '../shared/publish-canvas.js';
 import { countDecodedFrames, readPixel, recordEncodedTimestamps } from './instrument.js';
 import type { WorkerCommand, WorkerResult } from './worker.js';
 
@@ -139,7 +139,7 @@ export async function runVideoPlayerScenario(options: ScenarioOptions) {
   oscillator.start();
   const captureContext = new AudioContext({ sampleRate: 48_000 });
   const broadcast = createBroadcastClock();
-  const microphone = await captureMicrophone(broadcast, destination.stream, {
+  const microphone = await captureMicrophone(broadcast, destination.stream.getAudioTracks()[0], {
     context: captureContext,
     captureLatencyUs: () => 0,
   });
@@ -157,7 +157,7 @@ export async function runVideoPlayerScenario(options: ScenarioOptions) {
   };
   paint();
   const painter = setInterval(paint, 1000 / 30);
-  const publishing = publishCanvas(source, publisher, options.namespace, { signal: stop.signal, microphone });
+  const publishing = publishCanvas(source, publisher, { signal: stop.signal, microphone });
   publishing.catch((error) => stop.signal.aborted || failures.push(error));
   await publisher.announced;
 

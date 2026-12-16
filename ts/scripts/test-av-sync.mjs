@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_ENDPOINT } from '@caprid/relay';
 import { startModuleServer } from './module-server.js';
 
-// The live A/V sync test (issue #288): scripts/av-sync/scenario.ts publishes the WebCodecs example's canvas and
+// The live A/V sync test (issue #288): scripts/av-sync/scenario.ts publishes a canvas and
 // microphone and plays them back in the same page, once per run, one browser at a time.
 //
 // AV_SYNC_RUNS lists the runs as browser:transport, default "chromium:relay,firefox:relay,firefox:hub". `relay` is the

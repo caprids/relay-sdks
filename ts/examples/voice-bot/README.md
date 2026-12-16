@@ -6,37 +6,47 @@ shows the text of each reply as its audio plays. When the user talks over the bo
 interrupt. The player then cuts the reply audio it still holds, and the transcript cuts the words the
 bot did not say.
 
-[`talk-to-bot.ts`](talk-to-bot.ts) is the part to copy. It puts together pieces of the WebCodecs
-example:
+[`talk-to-bot.ts`](talk-to-bot.ts) is the part to copy. It imports [`listen-audio.ts`](listen-audio.ts), which
+imports [`read-catalog.ts`](read-catalog.ts). Copy those three files into one directory. They need nothing else from
+this repository. Install the packages they import:
+
+```sh
+npm install @caprid/relay @caprid/moq-media @caprid/relay-browser
+```
 
 ```ts
-import { connectRelayPublisher, connectSupervisedSubscriber } from '@caprid/relay';
+import { connectSupervisedPublisher, connectSupervisedSubscriber } from '@caprid/relay';
+import { voiceConstraints } from '@caprid/relay-browser/publish';
 import { talkToBot } from './talk-to-bot.js';
 
 // In a click handler, so the context may play and the microphone prompt shows.
 const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
-const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
-const userNamespace = ['demo', 'voice-bot', 'user'];
-const publisher = await connectRelayPublisher({ url, namespace: userNamespace, getToken });
+const stream = await navigator.mediaDevices.getUserMedia({ audio: voiceConstraints });
+const publisher = await connectSupervisedPublisher({
+  url,
+  namespace: ['demo', 'voice-bot', 'user'],
+  generations: false, // the bot wants this namespace itself
+  getToken,
+});
 const subscriber = await connectSupervisedSubscriber({ url, getToken });
 await talkToBot(publisher, subscriber, {
   signal: hangUp.signal,
-  userNamespace,
   botNamespace: ['demo', 'voice-bot', 'bot'],
   context,
-  stream,
+  microphone: stream.getAudioTracks()[0],
   onInterrupt: (interrupt) => console.log('the bot stopped', interrupt.untilUs),
   onRestarted: ({ reason }) => console.log('the bot came back', reason),
 });
 ```
 
-- [`publishMicrophone`](../webcodecs/publish-microphone.ts) publishes a catalog with one audio track
-  and mono Opus from `captureMicrophone`, in 100 ms groups. `publishCanvas` encodes its
-  microphone through the same code.
-- [`listenAudio`](../webcodecs/listen-audio.ts) plays the bot's `audio` track with the audio-only
-  target latency and, because the bot's catalog lists the interrupt track, cuts on each interrupt.
-  `talkToBot` passes `echoCancellation: true`, so playback goes through Chromium's echo canceller
-  and the bot does not hear itself.
+- `publishBroadcast` from `@caprid/relay-browser` publishes the microphone alone, with the package's voice settings and
+  DTX off. DTX sends almost nothing during a silence. The bot decides that the user stopped talking by counting quiet
+  frames, so it needs them. `talkToBot` takes a plain publisher too. With a supervised one, the microphone
+  comes back after a dropped connection.
+- [`listenAudio`](listen-audio.ts) plays the bot's `audio` track with the audio-only target latency. The bot's catalog
+  lists the interrupt track, so the listener cuts on each interrupt. `watchBroadcast` does not read the interrupt
+  and transcript tracks, so this page keeps a listener of its own. `talkToBot` passes `echoCancellation: true`, so
+  playback goes through Chromium's echo canceller and the bot does not hear itself.
 - Because the catalog lists the transcript track, the listener keeps the bot's
   [transcript](../../../spec/media-layer.md#transcript-track): `listener.transcript.linesAt(listener.clock.position())`
   is what the bot has said so far, each line marked `cut` where it was talked over.
