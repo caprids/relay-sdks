@@ -16,7 +16,7 @@ import pytest
 from relay_helpers.fake_track_writer import FakeTrackWriter, closed_error, timeout_error
 
 from caprid_relay import media
-from caprid_relay.media import DEFAULT_GROUP_DURATION_US, FrameOutcome, FrameWriter, _StandaloneFrameWriter
+from caprid_relay.media import DEFAULT_GROUP_DURATION_US, FrameOutcome, FrameWriter, _UnwarnedFrameWriter
 from moq_core import KeyValuePair
 
 REPO = Path(__file__).resolve().parents[4]
@@ -304,7 +304,7 @@ async def test_the_rate_warning_is_for_frame_grouping_only(monkeypatch: pytest.M
 
 
 async def test_the_sdks_own_writers_never_give_the_rate_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    writer: FrameWriter[Audio] = _StandaloneFrameWriter(FakeTrackWriter())
+    writer: FrameWriter[Audio] = _UnwarnedFrameWriter(FakeTrackWriter())
 
     assert await drive(monkeypatch, writer, EVERY_20_MS) == []
     assert writer.groups == len(EVERY_20_MS)

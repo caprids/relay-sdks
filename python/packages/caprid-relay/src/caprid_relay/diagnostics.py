@@ -44,7 +44,7 @@ from ._cmcd import CmcdEventType, CmcdRecord, CmcdTrack, CmcdValue, publish_cmcd
 from ._validation import DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY, Namespace
 from ._write_slot import OBJECT_DELIVERY_TIMEOUT, _observe
 from .connect_session import validate_timeout
-from .media import FrameWriter, _StandaloneFrameWriter
+from .media import FrameWriter, _UnwarnedFrameWriter
 from .payload import read_json
 from .supervised_subscriber import WantHandlers
 
@@ -420,10 +420,10 @@ def publish_diagnostics(
             KeyValuePair(OBJECT_DELIVERY_TIMEOUT, stats_timeout_ms),
         ],
     )
-    events: FrameWriter[_Frame] = _StandaloneFrameWriter(events_track, max_backlog=64)
+    events: FrameWriter[_Frame] = _UnwarnedFrameWriter(events_track, max_backlog=64)
     # The track's delivery timeout counts from when the writer serves a snapshot; one that waited behind another is
     # judged by its own age too, and only the newest waits.
-    stats: FrameWriter[_Frame] = _StandaloneFrameWriter(
+    stats: FrameWriter[_Frame] = _UnwarnedFrameWriter(
         stats_track,
         max_backlog=1,
         stale=lambda frame: _now_ms() - frame.t > stats_timeout_ms,

@@ -54,7 +54,7 @@ FrameOutcomeKind = Literal["sent", "skipped", "stale", "dropped", "interrupted",
 
 Grouping = Literal["keyframe", "duration", "frame"]
 """How a :class:`FrameWriter` maps frames onto groups: by keyframe (video), duration (audio) or one per frame
-(low-rate standalone values, never media: each group is a stream the relays carry)."""
+(low-rate standalone values, never media)."""
 
 DEFAULT_GROUP_DURATION_US = 100_000
 """The media a duration-grouped group holds by default, in microseconds: five 20 ms Opus frames."""
@@ -298,8 +298,8 @@ class FrameWriter(Generic[F]):
     streams, but a reset loses more audio and a late joiner, which the relay starts at the beginning
     of its latest group, receives more that is old. Each frame needs a media time (see :class:`Frame`).
     ``grouping="frame"`` sends every frame as its own single-object group: for low-rate values that
-    each stand alone, such as events, and never for media. Every group is a QUIC stream to each
-    subscriber, so one per 20 ms audio frame is 50 a second, which loads the relays. A writer that
+    each stand alone, such as events, and never for media, where one group per
+    frame puts unnecessary load on the relay network. A writer that
     opens more than 20 groups a second for three seconds warns once, with a ``RuntimeWarning`` whose
     message starts with ``CAPRID_RELAY_FRAME_GROUPING_RATE``. It is unrelated to
     ``moq_media.FrameSequencer``'s ``grouping="frame"``, which is right for received audio.
@@ -1074,13 +1074,21 @@ class FrameWriter(Generic[F]):
 
     def _warn_of_frame_rate(self, rate: int) -> None:
         try:
-            # The level of the application's `await writer.write(frame)`: five calls up from here.
+            # Point at the application's write call, past this module's frames: ReplaceableTrack's, when it wrote.
+            stacklevel = 1
+            caller = sys._getframe()
+            here = caller.f_code.co_filename
+
+            while caller.f_code.co_filename == here and caller.f_back is not None:
+                caller = caller.f_back
+                stacklevel += 1
+
             warnings.warn(
                 f'CAPRID_RELAY_FRAME_GROUPING_RATE: a FrameWriter with grouping="frame" is sending {rate} groups a '
-                "second, one per frame. Each group is a stream to every subscriber, which loads the relays. Use "
+                "second, one per frame, which puts unnecessary load on the relay network. Use "
                 'grouping="duration" for audio; "frame" is for low-rate values.',
                 RuntimeWarning,
-                stacklevel=6,
+                stacklevel=stacklevel,
             )
         except Exception as error:
             # A filter made the warning an error, or the application's warning hook raised. Neither must stop media;
@@ -1196,7 +1204,7 @@ class FrameWriter(Generic[F]):
         return FrameOutcome("interrupted", error=error, group_id=group_id)
 
 
-class _StandaloneFrameWriter(FrameWriter[F]):
+class _UnwarnedFrameWriter(FrameWriter[F]):
     """The SDK's own frame-grouped writer, for client diagnostics: never warned about, because its rate is the
     recorder's and the application's choice of interval, and the warning's advice is for media."""
 

@@ -2478,7 +2478,7 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   however much later, brings the warning, given once that group has ended, and a second with 20 groups or fewer starts the count again. The limit lies
   between duration-grouped audio, 10 groups a second, and 20 ms frames, 50; 60 ms frames, about 17,
   stay under it. It takes three seconds because a burst is no rate. The warning says how many groups
-  a second the writer sends, that they load the relays, and to use duration grouping for audio. Its
+  a second the writer sends, that they put unnecessary load on the relay network, and to use duration grouping for audio. Its
   code is `CAPRID_RELAY_FRAME_GROUPING_RATE`: TypeScript passes it to `process.emitWarning`, or puts
   it before the message on `console.warn` where there is no such channel, and Python gives a
   `RuntimeWarning` whose message starts with it. The warning changes no outcome, and a

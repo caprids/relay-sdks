@@ -10,8 +10,8 @@ import { type MaybeMovedOff, MOVED_OFF } from './write-slot.js';
  * open group and opens a new one, deltas append to it. `'duration'` is the mapping for audio: frames append to the open
  * group until it holds `groupDurationUs` of media (default 100 ms), so a relay carries a few groups a second rather
  * than one per frame. `'frame'` sends every frame as its own single-object group: for low-rate values that each stand
- * alone, such as events, and never for media. Every group is a QUIC stream to each subscriber, so one per 20 ms audio
- * frame is 50 a second, which loads the relays; a writer that keeps that up warns once.
+ * alone, such as events, and never for media, where one group per frame
+ * puts unnecessary load on the relay network; a writer that keeps up such a rate warns once.
  */
 export type FrameGrouping = 'keyframe' | 'duration' | 'frame';
 
@@ -69,9 +69,9 @@ export interface FrameOutcome {
 export interface FrameWriterOptions<F extends Frame = Frame> {
   /**
    * Default `'keyframe'`, for video. Use `'duration'` for audio. `'frame'` is for low-rate standalone values such as
-   * events, never media, because each frame is then a group the relays carry on its own: a writer that opens more than
-   * 20 groups a second for three seconds warns once (code `CAPRID_RELAY_FRAME_GROUPING_RATE`). It is unrelated to the
-   * frame sequencer's `grouping: 'frame'`, which is right for received audio.
+   * events, never media, because one group per media frame puts unnecessary load on the relay network: a writer that
+   * opens more than 20 groups a second for three seconds warns once (code `CAPRID_RELAY_FRAME_GROUPING_RATE`). It is
+   * unrelated to the frame sequencer's `grouping: 'frame'`, which is right for received audio.
    */
   grouping?: FrameGrouping;
   /**
@@ -233,8 +233,8 @@ const frameRateJudge = () => {
 const warnOfFrameRate = (rate: number) => {
   const code = 'CAPRID_RELAY_FRAME_GROUPING_RATE';
   const message =
-    `a frame writer with grouping: 'frame' is sending ${rate} groups a second, one per frame. Each group is a stream ` +
-    "to every subscriber, which loads the relays. Use grouping: 'duration' for audio; 'frame' is for low-rate values.";
+    `a frame writer with grouping: 'frame' is sending ${rate} groups a second, one per frame, which puts ` +
+    "unnecessary load on the relay network. Use grouping: 'duration' for audio; 'frame' is for low-rate values.";
   const { process } = globalThis as {
     process?: { emitWarning?(message: string, options: { code: string }): void };
   };
@@ -281,7 +281,7 @@ export function createFrameWriter<F extends Frame = Frame>(
  * The SDK's own frame-grouped writer, for client diagnostics: never warned about, because its rate is the recorder's
  * and the application's choice of interval, and the warning's advice is for media.
  */
-export function createStandaloneFrameWriter<F extends Frame = Frame>(
+export function createUnwarnedFrameWriter<F extends Frame = Frame>(
   track: RelayTrackWriter,
   options: Omit<FrameWriterOptions<F>, 'grouping'>,
 ): FrameWriter<F> {

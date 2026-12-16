@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import type { LocFrame } from '@caprid/moq-media';
 import { afterEach, describe, expect, expectTypeOf, it, type Mock, vi } from 'vitest';
 import { RelayError } from '../src/errors.js';
-import { createStandaloneFrameWriter } from '../src/frame-writer.js';
+import { createUnwarnedFrameWriter } from '../src/frame-writer.js';
 import type { RelayTrackWriter } from '../src/index.js';
 import { createFrameWriter, type Frame, type FrameOutcome } from '../src/media.js';
 import { settle, slotTrack } from './helpers/slot-track.js';
@@ -507,7 +507,7 @@ describe('the frame grouping rate warning', () => {
 
   it("is never given by the SDK's own writers, whatever their rate", async () => {
     const warned = emitWarning();
-    const writer = createStandaloneFrameWriter(slotTrack().writer, {});
+    const writer = createUnwarnedFrameWriter(slotTrack().writer, {});
     expect(await drive(writer, every20Ms, warned)).toEqual([]);
     expect(writer.groups).toBe(every20Ms.length);
   });

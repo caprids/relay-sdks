@@ -1547,9 +1547,9 @@ so do not rely on the first objects after demand begins. See
   deltas append to it. For audio pass `grouping: 'duration'`: frames append to a group until it holds
   100 ms of media (`groupDurationUs` to change it), so the relay handles 10 groups a second rather
   than 50, and every frame needs `timestampUs` or a LOC Timestamp. `grouping: 'frame'` gives one
-  group per frame, for low-rate standalone values such as events. Never use it for audio or video: each
-  group is a stream the relay carries to every subscriber, and a writer that keeps up more than 20 a
-  second warns once (`CAPRID_RELAY_FRAME_GROUPING_RATE`). The writer skips frames the
+  group per frame, for low-rate standalone values such as events. Never use it for audio or video: one
+  group per media frame puts unnecessary load on the relay network, and a writer that keeps up more than
+  20 a second warns once (`CAPRID_RELAY_FRAME_GROUPING_RATE`). The writer skips frames the
   relay has no subscription for instead of waiting on the deadline, and resumes at the next keyframe
   after any failure.
 - `createReplaceableTrack(publisher, { track, catalog: { service, build } })` publishes frames on a
