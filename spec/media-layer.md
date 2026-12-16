@@ -261,7 +261,9 @@ two integers on a track entry:
 `buildMsfCatalog` / `build_msf_catalog` takes a `media` list of video and audio track
 descriptions, each with an optional `renderGroup` / `render_group` (default 1) and `altGroup` /
 `alt_group`. In TypeScript each entry names its role (`{ role: 'video', ... }`). In Python it is a
-`VideoTrackInfo` or an `AudioTrackInfo`. The single `video` and `audio` inputs remain, as shorthand
+`VideoTrackInfo` or an `AudioTrackInfo`. An entry also takes a `label` (msf-01 §5.2.10), a human-readable string
+that the builder writes as given and the reader returns. The [browser tier](#track-names) puts the feed's name there.
+The single `video` and `audio` inputs remain, as shorthand
 for one-entry lists listed before `media`, so existing callers build the same bytes. A group
 participant publishing a camera in three layers, a microphone, and a screen share with its audio
 lists:
@@ -2072,15 +2074,15 @@ is worth raising on the MSF or LOC draft. Until then, this repository's answer i
 
 ## Browser broadcasts
 
-Built for one feed ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md);
+Built, except for renditions ([ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md);
 issues [#656](https://github.com/muxinc/relay-sdks/issues/656) and
-[#597](https://github.com/muxinc/relay-sdks/issues/597)). `publishBroadcast` and `watchBroadcast` ship with the
-`main` feed. Several feeds and renditions are designed but not built yet. `@caprid/relay-browser` is the browser
+[#597](https://github.com/muxinc/relay-sdks/issues/597)). `publishBroadcast` and `watchBroadcast` ship with
+any number of feeds. Publishing renditions is designed but not built yet. `@caprid/relay-browser` is the browser
 tier. It captures `MediaStreamTrack`s, encodes them with WebCodecs, publishes a broadcast that
 survives reconnects, and plays one back. It is TypeScript only. The wire conventions below are the
 part another language must follow to interoperate. The names are fixed in
-[vocabulary.md](vocabulary.md#browser-media-publishbroadcast-watchbroadcast-feed). `addFeed`, `removeFeed` and
-renditions below are sketches until their slices ship. The rules the shipped parts are tested against are in
+[vocabulary.md](vocabulary.md#browser-media-publishbroadcast-watchbroadcast-feed). Renditions on the
+publish side are a sketch until their slice ships. The rules the shipped parts are tested against are in
 [behavior.md](behavior.md#publishing-a-broadcast).
 
 ### Broadcasts and feeds
@@ -2109,14 +2111,21 @@ tracks, not a `MediaStream`. The package exports the microphone constraints it r
 (`echoCancellation`, `noiseSuppression` and `autoGainControl` all on), since the echo canceller only
 works when they are set. Stopping a `MediaStreamTrack` the broadcast holds acts as `replace(kind, null)`.
 
-Built for the `main` feed alone ([#672](https://github.com/muxinc/relay-sdks/issues/672)); the rules it is tested
-against are in [behavior.md](behavior.md#publishing-a-broadcast). Three points of this sketch are narrower there: the
-options are one object, `publishBroadcast(publisher, { video, audio, presence, ... })`, as above; tracks carry no
-`label` yet, since `buildMsfCatalog` has no field for it, so viewers name `main` from its track names; and the
-broadcast publishes no media timeline track. A video kind muted from the start enters the catalog once it has a track
+The rules it is tested against are in [behavior.md](behavior.md#publishing-a-broadcast). Two points of this sketch are
+narrower there: the options are one object, `publishBroadcast(publisher, { video, audio, presence, ... })`, as above,
+and the broadcast publishes no media timeline track. A video kind muted from the start enters the catalog once it has a track
 and its encoder's first decoder configuration. `audioProcessing` takes a processor the application made with
 `createAudioProcessor` on the broadcast's `audioContext`, rather than its options, so the processor stays out of
 bundles that do not use it.
+
+Each feed has its own render group. `main` has 1, and every other feed takes the next number when it is first added
+and keeps it if it is removed and added again. The catalog lists feeds in that order, so `main` comes first. An added
+feed enters the catalog whole, once each of its tracks knows its decoder configuration, or after 2 s with the tracks
+that do.
+
+A feed can fail on its own, for example a screen too large for the browser's encoder. The broadcast then removes that
+feed, reports `feed-failed`, and goes on with the others, so a failed screen share does not end a call. A failure of
+the only feed ends the broadcast.
 
 ### Track names
 
@@ -2135,8 +2144,9 @@ Feed and rendition names are lowercase ASCII letters and digits, and not all dig
 all-digit last field is a replacement's revision. `video` and `audio` are not feed names. With those
 rules no two of the names above are the same string, and a name splits at its hyphens one way only.
 Each track also carries the feed name as its msf-01 §5.2.10 `label`. A viewer groups tracks by
-`renderGroup`, not by parsing names. It takes a feed's name from its tracks' `label`, then from the
-convention above, and otherwise names it `group-<n>`. `addFeed` refuses a feed name in use.
+`renderGroup`, not by parsing names. It takes a feed's name from the `label` its tracks share, then from the
+convention above, and otherwise names it `group-<n>`. msf-01 describes `label` as human-readable, so another publisher
+may label each track for itself ("1080p", "English"). Labels that differ within a render group name no feed. `addFeed` refuses a feed name in use.
 
 **Names are never reused.** A track name is not reused on a connection, and a supervised
 publisher's registrations outlive its connections (behavior.md, "Supervised connections"). So the
@@ -2254,10 +2264,8 @@ flags and audio levels are not part of this convention
 
 ### Watching
 
-Built in the package's first release, with tests playing one feed at a time. The tested rules are in
-[behavior.md](behavior.md#watching-a-broadcast). Two details are narrower than the sketch below. A
-feed takes its name from its track names only, because `parseMsfCatalog` does not read `label` yet.
-The Chromium loopback turns on when the application passes `audio: { context, echoCancellation: true }`,
+The tested rules are in [behavior.md](behavior.md#watching-a-broadcast). One detail is narrower than the sketch
+below. The Chromium loopback turns on when the application passes `audio: { context, echoCancellation: true }`,
 until `publishBroadcast` can tell the watcher that the page sends a microphone.
 
 ```ts
@@ -2277,15 +2285,25 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
 - **One clock per broadcast.** Every feed plays on the broadcast's single playout clock, so two feeds
   shown at once stay in sync. Picture-in-picture is two playing feeds: `screen` large, and `main`
   inset on its smallest rendition. Where each canvas goes is the application's.
+- **One audio input leads the clock.** Each feed's audio has its own jitter buffer, and their depths differ: one that
+  joined later, or ran dry less often, would play its audio earlier than the rest. Without the rule below, a two-feed
+  browser test heard a re-added screen's audio 141 ms ahead of its own picture. So one input, the leader, reports the
+  clock's position, and the others follow it. A follower gets each frame when the clock nears it (its jitter target, the
+  output delay and 20 ms ahead), and plays at 0.97 of the rate while it is more than 20 ms ahead. A follower more than
+  40 ms behind for 500 ms takes the lead, because the others can wait for it and it cannot catch up with them. When
+  the leader is removed or sends nothing for the clock's audio timeout, the next input to report leads. The
+  audio worklet's reports release the frames, not timers, so playback goes on in a hidden tab.
 - **Audio that arrives after the picture.** Audio reaches the viewer older than the picture captured
   with it. In the hub test it is about 60 ms old on arrival and the picture about 5 ms. When a picture
   anchors the clock before any audio is heard, every audio frame is then later than `lateDropUs` (40 ms),
   and the sequencer dropped it before the player could hold enough to start and report. Catch-up did not
   help: the subscription was already at the live edge, so its replacement brought nothing new. The viewer
-  heard nothing until the resync, 2 to 4 s later. So until audio has reported since the clock's last
-  reset, the watcher's audio sequencers read a `lateDropUs` of a quarter of the target latency, the bound
+  heard nothing until the resync, 2 to 4 s later. So until a feed's audio has played since the
+  clock's last reset, its sequencer reads a `lateDropUs` of a quarter of the target latency, the bound
   for [audio after a silence](#frame-reader). The audio plays, its first report moves the clock onto it,
-  and the limit is 40 ms again. Later audio than that is still dropped and caught up with. The clock and
+  and the limit is 40 ms again. Each feed's audio has this allowance of its own. One that joins while
+  another's leads does not move the clock. Its limit is 40 ms again once it is at most 40 ms behind the
+  leader, or takes the lead after 500 ms further behind. Later audio than that is still dropped and caught up with. The clock and
   the sequencer are unchanged, and video is judged as before.
 - **Target latency.** While the catalog lists no video in any feed, the clock's target latency reads
   `AUDIO_ONLY_TARGET_LATENCY_US`, 500 ms ([Audio player](#audio-player)). Otherwise it is the clock's
@@ -2300,7 +2318,7 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     margin, and 40 ms more for audio that reached the worklet since its last report. Sooner, the lower
     ceiling would trim held audio, or a frame further ahead than the target would make the sequencer
     resync, and either is heard. Usually they fit at once. With a Bluetooth output and a deep buffer it
-    waits for the buffer to shrink. A feed whose audio player still loads, or got its first frames within
+    waits for the buffer to shrink. A follower's frames that wait for the clock count as held audio. A feed whose audio player still loads, or got its first frames within
     the last 200 ms, does not fit yet. One that is paused, failed or waiting for its context does not
     hold the change back. An input that never fits keeps the higher target, such as AAC's 250 ms buffer on
     a Bluetooth output with a 200 ms delay.
@@ -2391,7 +2409,9 @@ generation, `replace`, mute, feeds added and removed, an encoder rebuild, and th
 defaults. Watch tests cover a catalog update, a rendition switch, a restart, a decoder failure, the
 end of the broadcast, and pause and play. A headless Chromium test publishes with `publishBroadcast`
 and plays with `watchBroadcast` through the hub, and forces a reconnect on both sides with both still
-running. The same test runs live against `ord.relay.mux.global`.
+running. A second run of it (`PUBLISH_BROADCAST_SCENARIO=feeds`) plays a camera and a screen share
+picture-in-picture, adds and removes the share while the camera plays, and measures at the audio output how far apart
+the two feeds' sound and pictures are. Both run live against `ord.relay.mux.global`.
 
 ## Package placement
 

@@ -103,7 +103,7 @@ dir = "ts"
 run = "pnpm test:watch-broadcast"
 
 [tasks."ts:test:publish-broadcast"]
-description = "Opt-in browser test of @caprid/relay-browser's publishBroadcast: Chromium publishes a canvas and a tone and plays them with watchBroadcast through a rotation, dropped connections, a mute and a device switch, through an in-memory hub, or the Relay with PUBLISH_BROADCAST_TRANSPORT=relay (RELAY_TOKEN); PUBLISH_BROADCAST_BROWSER=firefox for Firefox, or safari for this Mac's Safari through safaridriver (with PUBLISH_BROADCAST_WIRE=websocket on a relay run)"
+description = "Opt-in browser test of @caprid/relay-browser's publishBroadcast: Chromium publishes a canvas and a tone and plays them with watchBroadcast through a rotation, dropped connections, a mute and a device switch, or with PUBLISH_BROADCAST_SCENARIO=feeds a camera and a screen share picture-in-picture, through an in-memory hub, or the Relay with PUBLISH_BROADCAST_TRANSPORT=relay (RELAY_TOKEN); PUBLISH_BROADCAST_BROWSER=firefox for Firefox, or safari for this Mac's Safari through safaridriver (with PUBLISH_BROADCAST_WIRE=websocket on a relay run)"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:publish-broadcast"

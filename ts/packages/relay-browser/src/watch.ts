@@ -32,6 +32,7 @@ import {
   mediaSubscribeParameters,
 } from '@caprid/relay/media';
 import { type AudioOutput, createAudioOutput } from './audio-output.js';
+import { type AudioSyncMember, createAudioSync } from './audio-sync.js';
 import { type AudioChoice, type FeedLayout, feedsOf, sameDecoding, sameTrack, type VideoChoice } from './feeds.js';
 import { type BroadcastSubscriber, createWantScope } from './want-scope.js';
 
@@ -151,12 +152,19 @@ export interface BroadcastStateEvent {
   readonly state: BroadcastState;
 }
 
-/** A catalog update added or dropped feeds. */
+/**
+ * A catalog update added or dropped feeds, such as when a participant starts or stops sharing a screen. The first
+ * catalog adds all of its feeds. Call `play` on an added feed to show it.
+ */
 export interface FeedsEvent {
   /** Which event this is. */
   readonly type: 'feeds';
   /** The feeds listed now, in catalog order. */
   readonly feeds: readonly BroadcastFeed[];
+  /** The feeds this update added, each `idle` until it plays. A feed that was dropped and listed again is a new one. */
+  readonly added: readonly BroadcastFeed[];
+  /** The feeds this update dropped, each `ended`. */
+  readonly removed: readonly BroadcastFeed[];
 }
 
 /** The fields every event of one feed has. */
@@ -269,7 +277,10 @@ export type BroadcastEvent =
  * renditions) and one audio track.
  */
 export interface BroadcastFeed {
-  /** The feed's name (`main` for a single-feed broadcast, or derived from its track names otherwise). */
+  /**
+   * The feed's name, as its publisher gave it to `publishBroadcast`: `main` for a single-feed broadcast. From another
+   * publisher, it is the label the feed's tracks share, or derived from their names, or else `group-<render group>`.
+   */
   readonly name: string;
   /** Current state of the feed. */
   readonly state: FeedState;
@@ -404,6 +415,8 @@ interface AudioRun {
   readonly reader: FrameReader;
   /** Keeps the frames that arrive while the audio player loads. */
   readonly hold: FrameHold<SequencedFrame>;
+  /** Keeps the input on the clock the broadcast's other audio plays on. */
+  readonly sync: AudioSyncMember;
   input: AudioPlayerInput | undefined;
 }
 
@@ -497,19 +510,11 @@ export function watchBroadcast(
   /** Whether any catalog so far listed no video: from then on, a lower target latency waits for the audio to fit it. */
   let guardAudio = false;
   let targetLatencyUs = playout.targetLatencyUs;
-  /** The clock's `resets` when audio last reported: equal to it once audio has paced the clock since its last reset. */
-  let audioPaced: number | undefined;
   /**
    * The broadcast's clock, with the audio-only target latency while the catalog lists no video. Only this reading
    * changes: `due` still judges video by the clock's own target, and only video that plays asks it.
    */
   const clock: PlayoutClock = Object.create(playout, {
-    reportAudio: {
-      value: (timestampUs: number, atUs?: number) => {
-        audioPaced = playout.resets;
-        playout.reportAudio(timestampUs, atUs);
-      },
-    },
     targetLatencyUs: {
       get: () => {
         const next = hasVideo ? playout.targetLatencyUs : AUDIO_ONLY_TARGET_LATENCY_US;
@@ -521,19 +526,21 @@ export function watchBroadcast(
       },
     },
   });
+  const audioSync = createAudioSync(clock);
   /**
-   * The clock as an audio sequencer judges lateness by it. Audio arrives some tens of milliseconds older than the
+   * The clock as one audio run's sequencer judges lateness by it. Audio arrives some tens of milliseconds older than the
    * picture captured with it, so against a clock the picture anchored first every audio frame can be past the late-drop
-   * limit. Dropped, it would never reach the player whose report puts the clock on the audio. So until audio has paced
-   * the clock since its last reset, audio late by up to a quarter of the target latency is let through, the bound the
-   * sequencer takes for audio that resumes after a silence.
+   * limit. So can one feed's audio against a clock that another's paces. Dropped, it would never reach the player whose
+   * report puts the clock on it. So until this run's own audio has settled on the clock since its last reset, audio late
+   * by up to a quarter of the target latency is let through, the bound the sequencer takes for audio that resumes after
+   * a silence.
    */
-  const audioClock: PlayoutClock = Object.create(clock, {
-    lateDropUs: {
-      get: () =>
-        audioPaced === playout.resets ? playout.lateDropUs : Math.max(playout.lateDropUs, clock.targetLatencyUs / 4),
-    },
-  });
+  const audioClockFor = (member: AudioSyncMember): PlayoutClock =>
+    Object.create(clock, {
+      lateDropUs: {
+        get: () => (member.settled ? playout.lateDropUs : Math.max(playout.lateDropUs, clock.targetLatencyUs / 4)),
+      },
+    });
   const startedUs = clock.localNow();
   const outputs = new Map<AudioContext, AudioOutput>();
   let state: BroadcastState = 'loading';
@@ -608,9 +615,9 @@ export function watchBroadcast(
   };
 
   /**
-   * Whether every feed's output delay and held audio fit within a target latency. Audio whose player still loads, or
-   * that was only just handed to it, does not fit yet. A feed whose audio is paused, failed, or waiting for its context
-   * has no run, and holds nothing.
+   * Whether every feed's output delay and held audio, in its player or waiting for the clock, fit a target latency.
+   * Audio whose player still loads, or that was only just handed to it, does not fit yet. A feed whose audio is paused,
+   * failed, or waiting for its context has no run, and holds nothing.
    */
   const heldAudioFits = (targetUs: number) =>
     feeds.every(({ playing }) => {
@@ -619,7 +626,7 @@ export function watchBroadcast(
       const { input } = run;
       if (!input || clock.localNow() - input.joinPhases.addedUs < AUDIO_SETTLE_US) return false;
       const { bufferedUs, jitterTargetUs } = input.stats;
-      const aheadUs = input.playoutLeadUs + Math.max(0, bufferedUs - jitterTargetUs);
+      const aheadUs = Math.max(input.playoutLeadUs + Math.max(0, bufferedUs - jitterTargetUs), run.sync.waitingAheadUs);
       return aheadUs <= targetUs - AUDIO_MARGIN_US;
     });
 
@@ -841,6 +848,7 @@ export function watchBroadcast(
     run.reader.close();
     run.hold.clear();
     run.input?.remove();
+    run.sync.leave();
   };
 
   /** The feed's audio fails for good: a feed with video plays on without it, a feed without video errors. */
@@ -884,8 +892,9 @@ export function watchBroadcast(
     if (!run) {
       const key = `${feed.layout.name}/audio`;
       const hold = createFrameHold<SequencedFrame>();
+      const sync = audioSync.join();
       const reader = createFrameReader(
-        createFrameSequencer({ clock: audioClock, grouping: 'frame', ...catchUpOption }),
+        createFrameSequencer({ clock: audioClockFor(sync), grouping: 'frame', ...catchUpOption }),
         {
           onFrame: (frame) => {
             playing.lastHeardMs = performance.now();
@@ -895,7 +904,7 @@ export function watchBroadcast(
           onCatchUp: () => scope.catchUp(key),
         },
       );
-      const started: AudioRun = { choice, output, reader, hold, input: undefined };
+      const started: AudioRun = { choice, output, reader, hold, sync, input: undefined };
       run = started;
       playing.audioRun = started;
       scope.want(
@@ -905,6 +914,7 @@ export function watchBroadcast(
           ...reader,
           onRestarted: (info) => {
             reader.onRestarted();
+            started.sync.reset();
             if (playing.audioRun === started) restarted(feed, 'audio', info.reason);
           },
           onError: (cause) => {
@@ -915,7 +925,7 @@ export function watchBroadcast(
     }
     if (run.input || output.status.state !== 'ready') return;
     run.input = output.status.player.addInput({
-      clock,
+      clock: run.sync.clock,
       decoderConfig: choice.config,
       gain: feed.gain,
       onError: (cause) => {
@@ -925,7 +935,8 @@ export function watchBroadcast(
         else emit({ type: 'error', feed: feed.layout.name, kind: 'decode', fatal: false, error: cause });
       },
     });
-    run.hold.release(run.input.push);
+    run.sync.attach(run.input);
+    run.hold.release(run.sync.push);
     // A feed without video is playing once its audio is. With its root gone, that takes audio that had arrived.
     if (!gone || run.hold.stats.released > 0) audioResumed(feed);
   };
@@ -1207,17 +1218,21 @@ export function watchBroadcast(
     }
     const next = layouts.map((layout) => kept.find((feed) => feed.layout.name === layout.name) ?? createFeed(layout));
     const changed = next.length !== feeds.length || next.some((feed, index) => feed !== feeds[index]);
+    const added = next.filter((feed) => !kept.includes(feed)).map((feed) => feed.api);
+    const removed = feeds.filter((feed) => !kept.includes(feed)).map((feed) => feed.api);
     feeds = next;
     if (changed) listed = feeds.map((feed) => feed.api);
     // Read once before any feed plays on this catalog, so a first one that lists no video takes effect at once.
     void clock.targetLatencyUs;
     setState('ready');
+    // The application's handler may have closed the watcher, here and below.
+    if (closed) return;
     for (const feed of feeds) {
       const layout = layouts.find((candidate) => candidate.name === feed.layout.name) as FeedLayout;
       if (layout !== feed.layout) updateFeed(feed, layout);
     }
-    if (changed) emit({ type: 'feeds', feeds: listed });
-    if (!shorthandStarted) {
+    if (changed) emit({ type: 'feeds', feeds: listed, added, removed });
+    if (!shorthandStarted && !closed) {
       const first = feeds.find((feed) => (options.render ? feed.layout.video.length > 0 : feed.layout.audio));
       if (first) {
         shorthandStarted = true;

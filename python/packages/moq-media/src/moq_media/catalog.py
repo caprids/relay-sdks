@@ -41,6 +41,10 @@ class VideoTrackInfo:
     """Decoder configuration (avcC for ``avc1``), emitted inline as ``initDataList``.
 
     Required, and non-empty, for ``avc1`` and ``avc3``."""
+    label: str | None = None
+    """A human-readable label for the track (msf-01 §5.2.10), such as "Overhead camera view".
+
+    ``publishBroadcast`` in ``@caprid/relay-browser`` writes the track's feed name here."""
     render_group: int = 1
     """Render group (msf-01 §5.2.11): tracks sharing one play together on one timeline.
 
@@ -69,6 +73,10 @@ class AudioTrackInfo:
     bitrate: int | None = None
     init_data: bytes | None = None
     """Decoder configuration, emitted inline as ``initDataList``."""
+    label: str | None = None
+    """A human-readable label for the track (msf-01 §5.2.10), such as "Overhead camera view".
+
+    ``publishBroadcast`` in ``@caprid/relay-browser`` writes the track's feed name here."""
     render_group: int = 1
     """Render group (msf-01 §5.2.11): tracks sharing one play together on one timeline.
 
@@ -151,6 +159,8 @@ def build_msf_catalog(
         raise ValueError("catalog track names must be non-empty and unique")
     if any(track.role in _MEDIA_ROLES for track in data):
         raise ValueError("data tracks must not use media roles")
+    if any(track.label is not None and not isinstance(track.label, str) for track in media_tracks):
+        raise ValueError("track labels must be strings")
     if any(not _is_group_number(track.render_group) or not _is_group_number(track.alt_group) for track in media_tracks):
         raise ValueError("render and alternate groups must be non-negative safe integers")
     alternates: dict[int, tuple[bool, int]] = {}
@@ -207,6 +217,7 @@ def build_msf_catalog(
                         **register_init_data(track.name, init_data),
                         "name": track.name,
                         "role": "video",
+                        "label": track.label,
                         **groups,
                         "codec": codec,
                         "width": track.width,
@@ -224,6 +235,7 @@ def build_msf_catalog(
                         **register_init_data(track.name, track.init_data),
                         "name": track.name,
                         "role": "audio",
+                        "label": track.label,
                         **groups,
                         "codec": track.codec,
                         "samplerate": 48_000 if track.codec == "opus" else track.samplerate,
@@ -316,6 +328,8 @@ class _MsfCatalogTrackFields:
     is_live: bool
     """``False`` when absent."""
     bitrate: int | None = None
+    label: str | None = None
+    """Human-readable label (§5.2.10), as declared."""
     render_group: int | None = None
     """Render group (§5.2.11): tracks sharing one are meant to play together."""
     alt_group: int | None = None
@@ -547,6 +561,7 @@ class _TrackFields(TypedDict):
     packaging: str
     is_live: bool
     bitrate: int | None
+    label: str | None
     render_group: int | None
     alt_group: int | None
     mimetype: str | None
@@ -584,6 +599,7 @@ def _parse_track(
         "packaging": _string(raw.get("packaging")) or "",
         "is_live": raw.get("isLive") is True,
         "bitrate": _integer(raw.get("bitrate")),
+        "label": _string(raw.get("label")),
         "render_group": _integer(raw.get("renderGroup")),
         "alt_group": _integer(raw.get("altGroup")),
         "mimetype": _string(raw.get("mimetype")),

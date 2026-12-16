@@ -1272,8 +1272,7 @@ documents already, and the fields would be wire rules every port must keep); `ge
 The browser tier in `@caprid/relay-browser` ([media-layer.md](media-layer.md#browser-broadcasts),
 [ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md), issues
 [#656](https://github.com/muxinc/relay-sdks/issues/656) and
-[#597](https://github.com/muxinc/relay-sdks/issues/597)). `watchBroadcast` and `publishBroadcast` are built for one feed;
-`addFeed` and `removeFeed` are designed, not built. TypeScript only.
+[#597](https://github.com/muxinc/relay-sdks/issues/597)). TypeScript only.
 
 A **broadcast** keeps its meaning from the shared timeline: the media tracks one MSF catalog lists.
 A **feed** is one MSF render group of a broadcast (msf-01 §5.2.11), at most one video and one audio
@@ -1285,9 +1284,12 @@ verb, as `publishPresence` is, because the call starts serving at once. The watc
 | Capture, encode and publish tracks as one broadcast | `publishBroadcast(publisher, { feeds, presence, ... })` → `BroadcastPublisher` (`addFeed`, `removeFeed`, `feed(name)`, `stats`, `closed`, `close()`); `{ video, audio }` as shorthand for the `main` feed | — (Python owns its encoders, see `OpusEncoder`) |
 | One render group of a broadcast, by name | feed; `broadcast.feed(name)`, `watcher.feed(name)` | — |
 | The feed a single-feed broadcast uses, whose tracks keep the default names | `main` | the `video` and `audio` track names |
+| Add a feed to a running broadcast, and take one away | `broadcast.addFeed(name, feed)` → `PublishedFeed`, `broadcast.removeFeed(name)`; `feed` is a `FeedInput`, as in `feeds` | — |
+| The feed's name on the wire | each track's `label` in the catalog (`MediaTrackInfo.label`, `MsfCatalogTrack.label`) | `label` on `VideoTrackInfo`, `AudioTrackInfo` and `MsfCatalogTrack` |
+| What a published broadcast reports | `onEvent(event: PublishEvent)`: `revision`, `rebuild`, `feed-failed` (a feed the broadcast dropped because it failed) | — |
 | Swap or mute one kind of a published feed | `feed.replace(kind, track \| null)` | — |
 | Play a broadcast back | `watchBroadcast(subscriber, namespace, { generations, keyPrefix, catchUp, render, audio, onEvent })` → `BroadcastWatcher` (`state`, `feeds`, `feed(name)`, `stats`, `close()`); `subscriber` is a `BroadcastSubscriber`, a `Pick` of a `SupervisedSubscriber` | — |
-| What a watcher reports | `onEvent(event: BroadcastEvent)`: `state`, `feeds`, `feed-state`, `renditions`, `active`, `first-frame`, `frame-size`, `waiting-for-gesture`, `restart` (`media`, `reason: RestartReason`), `error` (`kind: BroadcastErrorKind`, `fatal`) | — |
+| What a watcher reports | `onEvent(event: BroadcastEvent)`: `state`, `feeds` (`feeds`, `added`, `removed`), `feed-state`, `renditions`, `active`, `first-frame`, `frame-size`, `waiting-for-gesture`, `restart` (`media`, `reason: RestartReason`), `error` (`kind: BroadcastErrorKind`, `fatal`) | — |
 | Start and stop one feed, and switch its rendition | `feed.play({ render, audio, rendition })`, `feed.pause()`, `feed.renditions` (`Rendition`), `feed.active`, `feed.select(name)`, `feed.state` (`FeedState`), `feed.waitingForGesture`, `feed.positionUs`, `feed.gain`, `feed.stats` | — |
 | Microphone constraints the package recommends | `voiceConstraints` | — |
 | The voice Opus encoder configuration the package uses | `voiceEncoderConfig` | the `OpusEncoder` defaults |

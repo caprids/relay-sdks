@@ -518,6 +518,58 @@ describe('watchBroadcast over the relay hub', () => {
     expect(ofType(events, 'restart')).toEqual([]);
   }, 15_000);
 
+  it('plays two feeds on one clock, and plays one on while the other is dropped', async () => {
+    const screen: MediaTrackInfo = {
+      role: 'video',
+      name: 'screen-video',
+      codec: 'avc1.42E01F',
+      width: 1280,
+      height: 720,
+      initData: AVCC,
+      label: 'screen',
+      renderGroup: 2,
+    };
+    const broadcast = await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const screens: { timestamp: number; atMs: number }[] = [];
+    const cameras: { timestamp: number; atMs: number }[] = [];
+    const { watcher, events } = watch(subscriber, {
+      render: (frame) => cameras.push({ timestamp: frame.timestamp, atMs: performance.now() }),
+      onEvent: (event) => {
+        events.push(event);
+        if (event.type !== 'feeds') return;
+        for (const feed of event.added) {
+          if (feed.name === 'screen') {
+            feed.play({ render: (frame) => screens.push({ timestamp: frame.timestamp, atMs: performance.now() }) });
+          }
+        }
+      },
+    });
+    await waitFor(() => expect(cameras.length).toBeGreaterThan(2));
+    watcher.feed('main')?.select('video-180p');
+    broadcast.setCatalog([...TWO_RENDITIONS, screen]);
+    await waitFor(() => expect(screens.length).toBeGreaterThan(15));
+    expect(watcher.feed('screen')?.state).toBe('playing');
+    expect(watcher.feed('main')?.active).toBe('video-180p');
+    // The publisher stamps both tracks of a tick alike: each pair is shown at the same time.
+    const pairs = screens.flatMap(({ timestamp, atMs }) => {
+      const pair = cameras.find((frame) => frame.timestamp === timestamp);
+      return pair ? [Math.abs(pair.atMs - atMs)] : [];
+    });
+    expect(pairs.length).toBeGreaterThan(10);
+    expect(pairs.sort((a, b) => a - b)[Math.floor(pairs.length / 2)]).toBeLessThan(20);
+    watcher.feed('main')?.pause();
+    const paused = cameras.length;
+    const before = screens.length;
+    await waitFor(() => expect(screens.length).toBeGreaterThan(before + 5));
+    expect(cameras.length).toBe(paused);
+    broadcast.setCatalog(TWO_RENDITIONS);
+    await waitFor(() => expect(watcher.feed('screen')).toBeUndefined());
+    watcher.feed('main')?.play({ render: (frame) => cameras.push({ timestamp: frame.timestamp, atMs: 0 }) });
+    await waitFor(() => expect(cameras.length).toBeGreaterThan(paused + 3));
+    expect(ofType(events, 'error')).toEqual([]);
+  });
+
   it('pauses by unwanting the media and keeping the catalog, and plays again at the live edge', async () => {
     const broadcast = await publish(hub, TWO_RENDITIONS);
     const { subscriber } = await subscribe(hub);
@@ -649,6 +701,98 @@ describe('watchBroadcast without a relay', () => {
       generations: true,
     });
     expect(watcher.feed('main')?.state).toBe('idle');
+  });
+
+  it('names feeds by the label their tracks share, before their names', () => {
+    const fake = fakeSubscriber();
+    const { watcher } = watch(fake.subscriber);
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    const entry = (name: string, renderGroup: number, label?: string): MediaTrackInfo => ({
+      role: 'video',
+      name,
+      codec: 'vp8',
+      renderGroup,
+      ...(label === undefined ? {} : { label }),
+    });
+    fake.deliver(
+      catalogKey,
+      buildMsfCatalog({
+        namespace: NAMESPACE,
+        media: [
+          entry('one', 1, 'Overhead view'),
+          { ...entry('screen-video', 2, ''), altGroup: 2 },
+          // Labels of their own name no feed.
+          { ...entry('doc-video-hd', 3, '1080p'), altGroup: 3 },
+          { ...entry('doc-video-sd', 3, '480p'), altGroup: 3 },
+          // A name already taken gets the render group, until it is free.
+          entry('two', 4, 'Overhead view-5'),
+          entry('three', 5, 'Overhead view'),
+          // Alternates the viewer does not play count: the name does not depend on which comes first.
+          { role: 'audio', name: 'talk-audio', renderGroup: 6, altGroup: 6, label: 'English' },
+          { role: 'audio', name: 'talk-audio-2', renderGroup: 6, altGroup: 6, label: 'French' },
+        ],
+      }),
+    );
+    expect(watcher.feeds.map(({ name }) => name)).toEqual([
+      'Overhead view',
+      'screen',
+      'doc',
+      'Overhead view-5',
+      'Overhead view-5-5',
+      'talk',
+    ]);
+  });
+
+  it('reports the feeds each update added and dropped, and gives one listed again a new object', () => {
+    const fake = fakeSubscriber();
+    const { watcher, events } = watch(fake.subscriber);
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    const main = video('video', 640, 360);
+    const screen = (name: string): MediaTrackInfo => ({
+      role: 'video',
+      name,
+      codec: 'vp8',
+      label: 'screen',
+      renderGroup: 2,
+    });
+    let groupId = 0;
+    const deliver = (media: MediaTrackInfo[]) => {
+      const payload = buildMsfCatalog({ namespace: NAMESPACE, media });
+      fake.wants
+        .get(catalogKey)?.[2]
+        ?.onObject?.({ status: 'normal', payload, groupId: groupId++, objectId: 0 } as never);
+    };
+    deliver([main]);
+    deliver([main, screen('screen-video')]);
+    const first = watcher.feed('screen');
+    first?.play({ render: () => {} });
+    expect(fake.log.at(-1)).toMatch(/\/screen\/video screen-video$/);
+    deliver([main]);
+    expect(first?.state).toBe('ended');
+    expect([...fake.wants.keys()].some((key) => key.includes('/screen/'))).toBe(false);
+    expect(() => first?.play({ render: () => {} })).toThrow(/ended/);
+    deliver([main, screen('screen-video-2')]);
+    const second = watcher.feed('screen');
+    expect(second).not.toBe(first);
+    expect(second?.state).toBe('idle');
+    second?.play({ render: () => {} });
+    expect(fake.log.at(-1)).toMatch(/\/screen\/video screen-video-2$/);
+    // A removal this viewer never saw: the playing feed follows to the next revision.
+    deliver([main, screen('screen-video-3')]);
+    expect(watcher.feed('screen')).toBe(second);
+    expect(fake.log.at(-1)).toMatch(/\/screen\/video screen-video-3$/);
+    expect(
+      ofType(events, 'feeds').map(({ added, removed }) => [
+        added.map(({ name }) => name),
+        removed.map(({ name }) => name),
+      ]),
+    ).toEqual([
+      [['main'], []],
+      [['screen'], []],
+      [[], ['screen']],
+      [['screen'], []],
+    ]);
+    expect(watcher.feed('main')?.state).toBe('loading');
   });
 
   it('keeps its wants when the catalog moves to a new generation of the root', () => {
@@ -829,9 +973,9 @@ describe('watchBroadcast while its root is gone', () => {
       catalog: (media = [CAMERA], at = GENERATION) => send('catalog', buildMsfCatalog({ namespace: at, media })),
       end: () => send('catalog', buildMsfEndCatalog()),
       /** Live keyframes, one every 40 ms. */
-      async showVideo(ms: number) {
+      async showVideo(ms: number, names = ['main']) {
         for (let at = 0; at < ms; at += 40) {
-          send('main/video', new Uint8Array([1]), Date.now() * 1000);
+          for (const name of names) send(`${name}/video`, new Uint8Array([1]), Date.now() * 1000);
           await vi.advanceTimersByTimeAsync(40);
         }
       },
@@ -1040,6 +1184,80 @@ describe('watchBroadcast while its root is gone', () => {
     live.arrive();
     expect(main?.state).toBe('playing');
   });
+
+  const SCREEN: MediaTrackInfo = { ...video('screen-video', 640, 360), altGroup: 2, renderGroup: 2 };
+  const TAB = { role: 'audio', name: 'tab-audio', channelConfig: '1', renderGroup: 3 } as const;
+
+  it('stalls every playing feed while the root is gone, and each plays on when it returns', async () => {
+    const context = new GestureContext();
+    await context.resume();
+    const live = room();
+    live.arrive();
+    live.catalog([CAMERA, SCREEN, TAB]);
+    const [screen, tab] = [live.watcher.feed('screen'), live.watcher.feed('tab')];
+    screen?.play({ render: () => {} });
+    tab?.play({ audio: { context: context as unknown as AudioContext } });
+    await live.showVideo(400, ['main', 'screen']);
+    await vi.waitFor(() => expect(tab?.state).toBe('playing'));
+    const all = () => live.watcher.feeds.map(({ name, state }) => `${name} ${state}`);
+    live.leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(all()).toEqual(['main stalled', 'screen stalled', 'tab stalled']);
+    live.arrive();
+    // Silence is not a stall once the root is back, so the feed with audio alone plays at once. Video shows itself.
+    expect(all()).toEqual(['main stalled', 'screen stalled', 'tab playing']);
+    await live.showVideo(400, ['screen']);
+    expect(all()).toEqual(['main stalled', 'screen playing', 'tab playing']);
+    await live.showVideo(400, ['main', 'screen']);
+    expect(all()).toEqual(['main playing', 'screen playing', 'tab playing']);
+    expect(live.watcher.state).toBe('ready');
+  });
+
+  it('takes a catalog that adds and drops feeds while the root is gone', async () => {
+    const context = new GestureContext();
+    await context.resume();
+    const live = room();
+    live.arrive();
+    live.catalog([CAMERA, SCREEN]);
+    const screen = live.watcher.feed('screen');
+    screen?.play({ render: () => {} });
+    await live.showVideo(400, ['main', 'screen']);
+    live.leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    live.catalog([CAMERA, TAB]);
+    expect(screen?.state).toBe('ended');
+    expect(live.wants.has('screen/video')).toBe(false);
+    const tab = live.watcher.feed('tab');
+    tab?.play({ audio: { context: context as unknown as AudioContext } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    // Nothing has been heard of it, and the root is gone: it is not playing yet.
+    expect(tab?.state).toBe('loading');
+    expect(live.watcher.feed('main')?.state).toBe('stalled');
+    live.arrive();
+    await live.showVideo(400);
+    expect([tab?.state, live.watcher.feed('main')?.state]).toEqual(['playing', 'playing']);
+    // The catalog did not restart the wait, and the root's return ended it.
+    await vi.advanceTimersByTimeAsync(2 * END_AFTER_MS);
+    expect(live.watcher.state).toBe('ready');
+  });
+
+  it('counts the 30 s from when the root left, whatever catalogs arrive, and ends every feed', async () => {
+    const live = room();
+    live.arrive();
+    live.catalog([CAMERA, SCREEN]);
+    live.watcher.feed('screen')?.play({ render: () => {} });
+    await live.showVideo(400, ['main', 'screen']);
+    live.leave();
+    await vi.advanceTimersByTimeAsync(20_000);
+    live.catalog([CAMERA]);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(live.watcher.state).toBe('ready');
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(live.watcher.state).toBe('ended');
+    expect(live.watcher.feed('main')?.state).toBe('ended');
+    expect(live.wants.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe("watchBroadcast's target latency", () => {
@@ -1124,13 +1342,14 @@ describe("watchBroadcast's target latency", () => {
     const posted = (type: string) =>
       worklet.port.postMessage.mock.calls.map(([command]) => command).filter((command) => command.type === type);
 
-    const report = (playing: boolean, bufferedMs = 60) => {
+    /** What the worklet of one feed plays: the first's by default, `lateMs` behind the live position. */
+    const report = (playing: boolean, bufferedMs = 60, node = 0, lateMs = 0) => {
       const frame = Math.round((performance.now() - startMs) * 48);
-      worklet.port.onmessage?.({
+      FakeWorkletNode.instances[node]?.port.onmessage?.({
         data: {
           frame,
           rendered: frame,
-          timestampUs: playing ? nowUs() : null,
+          timestampUs: playing ? nowUs() - lateMs * 1000 : null,
           playing,
           playStarts: 1,
           heldUntilUs: null,
@@ -1148,10 +1367,15 @@ describe("watchBroadcast's target latency", () => {
         },
       });
     };
-    function deliver(key: 'main/audio' | 'main/video', groupId: number, objectId: number, timestampUs: number) {
+    function deliver(
+      key: 'main/audio' | 'main/video' | 'tab/audio',
+      groupId: number,
+      objectId: number,
+      timestampUs: number,
+    ) {
       wants.get(key)?.onObject?.({
         status: 'normal',
-        payload: key === 'main/audio' ? OPUS_PACKETS[groupId % OPUS_PACKETS.length] : new Uint8Array([1]),
+        payload: key !== 'main/video' ? OPUS_PACKETS[groupId % OPUS_PACKETS.length] : new Uint8Array([1]),
         groupId,
         objectId,
         properties: locProperties(timestampUs),
@@ -1189,6 +1413,12 @@ describe("watchBroadcast's target latency", () => {
     });
     /** The jitter-buffer ceiling in force: the last one posted, or the one the worklet was created with. */
     const ceiling = () => posted('ceiling').at(-1)?.maxTargetFrames;
+    /** Every playback rate posted to one feed's worklet. */
+    const rates = (node: number) =>
+      (FakeWorkletNode.instances[node]?.port.postMessage.mock.calls ?? [])
+        .map(([command]) => command)
+        .filter(({ type }) => type === 'rate')
+        .map(({ playbackRate }) => playbackRate);
     return {
       watcher,
       feed,
@@ -1203,6 +1433,7 @@ describe("watchBroadcast's target latency", () => {
       fallBehind,
       cuts,
       ceiling,
+      rates,
     };
   }
 
@@ -1400,6 +1631,74 @@ describe("watchBroadcast's target latency", () => {
     setCatalog([audio, SCREEN]);
     await playAudio(100);
     expect(ceiling()).toBe(AUDIO_ONLY_CEILING);
+  });
+
+  /** A second feed's audio beside the first's, on a worklet of its own: `lateMs` behind the first one's position. */
+  async function second(live: Awaited<ReturnType<typeof room>>) {
+    const context = new GestureContext();
+    await context.resume();
+    const tab = live.watcher.feed('tab');
+    tab?.play({ audio: { context: context as unknown as AudioContext } });
+    await vi.waitFor(() => expect(FakeWorkletNode.instances).toHaveLength(2));
+    const decoded = () => tab?.stats.audio?.decoded ?? 0;
+    let group = 5_000;
+    return {
+      tab,
+      decoded,
+      /** Both feeds live for `ms`: the first on time, the tab `lateMs` late, and heard once it has decoded audio. */
+      async play(ms: number, lateMs: number) {
+        for (let at = 0; at < ms; at += STEP_MS) {
+          live.deliver('tab/audio', group++, 0, live.nowUs() - lateMs * 1000);
+          if (decoded() > 0) live.report(true, 60, 1, lateMs);
+          await live.playAudio(STEP_MS);
+        }
+      },
+    };
+  }
+  const TAB = { role: 'audio', name: 'tab-audio', channelConfig: '1', renderGroup: 3 } as const;
+
+  it("plays a second feed's audio that joins late against the one pacing the clock, and lets it take the lead", async () => {
+    const live = await room([audio, TAB]);
+    await live.playAudio(1_000);
+    const before = live.cuts();
+    const { tab, decoded, play } = await second(live);
+    // 100 ms late: past the 40 ms limit, within a quarter of the 500 ms target.
+    await play(400, 100);
+    expect(decoded()).toBeGreaterThanOrEqual(19);
+    await play(1_000, 100);
+    expect(decoded()).toBeGreaterThanOrEqual(68);
+    expect(tab?.stats.audio?.late ?? 0).toBe(0);
+    expect(tab?.state).toBe('playing');
+    // The tab leads now: the first feed's audio, 100 ms ahead of it, plays at a slightly lower rate, and whole.
+    expect(live.rates(0).at(-1)).toBe(0.97);
+    expect(live.rates(1)).toEqual([]);
+    expect(live.feed.stats.audio?.decoded).toBeGreaterThanOrEqual(115);
+    expect({ ...live.cuts(), worklets: 1 }).toEqual(before);
+    expect(live.catchUp).not.toHaveBeenCalled();
+  });
+
+  it('moves to the video target and back as a screen share joins and leaves a room with audio alone', async () => {
+    const SCREEN: MediaTrackInfo = { ...video('screen-video', 640, 360), altGroup: 2, renderGroup: 2 };
+    const live = await room([audio, TAB], { output: 'bluetooth' });
+    const { play, decoded } = await second(live);
+    await live.playAudio(1_000);
+    await play(1_000, 0);
+    expect(live.ceiling()).toBeUndefined();
+    const before = live.cuts();
+    const tabBefore = decoded();
+    // Nobody plays the screen: that it is listed is what counts.
+    live.setCatalog([audio, TAB, SCREEN]);
+    await play(1_000, 0);
+    expect(live.ceiling()).toBe(FULL_CEILING);
+    // The other feed holds too much for the shorter target, so neither moves to it yet.
+    live.report(true, 600, 1);
+    live.setCatalog([audio, TAB]);
+    await live.playAudio(400);
+    expect(live.ceiling()).toBe(FULL_CEILING);
+    await play(1_000, 0);
+    expect(live.ceiling()).toBe(AUDIO_ONLY_CEILING);
+    expect(live.cuts()).toEqual(before);
+    expect(decoded() - tabBefore).toBeGreaterThanOrEqual(98);
   });
 
   it('waits for the held audio to fit when video with short keyframe intervals comes back', async () => {

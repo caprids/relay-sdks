@@ -36,6 +36,7 @@ export {
   type CaptureMicrophoneOptions,
   captureMicrophone,
   estimateCaptureLatencyUs,
+  type FeedFailedEvent,
   type FeedInput,
   type FeedKind,
   type FeedMediaState,

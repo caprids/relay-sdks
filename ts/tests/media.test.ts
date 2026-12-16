@@ -12,6 +12,7 @@ interface RawTrack {
   initData?: string;
   samplerate?: string;
   channelConfig?: string;
+  label?: string;
   renderGroup?: string;
   altGroup?: string;
 }

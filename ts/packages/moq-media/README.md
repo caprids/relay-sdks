@@ -67,13 +67,15 @@ that role and a codec, so `track.codec` is a `string` once you check `track.kind
 no decoder can be built for. Narrow on `kind`, not `role`.
 
 For simulcast layers or a second source, pass `media`, a list of `{ role: 'video', ... }` and `{ role: 'audio', ... }`
-entries. Each entry takes an optional `renderGroup` and `altGroup`:
+entries. Each entry takes an optional `renderGroup`, `altGroup` and `label`:
 
 - `renderGroup` (default 1) names tracks that play together.
 - `altGroup` names alternate versions of one content, of which a viewer plays one. Members of an alternate group share a
   role and a render group.
+- `label` is a human-readable name for the track, such as "Overhead camera view". `publishBroadcast` writes the feed's name
+  there.
 
-`parseMsfCatalog` returns both fields, and `groupMsfTracks(catalog.tracks)` lists the sets that a viewer picks one track
+`parseMsfCatalog` returns all three fields, and `groupMsfTracks(catalog.tracks)` lists the sets that a viewer picks one track
 from. See [several media tracks](https://github.com/caprids/relay-sdks/blob/main/spec/media-layer.md#several-media-tracks).
 
 ```ts

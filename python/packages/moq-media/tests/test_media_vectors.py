@@ -132,6 +132,7 @@ def test_catalog_reads_back_its_inputs(vector: dict[str, Any]) -> None:
                 init_data, width=track.width or 0, height=track.height or 0, framerate=track.framerate
             )
         assert read.init_data == init_data
+        assert read.label == track.label
         assert (read.render_group, read.alt_group) == (track.render_group, track.alt_group)
         if isinstance(track, media.VideoTrackInfo):
             assert (read.width, read.height, read.framerate) == (track.width, track.height, track.framerate)

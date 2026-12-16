@@ -30,7 +30,9 @@ reached it. On the playback side, the Video.js adapter repeats about 1,200 lines
 - **A broadcast is one MSF catalog of one or more feeds.** A feed is one MSF render group, holding at
   most one video and one audio `MediaStreamTrack` designed to be rendered together, such as a camera
   and its microphone, or a screen share and its tab audio. Applications can add and remove feeds
-  mid-broadcast, and each change updates the catalog. A video track may carry renditions (an `altGroup`
+  mid-broadcast, and each change updates the catalog. Amended 2026-12-16: a feed that fails while the broadcast has
+  others is removed and reported, rather than ending the broadcast, so a screen share the browser cannot encode does
+  not end the call. A video track may carry renditions (an `altGroup`
   inside its feed). The API and catalog layout reserve space for renditions from the first release,
   though renditions ship later.
 - **Supervised by default.** The publish side takes the `registerTrack`/`closed` slice that both a

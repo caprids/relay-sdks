@@ -43,6 +43,11 @@ export interface VideoTrackInfo {
    */
   initData?: Uint8Array;
   /**
+   * A human-readable label for the track (msf-01 §5.2.10), such as "Overhead camera view". `publishBroadcast` writes the
+   * track's feed name here. Left out of the catalog when absent.
+   */
+  label?: string;
+  /**
    * Render group (msf-01 §5.2.11): tracks sharing one play together on one timeline. Default 1; give a second source,
    * such as a screen share and its audio, its own.
    */
@@ -68,6 +73,11 @@ export interface OpusAudioTrackInfo {
   bitrate?: number;
   /** Decoder init data, e.g. an AAC AudioSpecificConfig — Opus carries none. */
   initData?: Uint8Array;
+  /**
+   * A human-readable label for the track (msf-01 §5.2.10), such as "Overhead camera view". `publishBroadcast` writes the
+   * track's feed name here. Left out of the catalog when absent.
+   */
+  label?: string;
   /**
    * Render group (msf-01 §5.2.11): tracks sharing one play together on one timeline. Default 1; give a second source,
    * such as a screen share and its audio, its own.
@@ -246,6 +256,8 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
     throw new Error('data tracks must not use media roles');
   if (media.some((track) => track.role !== 'video' && track.role !== 'audio'))
     throw new Error('media tracks must have the role video or audio');
+  if (media.some((track) => track.label !== undefined && typeof track.label !== 'string'))
+    throw new Error('track labels must be strings');
   if (media.some((track) => !isGroupNumber(track.renderGroup) || !isGroupNumber(track.altGroup)))
     throw new Error('render and alternate groups must be non-negative safe integers');
   if (
@@ -299,6 +311,7 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
           ...registerInitData(initDataList, track.name, initData),
           name: track.name,
           role: 'video',
+          label: track.label,
           ...groups,
           codec,
           width: track.width,
@@ -317,6 +330,7 @@ export function buildMsfCatalog(input: MsfCatalogInput): Uint8Array {
           ...registerInitData(initDataList, track.name, track.initData),
           name: track.name,
           role: 'audio',
+          label: track.label,
           ...groups,
           codec: track.codec,
           samplerate: track.codec === 'opus' ? 48000 : track.samplerate,

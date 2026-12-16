@@ -24,6 +24,8 @@ interface MsfCatalogTrackFields {
   isLive: boolean;
   /** Bits per second; integral values only. */
   bitrate?: number;
+  /** Human-readable label (§5.2.10), as declared. `publishBroadcast` writes the track's feed name here. */
+  label?: string;
   /** Render group (§5.2.11): tracks sharing one are meant to play together; integral values only. */
   renderGroup?: number;
   /** Alternate group (§5.2.12): tracks sharing one are alternate versions of one content; integral values only. */
@@ -189,6 +191,7 @@ function parseCatalogTrack(
     isLive: raw['isLive'] === true,
     ...pruneUndefined({
       bitrate: integer(raw['bitrate']),
+      label: string(raw['label']),
       renderGroup: integer(raw['renderGroup']),
       altGroup: integer(raw['altGroup']),
       mimetype: string(raw['mimetype']),
