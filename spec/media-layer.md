@@ -2290,8 +2290,8 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
   clock's position, and the others follow it. A follower gets each frame when the clock nears it (its jitter target, the
   output delay and 20 ms ahead), and plays at 0.97 of the rate while it is more than 20 ms ahead. A follower more than
   40 ms behind for 500 ms takes the lead, because the others can wait for it and it cannot catch up with them. When
-  the leader is removed or sends nothing for the clock's audio timeout, the next input to report leads. Frames
-  released by the audio worklet's reports, not by timers, keep arriving in a hidden tab.
+  the leader is removed or sends nothing for the clock's audio timeout, the next input to report leads. The
+  audio worklet's reports release the frames, not timers, so playback goes on in a hidden tab.
 - **The watcher picks nothing.** Which feeds play, where they render, and which rendition each uses
   belong to the application or player. The watcher lists, plays, pauses and switches when told,
   make-before-break at a keyframe.

@@ -90,6 +90,9 @@ const inSync = ({ sync }) =>
   within(sync.screenAudioToVideoMs, MAX_AUDIO_SKEW_MS);
 const names = (phase) => phase.tracks.join(' ');
 const PAIR = 'video audio screen-video screen-audio';
+/** Neither picture froze for a second. */
+const steady = (phase) => phase.main.longestGapMs <= 1_000 && phase.screen.longestGapMs <= 1_000;
+
 const feedVerdicts = {
   'camera alone': (phase) => played(phase.main) && names(phase) === 'video audio' && !phase.screen,
   'screen added': (phase) =>
@@ -97,10 +100,10 @@ const feedVerdicts = {
     phase.main.longestGapMs <= 500 &&
     played(phase.screen, phaseSeconds - 2) &&
     names(phase) === PAIR,
-  'both playing': (phase) => played(phase.main) && played(phase.screen) && inSync(phase),
+  'both playing': (phase) => played(phase.main) && played(phase.screen) && steady(phase) && inSync(phase),
   'both connections dropped': (phase) =>
     played(phase.main, phaseSeconds - 3) && played(phase.screen, phaseSeconds - 3) && names(phase) === PAIR,
-  'after the reconnect': (phase) => played(phase.main) && played(phase.screen) && inSync(phase),
+  'after the reconnect': (phase) => played(phase.main) && played(phase.screen) && steady(phase) && inSync(phase),
   'publisher rotation': (phase) =>
     played(phase.main, phaseSeconds - 1) &&
     phase.main.longestGapMs <= 1_000 &&

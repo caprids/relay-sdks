@@ -25,7 +25,9 @@ import {
 import { animatedTrack, droppable, median, type ScenarioOptions, sleep } from './scenario.js';
 
 const CAMERA = { width: 320, height: 180, hue: 0, pitchHz: 600 };
-const SCREEN = { width: 1280, height: 720, hue: 240, pitchHz: 2_400 };
+// No larger: in headless Chromium without a GPU, canvas draws of a 1280x720 picture block the page for up to a quarter
+// of a second now and then, with one feed as with two, and freeze both pictures.
+const SCREEN = { width: 640, height: 360, hue: 240, pitchHz: 2_400 };
 /** The bursts' spacing and length, in seconds. */
 const BURST_EVERY = 0.5;
 const BURST_LENGTH = 0.1;

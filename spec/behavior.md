@@ -2237,7 +2237,7 @@ to both languages.
   construction. Video and audio
   entries carry `label` (msf-01 §5.2.10) when the caller gives one, which must be a string, `renderGroup` (§5.2.11), 1
   unless the caller names another, and `altGroup` (§5.2.12) when the caller names one. The reader returns a track's
-  `label` as declared when it is a string. Both must be non-negative safe integers, and the members of
+  `label` as declared when it is a string. Both group numbers must be non-negative safe integers, and the members of
   an alternate group must share a role and a render group ([media-layer.md](media-layer.md#several-media-tracks)). No target latency or buffer is set. Data entries have only name and optional role beyond the
   common fields, and reject the media roles `video`,
   `signlanguage`, `audio`, `audiodescription`, `caption`, and `subtitle`. Track names must be
