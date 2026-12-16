@@ -6,6 +6,8 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+## 0.9.0
+
 - **Breaking** (behavior), `caprid-relay`: audio now goes out in 100 ms groups instead of one group per frame. One
   group per 20 ms Opus frame meant 50 QUIC streams a second per audio track, which cost relays real CPU; 100 ms groups
   are 10 a second. `FrameWriter` has a new `grouping="duration"`: frames append to the open group until it holds
@@ -33,7 +35,7 @@ is in [docs/releasing.md](../docs/releasing.md).
   `service.document` is `None` while the latest is a builder.
 - `caprid-relay`, `caprid_relay.media`: a `FrameOutcome` for a frame that opened its group carries `namespace`, the
   namespace that group went out on, which is the generation under a supervised publisher. `RelayGroupWriter` and
-  `TypedGroupWriter` gained `namespace` too.
+  `TypedGroupWriter` gained `namespace` too, so your own implementation of either, such as a test double, needs it.
 - `caprid-moq-media`: `find_replacement_track` follows a higher revision of the current track's name first
   (`video-360p` to `video-360p-2`, `audio-9` to `audio-10`). It falls back to the first track with the same namespace,
   role and render group only when the current track has no `alt_group`, and otherwise finds none, so a replaced

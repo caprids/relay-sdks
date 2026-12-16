@@ -1,6 +1,6 @@
 {
   "name": "@caprid/relay-browser",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Browser media on Relay: publish a broadcast and play one back with WebCodecs and Web Audio",
   "license": "Apache-2.0",
   "repository": {
