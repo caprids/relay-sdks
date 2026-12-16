@@ -7,6 +7,8 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+## 0.11.1
+
 - `@caprid/relay`: a frame writer now warns once when it sends more than 20 single-frame groups a second for three
   seconds. That rate means media sent one group per frame, which puts unnecessary load on the relay network. Audio
   does this with `grouping: 'frame'`, and also with the default `grouping: 'keyframe'`, because every Opus or AAC
