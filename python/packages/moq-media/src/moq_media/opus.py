@@ -42,7 +42,7 @@ class OpusPacket:
     payload: bytes
     duration_us: int = OPUS_FRAME_US
     key: bool = True
-    """Every Opus packet decodes on its own: one group per frame (LOC)."""
+    """Every Opus packet decodes on its own."""
     discontinuity: bool = False
 
     @property

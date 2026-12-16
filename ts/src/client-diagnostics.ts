@@ -2,7 +2,7 @@ import type { MessageParameters, MoqtObject } from '@caprid/moq-core';
 import type { CmcdRecord } from './cmcd.js';
 import { MAX_TIMEOUT_MS } from './connect-session.js';
 import { OBJECT_DELIVERY_TIMEOUT } from './delivery-timeouts.js';
-import { createFrameWriter, type Frame, type FrameWriter } from './frame-writer.js';
+import { createStandaloneFrameWriter, type Frame, type FrameWriter } from './frame-writer.js';
 import { encodeJSON, readJSON } from './payload.js';
 import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
 import type { SupervisedSubscriber, WantHandlers, WantOptions } from './supervised-subscriber.js';
@@ -361,11 +361,10 @@ export function publishDiagnostics(
       { type: OBJECT_DELIVERY_TIMEOUT, value: statsTimeoutMs },
     ],
   });
-  const events = createFrameWriter(eventsTrack, { grouping: 'frame', maxBacklog: 64 });
+  const events = createStandaloneFrameWriter(eventsTrack, { maxBacklog: 64 });
   // The track's delivery timeout counts from when the writer serves a snapshot; one that waited behind another is
   // judged by its own age too, and only the newest waits.
-  const stats = createFrameWriter<StatsFrame>(statsTrack, {
-    grouping: 'frame',
+  const stats = createStandaloneFrameWriter<StatsFrame>(statsTrack, {
     maxBacklog: 1,
     stale: (frame) => Date.now() - frame.t > statsTimeoutMs,
   });

@@ -5,8 +5,8 @@ parameters that give a viewer's subscription to it the matching subscriber prior
 This is the part of stage 2 in ``spec/media-layer.md`` that the Video.js streaming example proved
 against the relay. A catalog is a state-shaped track whose document is re-sent on every relay
 subscription, and a document service does the same for a document the application replaces, such as
-a media timeline; a media track maps encoded frames onto groups (one GOP per group, or one frame per
-group), skips the frames the relay has no subscription for, resumes at the next keyframe after
+a media timeline; a media track maps encoded frames onto groups (one GOP per group, or 100 ms of audio
+per group), skips the frames the relay has no subscription for, resumes at the next keyframe after
 any failure, drops rather than queues when the transport falls behind, and says when it needs a
 keyframe. The module knows nothing about LOC or MSF: a frame carries its own object properties
 and the catalog is bytes. Encoding, pacing and time-based frame dropping stay with the application;
@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import sys
+import warnings
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -52,7 +53,8 @@ FrameOutcomeKind = Literal["sent", "skipped", "stale", "dropped", "interrupted",
 """What became of a frame: sent, or one of the five ways it was not."""
 
 Grouping = Literal["keyframe", "duration", "frame"]
-"""How a :class:`FrameWriter` maps frames onto groups: by keyframe (video), duration (audio) or one per frame."""
+"""How a :class:`FrameWriter` maps frames onto groups: by keyframe (video), duration (audio) or one per frame
+(low-rate standalone values, never media: each group is a stream the relays carry)."""
 
 DEFAULT_GROUP_DURATION_US = 100_000
 """The media a duration-grouped group holds by default, in microseconds: five 20 ms Opus frames."""
@@ -233,6 +235,54 @@ def _media_time_us(frame: object) -> float | None:
     return timestamp * _MICROSECONDS // timescale
 
 
+# Frame grouping at more than this many groups a second, in each of this many seconds in a row, is media rather than
+# standalone values. Duration-grouped audio opens 10 a second and 20 ms frames 50. Several seconds, because a burst is
+# no rate: a diagnostics replay is up to 32 groups at once.
+_FRAME_RATE_LIMIT = 20
+_FRAME_RATE_SECONDS = 3
+
+
+class _FrameRateJudge:
+    """Counts groups in consecutive seconds. Returns the rate once, when it has been over the limit for long enough."""
+
+    __slots__ = ("_count", "_done", "_seconds", "_started_ms", "_total")
+
+    def __init__(self) -> None:
+        self._started_ms: float | None = None
+        self._count = 0
+        self._seconds = 0
+        self._total = 0
+        self._done = False
+
+    def opened(self, now_ms: float) -> int | None:
+        if self._done:
+            return None
+
+        if self._started_ms is None:
+            self._started_ms = now_ms
+
+        elapsed = int((now_ms - self._started_ms) // 1000)
+
+        if elapsed > 0:
+            over = self._count > _FRAME_RATE_LIMIT
+            self._seconds = self._seconds + 1 if over else 0
+            self._total = self._total + self._count if over else 0
+            self._started_ms += elapsed * 1000
+            self._count = 0
+
+            if self._seconds == _FRAME_RATE_SECONDS:
+                self._done = True
+                return js_round(self._total / _FRAME_RATE_SECONDS)
+
+            if elapsed > 1:
+                # The seconds between had no group at all.
+                self._seconds = 0
+                self._total = 0
+
+        self._count += 1
+        return None
+
+
 class _BacklogDropped(Exception):
     """The reason a group is reset when the backlog overflows; the frame in it was dropped, nothing failed."""
 
@@ -247,8 +297,12 @@ class FrameWriter(Generic[F]):
     so a relay carries a few groups a second rather than one per frame. A longer group means fewer
     streams, but a reset loses more audio and a late joiner, which the relay starts at the beginning
     of its latest group, receives more that is old. Each frame needs a media time (see :class:`Frame`).
-    ``grouping="frame"`` sends every frame as its own single-object group, for independent values
-    that each stand alone, such as events.
+    ``grouping="frame"`` sends every frame as its own single-object group: for low-rate values that
+    each stand alone, such as events, and never for media. Every group is a QUIC stream to each
+    subscriber, so one per 20 ms audio frame is 50 a second, which loads the relays. A writer that
+    opens more than 20 groups a second for three seconds warns once, with a ``RuntimeWarning`` whose
+    message starts with ``CAPRID_RELAY_FRAME_GROUPING_RATE``. It is unrelated to
+    ``moq_media.FrameSequencer``'s ``grouping="frame"``, which is right for received audio.
 
     :meth:`write` may be called again before the previous call returned, from any task: calls are
     served one at a time in call order, and the frames waiting meanwhile are the writer's backlog,
@@ -295,6 +349,7 @@ class FrameWriter(Generic[F]):
         "_dropping",
         "_ended",
         "_finishing",
+        "_frame_rate",
         "_gap_next",
         "_gap_turns",
         "_group",
@@ -398,6 +453,7 @@ class FrameWriter(Generic[F]):
         self._closed = False
         self._ended: RelayError | None = None
         self._groups = 0
+        self._frame_rate: _FrameRateJudge | None = _FrameRateJudge()
         self._objects = 0
         self._bytes = 0
         self._keyframe_requests = 0
@@ -991,6 +1047,8 @@ class FrameWriter(Generic[F]):
         self._objects += 1
         self._bytes += len(payload)
 
+        rate = None if self._frame_rate is None else self._frame_rate.opened(monotonic_ms())
+
         # From here on the group holds the track's write slot: whatever happens, including the
         # caller's own predicate raising, it is reset before this method is left.
         try:
@@ -1007,8 +1065,27 @@ class FrameWriter(Generic[F]):
         except BaseException:
             group.abort()
             raise
+        finally:
+            # Once the group has ended, so a slow warning hook holds neither it nor the write slot.
+            if rate is not None:
+                self._warn_of_frame_rate(rate)
 
         return FrameOutcome("sent", group_id=group.group_id, namespace=group.namespace)
+
+    def _warn_of_frame_rate(self, rate: int) -> None:
+        try:
+            # The level of the application's `await writer.write(frame)`: five calls up from here.
+            warnings.warn(
+                f'CAPRID_RELAY_FRAME_GROUPING_RATE: a FrameWriter with grouping="frame" is sending {rate} groups a '
+                "second, one per frame. Each group is a stream to every subscriber, which loads the relays. Use "
+                'grouping="duration" for audio; "frame" is for low-rate values.',
+                RuntimeWarning,
+                stacklevel=6,
+            )
+        except Exception as error:
+            # A filter made the warning an error, or the application's warning hook raised. Neither must stop media;
+            # report it like an unhandled task error.
+            self._loop.call_exception_handler({"message": "FrameWriter rate warning", "exception": error})
 
     # ------------------------------------------------------------------ duration grouping
 
@@ -1117,6 +1194,23 @@ class FrameWriter(Generic[F]):
 
         self._need_keyframe()
         return FrameOutcome("interrupted", error=error, group_id=group_id)
+
+
+class _StandaloneFrameWriter(FrameWriter[F]):
+    """The SDK's own frame-grouped writer, for client diagnostics: never warned about, because its rate is the
+    recorder's and the application's choice of interval, and the warning's advice is for media."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        track: _TrackWriter,
+        *,
+        stale: Callable[[F], bool] | None = None,
+        max_backlog: int | None = None,
+    ) -> None:
+        super().__init__(track, grouping="frame", stale=stale, max_backlog=max_backlog)
+        self._frame_rate = None
 
 
 DocumentBuilder: TypeAlias = Callable[[tuple[str, ...]], bytes]

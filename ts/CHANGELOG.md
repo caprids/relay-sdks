@@ -7,7 +7,16 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- `@caprid/relay`: a frame writer with `grouping: 'frame'` now warns once when it sends more than 20 groups a second for
+  three seconds. That rate means media: 20 ms audio frames make 50 groups a second, each a stream to every subscriber,
+  which loads the relays. If you see the warning for audio, change the writer to `grouping: 'duration'`, whose frames
+  need a timestamp. The warning has the code `CAPRID_RELAY_FRAME_GROUPING_RATE` and goes through `process.emitWarning`
+  in Node, or `console.warn` in a browser. Nothing else about the writer changes, and the SDK's own diagnostics and CMCD
+  tracks never give it.
+
 ## 0.11.0
+
+> **Upgrading: check your audio frame writers.** Upgrading alone moves only `createReplaceableTrack`'s default writers to 100 ms groups. If you create an audio writer yourself with `createFrameWriter(track, { grouping: 'frame' })`, as earlier guides showed, it still sends one group per frame, about 50 a second per track, which loads the relays. Change it to `grouping: 'duration'`. Keep `grouping: 'frame'` on `createFrameSequencer`: that is the receive side and needs no change.
 
 - **Breaking** (behavior), `@caprid/relay`: audio now goes out in 100 ms groups instead of one group per frame. One
   group per 20 ms Opus frame meant 50 QUIC streams a second per audio track, which cost relays real CPU; 100 ms groups

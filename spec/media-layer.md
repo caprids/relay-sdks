@@ -189,8 +189,9 @@ example's time-based staleness policy:
   moved to 100 ms groups for the same reason. Each frame needs a media time, `timestampUs` /
   `timestamp_us` or its LOC Timestamp, and a frame without one is refused. MSF-02 places a GOP's
   samples in one group and says nothing specific to audio.
-- Frame grouping (independent values that each stand alone, such as diagnostics events): every
-  frame is its own single-object group.
+- Frame grouping (low-rate values that each stand alone, such as diagnostics events, never media):
+  every frame is its own single-object group. A writer that keeps up a media rate under it
+  [warns once](behavior.md#media-publishing).
 - The writer sends the frame's properties as given. Video Config or Audio Config rides a keyframe
   only when the caller put it there, for consumers that receive odd-typed properties; the catalog
   stays the copy players rely on.

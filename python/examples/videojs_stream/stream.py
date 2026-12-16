@@ -4,7 +4,7 @@
 Encodes a generated test pattern (or transcodes a media file) to H.264 with PyAV's bundled libx264,
 optionally with Opus audio, and publishes it the way the Video.js v10 MoQ engine expects: an MSF
 catalog on the ``catalog`` track and LOC-packaged frames on ``video`` (one group per GOP, object 0
-the keyframe) and ``audio`` (one group per frame). Prints the ``moqt://`` source URL for the player.
+the keyframe) and ``audio`` (100 ms per group). Prints the ``moqt://`` source URL for the player.
 
     RELAY_TOKEN=... mise run python:example:videojs -- --namespace mattypoo/relay-sdk-example/tv
 
