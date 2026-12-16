@@ -37,8 +37,11 @@ const BURST_OFFSETS = [0, 0.25, 0.1, 0.05, 0.3, 0.2, 0.15];
 export const burstAt = (n: number) => n * 0.5 + (BURST_OFFSETS[n % BURST_OFFSETS.length] as number);
 /** The longest lag told apart: the offsets repeat after 3.5 s. */
 const MAX_LAG_MS = 2_500;
-/** Two lags this near are one. A lag counts only if every other fits the onsets worse, by this much per onset. */
-const SAME_LAG_MS = 60;
+/**
+ * Bursts start at least 350 ms apart, so lags nearer than this match the same bursts. A lag counts only if every other
+ * match fits the onsets worse, by this much per onset.
+ */
+const SAME_BURSTS_MS = 250;
 const CLEAR_BY_MS = 15;
 
 /** One feed's frames in a phase. */
@@ -139,7 +142,7 @@ export function burstLag(onsets: readonly number[]): number | undefined {
     fits.push({ lag, error: latenesses(lag).reduce((sum, each) => sum + Math.abs(each - lag), 0) / onsets.length });
   }
   const best = fits.reduce((least, fit) => (fit.error < least.error ? fit : least));
-  if (fits.some(({ lag, error }) => Math.abs(lag - best.lag) > SAME_LAG_MS && error < best.error + CLEAR_BY_MS)) {
+  if (fits.some(({ lag, error }) => Math.abs(lag - best.lag) > SAME_BURSTS_MS && error < best.error + CLEAR_BY_MS)) {
     return undefined;
   }
   return median(latenesses(best.lag));
@@ -318,6 +321,12 @@ export async function runFeedsScenario(options: ScenarioOptions) {
       phases.push(result);
       await options.report({
         ...result,
+        // What each delay was measured from.
+        onsetsMs: [CAMERA, SCREEN].map((_, index) =>
+          heard
+            .filter((onset) => onset.index === index && onset.atMs >= startedAt)
+            .map((onset) => Math.round(onset.sinceFirst)),
+        ),
         watching: Object.fromEntries(
           watcher.feeds.map(({ name, stats: { video, audio } }) => [
             name,

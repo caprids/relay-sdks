@@ -19,6 +19,8 @@ it('tells a delay of whole bursts from none, wherever the onsets start', () => {
 it('is not led by a first onset at another delay', () => {
   expect(burstLag(heard(8, [550, 650, 650, 650, 650, 650, 650, 650]))).toBe(650);
   expect(burstLag(heard(8, [550, 550, 650, 650, 650, 650, 650, 650]))).toBe(650);
+  // A delay that moved in the middle of a phase is still measured.
+  expect(burstLag(heard(8, [120, 120, 120, 120, 120, 230, 230, 230]))).toBe(120);
   expect(burstLag([])).toBeUndefined();
 });
 
