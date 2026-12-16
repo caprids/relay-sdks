@@ -362,6 +362,7 @@ interface KeyframeVector {
   name: string;
   groupings: ('auto' | 'keyframe')[];
   groupDurationUs?: string;
+  unawaited?: boolean;
   frames: { timestampUs?: string; key?: boolean; discontinuity?: boolean; stale?: boolean }[];
   groups: { frames: number[]; end: 'fin' | 'reset' | 'open' }[];
   unsent?: number[];
@@ -439,24 +440,29 @@ describe('auto grouping, the default', () => {
   );
   it.each(cases)('spec/vectors/frame-grouping.json, $grouping: $name', async (vector) => {
     const track = slotTrack();
-    let late = false;
     const writer = createFrameWriter(track.writer, {
       // Left out for 'auto', so the cases hold for the default.
       ...(vector.grouping === 'auto' ? {} : { grouping: vector.grouping }),
       ...(vector.groupDurationUs === undefined ? {} : { groupDurationUs: Number(vector.groupDurationUs) }),
-      stale: () => late,
+      stale: (frame: Frame) => vector.frames[(frame.payload as Uint8Array)[0] as number]?.stale === true,
     });
-    const unsent: number[] = [];
+    const outcomes: Promise<FrameOutcome>[] = [];
+    if (vector.unawaited) track.stall();
     for (const [index, frame] of vector.frames.entries()) {
-      late = frame.stale === true;
-      const outcome = await writer.write({
+      const outcome = writer.write({
         payload: Uint8Array.of(index),
         key: frame.key !== false,
         ...(frame.timestampUs === undefined ? {} : { timestampUs: Number(frame.timestampUs) }),
         ...(frame.discontinuity ? { discontinuity: true } : {}),
       });
-      if (outcome.kind !== 'sent') unsent.push(index);
+      outcomes.push(outcome);
+      if (!vector.unawaited) await outcome;
     }
+    if (vector.unawaited) {
+      expect(writer.backlog).toBe(vector.frames.length - 1);
+      track.release();
+    }
+    const unsent = kinds(await Promise.all(outcomes)).flatMap((kind, index) => (kind === 'sent' ? [] : [index]));
     expect(
       track.groups.map((group) => ({
         frames: group.objects.map((object) => object.bytes[0]),

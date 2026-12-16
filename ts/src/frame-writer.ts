@@ -156,6 +156,8 @@ export interface FrameWriter<F extends Frame = Frame> {
 
 interface Pending<F> {
   frame: F;
+  /** Whether frames may depend on one another by this one: always, or under `'auto'` from the first delta written. */
+  deltas: boolean;
   resolve(outcome: FrameOutcome): void;
   reject(error: unknown): void;
 }
@@ -347,7 +349,8 @@ function frameWriter<F extends Frame>(
   const auto = grouping === 'auto';
   /**
    * Under `'auto'`, whether a delta has been handed over. Until then no frame depends on another and keyframes share
-   * groups; from then on the writer is exactly one under keyframe grouping.
+   * groups; from then on the writer is exactly one under keyframe grouping. Each frame is grouped by what this was when
+   * it was written: a keyframe may still be waiting when the first delta comes.
    */
   let deltas = !auto;
   const backlogBound = () => given ?? DEFAULT_BACKLOG[auto ? (deltas ? 'keyframe' : 'duration') : grouping];
@@ -462,15 +465,16 @@ function frameWriter<F extends Frame>(
   const withGroup = (kind: FrameOutcomeKind, groupId: number | undefined): FrameOutcome =>
     groupId === undefined ? { kind } : { kind, groupId };
 
-  /** `'auto'`: whether a keyframe joins the open group: no delta has come, and the group does not span the duration. */
-  const joinsKeys = (frame: F): boolean => {
+  /** `'auto'`: whether a keyframe joins the open group: no delta came before it, and the group does not span the duration. */
+  const joinsKeys = ({ frame, deltas }: Pending<F>): boolean => {
     if (deltas || !reaching(group) || frame.discontinuity) return false;
     const timeUs = mediaTimeUs(frame);
     // Never, when either time is unknown: NaN compares false.
     return timeUs !== undefined && timeUs >= groupStartUs && timeUs - groupStartUs < groupDurationUs;
   };
 
-  const intoGop = async (frame: F): Promise<FrameOutcome> => {
+  const intoGop = async (pending: Pending<F>): Promise<FrameOutcome> => {
+    const { frame, deltas } = pending;
     const epoch = drops;
     const droppedUnder = () => drops !== epoch;
     const late = stale(frame);
@@ -492,7 +496,7 @@ function frameWriter<F extends Frame>(
     if (recovering && !frame.key) return withGroup(recovering, reset);
 
     if (frame.key) recovering = undefined;
-    if (frame.key && !joinsKeys(frame)) {
+    if (frame.key && !joinsKeys(pending)) {
       const previous = group?.groupId;
       const failure = await endGroup();
       if (droppedUnder()) return { kind: 'dropped' };
@@ -686,7 +690,8 @@ function frameWriter<F extends Frame>(
     return namespace === undefined ? { kind: 'sent', groupId } : { kind: 'sent', groupId, namespace };
   };
 
-  const serve = async (frame: F): Promise<FrameOutcome> => {
+  const serve = async (pending: Pending<F>): Promise<FrameOutcome> => {
+    const { frame } = pending;
     if (ended) return { kind: 'ended', error: ended };
     if (track.closed) {
       // The track ended while nothing was in flight. No operation failed, so the state is named instead.
@@ -713,7 +718,7 @@ function frameWriter<F extends Frame>(
     }
     keyOpening = frame.key;
     try {
-      return await intoGop(frame);
+      return await intoGop(pending);
     } catch (error) {
       // Whatever escapes (a payload the SDK rejected, the caller's predicate throwing) leaves the GOP with a gap. Reset
       // it so the write slot is free and the next delta is skipped rather than sent as object 0.
@@ -729,7 +734,7 @@ function frameWriter<F extends Frame>(
     for (let next = waiting.shift(); next; next = waiting.shift()) {
       current = next;
       try {
-        next.resolve(await serve(next.frame));
+        next.resolve(await serve(next));
       } catch (error) {
         next.reject(error);
       } finally {
@@ -781,7 +786,7 @@ function frameWriter<F extends Frame>(
     if (keyframes && frame.key) keyframeNeeded = false;
     for (const callback of callbacks) callback();
     if (arriving) return Promise.resolve(arriving);
-    const outcome = new Promise<FrameOutcome>((resolve, reject) => waiting.push({ frame, resolve, reject }));
+    const outcome = new Promise<FrameOutcome>((resolve, reject) => waiting.push({ frame, deltas, resolve, reject }));
     if (!current && waiting.length === 1) idle = pump();
     return outcome;
   };

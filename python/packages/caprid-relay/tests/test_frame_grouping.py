@@ -245,19 +245,21 @@ KEYFRAME_CASES = [(grouping, case) for case in VECTORS["keyframeCases"] for grou
     ("grouping", "case"), KEYFRAME_CASES, ids=[f"{grouping}: {case['name']}" for grouping, case in KEYFRAME_CASES]
 )
 async def test_keyframe_vector(grouping: Any, case: dict[str, Any]) -> None:
-    track = FakeTrackWriter()
-    late = False
+    gate = asyncio.Event()
+    unawaited = case.get("unawaited", False)
+    track = FakeTrackWriter(block=gate) if unawaited else FakeTrackWriter()
     options: dict[str, Any] = {} if grouping == "auto" else {"grouping": grouping}
 
     if "groupDurationUs" in case:
         options["group_duration_us"] = int(case["groupDurationUs"])
 
     # Left out for "auto", so the cases hold for the default.
-    writer: FrameWriter[Audio] = FrameWriter(track, stale=lambda _: late, **options)
-    unsent: list[int] = []
+    writer: FrameWriter[Audio] = FrameWriter(
+        track, stale=lambda frame: case["frames"][frame.payload[0]].get("stale", False), **options
+    )
+    writes: list[asyncio.Future[FrameOutcome]] = []
 
     for index, vector in enumerate(case["frames"]):
-        late = vector.get("stale", False)
         timestamp = int(vector["timestampUs"]) if "timestampUs" in vector else None
         frame = Audio(
             bytes([index]),
@@ -266,8 +268,17 @@ async def test_keyframe_vector(grouping: Any, case: dict[str, Any]) -> None:
             discontinuity=vector.get("discontinuity", False),
         )
 
-        if (await writer.write(frame)).kind != "sent":
-            unsent.append(index)
+        writes.append(asyncio.ensure_future(writer.write(frame)))
+
+        if not unawaited:
+            await writes[-1]
+
+    if unawaited:
+        await track.blocked.wait()
+        assert writer.backlog == len(writes) - 1
+        gate.set()
+
+    unsent = [index for index, outcome in enumerate(await asyncio.gather(*writes)) if outcome.kind != "sent"]
 
     assert [
         {

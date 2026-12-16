@@ -2480,6 +2480,10 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   100 ms) past it. Such audio goes out in the same 100 ms groups as under duration grouping. From
   the first delta on, the writer behaves exactly as under keyframe grouping, so video is grouped
   one GOP to a group, however short its GOPs, and every group starts with a keyframe.
+  - What counts is the order of the `write` calls, not when each frame's turn comes. A keyframe
+    written before the first delta and still waiting in the backlog when the delta is written is
+    grouped, and dropped when stale, as one before any delta. The backlog's bound and what a full
+    backlog drops change at once, with the `write` call that brings the delta.
   - A keyframe opens a group as always when none is open or the open one was ended under it (a
     demand change), when the track moved to another generation, when it is flagged as following a
     discontinuity, and when it or the group's first frame has no media time. So audio without

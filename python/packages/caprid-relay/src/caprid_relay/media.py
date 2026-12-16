@@ -456,7 +456,8 @@ class FrameWriter(Generic[F]):
         self._grouping: Grouping = grouping
         self._keyframes = grouping in ("auto", "keyframe")
         # Under "auto", whether a delta has been handed over. Until then no frame depends on another and keyframes
-        # share groups; from then on the writer is exactly one under keyframe grouping.
+        # share groups; from then on the writer is exactly one under keyframe grouping. Each frame is grouped by
+        # what this was when it was written: a keyframe may still be waiting when the first delta comes.
         self._deltas = grouping != "auto"
         self._group_duration_us = group_duration_us if group_duration_us is not None else DEFAULT_GROUP_DURATION_US
         # Duration grouping and "auto": the media time of the open group's first frame, NaN when unknown.
@@ -628,6 +629,8 @@ class FrameWriter(Generic[F]):
             if self._max_backlog is None:
                 self._max_backlog = _DEFAULT_BACKLOG["keyframe"]
 
+        deltas = self._deltas
+
         if self._busy:
             if self._max_backlog is not None and len(self._backlog) >= self._max_backlog:
                 dropped = self._overflow(frame)
@@ -674,7 +677,7 @@ class FrameWriter(Generic[F]):
             gap, self._gap_next = self._gap_next, False
 
         try:
-            return await self._take_turn(frame, gap=gap)
+            return await self._take_turn(frame, gap=gap, deltas=deltas)
         finally:
             rate, self._frame_rate_due = self._frame_rate_due, None
             self._next_turn()
@@ -844,7 +847,7 @@ class FrameWriter(Generic[F]):
 
     # ------------------------------------------------------------------ one frame's turn
 
-    async def _take_turn(self, frame: F, *, gap: bool = False) -> FrameOutcome:
+    async def _take_turn(self, frame: F, *, gap: bool, deltas: bool) -> FrameOutcome:
         if self._closed:
             # The turn was handed over before close() ran but this frame had not started: it is part of the backlog.
             return FrameOutcome("dropped")
@@ -874,17 +877,17 @@ class FrameWriter(Generic[F]):
         self._key_opening = frame.key
 
         try:
-            return await self._write_into_gop(frame, gap)
+            return await self._write_into_gop(frame, gap=gap, deltas=deltas)
         finally:
             self._key_opening = False
 
     # ------------------------------------------------------------------ keyframe grouping
 
-    async def _write_into_gop(self, frame: F, gap: bool) -> FrameOutcome:
+    async def _write_into_gop(self, frame: F, *, gap: bool, deltas: bool) -> FrameOutcome:
         epoch = self._drop_epoch
 
         try:
-            return await self._map_into_gop(frame, epoch, gap)
+            return await self._map_into_gop(frame, epoch, gap=gap, deltas=deltas)
         except BaseException as error:
             if self._drop_epoch != epoch and not isinstance(error, asyncio.CancelledError):
                 # The backlog overflowed while this frame was in flight and its group was reset for it.
@@ -899,7 +902,7 @@ class FrameWriter(Generic[F]):
             self._need_keyframe()
             raise
 
-    async def _map_into_gop(self, frame: F, epoch: int, gap: bool) -> FrameOutcome:
+    async def _map_into_gop(self, frame: F, epoch: int, *, gap: bool, deltas: bool) -> FrameOutcome:
         if self._group is not None and self._group.closed:
             # The write slot ended the group when relay demand changed (before the demand watch may
             # have run): the GOP in progress cannot continue. A keyframe here is the recovery.
@@ -911,7 +914,7 @@ class FrameWriter(Generic[F]):
         stale = self._stale(frame)
         reset: int | None = None
 
-        if not self._deltas:
+        if not deltas:
             # Nothing depends on the frames lost: the open group stands. Deltas that come after a late keyframe do.
             if stale:
                 self._recovering = True
@@ -936,7 +939,7 @@ class FrameWriter(Generic[F]):
             self._recovering = False
             self._dropping = False
 
-        if frame.key and not self._joins_keys(frame):
+        if frame.key and (deltas or not self._joins_keys(frame)):
             previous = self._group.group_id if self._group is not None else None
             failure = await self._end_group()
 
@@ -1055,8 +1058,8 @@ class FrameWriter(Generic[F]):
         return FrameOutcome("sent", group_id=group.group_id)
 
     def _joins_keys(self, frame: F) -> bool:
-        """``"auto"``: whether a keyframe joins the open group: no delta has come, and it does not span the duration."""
-        if self._deltas or not _reaching(self._group) or frame.discontinuity:
+        """``"auto"``, before any delta: whether a keyframe joins the open group, which spans less than the duration."""
+        if not _reaching(self._group) or frame.discontinuity:
             return False
 
         time_us = _media_time_us(frame)

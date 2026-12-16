@@ -1,5 +1,5 @@
 {
-  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector. keyframeCases does the same for each of its groupings (groupDurationUs applies to 'auto' only): a frame is a keyframe unless key is false, stale marks one the writer's stale predicate rejects, end says whether a group was FINed, reset or still open after the last write, and unsent lists the frames whose outcome was not sent. frameRates drives one frame writer with the case's grouping (default 'frame') and groupDurationUs, if given, under a clock the test sets: each run writes count frames, the first at startMs and the rest everyMs apart, each written and awaited at its time, with that time as its media time. Every keyEvery-th frame of the case, from the first, is a keyframe (default 1: all of them). mediaTimes false leaves every media time out. warning is the one warning the writer gives, by the index across all runs of the frame whose group brought it and the groups a second it names; null when there is none.",
+  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector. keyframeCases does the same for each of its groupings (groupDurationUs applies to 'auto' only): a frame is a keyframe unless key is false, stale marks one the writer's stale predicate rejects, end says whether a group was FINed, reset or still open after the last write, and unsent lists the frames whose outcome was not sent. unawaited true writes every frame without awaiting the one before, while the transport holds up the first: the rest are all in the backlog when the last is written. frameRates drives one frame writer with the case's grouping (default 'frame') and groupDurationUs, if given, under a clock the test sets: each run writes count frames, the first at startMs and the rest everyMs apart, each written and awaited at its time, with that time as its media time. Every keyEvery-th frame of the case, from the first, is a keyframe (default 1: all of them). mediaTimes false leaves every media time out. warning is the one warning the writer gives, by the index across all runs of the frame whose group brought it and the groups a second it names; null when there is none.",
   "cases": [
     {
       "name": "20 ms Opus at the default 100 ms: five frames a group, the fifth FINs it at once",
@@ -457,6 +457,52 @@
         {"frames": [4], "end": "open"}
       ],
       "unsent": [2, 3]
+    },
+    {
+      "name": "keyframes still waiting when the first delta is written: they join, and the keyframe after it opens a group",
+      "groupings": ["auto"],
+      "unawaited": true,
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000", "key": false},
+        {"timestampUs": "80000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3], "end": "fin"},
+        {"frames": [4], "end": "open"}
+      ]
+    },
+    {
+      "name": "a stale keyframe still waiting when the first delta is written: the group stays open",
+      "groupings": ["auto"],
+      "unawaited": true,
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000", "stale": true},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000", "key": false}
+      ],
+      "groups": [
+        {"frames": [0, 2, 3], "end": "open"}
+      ],
+      "unsent": [1]
+    },
+    {
+      "name": "a discontinuity on a keyframe still waiting when the first delta is written: the group is FINed",
+      "groupings": ["auto"],
+      "unawaited": true,
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000", "discontinuity": true},
+        {"timestampUs": "60000", "key": false}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2, 3], "end": "open"}
+      ]
     }
   ],
   "frameRates": [
