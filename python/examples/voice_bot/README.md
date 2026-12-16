@@ -25,29 +25,30 @@ connection one field below `<namespace>/bot`, and the page plays the newest one.
 Start the bot, then the page (in another terminal), with the same namespace:
 
 ```sh
-RELAY_TOKEN=... mise run python:example:voice-bot -- --namespace acme/voice-bot
-RELAY_TOKEN=... mise run ts:example:voice-bot -- --namespace acme/voice-bot
+RELAY_TOKEN=... mise run python:example:voice-bot -- --namespace demo/voice-bot
+RELAY_TOKEN=... mise run ts:example:voice-bot -- --namespace demo/voice-bot
 ```
 
 Open http://127.0.0.1:8320/ in Chromium, press **Talk**, say something and pause. The bot answers
-about 0.7 s after you stop. Talk while it answers and it goes quiet. Replace `acme/voice-bot` with a namespace your token can
-publish and subscribe in. Without `--namespace`, both sides default to `RELAY_NAMESPACE_PREFIX` (or
-`relay-sdk-example`) plus `voice-bot`, for example `relay-sdk-example/voice-bot`. Either side can start first, and the bot keeps waiting for
-the page across reloads. If the bot's connection drops, it reconnects as a new generation and the
+about 0.7 s after you stop. Talk while it answers and it goes quiet. Replace `demo/voice-bot` with a
+namespace of your own. It is relative to your token's root, unless `RELAY_URL` or `--url` names a bare
+host. Without `--namespace`, both sides default to `RELAY_NAMESPACE_PREFIX` (or `relay-sdk-example`)
+plus `voice-bot`, for example `relay-sdk-example/voice-bot`. Either side can start first, and the bot
+keeps waiting for the page across reloads. If the bot's connection drops, it reconnects as a new generation and the
 page switches to it, so the bot answers the next thing you say.
 
 | Flag | Meaning |
 | --- | --- |
 | `--namespace` | The conversation. The page publishes at `<namespace>/user` and the bot one generation below `<namespace>/bot` |
 | `--threshold` | Speech is louder than this, in dBFS (default -45). Raise it in a noisy room |
-| `--url` | Relay endpoint (default `RELAY_URL` or `https://relay.mux.global`) |
-| `--room` | Fields appended to the `--url` path with `room_endpoint`, such as your token's root on the bare host. `--namespace` is then relative to them. The page's `--room` must match |
+| `--url` | Relay endpoint (default `RELAY_URL`, or `https://relay.mux.global` at your token's root) |
+| `--room` | Fields appended to the `--url` path with `room_endpoint`, or with no URL to the bare default relay, where they must start with your token's root. `--namespace` is then relative to them. The page's `--room` must match |
 
 The bot's output shows each turn:
 
 ```text
-publishing       bot=acme/voice-bot/bot/0mw40kc9g3qh6
-listening        user=acme/voice-bot/user
+publishing       bot=demo/voice-bot/bot/0mw40kc9g3qh6
+listening        user=demo/voice-bot/user
 user subscribed
 heard speech
 utterance        ms=1520
@@ -61,7 +62,7 @@ After a dropped connection, it logs the error and the new generation, then carri
 
 ```text
 reconnecting     error=RelayError: QUIC connection terminated: Idle timeout (code 0x1)
-publishing       bot=acme/voice-bot/bot/0mw40kq2jrg7q
+publishing       bot=demo/voice-bot/bot/0mw40kq2jrg7q
 ```
 
 ### Without mise
@@ -71,7 +72,7 @@ imports:
 
 ```sh
 uv add caprid-relay "caprid-moq-media[opus]" numpy   # or: pip install caprid-relay "caprid-moq-media[opus]" numpy
-RELAY_TOKEN=... uv run python bot.py --namespace acme/voice-bot
+RELAY_TOKEN=... uv run python bot.py --namespace demo/voice-bot
 ```
 
 `caprid-relay` includes the native QUIC transport. The `opus` extra installs PyAV, whose wheels bundle

@@ -1,7 +1,7 @@
 # Relay example: serve a folder of recordings on demand
 
 Start with the [JavaScript quickstart](../../GUIDE.md#first-round-trip) for runtime requirements and endpoint and
-credential setup. The default endpoint is `https://relay.mux.global`. Every mode that connects needs an authorized
+credential setup. The default endpoint is `https://relay.mux.global` at your token's root. Every mode that connects needs an authorized
 Relay JWT, from `RELAY_TOKEN` or a hidden prompt; the example never logs it or writes it to disk.
 
 [serve-dir.mjs](serve-dir.mjs) makes every MP4 under a folder readable over MoQ without uploading it and without
@@ -20,7 +20,7 @@ cd ts && pnpm build && pnpm --filter @caprid/relay-quic build:native
 Then, from `ts/`:
 
 ```sh
-node examples/vod-folder/serve-dir.mjs /srv/videos --room <your token root> --prefix vod/library
+node examples/vod-folder/serve-dir.mjs /srv/videos --prefix vod/library
 node examples/vod-folder/serve-dir.mjs /srv/videos --prefix vod/library --print-addresses   # no connection
 ```
 

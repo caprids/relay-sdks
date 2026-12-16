@@ -7,6 +7,13 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+- Examples: with only `RELAY_TOKEN` set, the mux-global, vod, vod-folder and voice bot examples connect at your token's
+  root. They used to dial the bare default relay, which refused their namespaces or left the room empty. `RELAY_URL`
+  and `--url` work as before. If you run one without either and give it a namespace that starts with your token's root,
+  drop the root from it: it would now nest below the root, and miss a peer that still connects to a bare `RELAY_URL`.
+- Examples: the WebCodecs and voice bot pages connect over WebSocket in Safari, and fall back to it where WebTransport
+  is missing or cannot connect. `?websocket` forces it on both, and their logs name the transport.
+
 ## 0.11.1
 
 - `@caprid/relay`: a frame writer now warns once when it sends more than 20 single-frame groups a second for three
