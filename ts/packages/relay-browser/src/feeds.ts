@@ -57,10 +57,13 @@ function audioChoice(track: MsfAudioCatalogTrack): AudioChoice | undefined {
   }
 }
 
-/** A feed's name from its tracks: the label they share, else the feed their names say, else `undefined`. */
-function feedName(tracks: readonly MsfCatalogTrack[]): string | undefined {
+/**
+ * A feed's name: the label its render group's tracks share, else the feed the names of its played `tracks` say, else
+ * `undefined`.
+ */
+function feedName(group: readonly MsfCatalogTrack[], tracks: readonly MsfCatalogTrack[]): string | undefined {
   // A publisher may label each track for itself ("1080p", "English"): such labels name no feed.
-  const labels = new Set(tracks.map((track) => track.label).filter(Boolean));
+  const labels = new Set(group.map((track) => track.label).filter(Boolean));
   if (labels.size === 1) return [...labels][0];
   return tracks.map((track) => feedOfTrackName(track.name)).find((name) => name !== undefined);
 }
@@ -72,15 +75,19 @@ function feedName(tracks: readonly MsfCatalogTrack[]): string | undefined {
  * {@link feedOfTrackName}), else `group-<renderGroup>`, and a name already taken gets its render group appended.
  */
 export function feedsOf(tracks: readonly MsfCatalogTrack[]): FeedLayout[] {
-  const byGroup = new Map<number | undefined, { video?: MsfVideoCatalogTrack[]; audio?: MsfAudioCatalogTrack }>();
+  const byGroup = new Map<
+    number | undefined,
+    { all: MsfCatalogTrack[]; video?: MsfVideoCatalogTrack[]; audio?: MsfAudioCatalogTrack }
+  >();
   for (const set of groupMsfTracks(tracks)) {
     const media = set.tracks.filter((track) => track.kind === 'video' || track.kind === 'audio');
     if (media.length === 0) continue;
     let feed = byGroup.get(set.renderGroup);
     if (!feed) {
-      feed = {};
+      feed = { all: [] };
       byGroup.set(set.renderGroup, feed);
     }
+    feed.all.push(...media);
     const video = media.filter((track): track is MsfVideoCatalogTrack => track.kind === 'video');
     if (video.length > 0 && !feed.video) feed.video = video;
     // The first audio track a decoder can be configured for: an alternate the browser cannot play does not hide the next.
@@ -91,10 +98,10 @@ export function feedsOf(tracks: readonly MsfCatalogTrack[]): FeedLayout[] {
   }
   const feeds: FeedLayout[] = [];
   const taken = new Set<string>();
-  for (const [renderGroup, { video = [], audio }] of byGroup) {
+  for (const [renderGroup, { all, video = [], audio }] of byGroup) {
     if (video.length === 0 && !audio) continue;
     const group = renderGroup ?? feeds.length;
-    let name = feedName([...video, ...(audio ? [audio] : [])]) ?? `group-${group}`;
+    let name = feedName(all, [...video, ...(audio ? [audio] : [])]) ?? `group-${group}`;
     while (taken.has(name)) name = `${name}-${group}`;
     taken.add(name);
     feeds.push({

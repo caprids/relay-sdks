@@ -1051,8 +1051,8 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
         if (lane?.info) tracks.push({ ...lane.info, name: lane.stats.track as string });
       }
     }
-    // Before the first catalog there is nothing to say. After it, an empty one says the last feed left.
-    if (tracks.length === 0 && !catalogOpen) return;
+    // An empty catalog says the last feed left. While feeds have yet to learn their decoding there is nothing to say.
+    if (tracks.length === 0 && !catalogOpen && feeds.size > 0) return;
     catalogOpen = true;
     catalog.update((namespace) => buildMsfCatalog({ namespace, media: tracks }));
   };

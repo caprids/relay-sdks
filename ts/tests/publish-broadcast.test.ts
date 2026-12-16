@@ -927,6 +927,16 @@ describe('several feeds', () => {
     await until(() => listed()[0] === 'screen-video', 'a feed again');
   });
 
+  it('says so in an empty catalog too when the last feed leaves before the first one', async () => {
+    const { publisher, listed, catalogs } = setup();
+    const broadcast = start(publishBroadcast(publisher, { video: null }));
+    await broadcast.removeFeed('main');
+    await until(() => catalogs().length > 0, 'the empty catalog');
+    expect(listed()).toEqual([]);
+    await broadcast.close();
+    expect(decode(catalogs().at(-1) as Uint8Array)).toHaveProperty('isComplete', true);
+  });
+
   it('refuses a bad feed name, one in use, and a feed it cannot publish, registering nothing', async () => {
     const { publisher } = setup();
     const broadcast = start(publishBroadcast(publisher, { video: camera() }));

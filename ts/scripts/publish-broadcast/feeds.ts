@@ -28,9 +28,15 @@ const CAMERA = { width: 320, height: 180, hue: 0, pitchHz: 600 };
 // No larger: in headless Chromium without a GPU, canvas draws of a 1280x720 picture block the page for up to a quarter
 // of a second now and then, with one feed as with two, and freeze both pictures.
 const SCREEN = { width: 640, height: 360, hue: 240, pitchHz: 2_400 };
-/** The bursts' spacing and length, in seconds. */
-const BURST_EVERY = 0.5;
+/**
+ * When burst `n` sounds and for how long, in seconds. The spacing is irregular, so bursts heard whole bursts late do not
+ * look on time.
+ */
 const BURST_LENGTH = 0.1;
+const BURST_OFFSETS = [0, 0.25, 0.1, 0.05, 0.3, 0.2, 0.15];
+const burstAt = (n: number) => n * 0.5 + (BURST_OFFSETS[n % BURST_OFFSETS.length] as number);
+/** The longest lag told apart: the offsets repeat after 3.5 s. */
+const MAX_LAG_MS = 2_500;
 
 /** One feed's frames in a phase. */
 export interface FeedPhase {
@@ -111,6 +117,31 @@ async function tapOutput(context: AudioContext, onOnset: (index: number, atMs: n
   Object.defineProperty(context, 'destination', { value: mix });
 }
 
+/**
+ * How long after their capture bursts were heard, given when they were, both in ms, from the first burst's capture. Which
+ * burst the first onset is is unknown, so each candidate's lateness is tried on them all, and the one that puts every
+ * onset nearest a burst is right.
+ */
+export function burstLag(onsets: readonly number[]): number | undefined {
+  const [first] = onsets;
+  if (first === undefined) return undefined;
+  /** How long after the burst nearest to `at - lag` each onset is. */
+  const latenesses = (lag: number) =>
+    onsets.map((at) => {
+      const around = Math.max(0, Math.round((at - lag) / 500));
+      const near = [around - 1, around, around + 1].filter((n) => n >= 0).map((n) => at - burstAt(n) * 1000);
+      return near.reduce((best, each) => (Math.abs(each - lag) < Math.abs(best - lag) ? each : best));
+    });
+  let best: { lag: number; error: number } | undefined;
+  for (let n = 0; burstAt(n) * 1000 <= first; n++) {
+    const lag = first - burstAt(n) * 1000;
+    if (lag > MAX_LAG_MS) continue;
+    const error = latenesses(lag).reduce((sum, each) => sum + Math.abs(each - lag), 0);
+    if (!best || error < best.error) best = { lag, error };
+  }
+  return best && median(latenesses(best.lag));
+}
+
 /** A canvas over or under the other, and what it showed. */
 function screenOf(style: string, source: { width: number; hue: number }) {
   const canvas = document.createElement('canvas');
@@ -160,7 +191,8 @@ export async function runFeedsScenario(options: ScenarioOptions) {
       const gate = new GainNode(captureContext, { gain: 0 });
       const out = captureContext.createMediaStreamDestination();
       tone.connect(gate).connect(out);
-      for (let time = firstBurst; time < firstBurst + 9 * (phaseMs / 1000) + 60; time += BURST_EVERY) {
+      for (let n = 0; n < 2 * (9 * (phaseMs / 1000) + 60); n++) {
+        const time = firstBurst + burstAt(n);
         gate.gain.setValueAtTime(0.4, time);
         gate.gain.setValueAtTime(0, time + BURST_LENGTH);
       }
@@ -201,12 +233,9 @@ export async function runFeedsScenario(options: ScenarioOptions) {
     const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
     await context.resume();
     closers.push(() => context.close());
-    // How long after its capture each burst was heard: the latest burst captured before the onset.
-    const heard: { index: number; atMs: number; lagMs: number }[] = [];
+    const heard: { index: number; atMs: number; sinceFirst: number }[] = [];
     await tapOutput(context, (index, atMs) => {
-      const firstMs = contextToPage(captureContext, firstBurst);
-      const every = BURST_EVERY * 1000;
-      heard.push({ index, atMs, lagMs: (((atMs - firstMs) % every) + every) % every });
+      heard.push({ index, atMs, sinceFirst: atMs - contextToPage(captureContext, firstBurst) });
     });
     // Picture-in-picture: the screen fills the page, and the camera sits in its corner.
     const large = screenOf('inset: 0; width: 100%; height: 100%; object-fit: contain', SCREEN);
@@ -255,14 +284,13 @@ export async function runFeedsScenario(options: ScenarioOptions) {
           longestGapMs = Math.max(longestGapMs, atMs - previous);
           previous = atMs;
         }
+        const onsets = heard.filter((onset) => onset.index === index && onset.atMs >= startedAt);
         return {
           shown: inPhase.length,
           longestGapMs: Math.round(longestGapMs),
           rightPicture: view.rightPicture(),
           videoLagMs: median(inPhase.map(({ lagMs }) => lagMs)),
-          audioLagMs: median(
-            heard.filter((onset) => onset.index === index && onset.atMs >= startedAt).map(({ lagMs }) => lagMs),
-          ),
+          audioLagMs: burstLag(onsets.map(({ sinceFirst }) => sinceFirst)),
         };
       };
       const main = measure(inset, 0);

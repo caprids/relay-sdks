@@ -727,6 +727,9 @@ describe('watchBroadcast without a relay', () => {
           // A name already taken gets the render group, until it is free.
           entry('two', 4, 'Overhead view-5'),
           entry('three', 5, 'Overhead view'),
+          // Alternates the viewer does not play count: the name does not depend on which comes first.
+          { role: 'audio', name: 'talk-audio', renderGroup: 6, altGroup: 6, label: 'English' },
+          { role: 'audio', name: 'talk-audio-2', renderGroup: 6, altGroup: 6, label: 'French' },
         ],
       }),
     );
@@ -736,6 +739,7 @@ describe('watchBroadcast without a relay', () => {
       'doc',
       'Overhead view-5',
       'Overhead view-5-5',
+      'talk',
     ]);
   });
 

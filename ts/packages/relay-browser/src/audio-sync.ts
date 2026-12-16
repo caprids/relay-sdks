@@ -17,6 +17,8 @@ const SLOW_UNTIL_US = 5_000;
 const SLOW_RATE = 0.97;
 /** A follower gets frames this much before its jitter target needs them: one Opus frame, the spacing of releases. */
 const RELEASE_MARGIN_US = 20_000;
+/** Reports release waiting frames. This is for when they stop: the leader went quiet, and no other input has begun. */
+const RELEASE_CHECK_MS = 500;
 
 /** The parts of an audio input that keep it on the clock. */
 export type SyncedAudioInput = Pick<AudioPlayerInput, 'push' | 'playbackRate' | 'playoutLeadUs'>;
@@ -65,6 +67,18 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
     }
   };
 
+  const releaseAll = () => {
+    for (const member of members) release(member);
+  };
+  let check: ReturnType<typeof setTimeout> | undefined;
+  const checkLater = () => {
+    check ??= setTimeout(() => {
+      check = undefined;
+      releaseAll();
+      if ([...members].some(({ input, waiting }) => input && waiting.length > 0)) checkLater();
+    }, RELEASE_CHECK_MS);
+  };
+
   const setRate = (member: Member, rate: number) => {
     if (member.input && member.input.playbackRate !== rate) member.input.playbackRate = rate;
   };
@@ -101,13 +115,14 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
             if (leader === member) clock.reportAudio(timestampUs, atUs);
             // Reports come from the audio thread, so they release frames on time in a hidden tab too, where timers
             // do not.
-            for (const other of members) release(other);
+            releaseAll();
           },
           stopAudio() {
             members.delete(member);
             if (leader !== member) return;
             leader = undefined;
             clock.stopAudio();
+            releaseAll();
           },
         },
         attach(input) {
@@ -116,6 +131,7 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
         push(frame) {
           member.waiting.push(frame);
           release(member);
+          if (member.waiting.length > 0) checkLater();
         },
         reset() {
           member.waiting.length = 0;

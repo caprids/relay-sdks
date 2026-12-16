@@ -2946,7 +2946,7 @@ runs both halves in two tabs on the Relay (`ts/scripts/test-webcodecs-page.mjs`)
   registers its tracks. The catalog lists the feed once every kind with a track knows its decoder configuration, or 2 s
   after it was added with what is known. `removeFeed(name)` updates the catalog and presence, then stops the feed's
   encoders and capture and closes its tracks. Removing a feed that is not there does nothing. The last feed can be
-  removed: the catalog then lists no tracks, without `isComplete`. A removed feed's `replace` rejects. A feed added again
+  removed: the catalog then lists no tracks, without `isComplete`, even when it had not been published yet. A removed feed's `replace` rejects. A feed added again
   under its name publishes on the next revision of each track name, even while the old tracks still close.
 - A feed that cannot go on (a track the browser cannot encode, or three encoder errors with no output between them) is
   removed and reported as `feed-failed` while the broadcast has other feeds, and ends the broadcast when it is the only
@@ -3015,7 +3015,7 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   move to a newer generation changes no want. A catalog whose groups arrive out of order does not undo a newer one.
 - Feeds are the catalog's render groups that list a video or an audio track with a codec, in catalog order. A feed's
   renditions are its first video alternate group; its audio is its first audio track a decoder can be configured for.
-  A feed takes its name from the non-empty `label` its labelled tracks all have, else from its tracks' names (`video`,
+  A feed takes its name from the non-empty `label` that all labelled media tracks of its render group have, played or not, else from its tracks' names (`video`,
   `audio` and their renditions and revisions are `main`'s; `F-video` and `F-audio` are `F`'s), else it is
   `group-<render group>`. A name another feed has taken gets `-<render group>` appended.
 - A catalog update that adds or drops feeds is one `feeds` event with `feeds`, `added` and `removed`, after each dropped
@@ -3023,7 +3023,8 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   tracks changed to their next revision within one update keeps playing on the new tracks.
 - All feeds play on one playout clock, reset when the first of them starts to play. One audio input leads it: the first
   to report, until it is removed or quiet for the clock's audio timeout. Another input's frames wait until they are no
-  more than its `playoutLeadUs` and 20 ms ahead of the position, or are further ahead than the target latency. It plays
+  more than its `playoutLeadUs` and 20 ms ahead of the position, or are further ahead than the target latency, or no
+  input leads. It plays
   at rate 0.97 from more than 20 ms ahead until less than 5 ms ahead, and takes the lead after 500 ms of reports
   more than 40 ms behind (`ts/tests/audio-sync.test.ts`).
 - `play` wants the selected rendition (the first listed by default) with `mediaSubscribeParameters('video')` and a

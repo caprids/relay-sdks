@@ -3,7 +3,7 @@
  * are stand-ins that keep what they are given; the test makes the reports a worklet would.
  */
 import { type AudioPlayerFrame, createPlayoutClock } from '@caprid/moq-media';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createAudioSync } from '../packages/relay-browser/src/audio-sync.js';
 
 function setup() {
@@ -102,6 +102,29 @@ it('passes everything on once nothing leads, and drops what waits at a restart',
   clock.reset();
   tab.push(2_000_000);
   expect(tab.pushed).toEqual([1_500_000, 1_520_000, 2_000_000]);
+});
+
+it('releases what waits when the leader leaves, or goes quiet before the follower has played', () => {
+  vi.useFakeTimers();
+  try {
+    const { join, advance } = setup();
+    const voice = join();
+    const tab = join();
+    voice.report(1_000_000);
+    tab.push(1_500_000);
+    voice.member.clock.stopAudio();
+    expect(tab.pushed).toEqual([1_500_000]);
+    const quiet = join();
+    quiet.report(1_000_000);
+    tab.push(1_700_000);
+    expect(tab.pushed).toEqual([1_500_000]);
+    advance(600_000);
+    vi.advanceTimersByTime(600);
+    expect(tab.pushed).toEqual([1_500_000, 1_700_000]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('slows a follower that is ahead until it is level', () => {
