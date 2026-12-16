@@ -3,7 +3,7 @@
 Start with the [Python quickstart](../../README.md#first-round-trip) for runtime requirements and
 endpoint and credential setup, then [the full demo](../../README.md#run-the-full-demo-from-a-checkout)
 for a fresh checkout and a one-object round trip. The default
-endpoint is `https://relay.mux.global`. Use `--url` or `RELAY_URL` for another deployment. Both
+endpoint is `https://relay.mux.global` at your token's root. Use `--url` or `RELAY_URL` for another deployment. Both
 operations need an authorized Relay JWT.
 
 [demo.py](demo.py) is the complete SDK example, with imports, a matching namespace and track, byte
@@ -57,8 +57,15 @@ reconnects, until the requested objects arrive or the run's deadline passes.
 
 ## Run it
 
-After [the full demo's setup](../../README.md#run-the-full-demo-from-a-checkout), run these commands from the repository root. The prompts ask for your
-deployment's real values:
+After [the full demo's setup](../../README.md#run-the-full-demo-from-a-checkout), run these commands from the repository root. A token is all the demo needs. This publishes and receives
+five objects on a fresh namespace below your token's root:
+
+```sh
+RELAY_TOKEN=... mise run python:example:mux-global
+```
+
+To choose the endpoint and the namespace, use the options. The prompts ask for your deployment's real
+values:
 
 ```sh
 read -r -p 'Relay HTTPS endpoint: ' RELAY_URL
@@ -94,14 +101,14 @@ mise run python:example:mux-global -- --help
 ```
 
 - `--mode`: `both` (default), `publish`, or `subscribe`.
-- `--url`: defaults to `RELAY_URL` or the bare host `https://relay.mux.global`. Prefer an endpoint
-  whose path is your token's root, such as `https://relay.mux.global/acme/rooms/42`.
+- `--url`: defaults to `RELAY_URL`, or with neither to `https://relay.mux.global` at your token's root.
+  Give another endpoint your token's root as its path, as in `https://ord.relay.mux.global/acme/rooms/42`.
 - `--room`: slash-separated fields that `room_endpoint` appends to the `--url` path, such as your
   token's root on the bare host (`--room acme/rooms/42`). `--namespace` is then relative to them. The
   demo refuses fields that a URL path cannot carry unchanged
   ([room-rooted endpoints](../../../spec/behavior.md#room-rooted-endpoints)).
-- `--namespace`: slash-separated fields, relative to the `--url` path. On the bare host, include the
-  token's root prefix ([namespaces](../../../spec/behavior.md#subscribing)). Without this option, the
+- `--namespace`: slash-separated fields, relative to the endpoint's path. If you pass a bare host as `--url`,
+  include the token's root prefix ([namespaces](../../../spec/behavior.md#subscribing)). Without this option, the
   demo appends a random field to `RELAY_NAMESPACE_PREFIX` (or `relay-sdk-example`). The token must
   still authorize that generated namespace. Use a fixed matching namespace for two processes.
 - `--track`: `ticker` by default.

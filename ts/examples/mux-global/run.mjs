@@ -27,7 +27,8 @@ const built = [
 ];
 const usage = `Usage: node examples/mux-global/run.mjs [options]
 
-  --url <https url>      Relay endpoint (default RELAY_URL or https://relay.mux.global)
+  --url <https url>      Relay endpoint (default RELAY_URL, or the default relay at the
+                         token's root)
   --room <a/b/c>         Root --url at these slash-separated fields with roomEndpoint, such as the
                          token's root on the bare host; --namespace is then relative to them
   --namespace <a/b/c>    Namespace, slash-separated, relative to the --url path (on the bare
@@ -85,9 +86,13 @@ const { nativeQuicTransport } = await import('@caprid/relay-quic');
 const { runDemo } = await import('./demo.js');
 const { DEFAULT_ENDPOINT, roomEndpoint } = await import('@caprid/relay');
 
-const endpoint = new URL(args.url ?? process.env.RELAY_URL ?? DEFAULT_ENDPOINT);
-if (endpoint.protocol !== 'https:') fail('--url must be an https URL');
-if (endpoint.searchParams.has('jwt')) fail('Supply the token via RELAY_TOKEN or the prompt, not inside --url');
+// Undefined, with no --url and no RELAY_URL, has the SDK root its default endpoint at the token's root.
+const url = args.url ?? process.env.RELAY_URL;
+if (url !== undefined) {
+  const endpoint = new URL(url);
+  if (endpoint.protocol !== 'https:') fail('--url must be an https URL');
+  if (endpoint.searchParams.has('jwt')) fail('Supply the token via RELAY_TOKEN or the prompt, not inside --url');
+}
 if (!['both', 'publish', 'subscribe'].includes(args.mode)) fail('--mode must be both, publish, or subscribe');
 const namespace = (
   args.namespace ?? `${process.env.RELAY_NAMESPACE_PREFIX ?? 'relay-sdk-example'}/${randomUUID().slice(0, 8)}`
@@ -97,7 +102,7 @@ const namespace = (
 if (namespace.length === 0) fail('--namespace must contain at least one field');
 if (!args.track) fail('--track must not be empty');
 const config = {
-  url: endpoint.href,
+  url,
   namespace,
   track: args.track,
   mode: args.mode,
@@ -108,7 +113,7 @@ const config = {
 
 if (args.room !== undefined) {
   try {
-    config.url = roomEndpoint(config.url, args.room.split('/').filter(Boolean));
+    config.url = roomEndpoint(url ?? DEFAULT_ENDPOINT, args.room.split('/').filter(Boolean));
   } catch (error) {
     fail(`--room: ${error.message}`);
   }

@@ -4,8 +4,8 @@
  * their presence and plays each of them with `watchBroadcast`. Both sides run on supervised connections, so a dropped
  * one comes back with nothing to do here. Watching starts on a click, or at once when the URL has `?watch`: without a
  * gesture the `AudioContext` starts suspended, so video plays and audio waits for the Sound click. serve.mjs puts the
- * endpoint, the room's namespace and, from RELAY_TOKEN, the token in `window.webcodecs`. `?websocket` connects over
- * WebSocket, which Safari needs.
+ * endpoint, the room's namespace and, from RELAY_TOKEN, the token in `window.webcodecs`. It connects over WebSocket
+ * in Safari, or with `?websocket`.
  */
 import { canvasRenderer } from '@caprid/moq-media';
 import { connectSupervisedPublisher, connectSupervisedSubscriber } from '@caprid/relay';
@@ -19,7 +19,7 @@ import {
   voiceConstraints,
   watchBroadcast,
 } from '@caprid/relay-browser';
-import { createWebSocketTransport } from '@caprid/relay-websocket';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 import { startTestPattern } from './test-pattern.js';
 
 declare global {
@@ -60,6 +60,18 @@ const say = (line: string) => {
   log.textContent = `${new Date().toLocaleTimeString()} ${line}\n${log.textContent}`;
 };
 const describe = (error: unknown) => (error instanceof Error ? `${error.name}: ${error.message}` : String(error));
+
+/**
+ * Safari's WebTransport stops receiving after some minutes, so Safari gets WebSocket, and so does every iOS browser,
+ * since they all run on Safari's engine. `?websocket` asks for it anywhere. Other browsers get WebTransport, with
+ * WebSocket where it is missing or cannot connect, as on a network that blocks UDP.
+ */
+const isSafari = /AppleWebKit\//.test(navigator.userAgent) && !/Chrom(e|ium)\//.test(navigator.userAgent);
+const createTransport =
+  isSafari || query.has('websocket')
+    ? createWebSocketTransport()
+    : withWebSocketFallback({ onFallback: ({ reason }) => say(`using WebSocket: WebTransport ${reason}`) });
+
 const connection = (side: string, signal: AbortSignal) => ({
   // With no URL, the SDK uses its default relay at the token's root.
   ...(url === undefined ? {} : { url }),
@@ -69,7 +81,7 @@ const connection = (side: string, signal: AbortSignal) => ({
     if (state === 'reconnecting') say(`${side} reconnecting${error === undefined ? '' : `: ${describe(error)}`}`);
     else if (state === 'live') say(`${side} connected`);
   },
-  ...(query.has('websocket') ? { createTransport: createWebSocketTransport() } : {}),
+  createTransport,
 });
 
 /** Run `release` steps in reverse, ignoring failures: what a stop or a failed start leaves to clean up. */
@@ -133,7 +145,7 @@ publishButton.addEventListener('click', async () => {
       onEvent: (event) => say(`publisher ${event.type}: ${event.kind}`),
     });
     release.push(() => broadcast.close());
-    say(`publishing as ${name.value}`);
+    say(`publishing as ${name.value} over ${publisher.framing}`);
 
     const tracks = { video: picture, audio: microphone };
     const showMuted = () => {
@@ -330,7 +342,7 @@ async function watch() {
       for (const tile of tiles.values()) tile.tick();
     }, 500);
     release.push(() => clearInterval(ticker));
-    say('watching the room');
+    say(`watching the room over ${subscriber.framing}`);
     await Promise.race([
       failed,
       aborted(stop.signal),

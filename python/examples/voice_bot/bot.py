@@ -502,7 +502,7 @@ async def run_bot(
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    url: str
+    url: str | None
     token: str
     namespace: list[str]
     threshold_dbfs: float
@@ -519,7 +519,11 @@ def read_token() -> str:
 
 def parse_args(argv: list[str]) -> Config:
     parser = argparse.ArgumentParser(description="A parrot voice bot: talk to it from the voice-bot page.")
-    parser.add_argument("--url", default=os.environ.get("RELAY_URL", DEFAULT_ENDPOINT), help="Relay endpoint")
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("RELAY_URL"),
+        help="Relay endpoint (default RELAY_URL, or the default relay at the token's root)",
+    )
     parser.add_argument(
         "--room",
         help="Root --url at these slash-separated fields with room_endpoint, such as the token's root on the "
@@ -536,15 +540,19 @@ def parse_args(argv: list[str]) -> Config:
         "--threshold", type=float, default=-45.0, help="Speech is louder than this, in dBFS (default -45)"
     )
     args = parser.parse_args(argv)
-    parts = urlsplit(args.url)
-    if parts.scheme != "https":
-        parser.error("--url must be an https URL")
-    if "jwt=" in parts.query:
-        parser.error("Supply the token via RELAY_TOKEN or the prompt, not inside --url")
-    url = args.url
+    # None, with no --url and no RELAY_URL, has the SDK root its default endpoint at the token's root.
+    url: str | None = args.url
+    if url is not None:
+        parts = urlsplit(url)
+        if parts.scheme != "https":
+            parser.error("--url must be an https URL")
+        if "jwt=" in parts.query:
+            parser.error("Supply the token via RELAY_TOKEN or the prompt, not inside --url")
     if args.room is not None:
         try:
-            url = room_endpoint(args.url, [field for field in args.room.split("/") if field])
+            url = room_endpoint(
+                DEFAULT_ENDPOINT if url is None else url, [field for field in args.room.split("/") if field]
+            )
         except (TypeError, ValueError) as error:
             parser.error(f"--room: {error}")
     namespace_text = args.namespace or f"{os.environ.get('RELAY_NAMESPACE_PREFIX', 'relay-sdk-example')}/voice-bot"

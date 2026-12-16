@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import itertools
+import json
 import math
 import os
 import sys
@@ -105,7 +107,7 @@ VERIFY_STARTUP_TIMEOUT = 10.0  # seconds the in-process viewer may wait for the 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Config:
-    url: str
+    url: str | None
     token: str
     namespace: list[str]
     input: Path | None
@@ -1526,12 +1528,24 @@ def report_verification(verified: Verified, log: Log) -> None:
     )
 
 
+def player_endpoint(config: Config) -> str:
+    """The endpoint the publisher dialed, for the player: with no URL, the default relay at the token's root."""
+    if config.url is not None:
+        return config.url
+
+    payload = config.token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    root = [field for field in claims["root"].split("/") if field]
+    return room_endpoint(DEFAULT_ENDPOINT, root) if root else DEFAULT_ENDPOINT
+
+
 def print_player_url(config: Config, log: Log) -> None:
-    redacted = compose_player_url(config.url, config.namespace, token="RELAY_TOKEN")
+    endpoint = player_endpoint(config)
+    redacted = compose_player_url(endpoint, config.namespace, token="RELAY_TOKEN")
     log("player url", {"src": redacted.replace("c4m=RELAY_TOKEN", "c4m=<RELAY_TOKEN>")})
 
     if config.show_token:
-        print(compose_player_url(config.url, config.namespace, token=config.token), flush=True)
+        print(compose_player_url(endpoint, config.namespace, token=config.token), flush=True)
     else:
         log("player url", {"hint": "pass --show-token to print the URL with your token filled in"})
 
@@ -1562,7 +1576,11 @@ def read_token() -> str:
 
 def parse_args(argv: list[str]) -> Config:
     parser = argparse.ArgumentParser(description="Stream live video to a Relay namespace for a Video.js MoQ player.")
-    parser.add_argument("--url", default=os.environ.get("RELAY_URL", DEFAULT_ENDPOINT), help="Relay endpoint")
+    parser.add_argument(
+        "--url",
+        default=os.environ.get("RELAY_URL"),
+        help="Relay endpoint (default RELAY_URL, or the default relay at the token's root)",
+    )
     parser.add_argument(
         "--room",
         help="Root --url at these slash-separated fields with room_endpoint, such as the token's root on the "
@@ -1611,15 +1629,19 @@ def parse_args(argv: list[str]) -> Config:
     parser.add_argument("--show-token", action="store_true", help="Print the player URL with the token filled in")
     args = parser.parse_args(argv)
 
-    parts = urlsplit(args.url)
-    if parts.scheme != "https":
-        parser.error("--url must be an https URL")
-    if "jwt=" in parts.query:
-        parser.error("Supply the token via RELAY_TOKEN or the prompt, not inside --url")
-    url = args.url
+    # None, with no --url and no RELAY_URL, has the SDK root its default endpoint at the token's root.
+    url: str | None = args.url
+    if url is not None:
+        parts = urlsplit(url)
+        if parts.scheme != "https":
+            parser.error("--url must be an https URL")
+        if "jwt=" in parts.query:
+            parser.error("Supply the token via RELAY_TOKEN or the prompt, not inside --url")
     if args.room is not None:
         try:
-            url = room_endpoint(args.url, [field for field in args.room.split("/") if field])
+            url = room_endpoint(
+                DEFAULT_ENDPOINT if url is None else url, [field for field in args.room.split("/") if field]
+            )
         except (TypeError, ValueError) as error:
             parser.error(f"--room: {error}")
 

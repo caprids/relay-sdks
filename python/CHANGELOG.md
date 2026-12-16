@@ -6,6 +6,10 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- Examples: with only `RELAY_TOKEN` set, the mux_global, voice_bot and videojs_stream examples connect at your token's
+  root. They used to dial the bare default relay, which refused their namespaces or left the room empty. `RELAY_URL`
+  and `--url` work as before. The player URL that `videojs_stream` prints has the root in it too.
+
 ## 0.9.0
 
 - **Breaking** (behavior), `caprid-relay`: audio now goes out in 100 ms groups instead of one group per frame. One

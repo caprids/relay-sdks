@@ -37,6 +37,11 @@ page holds the token. The server listens on the loopback interface only and neve
   gets `ended`. The roster then reports that the participant left. A viewer whose network stalls gets `stalled`
   instead. So does a viewer of a participant whose connection drops. The roster removes that participant's tile, and
   adds a new one when the participant is back.
+- **The transport.** `createTransport` in `page.ts` picks WebSocket in Safari, whose WebTransport
+  [stops receiving after some minutes](../../GUIDE.md#safari), and `withWebSocketFallback()` elsewhere, which moves to
+  WebSocket where WebTransport is missing or cannot connect. The check for Safari is the page's own. The log names the
+  transport each side connected over. Open the page with `?websocket` to force WebSocket. The link to open a watcher
+  keeps it.
 
 Both connections are supervised. When one drops, it comes back, and the page goes on publishing and watching.
 The page only logs it.
@@ -45,9 +50,7 @@ The page only logs it.
 
 - **Background tabs.** Browsers throttle timers in a background tab, and the package captures video on a timer.
   The video a hidden tab publishes can slow to about a frame a second. Its audio goes on.
-- **Safari.** Open the page with `?websocket`. Safari's WebTransport stops receiving after some minutes. An
-  application should pass `createWebSocketTransport()` in Safari, as the
-  [GUIDE](../../GUIDE.md#safari) explains.
+- **WebSocket.** Over WebSocket one lost packet holds up every track until TCP sends it again.
 
 ## Other starting points
 
@@ -60,3 +63,5 @@ The page only logs it.
 `mise run ts:test:webcodecs-page` opens two tabs on the page and clicks through it on the Relay
 (`RELAY_TOKEN`): mute and unmute, both tabs' connections dropped, and one participant leaving.
 `WEBCODECS_PAGE_BROWSER=firefox` runs it in Firefox, and `WEBCODECS_PAGE_WIRE=websocket` over WebSocket.
+With `WEBCODECS_PAGE_WIRE` set to `missing`, `blocked` or `safari`, the test checks that the page picks WebSocket by
+itself: without WebTransport, with WebTransport that cannot connect, and with Safari's user agent.

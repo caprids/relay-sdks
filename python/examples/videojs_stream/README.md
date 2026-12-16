@@ -16,12 +16,13 @@ Media encoding uses PyAV's bundled FFmpeg (libx264, libopus), installed by the w
 RELAY_TOKEN=... mise run python:example:videojs -- --namespace acme/relay-sdk-example/tv --show-token
 ```
 
-Replace `acme/relay-sdk-example/tv` with a namespace your token can publish to. The script prints two
-lines worth copying:
+Replace `acme/relay-sdk-example/tv` with a namespace of your own. It is relative to your token's root, here
+`mytenant`, where the script connects unless you pass `--url` or set `RELAY_URL`. The script prints two lines
+worth copying:
 
 ```
-player url             src=moqt://relay.mux.global/#msf:acme-relay.2dsdk.2dexample-tv--catalog&c4m=<RELAY_TOKEN>
-moqt://relay.mux.global/#msf:acme-relay.2dsdk.2dexample-tv--catalog&c4m=eyJ...   (only with --show-token)
+player url             src=moqt://relay.mux.global/mytenant#msf:acme-relay.2dsdk.2dexample-tv--catalog&c4m=<RELAY_TOKEN>
+moqt://relay.mux.global/mytenant#msf:acme-relay.2dsdk.2dexample-tv--catalog&c4m=eyJ...   (only with --show-token)
 ```
 
 The second line is the complete source URL, including your token. Give it to a Video.js v10 player
@@ -36,6 +37,7 @@ Options:
 
 | Flag | Meaning |
 | --- | --- |
+| `--url URL` | Relay endpoint (default `RELAY_URL`, or `https://relay.mux.global` at your token's root) |
 | `--room FIELDS` | Append these slash-separated fields to `--url` with `room_endpoint`, such as your token's root on the bare host. `--namespace` is then relative to them |
 | `--input FILE` | Transcode a media file. Video is scaled to `--width` by `--height`, and the file's audio becomes Opus with `--audio auto` |
 | `--loop` | Loop the input file |

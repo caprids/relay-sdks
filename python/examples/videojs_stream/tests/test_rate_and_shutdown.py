@@ -153,7 +153,7 @@ async def test_duration_drains_before_classifying_failures(
     monkeypatch.setattr(stream, "publish_live_media", media)
     monkeypatch.setattr(stream, "request_keyframes", catalog)
     monkeypatch.setenv("RELAY_TOKEN", "test")
-    config = stream.parse_args(["--duration", "0.001", "--audio", "off"])
+    config = stream.parse_args(["--url", "https://relay.example", "--duration", "0.001", "--audio", "off"])
     stats = stream.Stats()
     if failure is None:
         await stream.run(config, stats, lambda *_: None)

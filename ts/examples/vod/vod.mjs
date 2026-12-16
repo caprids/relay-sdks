@@ -4,9 +4,9 @@
  * fetch it back through the relay. See README.md for the layout on disk and what each mode logs.
  *
  *   cd ts && pnpm build && pnpm --filter @caprid/relay-quic build:native
- *   RELAY_TOKEN=... node examples/vod/vod.mjs record --room acme/rooms/42 --namespace live/tv --dir /tmp/tv
- *   RELAY_TOKEN=... node examples/vod/vod.mjs serve  --room acme/rooms/42 --namespace vod/tv --dir /tmp/tv
- *   RELAY_TOKEN=... node examples/vod/vod.mjs fetch  --room acme/rooms/42 --namespace vod/tv --dir /tmp/tv
+ *   RELAY_TOKEN=... node examples/vod/vod.mjs record --namespace live/tv --dir /tmp/tv
+ *   RELAY_TOKEN=... node examples/vod/vod.mjs serve  --namespace vod/tv --dir /tmp/tv
+ *   RELAY_TOKEN=... node examples/vod/vod.mjs fetch  --namespace vod/tv --dir /tmp/tv
  */
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
@@ -26,7 +26,7 @@ import {
 
 const usage = `Usage: node examples/vod/vod.mjs <record|serve|fetch> [options]
 
-  --url <https url>     Relay endpoint (default RELAY_URL or ${DEFAULT_ENDPOINT})
+  --url <https url>     Relay endpoint (default RELAY_URL, or the default relay at the token's root)
   --room <a/b/c>        Root --url at these slash-separated fields with roomEndpoint (the token's root)
   --namespace <a/b/c>   The broadcast's namespace, relative to the endpoint's path (required)
   --dir <path>          The recording's directory (required)
@@ -95,8 +95,9 @@ if (!args.dir) fail('--dir is required');
 
 const fields = (value) => value.split('/').filter(Boolean);
 const namespace = fields(args.namespace);
-const endpoint = args.url ?? process.env.RELAY_URL ?? DEFAULT_ENDPOINT;
-const url = args.room ? roomEndpoint(endpoint, fields(args.room)) : endpoint;
+// Undefined, with no --url, RELAY_URL or --room, has the SDK root its default endpoint at the token's root.
+const endpoint = args.url ?? process.env.RELAY_URL;
+const url = args.room ? roomEndpoint(endpoint ?? DEFAULT_ENDPOINT, fields(args.room)) : endpoint;
 const number = (name, value, { integer = true, min = 0 } = {}) => {
   const result = Number(value);
   if (!Number.isFinite(result) || result < min || (integer && !Number.isInteger(result)))
@@ -487,8 +488,10 @@ async function fetchAll() {
     }
 
     if (httpGroups > 0) {
-      const base = new URL(url);
-      const broadcast = [...base.pathname.split('/').filter(Boolean), ...namespace].map(encodeURIComponent).join('/');
+      const base = new URL(url ?? DEFAULT_ENDPOINT);
+      // This path starts at the relay's root. With no URL, the SDK connected at the token's root, so read it from there.
+      const root = url === undefined ? JSON.parse(Buffer.from(token.split('.')[1], 'base64url')).root : base.pathname;
+      const broadcast = [...fields(root), ...namespace].map(encodeURIComponent).join('/');
       for (const track of tracks) {
         for (const group of manifest.tracks[track].groups.slice(0, httpGroups)) {
           const request = new URL(`/fetch/${broadcast}/${encodeURIComponent(track)}`, base.origin);

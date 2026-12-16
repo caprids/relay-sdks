@@ -1,17 +1,18 @@
 /**
  * The voice bot page served by serve.mjs: a Talk button that connects to the Relay, publishes the microphone and plays
  * the bot, and a log of what happens. serve.mjs puts the endpoint, the conversation's namespace and, from RELAY_TOKEN,
- * the token in `window.voiceBot`.
+ * the token in `window.voiceBot`. It connects over WebSocket in Safari, or with `?websocket`.
  */
 import { warmAudioPlayer } from '@caprid/moq-media';
 import { connectSupervisedPublisher, connectSupervisedSubscriber } from '@caprid/relay';
 import { voiceConstraints } from '@caprid/relay-browser/publish';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 import type { AudioListener } from './listen-audio.js';
 import { talkToBot } from './talk-to-bot.js';
 
 declare global {
   interface Window {
-    voiceBot: { url: string; namespace: string[]; token?: string };
+    voiceBot: { url?: string; namespace: string[]; token?: string };
   }
 }
 
@@ -24,7 +25,7 @@ const said = element<HTMLElement>('said');
 const log = element<HTMLElement>('log');
 const { url, namespace } = window.voiceBot;
 token.value = window.voiceBot.token ?? '';
-element<HTMLElement>('where').textContent = `${namespace.join('/')} on ${url}`;
+element<HTMLElement>('where').textContent = `${namespace.join('/')} on ${url ?? 'the default relay'}`;
 
 const say = (line: string) => {
   log.textContent = `${new Date().toLocaleTimeString()} ${line}\n${log.textContent}`;
@@ -38,6 +39,17 @@ const describe = (error: unknown) => {
     return String(error);
   }
 };
+
+/**
+ * Safari's WebTransport stops receiving after some minutes, so Safari gets WebSocket, and so does every iOS browser,
+ * since they all run on Safari's engine. `?websocket` asks for it anywhere. Other browsers get WebTransport, with
+ * WebSocket where it is missing or cannot connect, as on a network that blocks UDP.
+ */
+const isSafari = /AppleWebKit\//.test(navigator.userAgent) && !/Chrom(e|ium)\//.test(navigator.userAgent);
+const createTransport =
+  isSafari || new URLSearchParams(location.search).has('websocket')
+    ? createWebSocketTransport()
+    : withWebSocketFallback({ onFallback: ({ reason }) => say(`using WebSocket: WebTransport ${reason}`) });
 
 let call: AbortController | undefined;
 
@@ -59,7 +71,13 @@ talk.addEventListener('click', async () => {
       for (const track of stream.getTracks()) track.stop();
     });
     stop.signal.throwIfAborted();
-    const getToken = () => token.value || undefined;
+    const connection = {
+      // With no URL, the SDK uses its default relay at the token's root.
+      ...(url === undefined ? {} : { url }),
+      getToken: () => token.value || undefined,
+      signal: stop.signal,
+      createTransport,
+    };
     const userNamespace = [...namespace, 'user'];
     const reconnecting = (side: string) => (state: string, error: unknown) => {
       if (state === 'reconnecting') say(`${side} reconnecting${error === undefined ? '' : `: ${describe(error)}`}`);
@@ -67,23 +85,19 @@ talk.addEventListener('click', async () => {
     // Hanging up while connecting ends the attempts. The bot wants the user's tracks on this namespace itself, so each
     // connection serves it rather than a generation below it.
     const publisher = await connectSupervisedPublisher({
-      url,
+      ...connection,
       namespace: userNamespace,
       generations: false,
-      getToken,
-      signal: stop.signal,
       onStatus: reconnecting('publisher'),
     });
     release.push(() => publisher.close());
     // Supervised: it reconnects, and its wants follow the bot's newest generation.
     const subscriber = await connectSupervisedSubscriber({
-      url,
-      getToken,
-      signal: stop.signal,
+      ...connection,
       onStatus: reconnecting('subscriber'),
     });
     release.push(() => subscriber.close());
-    say('connected; waiting for the bot');
+    say(`talking over ${publisher.framing}, listening over ${subscriber.framing}; waiting for the bot`);
     let interrupts = 0;
     let playing: AudioListener | undefined;
     await talkToBot(publisher, subscriber, {

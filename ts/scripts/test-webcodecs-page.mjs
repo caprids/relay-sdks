@@ -10,8 +10,14 @@ import { fileURLToPath } from 'node:url';
 // one region, as https://ord.relay.mux.global/<root>. With a bare-host RELAY_URL, RELAY_NAMESPACE_PREFIX has to start
 // with the token's root, or the tabs connect and never see each other. Both publish and watch. The test clicks the page's own buttons and reads its roster, through a
 // mute and an unmute of each kind, both tabs' connections dropped, and Ada leaving. It needs a relay that serves
-// namespace discovery, which the in-memory hub does not. WEBCODECS_PAGE_BROWSER is chromium (default) or firefox;
-// WEBCODECS_PAGE_WIRE=websocket opens the page with ?websocket.
+// namespace discovery, which the in-memory hub does not. WEBCODECS_PAGE_BROWSER is chromium (default) or firefox.
+// WEBCODECS_PAGE_WIRE is what the page has to connect with, for publishing and watching alike:
+//   webtransport (default)  the page as a browser with WebTransport opens it
+//   websocket               the page opened with ?websocket
+//   missing                 no WebTransport in the browser: the page has to fall back
+//   blocked                 WebTransport dials an address that never answers, as where UDP is blocked: likewise
+//   safari                  Safari's user agent: the page has to pick WebSocket and never open a WebTransport
+// Only the first may end up on WebTransport. It may not have to: a slow handshake loses to WebSocket there too.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const token = process.env.RELAY_TOKEN;
@@ -19,7 +25,10 @@ assert(token, 'RELAY_TOKEN is required');
 const browserName = process.env.WEBCODECS_PAGE_BROWSER ?? 'chromium';
 assert(['chromium', 'firefox'].includes(browserName), `Unknown WEBCODECS_PAGE_BROWSER: ${browserName}`);
 const wire = process.env.WEBCODECS_PAGE_WIRE ?? 'webtransport';
-assert(['webtransport', 'websocket'].includes(wire), `Unknown WEBCODECS_PAGE_WIRE: ${wire}`);
+assert(
+  ['webtransport', 'websocket', 'missing', 'blocked', 'safari'].includes(wire),
+  `Unknown WEBCODECS_PAGE_WIRE: ${wire}`,
+);
 const report = (value) => console.log(JSON.stringify(value).replaceAll(token, '[redacted]'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -45,16 +54,21 @@ const browser = await (browserName === 'chromium'
       firefoxUserPrefs: { 'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true },
     }));
 
-/** Keep every transport the page opens, so the test can drop them as a network change would. */
-const trackTransports = () => {
+/** Keep every transport the page opens, so the test can drop them as a network change would, and break WebTransport. */
+const trackTransports = (wire) => {
   const open = [];
+  globalThis.webTransports = 0;
+  if (wire === 'missing') delete globalThis.WebTransport;
   for (const name of ['WebTransport', 'WebSocketStream', 'WebSocket']) {
     const Native = globalThis[name];
     if (!Native) continue;
     globalThis[name] = class extends Native {
       constructor(...args) {
+        // 192.0.2.0/24 is reserved for documentation: nothing answers there.
+        if (wire === 'blocked' && name === 'WebTransport') args[0] = 'https://192.0.2.1/';
         super(...args);
         open.push(this);
+        if (name === 'WebTransport') globalThis.webTransports++;
       }
     };
   }
@@ -63,14 +77,17 @@ const trackTransports = () => {
   };
 };
 
+const SAFARI =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15';
+
 async function openTab(name, query) {
-  const context = await browser.newContext();
+  const context = await browser.newContext(wire === 'safari' ? { userAgent: SAFARI } : {});
   const page = await context.newPage();
   page.on('pageerror', (error) => {
     report({ tab: name, pageerror: error.message });
     errors.push(error.message);
   });
-  await page.addInitScript(trackTransports);
+  await page.addInitScript(trackTransports, wire);
   const search = new URLSearchParams(
     [...query, ...(wire === 'websocket' ? ['websocket'] : [])].map((key) => [key, '']),
   );
@@ -139,6 +156,24 @@ try {
   await ada.click('watch');
   await until('Ada sees and hears Bob', () => plays(ada, 'Bob'));
   await until('Ada sees herself', async () => (await ada.sees('Ada'))?.label.includes('you'));
+
+  const overs = await Promise.all(
+    tabs.map(async (tab) => ({
+      tab: tab.name,
+      publishing: /publishing as .* over (\S+)/.exec(await tab.log())?.[1],
+      watching: /watching the room over (\S+)/.exec(await tab.log())?.[1],
+      fallback: /using WebSocket: (.*)/.exec(await tab.log())?.[1],
+      webTransports: await tab.page.evaluate(() => globalThis.webTransports),
+    })),
+  );
+  for (const over of overs) {
+    report({ step: 'transports', ...over });
+    if (wire === 'webtransport') continue;
+    assert.deepEqual([over.publishing, over.watching], ['websocket', 'websocket']);
+    if (wire === 'missing') assert.equal(over.fallback, 'WebTransport unavailable');
+    else if (wire === 'blocked') assert(over.fallback && over.webTransports >= 2, 'No fallback from WebTransport');
+    else assert(!over.fallback && over.webTransports === 0, 'The page opened a WebTransport');
+  }
 
   await ada.click('microphone');
   await until('Bob sees Ada muted', async () => (await bob.sees('Ada'))?.label.includes('muted'));

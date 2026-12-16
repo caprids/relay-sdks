@@ -1,8 +1,8 @@
 # Relay example: video on demand over MoQ FETCH
 
 Start with the [JavaScript quickstart](../../GUIDE.md#first-round-trip) for runtime requirements and
-endpoint and credential setup. The default endpoint is `https://relay.mux.global`. Use `--url` or
-`RELAY_URL` for another deployment. Every mode needs an authorized Relay JWT.
+endpoint and credential setup. The default endpoint is `https://relay.mux.global` at your token's root.
+Use `--url` or `RELAY_URL` for another deployment. Every mode needs an authorized Relay JWT.
 
 [vod.mjs](vod.mjs) shows how to serve a recording through a relay. It has three modes:
 
@@ -28,7 +28,7 @@ container.
 The measured run used the Python Video.js streaming example as the live source:
 
 ```sh
-mise run python:example:videojs -- --room <your token root> --namespace live/tv
+mise run python:example:videojs -- --namespace live/tv
 ```
 
 ## Build and run
@@ -40,22 +40,26 @@ one):
 cd ts && pnpm build && pnpm --filter @caprid/relay-quic build:native
 ```
 
-Then run the three modes from `ts/`. Use your token's root for `--room`. `--namespace` is relative to it. Record from the
-live namespace and serve under a different one, so the recording does not collide with the live broadcast:
+Then run the three modes from `ts/`. `--namespace` is relative to your token's root. Record from the live
+namespace and serve under a different one, so the recording does not collide with the live broadcast:
 
 ```sh
-node examples/vod/vod.mjs record --room <your token root> --namespace live/tv --dir /tmp/tv --duration 30
-node examples/vod/vod.mjs serve  --room <your token root> --namespace vod/tv  --dir /tmp/tv
-node examples/vod/vod.mjs fetch  --room <your token root> --namespace vod/tv  --dir /tmp/tv
+node examples/vod/vod.mjs record --namespace live/tv --dir /tmp/tv --duration 30
+node examples/vod/vod.mjs serve  --namespace vod/tv  --dir /tmp/tv
+node examples/vod/vod.mjs fetch  --namespace vod/tv  --dir /tmp/tv
 ```
 
-Run `serve` in one terminal and leave it running while `fetch` runs in another. `--help` prints all options without
+Run `serve` in one terminal and leave it running while `fetch` runs in another. The default endpoint can connect the two
+to different relays, and a relay does not forward a FETCH of an older group to another one. `fetch` then reports those
+groups as `0 dropped`. To keep both on one relay, give both the same regional `--url`, such as
+`https://ord.relay.mux.global/<your token root>`. `--help` prints all options without
 asking for a token or connecting.
 
 Options every mode takes:
 
-- `--url`: defaults to `RELAY_URL` or `https://relay.mux.global`.
-- `--room`: slash-separated fields appended to the `--url` path with `roomEndpoint`, your token's root.
+- `--url`: defaults to `RELAY_URL`, or with neither to `https://relay.mux.global` at your token's root.
+- `--room`: slash-separated fields appended to the `--url` path with `roomEndpoint`, such as your token's root on a
+  bare host.
 - `--namespace`: slash-separated fields, relative to the endpoint's path. Required.
 - `--dir`: the recording's directory. Required.
 - `--catalog`: the catalog track, default `catalog`. `record` reads it to find the tracks; `serve` and `fetch` treat

@@ -2,15 +2,16 @@
 
 Start with the [JavaScript quickstart](../../GUIDE.md#first-round-trip) for runtime requirements and
 endpoint and credential setup, then [the full demo](../../GUIDE.md#run-the-full-demo-from-a-checkout)
-for a fresh checkout and a one-object round trip. The default endpoint is `https://relay.mux.global`. Use `--url` or `RELAY_URL` for another
-deployment. Publishing and subscribing both need an authorized Relay JWT.
+for a fresh checkout and a one-object round trip. The default endpoint is
+`https://relay.mux.global` at your token's root. Use `--url` or `RELAY_URL` for another deployment. Publishing and subscribing both need an authorized Relay JWT.
 
 [demo.js](demo.js) is the complete SDK example, with imports, a matching namespace and track, byte
 encoding and decoding, error handling, and cleanup. [run.mjs](run.mjs) runs it in Node and prints its
 logs. Node has no WebTransport, so run.mjs passes the demo `nativeQuicTransport()` from
 [`@caprid/relay-quic`](../../packages/relay-quic/README.md) as `createTransport`, which carries MOQT
 over native QUIC. demo.js itself is runtime-neutral. In a browser with WebTransport it runs as is, on
-the SDK's default transport.
+the SDK's default transport. To cover Safari and networks that block UDP, pass it a `createTransport` as the
+[WebCodecs page](../webcodecs/page.ts) does.
 
 The token comes from `RELAY_TOKEN` or a hidden prompt. The CLI never writes it to a file and redacts
 it from output. Read the [credential and token exposure guidance](../../GUIDE.md#endpoint-and-credentials)
@@ -66,7 +67,14 @@ After [the full demo's setup](../../GUIDE.md#run-the-full-demo-from-a-checkout),
 platform packages. The mise task brings the Rust toolchain that `mise.toml` pins. Later runs reuse
 the build.
 
-These prompts request actual deployment values, not example credentials:
+A token is all it needs. This publishes and receives five objects on a fresh namespace below your token's root:
+
+```sh
+RELAY_TOKEN=... mise run ts:example:mux-global
+```
+
+To choose the endpoint and the namespace, use the options. These prompts request actual deployment values, not example
+credentials:
 
 ```sh
 read -r -p 'Relay HTTPS endpoint: ' RELAY_URL
@@ -102,12 +110,12 @@ mise run ts:example:mux-global -- --help
 ```
 
 - `--mode`: `both` (default), `publish`, or `subscribe`.
-- `--url`: defaults to `RELAY_URL` or the bare host `https://relay.mux.global`. Prefer an
-  endpoint whose path is your token's root, such as `https://relay.mux.global/acme/rooms/42`.
+- `--url`: defaults to `RELAY_URL`, or with neither to `https://relay.mux.global` at your token's root. Give
+  another endpoint your token's root as its path, as in `https://ord.relay.mux.global/acme/rooms/42`.
 - `--room`: slash-separated fields appended to the `--url` path with `roomEndpoint`, such as your token's
   root on the bare host (`--room acme/rooms/42`), so `--namespace` is relative to them. Fields that a
   URL path cannot carry unchanged are refused ([room-rooted endpoints](../../../spec/behavior.md#room-rooted-endpoints)).
-- `--namespace`: slash-separated fields, relative to the `--url` path: on the bare host,
+- `--namespace`: slash-separated fields, relative to the endpoint's path. If you pass a bare host as `--url`,
   include the token's root prefix ([namespaces](../../../spec/behavior.md#subscribing)). Without it, the CLI
   appends a random field to `RELAY_NAMESPACE_PREFIX` (or `relay-sdk-example`). That generated
   namespace must still be authorized by the token. Use a fixed matching namespace for two processes.
