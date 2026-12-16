@@ -2,7 +2,7 @@
  * `publishBroadcast`: `MediaStreamTrack`s captured, encoded with WebCodecs and published as one broadcast that survives
  * reconnects (spec/media-layer.md, "Browser broadcasts"). It owns the wiring every publishing page would otherwise
  * copy: the defaults, pacing, a catalog naming the namespace each relay subscription arrived on, encoder rebuilds and
- * track revisions, mute and device switch, and the media state in presence.
+ * track revisions, mute and device switch, feeds added and removed mid-broadcast, and the media state in presence.
  */
 import {
   type AudioProcessor,
@@ -88,7 +88,7 @@ export interface FeedInput {
   /**
    * An audio processor from `@caprid/moq-media`'s `createAudioProcessor`, made on the broadcast's `audioContext`: the
    * microphone runs through it before encoding, and its delay counts as capture latency. It stays the application's,
-   * to switch modes and close.
+   * to switch modes and close. Two feeds need a processor each: one shared would mix their audio.
    */
   audioProcessing?: AudioProcessor;
 }
@@ -119,8 +119,20 @@ export interface RebuildEvent extends PublishEventBase {
   readonly error: unknown;
 }
 
+/**
+ * A feed failed for good, such as a screen too large for this browser's encoder, while the broadcast has other feeds.
+ * The broadcast removed the feed, as `removeFeed` does, and goes on. `addFeed` can add it again. A failure of the only
+ * feed ends the broadcast instead, and `closed` says why.
+ */
+export interface FeedFailedEvent extends PublishEventBase {
+  /** The event's kind. */
+  readonly type: 'feed-failed';
+  /** Why it failed. */
+  readonly error: unknown;
+}
+
 /** What a broadcast reports as it runs: narrow on `type`. */
-export type PublishEvent = RevisionEvent | RebuildEvent;
+export type PublishEvent = RevisionEvent | RebuildEvent | FeedFailedEvent;
 
 /** Options every broadcast takes, beside its feeds. */
 export interface BroadcastOptions<P extends object = Record<string, unknown>> {
@@ -155,11 +167,12 @@ export type PublishBroadcastOptions<P extends object = Record<string, unknown>> 
         feeds?: undefined;
       } & FeedInput)
     | ({
-        /** The broadcast's feeds by name. Only `main` for now. */
-        feeds: {
-          /** The feed whose tracks keep the default names `video` and `audio`. */
-          main: FeedInput;
-        };
+        /**
+         * The broadcast's feeds by name, at least one. The tracks of the feed named `main` keep the default names
+         * `video` and `audio`; another feed `F` has `F-video` and `F-audio`. See {@link BroadcastPublisher.addFeed}
+         * for what a name may be.
+         */
+        feeds: Readonly<Record<string, FeedInput>>;
       } & { [K in keyof FeedInput]?: undefined })
   );
 
@@ -204,7 +217,7 @@ export interface BroadcastPublisherStats {
 
 /** One feed of a published broadcast. */
 export interface PublishedFeed {
-  /** The feed's name: `main`. */
+  /** The feed's name. */
   readonly name: string;
   /** Each kind's state, as presence publishes it: a kind the feed was created without is absent. */
   readonly media: Readonly<Partial<Record<FeedKind, FeedMediaState>>>;
@@ -212,7 +225,8 @@ export interface PublishedFeed {
    * Swap one kind's track, or mute it with `null`: encoding stops and the catalog entry stays. A new video track is
    * scaled to the configured size, so the encoder, its decoder configuration and the track name stay. A kind the feed
    * was created without is added. Stopping a track the feed holds acts as `replace(kind, null)`. Resolves once the
-   * track feeds the encoder.
+   * track feeds the encoder. Rejects once the feed was removed or the broadcast ended, or when the browser cannot
+   * encode the track, which fails the feed ({@link FeedFailedEvent}).
    */
   replace(kind: FeedKind, track: MediaStreamTrack | null): Promise<void>;
   /** How its kinds are doing. */
@@ -231,8 +245,35 @@ export interface BroadcastPresence<P extends object> {
 export interface BroadcastPublisher<P extends object = Record<string, unknown>> {
   /** A feed by name. */
   feed(name: string): PublishedFeed | undefined;
-  /** The feeds, in catalog order. */
+  /** The feeds, in catalog order: `main` first, then the others as they were first added. */
   readonly feeds: readonly PublishedFeed[];
+  /**
+   * Add a feed, such as a screen share beside the camera. The catalog lists it once each of its tracks knows its
+   * decoder configuration, or after 2 s with the ones that do. A feed removed before can be added again: its tracks
+   * publish under new names (`screen-video-2`), since a relay never takes a name twice.
+   *
+   * ```ts
+   * const screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+   * broadcast.addFeed('screen', {
+   *   video: screen.getVideoTracks()[0],
+   *   audio: screen.getAudioTracks()[0],
+   *   audioProfile: 'music',
+   * });
+   * // The browser's own "stop sharing" button ends the track.
+   * screen.getVideoTracks()[0].onended = () => broadcast.removeFeed('screen');
+   * ```
+   *
+   * Throws a `RangeError` for a name in use, or one that is not lowercase ASCII letters and digits with at least one
+   * letter, or is `video` or `audio`. Throws as {@link publishBroadcast} does for a bad feed, and once the broadcast
+   * ended. Nothing is registered then. A failure to start encoding comes later, as a {@link FeedFailedEvent}.
+   */
+  addFeed(name: string, feed: FeedInput): PublishedFeed;
+  /**
+   * Remove a feed: the catalog stops listing it and its tracks close. The application's `MediaStreamTrack`s keep
+   * running. Resolves once the tracks closed; does nothing for a feed the broadcast does not have. A broadcast with no
+   * feed left stays open for `addFeed`.
+   */
+  removeFeed(name: string): Promise<void>;
   /** The presence document, when the `presence` option was given. */
   readonly presence: BroadcastPresence<P> | undefined;
   /** How the broadcast is doing. */
@@ -260,14 +301,29 @@ const MAIN_RENDER_GROUP = 1;
 const MAX_REBUILDS = 3;
 /** Blocks the audio encoder may hold before capture skips. */
 const MAX_AUDIO_QUEUE = 25;
-/** The first catalog waits this long at most for every track's decoder configuration. */
+/** The first catalog, and an added feed's entry, wait this long at most for every track's decoder configuration. */
 const FIRST_CATALOG_WAIT_MS = 2_000;
 /** How long `close()` waits for the end catalog to go out. */
 const END_CATALOG_WAIT_MS = 1_000;
 
-function trackName(feed: string, kind: FeedKind, revision: number): string {
-  const base = feed === MAIN ? kind : `${feed}-${kind}`;
-  return revision === 1 ? base : `${base}-${revision}`;
+/** A feed as its tracks see it: its name, which is also their catalog label, and its render group. */
+interface FeedIdentity {
+  readonly name: string;
+  readonly renderGroup: number;
+}
+
+/** A track's name at revision 1 (spec/media-layer.md, "Track names"). */
+function baseTrackName(feed: string, kind: FeedKind): string {
+  return feed === MAIN ? kind : `${feed}-${kind}`;
+}
+
+/** An all-digit name would read as a track's revision, and `video` or `audio` as a kind. */
+function checkFeedName(name: unknown): asserts name is string {
+  if (typeof name !== 'string' || !/^(?!\d+$)[a-z0-9]+$/.test(name) || name === 'video' || name === 'audio') {
+    throw new RangeError(
+      `A feed name must be lowercase letters and digits, with a letter, and not video or audio; got ${String(name)}`,
+    );
+  }
 }
 
 function requireGlobals(kind: FeedKind): void {
@@ -306,15 +362,26 @@ interface Broadcast {
   readonly signal: AbortSignal;
   /** True once the broadcast started to end. */
   readonly ending: boolean;
+  /** Takes the next revision of a track name. Counted for the broadcast's life, since names are never reused. */
+  nextRevision(base: string): number;
   audioContext(): AudioContext;
   /** Resume the context the broadcast made unless it runs or closed: called with each audio track it is given. */
   resumeAudio(): void;
-  catalogChanged(): void;
+  /** Publish the catalog if it may go out. `overdue` says a feed waited its time: the first one waits no longer. */
+  catalogChanged(overdue?: boolean): void;
   mediaChanged(): void;
+  emit(event: PublishEvent): void;
+  /** The publisher failed under the broadcast, which ends. */
+  fail(error: unknown): void;
+}
+
+/** What a lane tells its feed. */
+interface LaneOwner extends FeedIdentity {
+  readonly broadcast: Broadcast;
   /** A track the lane holds was stopped: `track.stop()` fires no `ended` event, so lanes look. */
   sourceEnded(kind: FeedKind, track: MediaStreamTrack): void;
-  emit(event: PublishEvent): void;
-  fail(error: unknown): void;
+  /** The feed cannot go on. */
+  fail(kind: FeedKind, error: unknown): void;
 }
 
 interface Lane {
@@ -336,26 +403,24 @@ class KindState {
   skipped = 0;
   keyframes = 0;
   rebuilds = 0;
-  revision = 1;
+  revision: number;
   /** Failures since the last output. */
   failures = 0;
   track: RelayTrackWriter;
   writer: FrameWriter<LocFrame>;
-  readonly feed: string;
+  /** Whether the lane closed it: its writer's end is then expected. */
+  closing = false;
+  readonly feed: LaneOwner;
   readonly kind: FeedKind;
   readonly broadcast: Broadcast;
   readonly properties: RegisterTrackOptions['trackProperties'];
   readonly onKeyframeNeeded: (() => void) | undefined;
 
-  constructor(
-    broadcast: Broadcast,
-    feed: string,
-    kind: FeedKind,
-    video?: { keyframeIntervalUs: number; onKeyframeNeeded: () => void },
-  ) {
-    this.broadcast = broadcast;
+  constructor(feed: LaneOwner, kind: FeedKind, video?: { keyframeIntervalUs: number; onKeyframeNeeded: () => void }) {
+    this.broadcast = feed.broadcast;
     this.feed = feed;
     this.kind = kind;
+    this.revision = this.broadcast.nextRevision(this.base);
     this.onKeyframeNeeded = video?.onKeyframeNeeded;
     // The delivery timeouts are sized from the keyframe interval the encoder runs at.
     this.properties = video
@@ -365,8 +430,12 @@ class KindState {
     this.writer = this.#writer();
   }
 
+  get base(): string {
+    return baseTrackName(this.feed.name, this.kind);
+  }
+
   get name(): string {
-    return trackName(this.feed, this.kind, this.revision);
+    return this.revision === 1 ? this.base : `${this.base}-${this.revision}`;
   }
 
   #register(): RelayTrackWriter {
@@ -390,7 +459,7 @@ class KindState {
   revise(): { from: string; to: string; retire: () => Promise<void> } {
     const from = this.name;
     const { track, writer } = this;
-    this.revision++;
+    this.revision = this.broadcast.nextRevision(this.base);
     this.track = this.#register();
     this.writer = this.#writer();
     return {
@@ -413,8 +482,9 @@ class KindState {
       (outcome: FrameOutcome) => {
         if (outcome.kind === 'sent') this.sent++;
         else this.skipped++;
-        // A revision retires its old writer and the broadcast's end closes all of them; any other end is the publisher's.
-        if (outcome.kind === 'ended' && writer === this.writer && !this.broadcast.ending) {
+        // A revision retires its old writer, and a removed feed or the broadcast's end closes them; any other end is the
+        // publisher's.
+        if (outcome.kind === 'ended' && writer === this.writer && !this.closing && !this.broadcast.ending) {
           this.broadcast.fail(outcome.error ?? new Error(`The ${this.name} track ended`));
         }
       },
@@ -427,9 +497,9 @@ class KindState {
   failed(error: unknown): boolean {
     this.rebuilds++;
     this.failures++;
-    this.broadcast.emit({ type: 'rebuild', feed: this.feed, kind: this.kind, error });
+    this.broadcast.emit({ type: 'rebuild', feed: this.feed.name, kind: this.kind, error });
     if (this.failures >= MAX_REBUILDS) {
-      this.broadcast.fail(error);
+      this.feed.fail(this.kind, error);
       return false;
     }
     return true;
@@ -449,12 +519,14 @@ class KindState {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
     await this.writer.close();
     this.track.close();
   }
 }
 
-function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
+function videoLane(feed: LaneOwner, input: FeedInput): Lane {
+  const { broadcast } = feed;
   let source: MediaStreamTrack | undefined;
   let encoding: ResolvedVideoEncoding | undefined;
   let starting: Promise<void> | undefined;
@@ -473,7 +545,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
    */
   let dropThroughUs = Number.NEGATIVE_INFINITY;
   const { keyframeIntervalMs } = resolveVideoEncoding(input.videoEncoding ?? {}, {});
-  const state = new KindState(broadcast, feed, 'video', {
+  const state = new KindState(feed, 'video', {
     keyframeIntervalUs: Math.max(1, Math.round(keyframeIntervalMs * 1000)),
     onKeyframeNeeded() {
       forceKeyframe = true;
@@ -490,14 +562,15 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       height,
       framerate,
       bitrate,
-      renderGroup: MAIN_RENDER_GROUP,
+      label: feed.name,
+      renderGroup: feed.renderGroup,
     };
     if (!info || !sameDecoding(info, next)) {
       const revised = info ? state.revise() : undefined;
       info = next;
       broadcast.catalogChanged();
       if (revised) {
-        broadcast.emit({ type: 'revision', feed, kind: 'video', from: revised.from, to: revised.to });
+        broadcast.emit({ type: 'revision', feed: feed.name, kind: 'video', from: revised.from, to: revised.to });
         void revised.retire();
       }
     }
@@ -521,7 +594,7 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
     const intervalMs = 1000 / encoding.framerate;
     timer = setTimeout(tick, intervalMs);
     if (!source || !capture) return;
-    if (source.readyState === 'ended') return broadcast.sourceEnded('video', source);
+    if (source.readyState === 'ended') return feed.sourceEnded('video', source);
     if (!encoder) build();
     const handle = encoder as VideoEncoderHandle;
     // Before the first catalog entry the encoder runs to learn its decoder configuration; after, only with demand.
@@ -597,7 +670,8 @@ function videoLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
   };
 }
 
-function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
+function audioLane(feed: LaneOwner, input: FeedInput): Lane {
+  const { broadcast } = feed;
   let source: MediaStreamTrack | undefined;
   let capture: MicrophoneCapture | undefined;
   let starting: Promise<void> | undefined;
@@ -606,7 +680,7 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
   let encoding: AudioEncoding | undefined;
   let info: MediaTrackInfo | undefined;
   let closed = false;
-  const state = new KindState(broadcast, feed, 'audio');
+  const state = new KindState(feed, 'audio');
 
   const onBlock = (captured: MicrophoneBlock) => {
     if (closed || !source || !config) return;
@@ -614,7 +688,7 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
     const block = processor
       ? { ...captured, captureLatencyUs: captured.captureLatencyUs + processor.latencyUs }
       : captured;
-    if (source.readyState === 'ended') return broadcast.sourceEnded('audio', source);
+    if (source.readyState === 'ended') return feed.sourceEnded('audio', source);
     if (!encoding) {
       encoding = createAudioEncoding({
         config,
@@ -658,7 +732,8 @@ function audioLane(broadcast: Broadcast, feed: string, input: FeedInput): Lane {
       samplerate: 48_000,
       channelConfig: String(channels),
       ...(resolved.bitrate !== undefined ? { bitrate: resolved.bitrate } : {}),
-      renderGroup: MAIN_RENDER_GROUP,
+      label: feed.name,
+      renderGroup: feed.renderGroup,
     };
     capture.onblock = onBlock;
     broadcast.catalogChanged();
@@ -714,26 +789,13 @@ function endWithPublisher(publisher: BroadcastTrackPublisher, box: EndBox): void
   void publisher.closed.then(({ error }) => box.end?.(error ?? new Error('The publisher closed')));
 }
 
-function initialMedia(initial: Record<FeedKind, MediaStreamTrack | null | undefined>) {
-  const result: Partial<Record<FeedKind, FeedMediaState>> = {};
-  for (const kind of ['video', 'audio'] as const) {
-    const track = initial[kind];
-    if (track !== undefined) result[kind] = track && track.readyState !== 'ended' ? 'on' : 'muted';
-  }
-  return result;
-}
-
-function feedOf(options: PublishBroadcastOptions<object>): FeedInput {
-  if (options.feeds !== undefined) {
-    if (typeof options.feeds !== 'object' || options.feeds === null) throw new TypeError('feeds must be an object');
-    const names = Object.keys(options.feeds);
-    const other = names.find((name) => name !== MAIN);
-    if (other !== undefined) throw new RangeError(`Only the main feed is supported; got ${other}`);
-    const main = options.feeds.main;
-    if (typeof main !== 'object' || main === null) throw new TypeError('feeds.main must be an object');
-    return main;
-  }
-  return options;
+/** The feeds the options give, by name. */
+function feedsOf(options: PublishBroadcastOptions<object>): [string, FeedInput][] {
+  if (options.feeds === undefined) return [[MAIN, options]];
+  if (typeof options.feeds !== 'object' || options.feeds === null) throw new TypeError('feeds must be an object');
+  const feeds = Object.entries(options.feeds);
+  if (feeds.length === 0) throw new TypeError('A broadcast needs a feed');
+  return feeds;
 }
 
 function checkTrack(track: unknown, kind: FeedKind): MediaStreamTrack | null | undefined {
@@ -744,11 +806,173 @@ function checkTrack(track: unknown, kind: FeedKind): MediaStreamTrack | null | u
   return track as MediaStreamTrack;
 }
 
+/** Check a feed's name, tracks and settings, and that the browser can encode them, before anything is registered. */
+function checkFeed(name: unknown, input: FeedInput, audioContext: AudioContext | undefined): void {
+  checkFeedName(name);
+  if (typeof input !== 'object' || input === null) throw new TypeError(`The feed ${name} must be an object`);
+  const tracks = { video: checkTrack(input.video, 'video'), audio: checkTrack(input.audio, 'audio') };
+  for (const kind of ['video', 'audio'] as const) if (tracks[kind] !== undefined) requireGlobals(kind);
+  if (tracks.video === undefined && tracks.audio === undefined) {
+    throw new TypeError(`The feed ${name} needs a video or an audio track (or null for one muted from the start)`);
+  }
+  if (input.videoEncoding !== undefined) {
+    // Ranges and the codec now, before anything is registered; the track's own settings fill the rest later.
+    const checked = resolveVideoEncoding(input.videoEncoding, {});
+    if (!checked.codec.startsWith('avc1.')) throw new RangeError('videoEncoding.codec must be an avc1 (H.264) codec');
+  }
+  const channels = input.audioEncoder?.numberOfChannels;
+  if (channels !== undefined && channels !== 1 && channels !== 2) {
+    throw new RangeError('audioEncoder.numberOfChannels must be 1 or 2');
+  }
+  if (input.audioProcessing !== undefined && audioContext === undefined) {
+    throw new TypeError('audioProcessing needs the audioContext its processor was made on');
+  }
+  if (input.audioProfile !== undefined && input.audioProfile !== 'voice' && input.audioProfile !== 'music') {
+    throw new RangeError("audioProfile must be 'voice' or 'music'");
+  }
+}
+
+/** Each kind's state before its lane exists, as presence first says it. */
+function initialMedia(input: FeedInput): Partial<Record<FeedKind, FeedMediaState>> {
+  const result: Partial<Record<FeedKind, FeedMediaState>> = {};
+  for (const kind of ['video', 'audio'] as const) {
+    const track = input[kind];
+    if (track !== undefined) result[kind] = track && track.readyState !== 'ended' ? 'on' : 'muted';
+  }
+  return result;
+}
+
+/** One feed of the broadcast: its lanes, and whether the catalog may list it. */
+interface FeedRuntime {
+  readonly api: PublishedFeed;
+  readonly renderGroup: number;
+  readonly lanes: ReadonlyMap<FeedKind, Lane>;
+  /** Every lane knows its decoding or is muted, or waited long enough: the catalog lists what is known. */
+  readonly ready: boolean;
+  /** Give each kind the feed was created with its first track. */
+  start(): void;
+  /** Stop capture and encoding, and close the feed's tracks. Idempotent. */
+  close(): Promise<void>;
+}
+
+function createFeed(
+  identity: FeedIdentity,
+  input: FeedInput,
+  broadcast: Broadcast,
+  onFailed: (feed: FeedRuntime, kind: FeedKind, error: unknown) => void,
+): FeedRuntime {
+  const { name, renderGroup } = identity;
+  const lanes = new Map<FeedKind, Lane>();
+  const endedListeners = new Map<FeedKind, () => void>();
+  let closing: Promise<void> | undefined;
+  let ready = false;
+  /** Presence says every kind's first state at once, not one kind at a time. */
+  let starting = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+
+  const owner: LaneOwner = {
+    name,
+    renderGroup,
+    broadcast,
+    sourceEnded(kind, track) {
+      if (lanes.get(kind)?.source === track) void api.replace(kind, null).catch(() => {});
+    },
+    fail: (kind, error) => onFailed(runtime, kind, error),
+  };
+  const addLane = (kind: FeedKind): Lane => {
+    const lane = kind === 'video' ? videoLane(owner, input) : audioLane(owner, input);
+    lanes.set(kind, lane);
+    return lane;
+  };
+  const setSource = async (kind: FeedKind, track: MediaStreamTrack | null) => {
+    const lane = lanes.get(kind) ?? addLane(kind);
+    const previous = lane.source;
+    if (previous && previous !== track) {
+      const listener = endedListeners.get(kind);
+      if (listener) previous.removeEventListener('ended', listener);
+      endedListeners.delete(kind);
+    }
+    // A stopped track is no track.
+    const next = track && track.readyState !== 'ended' ? track : undefined;
+    if (next && next !== previous) {
+      const listener = () => owner.sourceEnded(kind, next);
+      next.addEventListener('ended', listener);
+      endedListeners.set(kind, listener);
+    }
+    const started = lane.setSource(next);
+    if (!starting) broadcast.mediaChanged();
+    await started;
+    // A muted lane no longer holds the catalog back.
+    if (!closing) broadcast.catalogChanged();
+  };
+
+  const api: PublishedFeed = {
+    name,
+    get media() {
+      const result: Partial<Record<FeedKind, FeedMediaState>> = {};
+      for (const [kind, lane] of lanes) result[kind] = lane.source ? 'on' : 'muted';
+      return result;
+    },
+    async replace(kind, track) {
+      if (kind !== 'video' && kind !== 'audio') throw new RangeError("kind must be 'video' or 'audio'");
+      if (broadcast.ending) throw new Error('The broadcast is closed');
+      if (closing) throw new Error(`The feed ${name} was removed`);
+      const checked = checkTrack(track, kind) ?? null;
+      if (!lanes.has(kind)) requireGlobals(kind);
+      try {
+        await setSource(kind, checked);
+      } catch (error) {
+        if (!closing) owner.fail(kind, error);
+        throw error;
+      }
+    },
+    get stats() {
+      return { video: lanes.get('video')?.stats, audio: lanes.get('audio')?.stats };
+    },
+  };
+  const runtime: FeedRuntime = {
+    api,
+    renderGroup,
+    lanes,
+    get ready() {
+      ready ||= [...lanes.values()].every((lane) => lane.settled);
+      return ready;
+    },
+    start() {
+      deadline = setTimeout(() => {
+        // From now on whatever is known goes out, even while a kind still starts.
+        ready = true;
+        broadcast.catalogChanged(true);
+      }, FIRST_CATALOG_WAIT_MS);
+      starting = true;
+      for (const kind of lanes.keys()) void api.replace(kind, input[kind] ?? null).catch(() => {});
+      starting = false;
+    },
+    close() {
+      closing ??= (async () => {
+        clearTimeout(deadline);
+        for (const [kind, listener] of endedListeners) lanes.get(kind)?.source?.removeEventListener('ended', listener);
+        await Promise.allSettled([...lanes.values()].map((lane) => lane.close()));
+      })();
+      return closing;
+    },
+  };
+  try {
+    for (const kind of ['video', 'audio'] as const) if (input[kind] !== undefined) addLane(kind);
+  } catch (error) {
+    // The publisher refused a track: none this feed registered stays.
+    void runtime.close();
+    throw error;
+  }
+  return runtime;
+}
+
 /**
  * Publish `MediaStreamTrack`s as one broadcast on `publisher` (spec/media-layer.md, "Browser broadcasts"): H.264
  * Constrained Baseline video and Opus audio, a catalog served on every relay subscription naming the namespace it
  * arrived on, and an encoder that keeps running across reconnects and generation rotations. Every default can be
- * overridden per feed. The application owns `getUserMedia`, device choice, the user gesture and the publisher.
+ * overridden per feed, and `addFeed` adds one, such as a screen share beside the camera. The application owns
+ * `getUserMedia`, device choice, the user gesture and the publisher.
  *
  * ```ts
  * const camera = await navigator.mediaDevices.getUserMedia({ video: true, audio: voiceConstraints });
@@ -761,7 +985,8 @@ function checkTrack(track: unknown, kind: FeedKind): MediaStreamTrack | null | u
  * ```
  *
  * Throws a `NotSupportedError` `DOMException` naming what is missing when the browser lacks the WebCodecs encoders a
- * feed needs, and a `TypeError` or `RangeError` for bad options, before anything is registered.
+ * feed needs, and a `TypeError` or `RangeError` for bad options, before anything is registered. When the publisher
+ * refuses a track, its error is thrown and the tracks registered before it are closed.
  */
 export function publishBroadcast<P extends object = Record<string, unknown>>(
   publisher: BroadcastTrackPublisher,
@@ -771,33 +996,14 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     throw new TypeError('publisher must have registerTrack and closed');
   }
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
-  const input = feedOf(options as PublishBroadcastOptions<object>);
-  const initial = { video: checkTrack(input.video, 'video'), audio: checkTrack(input.audio, 'audio') };
-  for (const kind of ['video', 'audio'] as const) if (initial[kind] !== undefined) requireGlobals(kind);
-  if (initial.video === undefined && initial.audio === undefined) {
-    throw new TypeError('A broadcast needs a video or an audio track (or null for one muted from the start)');
-  }
+  const initial = feedsOf(options as PublishBroadcastOptions<object>);
+  for (const [name, input] of initial) checkFeed(name, input, options.audioContext);
   const { presence } = options;
   if (presence !== undefined) {
     if (typeof presence !== 'object' || presence === null || Array.isArray(presence)) {
       throw new TypeError('presence must be an object');
     }
     if ('media' in presence) throw new RangeError('presence must not have a media key: the broadcast publishes it');
-  }
-  if (input.videoEncoding !== undefined) {
-    // Ranges and the codec now, before anything is registered; the track's own settings fill the rest later.
-    const checked = resolveVideoEncoding(input.videoEncoding, {});
-    if (!checked.codec.startsWith('avc1.')) throw new RangeError('videoEncoding.codec must be an avc1 (H.264) codec');
-  }
-  const channels = input.audioEncoder?.numberOfChannels;
-  if (channels !== undefined && channels !== 1 && channels !== 2) {
-    throw new RangeError('audioEncoder.numberOfChannels must be 1 or 2');
-  }
-  if (input.audioProcessing !== undefined && options.audioContext === undefined) {
-    throw new TypeError('audioProcessing needs the audioContext its processor was made on');
-  }
-  if (input.audioProfile !== undefined && input.audioProfile !== 'voice' && input.audioProfile !== 'music') {
-    throw new RangeError("audioProfile must be 'voice' or 'music'");
   }
 
   const lifetime = new AbortController();
@@ -812,44 +1018,42 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
   });
 
   const initialPresence =
-    presence === undefined ? undefined : { ...presence, media: { [MAIN]: initialMedia(initial) } };
+    presence === undefined
+      ? undefined
+      : { ...presence, media: Object.fromEntries(initial.map(([name, input]) => [name, initialMedia(input)])) };
   // A document JSON cannot encode throws before anything is registered.
   if (initialPresence !== undefined && typeof JSON.stringify(initialPresence) !== 'string') {
     throw new TypeError('presence must be a value JSON.stringify can encode');
   }
-  const catalogTrack = publisher.registerTrack({ track: CATALOG_TRACK });
+  const revisions = new Map<string, number>();
+  /** Each feed name's render group, kept after a removal: a viewer may tell feeds apart by it alone. */
+  const renderGroups = new Map([[MAIN, MAIN_RENDER_GROUP]]);
+  const feeds = new Map<string, FeedRuntime>();
+  /** Feeds removed while their tracks still close. */
+  const leaving = new Set<FeedRuntime>();
   let presencePublisher: PresencePublisher<object> | undefined;
-  try {
-    presencePublisher = initialPresence === undefined ? undefined : publishPresence<object>(publisher, initialPresence);
-  } catch (error) {
-    // The caller gets no broadcast to close: nothing it registered stays.
-    catalogTrack.close();
-    throw error;
-  }
-  const catalog = createDocumentService(catalogTrack);
-  const lanes = new Map<FeedKind, Lane>();
-  const endedListeners = new Map<FeedKind, () => void>();
   let catalogOpen = false;
-  let deadlinePassed = false;
-  let firstCatalogTimer: ReturnType<typeof setTimeout> | undefined;
   let appDocument = presence;
 
-  const media = (): Partial<Record<FeedKind, FeedMediaState>> => {
-    const result: Partial<Record<FeedKind, FeedMediaState>> = {};
-    for (const [kind, lane] of lanes) result[kind] = lane.source ? 'on' : 'muted';
-    return result;
-  };
-  const presenceDocument = () => ({ ...(appDocument as object), media: { [MAIN]: media() } });
+  /** The feeds in catalog order. */
+  const inOrder = () => [...feeds.values()].sort((a, b) => a.renderGroup - b.renderGroup);
+  const presenceDocument = (document: object) => ({
+    ...document,
+    media: Object.fromEntries(inOrder().map(({ api }) => [api.name, api.media])),
+  });
   const publishCatalog = () => {
     if (ended) return;
     const tracks: MediaTrackInfo[] = [];
-    for (const kind of ['video', 'audio'] as const) {
-      const lane = lanes.get(kind);
-      if (lane?.info) tracks.push({ ...lane.info, name: lane.stats.track as string });
+    for (const feed of inOrder()) {
+      if (!feed.ready) continue;
+      for (const kind of ['video', 'audio'] as const) {
+        const lane = feed.lanes.get(kind);
+        if (lane?.info) tracks.push({ ...lane.info, name: lane.stats.track as string });
+      }
     }
-    if (tracks.length === 0) return;
+    // Before the first catalog there is nothing to say. After it, an empty one says the last feed left.
+    if (tracks.length === 0 && !catalogOpen) return;
     catalogOpen = true;
-    clearTimeout(firstCatalogTimer);
     catalog.update((namespace) => buildMsfCatalog({ namespace, media: tracks }));
   };
 
@@ -862,6 +1066,11 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     signal,
     get ending() {
       return ended;
+    },
+    nextRevision(base) {
+      const revision = (revisions.get(base) ?? 0) + 1;
+      revisions.set(base, revision);
+      return revision;
     },
     audioContext() {
       if (options.audioContext) return options.audioContext;
@@ -877,15 +1086,12 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
       const state = ownedContext?.state as string | undefined;
       if (state !== undefined && state !== 'running' && state !== 'closed') void ownedContext?.resume().catch(() => {});
     },
-    catalogChanged() {
+    catalogChanged(overdue = false) {
       // The first catalog waits for every track with a source to know its decoding, so viewers start with all of it.
-      if (catalogOpen || deadlinePassed || [...lanes.values()].every((lane) => lane.settled)) publishCatalog();
+      if (catalogOpen || overdue || inOrder().every((feed) => feed.ready)) publishCatalog();
     },
     mediaChanged() {
-      if (presencePublisher && !ended) presencePublisher.update(presenceDocument());
-    },
-    sourceEnded(kind, track) {
-      if (lanes.get(kind)?.source === track) void feed.replace(kind, null).catch(() => {});
+      if (presencePublisher && !ended) presencePublisher.update(presenceDocument(appDocument as object));
     },
     emit(event) {
       try {
@@ -898,65 +1104,49 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     fail,
   };
 
-  const setSource = async (kind: FeedKind, track: MediaStreamTrack | null) => {
-    if (ended) throw new Error('The broadcast is closed');
-    const checked = checkTrack(track, kind) ?? null;
-    let lane = lanes.get(kind);
-    if (!lane) {
-      requireGlobals(kind);
-      lane = kind === 'video' ? videoLane(broadcast, MAIN, input) : audioLane(broadcast, MAIN, input);
-      lanes.set(kind, lane);
-    }
-    const previous = lane.source;
-    if (previous && previous !== checked) {
-      const listener = endedListeners.get(kind);
-      if (listener) previous.removeEventListener('ended', listener);
-      endedListeners.delete(kind);
-    }
-    // A stopped track is no track.
-    const next = checked && checked.readyState !== 'ended' ? checked : undefined;
-    if (next && next !== previous) {
-      const listener = () => broadcast.sourceEnded(kind, next);
-      next.addEventListener('ended', listener);
-      endedListeners.set(kind, listener);
-    }
-    const started = lane.setSource(next);
-    broadcast.mediaChanged();
-    await started;
-    // A muted lane no longer holds the first catalog back.
+  const removeFeed = (feed: FeedRuntime): Promise<void> => {
+    feeds.delete(feed.api.name);
+    leaving.add(feed);
+    // The catalog drops the feed before its tracks end, so viewers learn that it left on purpose.
     broadcast.catalogChanged();
+    broadcast.mediaChanged();
+    return feed.close().finally(() => leaving.delete(feed));
+  };
+  const feedFailed = (feed: FeedRuntime, kind: FeedKind, error: unknown) => {
+    const { name } = feed.api;
+    if (ended || feeds.get(name) !== feed) return;
+    if (feeds.size === 1) return fail(error);
+    void removeFeed(feed);
+    broadcast.emit({ type: 'feed-failed', feed: name, kind, error });
+  };
+  /** Register a feed's tracks. The caller starts it. */
+  const openFeed = (name: string, input: FeedInput): FeedRuntime => {
+    const renderGroup = renderGroups.get(name) ?? MAIN_RENDER_GROUP + renderGroups.size;
+    const feed = createFeed({ name, renderGroup }, input, broadcast, feedFailed);
+    renderGroups.set(name, renderGroup);
+    feeds.set(name, feed);
+    return feed;
   };
 
-  const feed: PublishedFeed = {
-    name: MAIN,
-    get media() {
-      return media();
-    },
-    replace(kind, track) {
-      if (kind !== 'video' && kind !== 'audio')
-        return Promise.reject(new RangeError("kind must be 'video' or 'audio'"));
-      try {
-        return setSource(kind, track).catch((error: unknown) => {
-          fail(error);
-          throw error;
-        });
-      } catch (error) {
-        return Promise.reject(error);
-      }
-    },
-    get stats() {
-      return { video: lanes.get('video')?.stats, audio: lanes.get('audio')?.stats };
-    },
-  };
+  const catalogTrack = publisher.registerTrack({ track: CATALOG_TRACK });
+  try {
+    for (const [name, input] of initial) openFeed(name, input);
+    // Last: the presence track cannot be taken back.
+    if (initialPresence !== undefined) presencePublisher = publishPresence<object>(publisher, initialPresence);
+  } catch (error) {
+    // The caller gets no broadcast to close: nothing it registered stays.
+    for (const feed of feeds.values()) void feed.close();
+    catalogTrack.close();
+    throw error;
+  }
+  const catalog = createDocumentService(catalogTrack);
 
   async function end(error?: unknown): Promise<void> {
     if (ended) return closing;
     ended = true;
     closing = (async () => {
-      clearTimeout(firstCatalogTimer);
-      for (const [kind, listener] of endedListeners) lanes.get(kind)?.source?.removeEventListener('ended', listener);
       const publisherOpen = !catalogTrack.closed;
-      await Promise.allSettled([...lanes.values()].map((lane) => lane.close()));
+      await Promise.allSettled([...feeds.values(), ...leaving].map((feed) => feed.close()));
       if (publisherOpen && catalogOpen) {
         // Viewers learn the broadcast ended from an end catalog, while the relay still subscribes to it.
         const sends = catalog.sends;
@@ -992,19 +1182,25 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
   options.signal?.addEventListener('abort', onAbort, { once: true });
   if (options.signal?.aborted) void end(options.signal.reason);
 
-  for (const kind of ['video', 'audio'] as const) {
-    if (initial[kind] !== undefined) void feed.replace(kind, initial[kind] as MediaStreamTrack | null).catch(() => {});
-  }
-  firstCatalogTimer = setTimeout(() => {
-    // From now on whatever is known goes out, even while a kind still starts.
-    deadlinePassed = true;
-    publishCatalog();
-  }, FIRST_CATALOG_WAIT_MS);
+  if (!ended) for (const feed of feeds.values()) feed.start();
 
   return {
-    feed: (name) => (name === MAIN ? feed : undefined),
+    feed: (name) => feeds.get(name)?.api,
     get feeds() {
-      return [feed];
+      return inOrder().map(({ api }) => api);
+    },
+    addFeed(name, input) {
+      if (ended) throw new Error('The broadcast is closed');
+      checkFeed(name, input, options.audioContext);
+      if (feeds.has(name)) throw new RangeError(`The broadcast already has a feed ${name}`);
+      const feed = openFeed(name, input);
+      feed.start();
+      broadcast.mediaChanged();
+      return feed.api;
+    },
+    async removeFeed(name) {
+      const feed = feeds.get(name);
+      if (feed) await removeFeed(feed);
     },
     presence:
       presence === undefined
@@ -1019,14 +1215,15 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
               }
               if ('media' in document) throw new RangeError('presence must not have a media key');
               // Published before it is kept: a document the presence track refuses leaves the current one in place.
-              presencePublisher?.update(
-                ended ? { ...(document as object) } : { ...document, media: { [MAIN]: media() } },
-              );
+              presencePublisher?.update(ended ? { ...(document as object) } : presenceDocument(document));
               appDocument = document;
             },
           },
     get stats() {
-      return { catalogSends: catalog.sends, feeds: { [MAIN]: feed.stats } };
+      return {
+        catalogSends: catalog.sends,
+        feeds: Object.fromEntries(inOrder().map(({ api }) => [api.name, api.stats])),
+      };
     },
     closed,
     close: () => end(),

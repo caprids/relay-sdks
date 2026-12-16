@@ -57,11 +57,19 @@ function audioChoice(track: MsfAudioCatalogTrack): AudioChoice | undefined {
   }
 }
 
+/** A feed's name from its tracks: the label they share, else the feed their names say, else `undefined`. */
+function feedName(tracks: readonly MsfCatalogTrack[]): string | undefined {
+  // A publisher may label each track for itself ("1080p", "English"): such labels name no feed.
+  const labels = new Set(tracks.map((track) => track.label).filter(Boolean));
+  if (labels.size === 1) return [...labels][0];
+  return tracks.map((track) => feedOfTrackName(track.name)).find((name) => name !== undefined);
+}
+
 /**
  * The feeds a catalog lists, one per render group that has a video or an audio track with a codec, in order of each
  * group's first track. A feed's video is its first set of video alternates; its audio is its first audio track a
- * decoder can be configured for. A feed is named by its tracks' names (see {@link feedOfTrackName}), else
- * `group-<renderGroup>`, and a name already taken gets its render group appended.
+ * decoder can be configured for. A feed is named by the one `label` its tracks have, else by their names (see
+ * {@link feedOfTrackName}), else `group-<renderGroup>`, and a name already taken gets its render group appended.
  */
 export function feedsOf(tracks: readonly MsfCatalogTrack[]): FeedLayout[] {
   const byGroup = new Map<number | undefined, { video?: MsfVideoCatalogTrack[]; audio?: MsfAudioCatalogTrack }>();
@@ -85,9 +93,9 @@ export function feedsOf(tracks: readonly MsfCatalogTrack[]): FeedLayout[] {
   const taken = new Set<string>();
   for (const [renderGroup, { video = [], audio }] of byGroup) {
     if (video.length === 0 && !audio) continue;
-    const named = [...video, ...(audio ? [audio] : [])].map((track) => feedOfTrackName(track.name));
-    let name = named.find((candidate) => candidate !== undefined) ?? `group-${renderGroup ?? feeds.length}`;
-    if (taken.has(name)) name = `${name}-${renderGroup ?? feeds.length}`;
+    const group = renderGroup ?? feeds.length;
+    let name = feedName([...video, ...(audio ? [audio] : [])]) ?? `group-${group}`;
+    while (taken.has(name)) name = `${name}-${group}`;
     taken.add(name);
     feeds.push({
       name,

@@ -5,6 +5,7 @@
  * broadcast, and audio held back until the application's `AudioContext` runs.
  */
 import {
+  type AudioInputClock,
   type AudioInputJoinPhases,
   type AudioInputStats,
   type AudioPlayerInput,
@@ -142,12 +143,19 @@ export interface BroadcastStateEvent {
   readonly state: BroadcastState;
 }
 
-/** A catalog update added or dropped feeds. */
+/**
+ * A catalog update added or dropped feeds, such as when a participant starts or stops sharing a screen. The first
+ * catalog adds all of its feeds. Call `play` on an added feed to show it.
+ */
 export interface FeedsEvent {
   /** Which event this is. */
   readonly type: 'feeds';
   /** The feeds listed now, in catalog order. */
   readonly feeds: readonly BroadcastFeed[];
+  /** The feeds this update added, each `idle` until it plays. A feed that was dropped and listed again is a new one. */
+  readonly added: readonly BroadcastFeed[];
+  /** The feeds this update dropped, each `ended`. */
+  readonly removed: readonly BroadcastFeed[];
 }
 
 /** The fields every event of one feed has. */
@@ -260,7 +268,10 @@ export type BroadcastEvent =
  * renditions) and one audio track.
  */
 export interface BroadcastFeed {
-  /** The feed's name (`main` for a single-feed broadcast, or derived from its track names otherwise). */
+  /**
+   * The feed's name, as its publisher gave it to `publishBroadcast`: `main` for a single-feed broadcast. From another
+   * publisher, it is the label the feed's tracks share, or derived from their names, or else `group-<render group>`.
+   */
   readonly name: string;
   /** Current state of the feed. */
   readonly state: FeedState;
@@ -484,6 +495,8 @@ export function watchBroadcast(
   let shorthandStarted = !options.render && !options.audio;
   let ticker: ReturnType<typeof setInterval> | undefined;
   let roots: PublishingRoots | undefined;
+  /** The audio run whose reports pace the clock. */
+  let leader: AudioRun | undefined;
 
   const emit = (event: BroadcastEvent) => {
     if (closed || !options.onEvent) return;
@@ -726,6 +739,29 @@ export function watchBroadcast(
     }
   };
 
+  /**
+   * What an audio input reports to. One input at a time leads the shared clock: two jitter buffers never hold exactly
+   * the same, and taking both's reports would step the position back and forth between them, 50 times a second, for
+   * every feed's video. Another input takes over once the leader was removed or went quiet, which hands pacing to the
+   * wall clock.
+   */
+  const inputClock = (run: AudioRun): AudioInputClock => ({
+    get targetLatencyUs() {
+      return clock.targetLatencyUs;
+    },
+    localNow: clock.localNow,
+    reportAudio(timestampUs, atUs) {
+      if (leader !== run && clock.mode === 'audio') return;
+      leader = run;
+      clock.reportAudio(timestampUs, atUs);
+    },
+    stopAudio() {
+      if (leader !== run) return;
+      leader = undefined;
+      clock.stopAudio();
+    },
+  });
+
   const outputFor = (audio: FeedAudioOptions): AudioOutput => {
     let output = outputs.get(audio.context);
     if (!output) {
@@ -816,7 +852,7 @@ export function watchBroadcast(
     }
     if (run.input || output.status.state !== 'ready') return;
     run.input = output.status.player.addInput({
-      clock,
+      clock: inputClock(run),
       decoderConfig: choice.config,
       gain: feed.gain,
       onError: (cause) => {
@@ -1076,15 +1112,19 @@ export function watchBroadcast(
     }
     const next = layouts.map((layout) => kept.find((feed) => feed.layout.name === layout.name) ?? createFeed(layout));
     const changed = next.length !== feeds.length || next.some((feed, index) => feed !== feeds[index]);
+    const added = next.filter((feed) => !kept.includes(feed)).map((feed) => feed.api);
+    const removed = feeds.filter((feed) => !kept.includes(feed)).map((feed) => feed.api);
     feeds = next;
     if (changed) listed = feeds.map((feed) => feed.api);
     setState('ready');
+    // The application's handler may have closed the watcher, here and below.
+    if (closed) return;
     for (const feed of feeds) {
       const layout = layouts.find((candidate) => candidate.name === feed.layout.name) as FeedLayout;
       if (layout !== feed.layout) updateFeed(feed, layout);
     }
-    if (changed) emit({ type: 'feeds', feeds: listed });
-    if (!shorthandStarted) {
+    if (changed) emit({ type: 'feeds', feeds: listed, added, removed });
+    if (!shorthandStarted && !closed) {
       const first = feeds.find((feed) => (options.render ? feed.layout.video.length > 0 : feed.layout.audio));
       if (first) {
         shorthandStarted = true;
