@@ -100,7 +100,7 @@ The [bring-your-own-encoder example](../../ts/examples/own-encoder/README.md) pu
 
 Objects on different group streams can arrive out of order after packet loss. Combine three pieces per broadcast:
 
-- **`createPlayoutClock()`** (`@caprid/moq-media`): shared timeline across all tracks of a broadcast. Audio is the master clock; without audio, it paces by wall clock. For audio-only broadcasts, pass `{ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US }` (500 ms) so a delay increase resyncs in 500 ms instead of the 2 s video default.
+- **`createPlayoutClock()`** (`@caprid/moq-media`): shared timeline across all tracks of a broadcast. Audio is the master clock; without audio, it paces by wall clock. For audio-only broadcasts, pass `{ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US }` (500 ms) so a delay increase resyncs in 500 ms instead of the 2 s video default (`watchBroadcast` does this for you).
 - **`createFrameSequencer({ clock })`** (`@caprid/moq-media`): reorders objects into decode order and drops late frames against `clock`. Use `grouping: 'frame'` for audio.
 - **`createFrameReader(sequencer, { onFrame })`** (`@caprid/relay/media`): returns subscription handlers you spread straight into `subscriber.want(...)` or `subscriber.subscribe(...)` (keep `drainMs` at `0`).
 

@@ -774,3 +774,230 @@ describe('watchBroadcast without a relay', () => {
     expect(close).toHaveBeenCalled();
   });
 });
+
+describe("watchBroadcast's target latency", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ['performance', 'Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+  });
+  // Runs after the watchers close, which the top-level afterEach does.
+  afterEach(() => {
+    cleanup.unshift(() => vi.useRealTimers());
+  });
+
+  const STEP_MS = 20;
+  const CAMERA = video('video', 640, 360);
+  const OUTPUT_DELAY_US = { wired: 0, bluetooth: 200_000 };
+  /** The jitter-buffer ceiling under each target, at a Bluetooth output delay: 500 - 200 - 40 ms, and the player's own. */
+  const AUDIO_ONLY_CEILING = 0.26 * 48_000;
+  const FULL_CEILING = 0.4 * 48_000;
+
+  /**
+   * A watcher on a hand-driven subscriber and audio worklet: each step delivers one 20 ms audio frame, as late as asked,
+   * and the worklet reports what it plays.
+   */
+  async function room(
+    media: MediaTrackInfo[],
+    {
+      options = {},
+      play = {},
+      output = 'wired',
+    }: {
+      options?: Parameters<typeof watchBroadcast>[2];
+      play?: { render?: (frame: VideoFrame) => void };
+      output?: keyof typeof OUTPUT_DELAY_US;
+    } = {},
+  ) {
+    const wants = new Map<string, WantHandlers>();
+    const catchUp = vi.fn((_key: string) => {});
+    const subscriber = {
+      want: (key: string, _options: WantOptions, handlers?: WantHandlers) => wants.set(key, handlers ?? {}),
+      unwant: (key: string) => wants.delete(key),
+      catchUp,
+      closed: new Promise<{ error?: unknown }>(() => {}),
+    } as unknown as BroadcastSubscriber;
+    const events: BroadcastEvent[] = [];
+    const watcher = watchBroadcast(subscriber, NAMESPACE, {
+      generations: false,
+      keyPrefix: '',
+      onEvent: (event) => events.push(event),
+      ...options,
+    });
+    cleanup.push(() => watcher.close());
+    let catalogs = 0;
+    const setCatalog = (list: MediaTrackInfo[]) =>
+      wants.get('catalog')?.onObject?.({
+        status: 'normal',
+        payload: buildMsfCatalog({ namespace: NAMESPACE, media: list }),
+        groupId: catalogs++,
+        objectId: 0,
+      } as never);
+    setCatalog(media);
+    const context = new GestureContext();
+    Object.assign(context, { outputLatency: OUTPUT_DELAY_US[output] / 1e6 });
+    await context.resume();
+    const feed = watcher.feed('main');
+    if (!feed) throw new Error('No main feed');
+    feed.play({ ...play, audio: { context: context as unknown as AudioContext } });
+    await vi.waitFor(() => expect(FakeWorkletNode.instances).toHaveLength(1));
+    const worklet = FakeWorkletNode.instances[0] as FakeWorkletNode;
+    const posted = (type: string) =>
+      worklet.port.postMessage.mock.calls.map(([command]) => command).filter((command) => command.type === type);
+
+    const startMs = performance.now();
+    let sent = 0;
+    const nowUs = () => Math.round((performance.now() - startMs) * 1000) + 1_000_000;
+    const report = (playing: boolean, bufferedMs = 60) => {
+      const frame = Math.round((performance.now() - startMs) * 48);
+      worklet.port.onmessage?.({
+        data: {
+          frame,
+          rendered: frame,
+          timestampUs: playing ? nowUs() : null,
+          playing,
+          playStarts: 1,
+          heldUntilUs: null,
+          dryAtUs: null,
+          bufferedFrames: bufferedMs * 48,
+          targetFrames: 60 * 48,
+          underruns: 0,
+          trimmedFrames: 0,
+          concealedFrames: 0,
+          cutFrames: 0,
+          cutId: 0,
+          droppedRecoveredFrames: 0,
+          droppedSynthesizedFrames: 0,
+          firstPlayFrame: 0,
+        },
+      });
+    };
+    const deliver = (key: 'main/audio' | 'main/video', groupId: number, objectId: number, timestampUs: number) =>
+      wants.get(key)?.onObject?.({
+        status: 'normal',
+        payload: key === 'main/audio' ? OPUS_PACKETS[groupId % OPUS_PACKETS.length] : new Uint8Array([1]),
+        groupId,
+        objectId,
+        properties: locProperties(timestampUs),
+      } as never);
+    /** Live audio for `ms`: each frame lands 60 ms and the output delay ahead of what is heard. */
+    const playAudio = async (ms: number, bufferedMs?: number) => {
+      for (let at = 0; at < ms; at += STEP_MS) {
+        deliver('main/audio', sent++, 0, nowUs() + 60_000 + OUTPUT_DELAY_US[output]);
+        report(true, bufferedMs);
+        await vi.advanceTimersByTimeAsync(STEP_MS);
+      }
+    };
+    /** Nothing for `lateMs`, then frames at the live pace that late. Returns how long until `done`, in ms. */
+    const fallBehind = async (lateMs: number, done: () => boolean) => {
+      for (let at = 0; at < lateMs; at += STEP_MS) {
+        report(false);
+        await vi.advanceTimersByTimeAsync(STEP_MS);
+      }
+      const from = performance.now();
+      while (!done() && performance.now() - from < 4_000) {
+        deliver('main/audio', sent++, 0, nowUs() - lateMs * 1000);
+        report(false);
+        await vi.advanceTimersByTimeAsync(STEP_MS);
+      }
+      return performance.now() - from;
+    };
+    /** Flushes, decoder resets and restarts: whatever would be heard as a cut. */
+    const cuts = () => ({
+      flushes: posted('flush').length,
+      decoderResets: feed.stats.audio?.decoderResets,
+      trimmedUs: feed.stats.audio?.trimmedUs,
+      restarts: ofType(events, 'restart').length,
+      worklets: FakeWorkletNode.instances.length,
+    });
+    /** The jitter-buffer ceiling in force: the last one posted, or the one the worklet was created with. */
+    const ceiling = () => posted('ceiling').at(-1)?.maxTargetFrames;
+    return { watcher, feed, events, wants, catchUp, setCatalog, deliver, nowUs, playAudio, fallBehind, cuts, ceiling };
+  }
+
+  const within = (ms: number, target: number) => {
+    expect(ms).toBeGreaterThanOrEqual(target);
+    expect(ms).toBeLessThanOrEqual(target + 3 * STEP_MS);
+  };
+
+  it.each([
+    { name: 'audio-only', media: [audio], catchUpMs: 250, resyncMs: 500 },
+    { name: 'video listed, played with audio alone', media: [CAMERA, audio], catchUpMs: 1_000, resyncMs: 2_000 },
+  ])('recovers late audio by the target for a broadcast with $name', async ({ media, catchUpMs, resyncMs }) => {
+    const live = await room(media);
+    await live.playAudio(1_000);
+    within(await live.fallBehind(3_000, () => live.catchUp.mock.calls.length > 0), catchUpMs);
+    expect(live.catchUp).toHaveBeenCalledWith('main/audio');
+    live.watcher.close();
+    FakeWorkletNode.instances.length = 0;
+
+    const steady = await room(media, { options: { catchUp: false } });
+    await steady.playAudio(1_000);
+    const { flushes } = steady.cuts();
+    within(await steady.fallBehind(3_000, () => steady.cuts().flushes > flushes), resyncMs);
+    expect(steady.catchUp).not.toHaveBeenCalled();
+    expect(ofType(steady.events, 'restart')).toEqual([]);
+  });
+
+  it("starts audio on the clock's own target while listed video has reported no keyframe interval", async () => {
+    const shown: number[] = [];
+    const { playAudio, fallBehind, catchUp } = await room([CAMERA, audio], {
+      play: { render: (frame) => shown.push(frame.timestamp) },
+    });
+    await playAudio(1_000);
+    expect(shown).toEqual([]);
+    within(await fallBehind(3_000, () => catchUp.mock.calls.length > 0), 1_000);
+  });
+
+  it('moves to the video rule without a cut when video joins playing audio, and plays the video', async () => {
+    const shown: number[] = [];
+    const { feed, events, wants, setCatalog, deliver, nowUs, playAudio, fallBehind, cuts, ceiling, catchUp } =
+      await room([audio], { play: { render: (frame) => shown.push(frame.timestamp) }, output: 'bluetooth' });
+    await playAudio(2_000);
+    expect(ceiling()).toBeUndefined();
+    const before = cuts();
+    const decoded = feed.stats.audio?.decoded ?? 0;
+    setCatalog([CAMERA, audio]);
+    expect(wants.has('main/video')).toBe(true);
+    await playAudio(600);
+    expect(ceiling()).toBe(FULL_CEILING);
+    // The camera's first frame comes 600 ms after it is listed: the feed is not stalled meanwhile.
+    for (let at = 0; at < 60; at++) {
+      deliver('main/video', Math.floor(at / 25), at % 25, nowUs());
+      if (at % 25 === 24) {
+        wants.get('main/video')?.onObject?.({
+          status: 'end-of-group',
+          groupId: Math.floor(at / 25),
+          objectId: 25,
+        } as never);
+      }
+      await playAudio(40);
+    }
+    expect(shown.length).toBeGreaterThan(50);
+    expect(feed.state).toBe('playing');
+    expect(feedStates(events)).toEqual(['loading', 'playing']);
+    expect(cuts()).toEqual(before);
+    expect((feed.stats.audio?.decoded ?? 0) - decoded).toBeGreaterThanOrEqual(145);
+    // Keyframes a second apart: the 2 s target and 1 s catch-up.
+    within(await fallBehind(3_000, () => catchUp.mock.calls.some(([key]) => key === 'main/audio')), 1_000);
+  });
+
+  it('returns to the audio-only target once video is dropped and the held audio fits it, without a cut', async () => {
+    const { setCatalog, playAudio, fallBehind, cuts, ceiling, catchUp } = await room([CAMERA, audio], {
+      output: 'bluetooth',
+    });
+    await playAudio(1_000, 350);
+    const before = cuts();
+    setCatalog([audio]);
+    // 350 ms held is over the 260 ms ceiling the shorter target allows: the ceiling waits for it.
+    await playAudio(1_000, 350);
+    expect(ceiling()).toBeUndefined();
+    await playAudio(1_000, 240);
+    expect(ceiling()).toBe(AUDIO_ONLY_CEILING);
+    // Once in force it stays, whatever the buffer does within its ceiling.
+    await playAudio(200, 260);
+    expect(ceiling()).toBe(AUDIO_ONLY_CEILING);
+    expect(cuts()).toEqual(before);
+    within(await fallBehind(3_000, () => catchUp.mock.calls.length > 0), 250);
+  });
+});

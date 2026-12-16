@@ -1210,7 +1210,8 @@ second. A Bluetooth output delay lowers the ceiling instead: to 260 ms at a 200 
 ITU-T G.114 puts the limit for most conversation at 400 ms one way, so a jitter buffer near the
 ceiling is already the network's failure, not a setting to plan for. The default stays a constant
 the application passes, rather than a clock preset or an automatic default, because the clock's
-behavior is pinned by shared vectors in both SDKs.
+behavior is pinned by shared vectors in both SDKs. `watchBroadcast` reads the catalog, so it applies
+the constant itself while a broadcast lists no video ([Watching](#watching)).
 
 **Cut.** `input.cut({ fromUs, untilUs })` drops received audio in a timeline range: what the
 buffer holds, output still in the decoder, and, when the range has an `untilUs`, frames that arrive
@@ -2276,6 +2277,21 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
 - **One clock per broadcast.** Every feed plays on the broadcast's single playout clock, so two feeds
   shown at once stay in sync. Picture-in-picture is two playing feeds: `screen` large, and `main`
   inset on its smallest rendition. Where each canvas goes is the application's.
+- **Target latency.** While the catalog lists no video in any feed, the clock's target latency reads
+  `AUDIO_ONLY_TARGET_LATENCY_US`, 500 ms ([Audio player](#audio-player)). Otherwise it is the clock's
+  own: 2 s, then twice the keyframe interval ([#692](https://github.com/muxinc/relay-sdks/issues/692)).
+  - What the catalog lists decides, not what plays. A feed with video played with `audio` alone, and one
+    whose first keyframe interval is not known yet, use the clock's own target. Muted video stays in
+    the catalog, so muting a camera changes nothing.
+  - Video can be added to a playing audio-only broadcast. The target rises at that catalog update. The
+    audio keeps its subscription, decoder and buffer, and only the buffer's ceiling rises.
+  - When the last video is dropped from the catalog, the target returns to 500 ms as soon as each audio
+    input's output delay and held audio come to 460 ms or less (the target less the audio player's 40 ms
+    margin). Sooner, the lower ceiling would trim held audio, or a frame further ahead than the target
+    would make the sequencer resync, and either is heard. Usually they fit at once. With a Bluetooth
+    output and a deep buffer it waits for the buffer to shrink.
+  - The rule lives in the watcher, which overrides only the clock's `targetLatencyUs` reading. The
+    clock's `due` keeps its own target, which only video asks for.
 - **The watcher picks nothing.** Which feeds play, where they render, and which rendition each uses
   belong to the application or player. The watcher lists, plays, pauses and switches when told,
   make-before-break at a keyframe.
@@ -2294,7 +2310,7 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     breaks the conversation.
   - With `catchUp: false`, the watcher never replaces a subscription because it fell behind. The
     sequencer drops frames that arrive too late, so the picture can freeze, until their lateness has
-    held steady for the clock's target latency (2 s to start with). It then resyncs: the clock
+    held steady for the clock's target latency (2 s to start with, 500 ms with no video). It then resyncs: the clock
     re-anchors on the late frames and playback goes on that far behind live, for as long as frames keep
     arriving that late. If the backlog clears and a keyframe arrives more than the target latency ahead
     of the position, the sequencer resyncs forward and the viewer jumps ahead. This suits one-to-many
@@ -2306,7 +2322,8 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     because a sequencer that starves for the target latency resyncs, and a resync re-anchors on the
     late frames before a catch-up can drop them (see [Frame reader](#frame-reader)). The threshold is
     1 s at the clock's starting 2 s target, and follows the target down when the keyframe interval
-    is under 1 s: a 330 ms GOP gives a target of about 660 ms and a threshold of about 330 ms.
+    is under 1 s: a 330 ms GOP gives a target of about 660 ms and a threshold of about 330 ms. With no
+    video it is 250 ms.
 - **Ended is not stalled.** A feed is `stalled` when no frame was shown for about 1 s while
   playing. The broadcast is `ended` when its end catalog arrives or its root leaves the publishing
   roots. A feed is `ended` when a catalog update drops it.
