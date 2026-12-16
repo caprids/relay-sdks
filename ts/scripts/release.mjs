@@ -12,9 +12,9 @@
  *
  * `pack` leaves `@caprid/relay-quic` and its platform packages to `packages/relay-quic/scripts/pack.mjs`, which adds the
  * optional dependencies on the platform packages and needs their binaries; it fails if their tarballs are missing.
- * `publish` publishes in dependency order (platform packages first), a release to the `latest` dist-tag and a
- * prerelease to `next`, and skips a package whose version the registry already has, so a rerun after a partial publish
- * finishes the job.
+ * `publish` publishes in dependency order (platform packages first) and skips a package whose version the registry
+ * already has, so a rerun after a partial publish finishes the job. A release goes to the `latest` dist-tag, unless the
+ * registry has a higher one, and then to `latest-<major>.<minor>`; a prerelease goes to `next`.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -160,8 +160,8 @@ if (command === 'version') {
       process.stdout.write(`${spec} is already on the registry; skipped\n`);
       continue;
     }
-    // A prerelease (0.2.0-rc.1) goes to `next`, so it never becomes what a plain install gets.
-    const tag = manifest.version.includes('-') ? 'next' : 'latest';
+    const tag = distTag(manifest);
+    process.stdout.write(`${spec} goes to the ${tag} dist-tag\n`);
     const args = ['publish', tarball, '--access', 'public', '--tag', tag];
     if (provenance) args.push('--provenance');
     if (dryRun) args.push('--dry-run');
@@ -170,6 +170,36 @@ if (command === 'version') {
 } else {
   process.stderr.write('usage: node scripts/release.mjs version|check|notes <x.y.z> | pack|smoke|publish <dir>\n');
   process.exit(2);
+}
+
+/**
+ * The dist-tag a version is published to. A prerelease (0.2.0-rc.1) goes to `next`, so it never becomes what a plain
+ * install gets. A patch to an older line goes to `latest-0.10`, because `latest` would move back to it from the higher
+ * release. While nothing higher is out it must take `latest`: npm prefers `latest` to a higher version when both
+ * satisfy a range, so `^0.10.0` would keep installing the version before the patch.
+ */
+function distTag({ name, version }) {
+  if (version.includes('-')) return 'next';
+  const [major, minor] = version.split('.');
+  return releasesOf(name).some((other) => compareReleases(other, version) > 0) ? `latest-${major}.${minor}` : 'latest';
+}
+
+/** A package's releases on the registry, prereleases left out. Throws when the registry gives no answer. */
+function releasesOf(name) {
+  let output;
+  try {
+    output = run('npm', ['view', name, 'versions', '--json', '--prefer-online'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    // A package that was never published has no versions. Any other failure must not pass for that.
+    if (`${error.stdout}${error.stderr}`.includes('E404')) return [];
+    throw error;
+  }
+  return [JSON.parse(output)].flat().filter((version) => !version.includes('-'));
+}
+
+function compareReleases(a, b) {
+  const [left, right] = [a, b].map((version) => version.split('.').map(Number));
+  return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
 }
 
 function published(spec) {
