@@ -2277,6 +2277,16 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
 - **One clock per broadcast.** Every feed plays on the broadcast's single playout clock, so two feeds
   shown at once stay in sync. Picture-in-picture is two playing feeds: `screen` large, and `main`
   inset on its smallest rendition. Where each canvas goes is the application's.
+- **Audio that arrives after the picture.** Audio reaches the viewer older than the picture captured
+  with it. In the hub test it is about 60 ms old on arrival and the picture about 5 ms. When a picture
+  anchors the clock before any audio is heard, every audio frame is then later than `lateDropUs` (40 ms),
+  and the sequencer dropped it before the player could hold enough to start and report. Catch-up did not
+  help: the subscription was already at the live edge, so its replacement brought nothing new. The viewer
+  heard nothing until the resync, 2 to 4 s later. So until audio has reported since the clock's last
+  reset, the watcher's audio sequencers read a `lateDropUs` of a quarter of the target latency, the bound
+  for [audio after a silence](#frame-reader). The audio plays, its first report moves the clock onto it,
+  and the limit is 40 ms again. Later audio than that is still dropped and caught up with. The clock and
+  the sequencer are unchanged, and video is judged as before.
 - **Target latency.** While the catalog lists no video in any feed, the clock's target latency reads
   `AUDIO_ONLY_TARGET_LATENCY_US`, 500 ms ([Audio player](#audio-player)). Otherwise it is the clock's
   own: 2 s, then twice the keyframe interval ([#692](https://github.com/muxinc/relay-sdks/issues/692)).

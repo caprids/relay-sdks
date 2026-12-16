@@ -486,11 +486,19 @@ export function watchBroadcast(
   /** Whether any catalog so far listed no video: from then on, a lower target latency waits for the audio to fit it. */
   let guardAudio = false;
   let targetLatencyUs = playout.targetLatencyUs;
+  /** The clock's `resets` when audio last reported: equal to it once audio has paced the clock since its last reset. */
+  let audioPaced: number | undefined;
   /**
    * The broadcast's clock, with the audio-only target latency while the catalog lists no video. Only this reading
    * changes: `due` still judges video by the clock's own target, and only video that plays asks it.
    */
   const clock: PlayoutClock = Object.create(playout, {
+    reportAudio: {
+      value: (timestampUs: number, atUs?: number) => {
+        audioPaced = playout.resets;
+        playout.reportAudio(timestampUs, atUs);
+      },
+    },
     targetLatencyUs: {
       get: () => {
         const next = hasVideo ? playout.targetLatencyUs : AUDIO_ONLY_TARGET_LATENCY_US;
@@ -500,6 +508,19 @@ export function watchBroadcast(
         if (!guardAudio || next >= targetLatencyUs || heldAudioFits(next)) targetLatencyUs = next;
         return targetLatencyUs;
       },
+    },
+  });
+  /**
+   * The clock as an audio sequencer judges lateness by it. Audio arrives some tens of milliseconds older than the
+   * picture captured with it, so against a clock the picture anchored first every audio frame can be past the late-drop
+   * limit. Dropped, it would never reach the player whose report puts the clock on the audio. So until audio has paced
+   * the clock since its last reset, audio late by up to a quarter of the target latency is let through, the bound the
+   * sequencer takes for audio that resumes after a silence.
+   */
+  const audioClock: PlayoutClock = Object.create(clock, {
+    lateDropUs: {
+      get: () =>
+        audioPaced === playout.resets ? playout.lateDropUs : Math.max(playout.lateDropUs, clock.targetLatencyUs / 4),
     },
   });
   const startedUs = clock.localNow();
@@ -841,10 +862,13 @@ export function watchBroadcast(
     if (!run) {
       const key = `${feed.layout.name}/audio`;
       const hold = createFrameHold<SequencedFrame>();
-      const reader = createFrameReader(createFrameSequencer({ clock, grouping: 'frame', ...catchUpOption }), {
-        onFrame: hold.push,
-        onCatchUp: () => scope.catchUp(key),
-      });
+      const reader = createFrameReader(
+        createFrameSequencer({ clock: audioClock, grouping: 'frame', ...catchUpOption }),
+        {
+          onFrame: hold.push,
+          onCatchUp: () => scope.catchUp(key),
+        },
+      );
       const started: AudioRun = { choice, output, reader, hold, input: undefined };
       run = started;
       playing.audioRun = started;
