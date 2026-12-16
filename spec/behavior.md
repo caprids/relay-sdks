@@ -2944,11 +2944,17 @@ runs both halves in two tabs on the Relay (`ts/scripts/test-webcodecs-page.mjs`)
   default gives way to the feed's `videoEncoding`.
 - Video pacing: one frame per frame interval, drawn at the configured size whatever the track's size, centred with its
   aspect ratio kept. A keyframe at least every `keyframeIntervalMs` (2 s by default, which also sizes the track's
-  delivery timeouts in `mediaTrackProperties`), on the frame writer's `onKeyframeNeeded` or `keyframeNeeded`, and
-  at the first frame after a track is given. A frame is not encoded while the encoder has two queued or a flush runs,
+  delivery timeouts in `mediaTrackProperties`), on the frame writer's `keyframeNeeded`, and
+  at the first frame after a track is given or an encoder is rebuilt. While a requested keyframe is still in the
+  encoder, the writer's need asks for no other. The request is over once the encoder outputs that frame or a later one,
+  so a need that stands then, or arises later, asks again at the next frame. A frame is not encoded while the encoder has two queued or a flush runs,
   while the writer has a backlog, or, once the catalog lists the track, while the track has no demand.
 - An encoder that has taken three frames, put none out and queues none is holding its output (Firefox's H.264
   encoder): from then on each frame is flushed out after it is encoded.
+- A video group opens at a keyframe the broadcast requested, or at any keyframe while the frame writer needs one. A
+  keyframe the encoder makes on its own, at a scene cut or after a flush (Firefox 155 after every flush), goes into the
+  open group as a delta does. Viewers set their target latency from the spacing of the groups, and a group per frame
+  would leave the audio about 67 ms.
 - Audio defaults: Opus `voip`, 20 ms frames, DTX on, in-band FEC off, 32 kbps mono (`voiceEncoderConfig`), or with
   `audioProfile: 'music'` Opus `audio`, DTX off, 96 kbps, stereo when the track's settings say two channels. An
   `audioEncoder` replaces the profile's configuration, its `numberOfChannels` deciding the capture's channels. The

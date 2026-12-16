@@ -31,7 +31,7 @@ each section says what changed and what to do about it. How to cut a release is 
   takes as a peer dependency.
 - `@caprid/relay-browser`: `publishBroadcast(publisher, { video, audio, presence })` publishes camera, screen or
   microphone `MediaStreamTrack`s as one broadcast. It encodes H.264 Constrained Baseline at a level and bitrate scaled
-  to the size and frame rate (at most 30 fps, a keyframe every 2 s), and Opus voice settings (voip, 20 ms, DTX, 32 kbps
+  to the size and frame rate (at most 30 fps, a keyframe every 2 s, and a group only at the keyframes it asks for), and Opus voice settings (voip, 20 ms, DTX, 32 kbps
   mono) in 100 ms groups, or `audioProfile: 'music'` for tab audio. DTX stays off in browsers whose encoder would drop
   a silence from the timeline, Chromium among them. Every default can be overridden. It takes a `RelayPublisher` or a
   `SupervisedPublisher`: the encoders keep running across reconnects and rotations, and each relay subscription gets

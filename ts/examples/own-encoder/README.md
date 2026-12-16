@@ -26,9 +26,10 @@ try {
 
 1. **Configure the encoder** with `avc: { format: 'avc' }`, so the decoder's avcC arrives in the output metadata.
 2. **Register the tracks.** `mediaTrackProperties` sets the delivery timeouts a live video track needs.
-3. **Create a frame writer.** `createFrameWriter` opens a group at each keyframe and bounds its backlog. It asks for a
-   keyframe through `onKeyframeNeeded` after it drops frames and for every new relay subscription, including the
-   first one after a reconnect.
+3. **Create a frame writer.** `createFrameWriter` opens a group at each keyframe and bounds its backlog. Its
+   `keyframeNeeded` is true after it drops frames and for every new relay subscription, including the first one after
+   a reconnect, until a keyframe is written. Ask the encoder once, not at every frame until the keyframe comes out:
+   players size their buffers from the time between keyframes.
 4. **Turn each chunk into a LOC frame** with `chunkToLocFrame`, and build the catalog from the first decoder
    configuration. Some encoders write an H.264 level that does not exist. `buildMsfCatalog` corrects it in the catalog,
    and the example calls `correctAvcLevel` for the copy each keyframe carries. The catalog is a function of the
