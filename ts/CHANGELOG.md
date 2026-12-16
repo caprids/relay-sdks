@@ -7,6 +7,8 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+## 0.11.0
+
 - **Breaking** (behavior), `@caprid/relay`: audio now goes out in 100 ms groups instead of one group per frame. One
   group per 20 ms Opus frame meant 50 QUIC streams a second per audio track, which cost relays real CPU; 100 ms groups
   are 10 a second. The frame writer has a new `grouping: 'duration'`: frames append to the open group until it holds
@@ -19,39 +21,42 @@ each section says what changed and what to do about it. How to cut a release is 
   `grouping: 'frame'` already plays groups of several frames. A longer group has costs: a reset or a delivery timeout
   loses up to a group of audio rather than one frame, and a late joiner, which moq-relay starts at the beginning of
   its latest group, receives up to 100 ms of older audio first.
-
+- **Breaking** (types only), `@caprid/relay`: `RelayGroupWriter` gained `namespace`, the namespace the group goes out
+  on. This affects code that implements `RelayGroupWriter` directly, such as a test double. A supervised publisher's
+  group reports the generation it was opened on.
 - New package `@caprid/relay-browser`, which plays broadcasts in a browser. `watchBroadcast(subscriber, namespace,
   options)` reads the broadcast's catalog and lists its feeds and renditions. It plays the feeds you ask for with
-  WebCodecs and Web Audio, on one playout clock. It switches renditions make-before-break at a keyframe, follows
-  catalog updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind
-  and whether it was fatal) and the end of the broadcast. When a publisher loses its connection, its feeds are
-  `stalled` and play on once it reconnects. The broadcast becomes `ended` at its end catalog, or once its root has been
-  gone for 30 s. After a crash, a tile therefore stays `stalled` for up to 30 s after the relay notices. An app can
-  remove it sooner when the presence roster reports that the member left. A viewer that falls behind catches up to the live edge
-  unless you pass `catchUp: false`, which plays on from the late frames instead. While the catalog lists no video, the
-  clock's target latency is `AUDIO_ONLY_TARGET_LATENCY_US` (500 ms), so late audio catches up after 250 ms instead of
-  1 s, or resyncs after 500 ms instead of 2 s with `catchUp: false`. Audio that arrives a little after the picture
-  plays from the start of a join or restart. It holds audio back until your `AudioContext` runs. It borrows a
-  `SupervisedSubscriber`, or a `Pick` of one, and only unwants its own keys. `{ render, audio }` plays the first feed
-  with video. Install it at the same version as `@caprid/relay`, which it takes as a peer dependency.
+  WebCodecs and Web Audio, on one playout clock. It switches renditions make-before-break at a keyframe, follows catalog
+  updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind and whether
+  it was fatal) and the end of the broadcast. When a publisher loses its connection, its feeds are `stalled` and play on
+  once it reconnects. The broadcast becomes `ended` at its end catalog, or once its root has been gone for 30 s. After a
+  crash, a tile therefore stays `stalled` for up to 30 s after the relay notices. An app can remove it sooner when the
+  presence roster reports that the member left. A viewer that falls behind catches up to the live edge unless you pass
+  `catchUp: false`, which plays on from the late frames instead. While the catalog lists no video, the clock's target
+  latency is `AUDIO_ONLY_TARGET_LATENCY_US` (500 ms), so late audio catches up after 250 ms instead of 1 s, or resyncs
+  after 500 ms instead of 2 s with `catchUp: false`. Audio that arrives a little after the picture plays from the start
+  of a join or restart. It holds audio back until your `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a
+  `Pick` of one, and only unwants its own keys. `{ render, audio }` plays the first feed with video. Install it at the
+  same version as `@caprid/relay`, which it takes as a peer dependency.
 - `@caprid/relay-browser`: `publishBroadcast(publisher, { video, audio, presence })` publishes camera, screen or
   microphone `MediaStreamTrack`s as one broadcast. It encodes H.264 Constrained Baseline at a level and bitrate scaled
-  to the size and frame rate (at most 30 fps, a keyframe every 2 s, and a group only at the keyframes it asks for), and Opus voice settings (voip, 20 ms, DTX, 32 kbps
-  mono) in 100 ms groups, or `audioProfile: 'music'` for tab audio. DTX stays off in browsers whose encoder would drop
-  a silence from the timeline, Chromium among them. Every default can be overridden. It takes a `RelayPublisher` or a
-  `SupervisedPublisher`: the encoders keep running across reconnects and rotations, and each relay subscription gets
-  a catalog naming the namespace it arrived on. `feed('main').replace(kind, track | null)` mutes and switches devices
-  on the same encoder and track name; a failed encoder is rebuilt, and moves to a new track name (`video-2`) only if
-  its decoding changed. With `presence`, your document is published with a `media` key holding each kind's state.
-  Microphone capture (`captureMicrophone`), `voiceConstraints` and `voiceEncoderConfig` are exported on their own.
-  `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch` import one half alone.
+  to the size and frame rate (at most 30 fps, a keyframe every 2 s, and a group only at the keyframes it asks for), and
+  Opus voice settings (voip, 20 ms, DTX, 32 kbps mono) in 100 ms groups, or `audioProfile: 'music'` for tab audio. DTX
+  stays off in browsers whose encoder would drop a silence from the timeline, Chromium among them. Every default can be
+  overridden. It takes a `RelayPublisher` or a `SupervisedPublisher`: the encoders keep running across reconnects and
+  rotations, and each relay subscription gets a catalog naming the namespace it arrived on. `feed('main').replace(kind,
+  track | null)` mutes and switches devices on the same encoder and track name; a failed encoder is rebuilt, and moves
+  to a new track name (`video-2`) only if its decoding changed. With `presence`, your document is published with a
+  `media` key holding each kind's state. Microphone capture (`captureMicrophone`), `voiceConstraints` and
+  `voiceEncoderConfig` are exported on their own. `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch`
+  import one half alone.
 - `@caprid/relay-browser`: a broadcast can have several feeds. `broadcast.addFeed('screen', { video, audio })` adds a
-  screen share beside the camera while it plays, and `removeFeed` takes it away; `{ feeds: { main, screen } }` starts with
-  both. A feed named `screen` publishes `screen-video` and `screen-audio`, and a feed added again takes the next names
-  (`screen-video-2`). A feed that fails while others run is dropped with a `feed-failed` event instead of ending the
-  broadcast. On the watch side, the `feeds` event says which feeds were `added` and `removed`, and feeds take their names
-  from the catalog's track labels. Feeds that play together share one clock, audio included: the input with the deepest
-  jitter buffer sets the pace, and the others wait for it.
+  screen share beside the camera while it plays, and `removeFeed` takes it away; `{ feeds: { main, screen } }` starts
+  with both. A feed named `screen` publishes `screen-video` and `screen-audio`, and a feed added again takes the next
+  names (`screen-video-2`). A feed that fails while others run is dropped with a `feed-failed` event instead of ending
+  the broadcast. On the watch side, the `feeds` event says which feeds were `added` and `removed`, and feeds take their
+  names from the catalog's track labels. Feeds that play together share one clock, audio included: the input with the
+  deepest jitter buffer sets the pace, and the others wait for it.
 - `@caprid/moq-media`: catalog tracks have a `label` (msf-01 §5.2.10). Set it on an entry you pass to `buildMsfCatalog`,
   and read it from the tracks `parseMsfCatalog` returns.
 - Examples: the WebCodecs example now runs on `@caprid/relay-browser`, and is a small room with a roster, mute buttons
@@ -103,9 +108,6 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/relay/media`: a frame outcome for a frame that opened its group carries `namespace`, the namespace that
   group went out on, which is the generation under a supervised publisher. A media timeline can keep its entries per
   generation with it.
-- **Breaking** (types only), `@caprid/relay`: `RelayGroupWriter` gained `namespace`, the namespace the group goes out
-  on. This affects code that implements `RelayGroupWriter` directly, such as a test double. A supervised publisher's
-  group reports the generation it was opened on.
 - `@caprid/moq-media`: `findReplacementTrack` follows a higher revision of the current track's name first
   (`video-360p` to `video-360p-2`, `audio-9` to `audio-10`). It falls back to the first track with the same namespace,
   role and render group only when the current track has no `altGroup`, and otherwise finds none, so a replaced
