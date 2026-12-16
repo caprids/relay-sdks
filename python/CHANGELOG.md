@@ -8,7 +8,9 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 - Examples: with only `RELAY_TOKEN` set, the mux_global, voice_bot and videojs_stream examples connect at your token's
   root. They used to dial the bare default relay, which refused their namespaces or left the room empty. `RELAY_URL`
-  and `--url` work as before. The player URL that `videojs_stream` prints has the root in it too.
+  and `--url` work as before. If you run one without either and give it a namespace that starts with your token's root,
+  drop the root from it: it would now nest below the root, and miss a peer that still connects to a bare `RELAY_URL`.
+  The player URL that `videojs_stream` prints has the root in it too.
 
 ## 0.9.0
 

@@ -103,8 +103,8 @@ mise run python:example:mux-global -- --help
 - `--mode`: `both` (default), `publish`, or `subscribe`.
 - `--url`: defaults to `RELAY_URL`, or with neither to `https://relay.mux.global` at your token's root.
   Give another endpoint your token's root as its path, as in `https://ord.relay.mux.global/acme/rooms/42`.
-- `--room`: slash-separated fields that `room_endpoint` appends to the `--url` path, such as your
-  token's root on the bare host (`--room acme/rooms/42`). `--namespace` is then relative to them. The
+- `--room`: slash-separated fields that `room_endpoint` appends to the `--url` path, or with no URL to
+  the bare default relay, where they must start with your token's root (`--room acme/rooms/42`). `--namespace` is then relative to them. The
   demo refuses fields that a URL path cannot carry unchanged
   ([room-rooted endpoints](../../../spec/behavior.md#room-rooted-endpoints)).
 - `--namespace`: slash-separated fields, relative to the endpoint's path. If you pass a bare host as `--url`,

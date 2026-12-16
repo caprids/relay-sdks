@@ -29,8 +29,9 @@ const usage = `Usage: node examples/mux-global/run.mjs [options]
 
   --url <https url>      Relay endpoint (default RELAY_URL, or the default relay at the
                          token's root)
-  --room <a/b/c>         Root --url at these slash-separated fields with roomEndpoint, such as the
-                         token's root on the bare host; --namespace is then relative to them
+  --room <a/b/c>         Append these slash-separated fields to --url with roomEndpoint, or with no
+                         URL to the bare default relay, where they must start with the token's root;
+                         --namespace is then relative to them
   --namespace <a/b/c>    Namespace, slash-separated, relative to the --url path (on the bare
                          host, include the token's root prefix)
                          (default RELAY_NAMESPACE_PREFIX or relay-sdk-example, plus a random field)

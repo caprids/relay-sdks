@@ -77,14 +77,14 @@ await talkToBot(publisher, subscriber, {
 needs. Start the bot before or after the page, with the same namespace, relative to your token's root:
 
 ```sh
-RELAY_TOKEN=... mise run python:example:voice-bot -- --namespace acme/voice-bot
-RELAY_TOKEN=... mise run ts:example:voice-bot -- --namespace acme/voice-bot
+RELAY_TOKEN=... mise run python:example:voice-bot -- --namespace demo/voice-bot
+RELAY_TOKEN=... mise run ts:example:voice-bot -- --namespace demo/voice-bot
 ```
 
 Without `--namespace`, both default to `RELAY_NAMESPACE_PREFIX` (or `relay-sdk-example`) plus
 `voice-bot`. `--port` picks another port. If you set `RELAY_URL`, include your token's root in
-it (`https://relay.mux.global/<root>`), for the bot too. `--room` roots the endpoint at the given fields with
-`roomEndpoint`, as the bot's `--room` does. Open the page with `?websocket` to force WebSocket. The log names the
+it (`https://relay.mux.global/<root>`), for the bot too. `--room` appends the given fields to
+it with `roomEndpoint`, as the bot's `--room` does. With no `RELAY_URL`, start them with your token's root. Open the page with `?websocket` to force WebSocket. The log names the
 transport each side connected over.
 
 With `RELAY_TOKEN` set, the page holds the token. The server listens on the loopback interface only

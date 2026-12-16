@@ -12,7 +12,7 @@ import pytest
 from core_helpers.waiting import wait_for
 from relay_helpers.fake_track_writer import FakeGroupWriter, FakeTrackWriter
 from relay_helpers.relay_hub import create_relay_hub
-from voice_bot.bot import EnergyGate, Speaker, Utterance, bot_catalog, parrot, reply_writer, run_bot
+from voice_bot.bot import EnergyGate, Speaker, Utterance, bot_catalog, parrot, parse_args, reply_writer, run_bot
 
 from caprid_relay import (
     ConnectingTransport,
@@ -523,3 +523,23 @@ def test_the_catalog_lists_the_bots_tracks_in_whichever_namespace_serves_it() ->
     tracks = parse_msf_catalog(bot_catalog(), catalog_namespace=generation).tracks
     assert [track.name for track in tracks] == [AUDIO_TRACK, INTERRUPT_TRACK, TRANSCRIPT_TRACK]
     assert {tuple(track.namespace) for track in tracks} == {generation}
+
+
+@pytest.mark.parametrize(
+    ("relay_url", "argv", "expected"),
+    [
+        (None, [], None),  # the SDK roots its default endpoint at the token's root
+        (None, ["--room", "acme/a"], "https://relay.mux.global/acme/a"),
+        ("https://ord.relay.mux.global/acme", [], "https://ord.relay.mux.global/acme"),
+        ("https://ord.relay.mux.global", ["--url", "https://relay.mux.global"], "https://relay.mux.global"),
+    ],
+)
+def test_the_bot_dials_the_url_it_is_given_or_leaves_it_to_the_sdk(
+    monkeypatch: pytest.MonkeyPatch, relay_url: str | None, argv: list[str], expected: str | None
+) -> None:
+    monkeypatch.setenv("RELAY_TOKEN", "test")
+    if relay_url is None:
+        monkeypatch.delenv("RELAY_URL", raising=False)
+    else:
+        monkeypatch.setenv("RELAY_URL", relay_url)
+    assert parse_args(argv).url == expected

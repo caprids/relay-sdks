@@ -58,8 +58,8 @@ asking for a token or connecting.
 Options every mode takes:
 
 - `--url`: defaults to `RELAY_URL`, or with neither to `https://relay.mux.global` at your token's root.
-- `--room`: slash-separated fields appended to the `--url` path with `roomEndpoint`, such as your token's root on a
-  bare host.
+- `--room`: slash-separated fields appended to the `--url` path with `roomEndpoint`, or with no URL to the bare
+  default relay, where they must start with your token's root.
 - `--namespace`: slash-separated fields, relative to the endpoint's path. Required.
 - `--dir`: the recording's directory. Required.
 - `--catalog`: the catalog track, default `catalog`. `record` reads it to find the tracks; `serve` and `fetch` treat

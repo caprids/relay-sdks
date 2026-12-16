@@ -5,7 +5,7 @@ everyone else in the room. [`page.ts`](page.ts) is the whole application. `@capr
 media work. [`test-pattern.ts`](test-pattern.ts) draws the picture, a sweeping bar that flashes white once a second.
 
 ```sh
-RELAY_TOKEN=... mise run ts:example:webcodecs -- --namespace acme/webcodecs
+RELAY_TOKEN=... mise run ts:example:webcodecs -- --namespace demo/webcodecs
 ```
 
 [`serve.mjs`](serve.mjs) serves the page on http://127.0.0.1:8321, a secure context as WebTransport needs.

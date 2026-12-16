@@ -20,7 +20,8 @@ const usage = `Usage: node examples/vod-folder/serve-dir.mjs <dir> --prefix <a/b
 
   --prefix <a/b>        The namespace to announce, relative to the endpoint's path (required)
   --url <https url>     Relay endpoint (default RELAY_URL, or the default relay at the token's root)
-  --room <a/b/c>        Root --url at these slash-separated fields with roomEndpoint (the token's root)
+  --room <a/b/c>        Append these slash-separated fields to --url with roomEndpoint, or with no URL to the bare
+                        default relay, where they must start with the token's root
   --duration <s>        Stop after this long (default: run until interrupted)
   --log <file>          Append every event (file opened, group read, not found, eviction) as JSON lines
   --max-files <n>       Opened files to keep (default 256)

@@ -526,8 +526,8 @@ def parse_args(argv: list[str]) -> Config:
     )
     parser.add_argument(
         "--room",
-        help="Root --url at these slash-separated fields with room_endpoint, such as the token's root on the "
-        "bare host; --namespace is then relative to them",
+        help="Append these slash-separated fields to --url with room_endpoint, or with no URL to the bare default "
+        "relay, where they must start with the token's root; --namespace is then relative to them",
     )
     parser.add_argument(
         "--namespace",

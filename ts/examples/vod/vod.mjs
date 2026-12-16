@@ -27,7 +27,8 @@ import {
 const usage = `Usage: node examples/vod/vod.mjs <record|serve|fetch> [options]
 
   --url <https url>     Relay endpoint (default RELAY_URL, or the default relay at the token's root)
-  --room <a/b/c>        Root --url at these slash-separated fields with roomEndpoint (the token's root)
+  --room <a/b/c>        Append these slash-separated fields to --url with roomEndpoint, or with no URL to the bare
+                        default relay, where they must start with the token's root
   --namespace <a/b/c>   The broadcast's namespace, relative to the endpoint's path (required)
   --dir <path>          The recording's directory (required)
   --catalog <name>      The catalog track (default catalog): serve and fetch give its catalog --namespace
