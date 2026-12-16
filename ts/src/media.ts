@@ -42,6 +42,7 @@ export {
 } from './frame-reader.js';
 export {
   createFrameWriter,
+  DEFAULT_GROUP_DURATION_US,
   type Frame,
   type FrameGrouping,
   type FrameOutcome,

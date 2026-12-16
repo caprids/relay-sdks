@@ -6,6 +6,25 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+## 0.8.1
+
+- `caprid-relay`: audio can now go out in 100 ms groups instead of one group per frame, if you ask for it. **No default
+  changed**, so upgrading alone changes nothing. One group per 20 ms Opus frame is 50 QUIC streams a second per audio
+  track, which costs relays real CPU; 100 ms groups are 10 a second. We recommend it for audio:
+
+  ```python
+  ReplaceableTrack(publisher, track="audio", ..., writer_options={"grouping": "duration"})
+  FrameWriter(track, grouping="duration")
+  ```
+
+  Under `FrameWriter`'s new `grouping="duration"`, frames append to the open group until it holds `group_duration_us` of
+  media (default `DEFAULT_GROUP_DURATION_US`, 100 ms), and the frame that brings it there FINs the group at once. Each
+  frame needs a `timestamp_us` attribute (`OpusPacket` has one) or a LOC Timestamp property (`loc_properties` writes
+  one), and `write` raises `TypeError` for one with neither. Subscribers need no upgrade:
+  `FrameSequencer(grouping="frame")` already plays groups of several frames. A longer group has costs: a reset or a
+  delivery timeout loses up to a group of audio rather than one frame, and a late joiner, which moq-relay starts at the
+  beginning of its latest group, receives up to 100 ms of older audio first.
+
 ## 0.8.0
 
 - **Breaking**, `caprid-moq-media`: a parsed catalog track is a union you narrow on its new `kind`, so checking

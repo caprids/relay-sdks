@@ -92,7 +92,7 @@ const reply = createFrameReader(
 When a user interrupts a speaking agent, the agent needs listeners to stop playing already-buffered audio immediately. Relay supports two complementary mechanisms (see [Interrupt track](../../spec/media-layer.md#interrupt-track) and [Track replacement](../../spec/media-layer.md#track-replacement)):
 
 1. **Interrupt track (`INTERRUPT_TRACK`)**: the agent writes an interrupt range (`{ fromUs, untilUs }`) when cut off; the browser applies `input.cut(interrupt)` to drop buffered and in-flight audio in that range.
-2. **Replaceable track (`createReplaceableTrack`)**: the agent swaps to a fresh audio track (`audio-2`, `audio-3`, …) in the catalog so unsent frames on the old track are discarded immediately; listeners discover the replacement with `findReplacementTrack`.
+2. **Replaceable track (`createReplaceableTrack`)**: the agent swaps to a fresh audio track (`audio-2`, `audio-3`, …) in the catalog so unsent frames on the old track are discarded immediately; listeners discover the replacement with `findReplacementTrack`. Pass `writer: { grouping: 'duration' }` (`writer_options={"grouping": "duration"}` in Python) so audio goes out in 100 ms groups: it sends one group per frame by default, 50 a second for 20 ms Opus, which costs relays far more.
 3. **Transcript track (`TRANSCRIPT_TRACK`)**: the agent publishes timestamped text segments; the browser feeds them to `createTranscript()`, cuts them with the same interrupt, and reads `transcript.linesAt(clock.position())` to display text in sync with audio playback.
 
 ```ts

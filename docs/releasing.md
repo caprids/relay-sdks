@@ -50,6 +50,12 @@ attached.
 TypeScript also rebuilds and smoke-loads relay-quic's binaries on every platform first, through
 `relay-quic-binaries.yml`.
 
+A patch to an older line, such as 0.10.1 once 0.11.0 is out, publishes to the npm dist-tag
+`latest-0.10`, so `latest` stays on the higher version. The script asks the registry, so do not
+publish two TypeScript releases at the same time. While nothing higher is published, a patch takes
+`latest` like any release. Cut it on a branch such as `release/0.10.x`, made from the line's last
+tag, and in step 4 push and tag that branch instead of `main`.
+
 A prerelease version such as `0.2.0-rc.1` publishes to npm's `next` dist-tag, not `latest`. PyPI
 leaves a prerelease such as `0.2.0rc1` out of a plain install without a tag.
 

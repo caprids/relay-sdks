@@ -37,7 +37,11 @@ export interface ReplaceableTrackOptions<F extends Frame = Frame> {
   trackProperties?: readonly PublishProperty[];
   /** Every track's write timeout, as `registerTrack` takes it. */
   writeTimeoutMs?: number;
-  /** Every track's frame writer options. Default `{ grouping: 'frame' }`, the mapping for audio. */
+  /**
+   * Every track's frame writer options. Default `{ grouping: 'frame' }`, one group per frame. For audio prefer
+   * `{ grouping: 'duration' }`: 100 ms groups, 10 a second rather than 50 for 20 ms Opus, so relays do far less work.
+   * Each frame then needs `timestampUs` or a LOC Timestamp.
+   */
   writer?: FrameWriterOptions<F>;
   /** The catalog to list the current track in. */
   catalog: ReplaceableTrackCatalog;

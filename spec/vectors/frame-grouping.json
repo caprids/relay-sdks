@@ -1,0 +1,215 @@
+{
+  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector.",
+  "cases": [
+    {
+      "name": "20 ms Opus at the default 100 ms: five frames a group, the fifth FINs it at once",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000"},
+        {"timestampUs": "80000"},
+        {"timestampUs": "100000"},
+        {"timestampUs": "120000"},
+        {"timestampUs": "140000"},
+        {"timestampUs": "160000"},
+        {"timestampUs": "180000"},
+        {"timestampUs": "200000"},
+        {"timestampUs": "220000"},
+        {"timestampUs": "240000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6, 7, 8, 9], "finished": true},
+        {"frames": [10, 11, 12], "finished": false}
+      ]
+    },
+    {
+      "name": "AAC-LC at 48 kHz (1024 samples, about 21.3 ms): the frame that reaches 100 ms FINs the group",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "21333"},
+        {"timestampUs": "42667"},
+        {"timestampUs": "64000"},
+        {"timestampUs": "85333"},
+        {"timestampUs": "106667"},
+        {"timestampUs": "128000"},
+        {"timestampUs": "149333"},
+        {"timestampUs": "170667"},
+        {"timestampUs": "192000"},
+        {"timestampUs": "213333"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6, 7, 8, 9], "finished": true},
+        {"frames": [10], "finished": false}
+      ]
+    },
+    {
+      "name": "a 40 ms group duration: two 20 ms frames a group",
+      "groupDurationUs": "40000",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000"},
+        {"timestampUs": "80000"},
+        {"timestampUs": "100000"},
+        {"timestampUs": "120000"},
+        {"timestampUs": "140000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "finished": true},
+        {"frames": [2, 3], "finished": true},
+        {"frames": [4, 5], "finished": true},
+        {"frames": [6, 7], "finished": true}
+      ]
+    },
+    {
+      "name": "60 ms Opus frames: the second frame reaches 100 ms and FINs the group",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "60000"},
+        {"timestampUs": "120000"},
+        {"timestampUs": "180000"},
+        {"timestampUs": "240000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "finished": true},
+        {"frames": [2, 3], "finished": true},
+        {"frames": [4], "finished": false}
+      ]
+    },
+    {
+      "name": "a frame as long as the duration: each opens its own group, FINed when the next frame opens one",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "120000"},
+        {"timestampUs": "240000"}
+      ],
+      "groups": [
+        {"frames": [0], "finished": true},
+        {"frames": [1], "finished": true},
+        {"frames": [2], "finished": false}
+      ]
+    },
+    {
+      "name": "a jump of the duration or more opens a new group",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"},
+        {"timestampUs": "200000"},
+        {"timestampUs": "220000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2], "finished": true},
+        {"frames": [3, 4], "finished": false}
+      ]
+    },
+    {
+      "name": "a timestamp before the group's first opens a new group",
+      "frames": [
+        {"timestampUs": "1000000"},
+        {"timestampUs": "1020000"},
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "finished": true},
+        {"frames": [2, 3], "finished": false}
+      ]
+    },
+    {
+      "name": "a discontinuity opens a new group",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000", "discontinuity": true},
+        {"timestampUs": "60000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "finished": true},
+        {"frames": [2, 3], "finished": false}
+      ]
+    },
+    {
+      "name": "the LOC Timestamp in the frame's properties, in its Timescale, when the frame has no timestampUs",
+      "frames": [
+        {"loc": ["0", "48000"]},
+        {"loc": ["960", "48000"]},
+        {"loc": ["1920", "48000"]},
+        {"loc": ["2880", "48000"]},
+        {"loc": ["3840", "48000"]},
+        {"loc": ["4800", "48000"]}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5], "finished": false}
+      ]
+    },
+    {
+      "name": "LOC Timestamps in microseconds (no Timescale) off a nonzero origin, compared exactly",
+      "frames": [
+        {"loc": ["944003"]},
+        {"loc": ["964003"]},
+        {"loc": ["984003"]},
+        {"loc": ["1004003"]},
+        {"loc": ["1024003"]},
+        {"loc": ["1044003"]},
+        {"loc": ["1064003"]}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6], "finished": false}
+      ]
+    },
+    {
+      "name": "48 kHz LOC Timestamps off a nonzero origin, converted exactly and rounded down to whole microseconds",
+      "frames": [
+        {"loc": ["4531211", "48000"]},
+        {"loc": ["4532171", "48000"]},
+        {"loc": ["4533131", "48000"]},
+        {"loc": ["4534091", "48000"]},
+        {"loc": ["4535051", "48000"]},
+        {"loc": ["4536011", "48000"]},
+        {"loc": ["4536971", "48000"]}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6], "finished": false}
+      ]
+    },
+    {
+      "name": "a LOC Timescale large enough that the conversion needs more than 53 bits",
+      "frames": [
+        {"loc": ["50000100001", "100000000002"]},
+        {"loc": ["52000100001", "100000000002"]},
+        {"loc": ["54000100001", "100000000002"]},
+        {"loc": ["56000100001", "100000000002"]},
+        {"loc": ["58000100001", "100000000002"]},
+        {"loc": ["60000100001", "100000000002"]},
+        {"loc": ["62000100001", "100000000002"]}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "finished": true},
+        {"frames": [5, 6], "finished": false}
+      ]
+    },
+    {
+      "name": "a frame with no timestamp is refused and leaves the open group as it was",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000"},
+        {"timestampUs": "80000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 3, 4, 5], "finished": true}
+      ],
+      "refused": [2]
+    }
+  ]
+}

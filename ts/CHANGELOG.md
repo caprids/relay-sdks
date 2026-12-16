@@ -7,6 +7,25 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+## 0.10.1
+
+- `@caprid/relay`: audio can now go out in 100 ms groups instead of one group per frame, if you ask for it. **No default
+  changed**, so upgrading alone changes nothing. One group per 20 ms Opus frame is 50 QUIC streams a second per audio
+  track, which costs relays real CPU; 100 ms groups are 10 a second. We recommend it for audio:
+
+  ```ts
+  createReplaceableTrack(publisher, { track: 'audio', catalog, writer: { grouping: 'duration' } });
+  createFrameWriter(track, { grouping: 'duration' });
+  ```
+
+  Under the frame writer's new `grouping: 'duration'`, frames append to the open group until it holds `groupDurationUs`
+  of media (default `DEFAULT_GROUP_DURATION_US`, 100 ms), and the frame that brings it there FINs the group at once.
+  Each frame needs `timestampUs` or a LOC Timestamp property (`LocFrame` has both), and `write` rejects one with
+  neither with a `TypeError`. Viewers need no upgrade: the frame sequencer's `grouping: 'frame'` already plays groups
+  of several frames. A longer group has costs: a reset or a delivery timeout loses up to a group of audio rather than
+  one frame, and a late joiner, which moq-relay starts at the beginning of its latest group, receives up to 100 ms of
+  older audio first.
+
 ## 0.10.0
 
 - **Breaking** (types only), `@caprid/relay`, for code that implements the SDK's interfaces itself, such as a test

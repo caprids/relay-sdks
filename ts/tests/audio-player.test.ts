@@ -21,6 +21,9 @@ import {
 } from '@caprid/moq-media';
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { createFrameReader } from '../src/frame-reader.js';
+import { connectRelayPublisher, connectRelaySubscriber } from '../src/index.js';
+import { createReplaceableTrack } from '../src/media.js';
+import { createRelayHub } from './helpers/relay-hub.js';
 
 // A fake Web Audio graph that runs the player's real worklet source: the context renders 128-frame quanta through each
 // processor, and ports deliver messages synchronously. Time on the clock's source is the context's time plus `lagUs`,
@@ -1749,6 +1752,75 @@ describe('loss concealment (libopus in WebAssembly)', () => {
       .addInput({ clock: on.clock, decoderConfig: { codec: 'flac', sampleRate: RATE, numberOfChannels: 1 } })
       .push(opusAt(0));
     expect(FakeDecoder.instances).toHaveLength(2);
+  });
+});
+
+describe('audio published in groups by duration, through the relay hub', () => {
+  const url = 'https://relay.example.com/moq';
+  const namespace = ['testing', 'audio-groups'];
+  const cleanup: (() => unknown)[] = [];
+  afterEach(async () => {
+    for (const dispose of cleanup.splice(0).reverse()) await dispose();
+  });
+
+  it('plays every frame in order, with no gap, from a replaceable track writing several frames a group', async () => {
+    const { context, clock, player } = await setUp();
+    const hub = createRelayHub();
+    cleanup.push(() => hub.destroy());
+    const publisher = await connectRelayPublisher({ url, namespace, createTransport: hub.connectPublisher });
+    cleanup.push(() => publisher.close());
+    const subscriber = await connectRelaySubscriber({ url, createTransport: hub.connectSubscriber });
+    cleanup.push(() => subscriber.close());
+    const registered = vi.spyOn(publisher, 'registerTrack');
+    const voice = createReplaceableTrack(publisher, {
+      track: 'audio',
+      catalog: { service: { update() {} }, build: () => new Uint8Array() },
+      writer: { grouping: 'duration' },
+    });
+    cleanup.push(() => voice.close());
+
+    const input = player.addInput({ clock });
+    const sequencer = createFrameSequencer({ clock, grouping: 'frame' });
+    const taken: { groupId: number; objectId: number; discontinuity?: string | undefined }[] = [];
+    const reader = createFrameReader(sequencer, {
+      onFrame(frame) {
+        taken.push({ groupId: frame.groupId, objectId: frame.objectId, discontinuity: frame.discontinuity });
+        input.push(frame);
+      },
+    });
+    cleanup.push(() => reader.close());
+    subscriber.subscribe({ namespace, track: 'audio' }, reader);
+    const track = registered.mock.results[0]?.value as { hasDemand: boolean };
+    await vi.waitFor(() => expect(track.hasDemand).toBe(true));
+
+    const COUNT = 12;
+    const played: number[] = [];
+    for (let index = 1; index <= COUNT; index++) {
+      const outcome = await voice.write({
+        payload: packet(index),
+        key: true,
+        properties: [{ type: LOC_TIMESTAMP, value: BASE_US + index * FRAME_US }],
+      });
+      expect(outcome.kind).toBe('sent');
+      // Each frame arrives as it is written, not when its group ends.
+      await vi.waitFor(() => expect(taken).toHaveLength(index));
+      played.push(...(context.render(20).get(nodeOf(context)) ?? []));
+    }
+    played.push(...(context.render(80).get(nodeOf(context)) ?? []));
+
+    const firstGroup = taken[0]?.groupId as number;
+    expect(taken.map(({ groupId, objectId }) => [groupId - firstGroup, objectId])).toEqual(
+      Array.from({ length: COUNT }, (_, index) => [Math.floor(index / 5), index % 5]),
+    );
+    expect(taken.every(({ discontinuity }) => discontinuity === undefined)).toBe(true);
+    expect(markers(played)).toEqual(Array.from({ length: COUNT }, (_, index) => index + 1));
+    // Sound from the first sample to the last: no silence inside a group or between two.
+    const start = played.findIndex((sample) => sample !== 0);
+    expect(played.slice(start, start + COUNT * FRAME_SAMPLES).every((sample) => sample !== 0)).toBe(true);
+    expect(input.stats).toMatchObject({ decoded: COUNT, concealedUs: 0, decoderResets: 0, underruns: 0 });
+    expect(sequencer.stats).toMatchObject({ delivered: COUNT, late: 0, behind: 0, resyncs: 0, skippedGroups: 0 });
+    // The audio leads the clock a video player would follow.
+    expect(clock.mode).toBe('audio');
   });
 });
 

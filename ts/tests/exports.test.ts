@@ -192,6 +192,7 @@ describe('media vocabulary', () => {
   it('exports factories for the frame writer, the frame reader, the latest-value reader, the replaceable track and the two document-shaped services, the track properties and subscribe parameters helpers, and nothing else', async () => {
     const media = await import('../src/media.js');
     expect(Object.keys(media).sort()).toEqual([
+      'DEFAULT_GROUP_DURATION_US',
       'PRESENCE_HEARTBEAT_MS',
       'PRESENCE_TRACK',
       'createCatalogService',
@@ -221,6 +222,7 @@ describe('media vocabulary', () => {
     } satisfies Record<keyof FrameWriter, true>;
     const options = {
       grouping: true,
+      groupDurationUs: true,
       stale: true,
       maxBacklog: true,
       onKeyframeNeeded: true,
