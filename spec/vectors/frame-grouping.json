@@ -1,5 +1,5 @@
 {
-  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector. frameRates drives one frame writer with grouping 'frame' instead, under a clock the test sets: each run writes count frames, the first at startMs and the rest everyMs apart, each written and awaited at its time. warning is the one warning the writer gives, by the index across all runs of the frame whose group brought it and the groups a second it names; null when there is none.",
+  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector. frameRates drives one frame writer with the case's grouping (default 'frame') and groupDurationUs, if given, under a clock the test sets: each run writes count frames, the first at startMs and the rest everyMs apart, each written and awaited at its time, with that time as its media time. Every keyEvery-th frame of the case, from the first, is a keyframe (default 1: all of them). warning is the one warning the writer gives, by the index across all runs of the frame whose group brought it and the groups a second it names; null when there is none.",
   "cases": [
     {
       "name": "20 ms Opus at the default 100 ms: five frames a group, the fifth FINs it at once",
@@ -272,6 +272,52 @@
       "name": "one slow second between fast ones: the count starts again",
       "runs": [{"startMs": "0", "everyMs": "20", "count": "100"}, {"startMs": "2000", "everyMs": "100", "count": "10"}, {"startMs": "3000", "everyMs": "20", "count": "100"}, {"startMs": "5000", "everyMs": "100", "count": "10"}],
       "warning": null
+    },
+    {
+      "name": "keyframe grouping, every 20 ms frame a keyframe, as Opus is: one group per frame all the same",
+      "grouping": "keyframe",
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": {"frame": 150, "groupsPerSecond": 50}
+    },
+    {
+      "name": "keyframe grouping, all-intra video at 25 frames a second",
+      "grouping": "keyframe",
+      "runs": [{"startMs": "0", "everyMs": "40", "count": "200"}],
+      "warning": {"frame": 75, "groupsPerSecond": 25}
+    },
+    {
+      "name": "keyframe grouping, 25 groups a second of two frames: not one per frame",
+      "grouping": "keyframe",
+      "keyEvery": 2,
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": null
+    },
+    {
+      "name": "keyframe grouping, 50 frames a second with a keyframe every second",
+      "grouping": "keyframe",
+      "keyEvery": 50,
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": null
+    },
+    {
+      "name": "duration grouping at the default 100 ms",
+      "grouping": "duration",
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": null
+    },
+    {
+      "name": "duration grouping, 25 groups a second of two frames: not one per frame",
+      "grouping": "duration",
+      "groupDurationUs": "40000",
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": null
+    },
+    {
+      "name": "duration grouping shorter than a frame: one group per frame",
+      "grouping": "duration",
+      "groupDurationUs": "1",
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": {"frame": 150, "groupsPerSecond": 50}
     }
   ]
 }

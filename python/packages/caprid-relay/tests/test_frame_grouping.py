@@ -243,7 +243,7 @@ CODE = "CAPRID_RELAY_FRAME_GROUPING_RATE"
 
 
 async def drive(
-    monkeypatch: pytest.MonkeyPatch, writer: FrameWriter[Audio], times: Sequence[int]
+    monkeypatch: pytest.MonkeyPatch, writer: FrameWriter[Audio], times: Sequence[int], key_every: int = 1
 ) -> list[tuple[int, warnings.WarningMessage]]:
     """Write frames at the given times, and return each warning with the index of the frame it came with."""
     now = 0.0
@@ -255,7 +255,7 @@ async def drive(
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            await writer.write(audio(None))
+            await writer.write(audio(time * 1000, key=index % key_every == 0))
 
         warned += [(index, warning) for warning in caught]
 
@@ -269,11 +269,14 @@ async def test_frame_rate_vector(case: dict[str, Any], monkeypatch: pytest.Monke
         int(run["startMs"]) + index * int(run["everyMs"]) for run in case["runs"] for index in range(int(run["count"]))
     ]
 
-    warned = await drive(monkeypatch, FrameWriter(track, grouping="frame"), times)
+    grouping = case.get("grouping", "frame")
+    duration = int(case["groupDurationUs"]) if "groupDurationUs" in case else None
+    writer: FrameWriter[Audio] = FrameWriter(track, grouping=grouping, group_duration_us=duration)
+    warned = await drive(monkeypatch, writer, times, case.get("keyEvery", 1))
 
     expected = case["warning"]
     assert [index for index, _ in warned] == ([] if expected is None else [expected["frame"]])
-    assert len(track.groups) == len(times)
+    assert writer.objects == len(times)
 
     if expected is not None:
         warning = warned[0][1]
@@ -282,6 +285,7 @@ async def test_frame_rate_vector(case: dict[str, Any], monkeypatch: pytest.Monke
         # The code opens the message, so a warnings filter can match it.
         assert message.startswith(f"{CODE}: ")
         assert f"{expected['groupsPerSecond']} groups a second" in message
+        assert f'grouping="{grouping}"' in message
         assert 'grouping="duration"' in message
         # It points at the application's write call.
         assert warning.filename == __file__
@@ -299,8 +303,10 @@ async def test_the_rate_warning_counts_only_groups_opened(monkeypatch: pytest.Mo
     assert await drive(monkeypatch, writer, EVERY_20_MS) == []
 
 
-async def test_the_rate_warning_is_for_frame_grouping_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert await drive(monkeypatch, FrameWriter(FakeTrackWriter()), EVERY_20_MS) == []
+async def test_audio_on_a_writer_left_at_its_default_grouping_is_warned_about(monkeypatch: pytest.MonkeyPatch) -> None:
+    warned = await drive(monkeypatch, FrameWriter(FakeTrackWriter()), EVERY_20_MS)
+
+    assert [index for index, _ in warned] == [150]
 
 
 async def test_the_sdks_own_writers_never_give_the_rate_warning(monkeypatch: pytest.MonkeyPatch) -> None:

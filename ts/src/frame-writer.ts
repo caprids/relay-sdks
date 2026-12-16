@@ -10,8 +10,8 @@ import { type MaybeMovedOff, MOVED_OFF } from './write-slot.js';
  * open group and opens a new one, deltas append to it. `'duration'` is the mapping for audio: frames append to the open
  * group until it holds `groupDurationUs` of media (default 100 ms), so a relay carries a few groups a second rather
  * than one per frame. `'frame'` sends every frame as its own single-object group: for low-rate values that each stand
- * alone, such as events, and never for media, where one group per frame
- * puts unnecessary load on the relay network; a writer that keeps up such a rate warns once.
+ * alone, such as events, and never for media, where one group per frame puts unnecessary
+ * load on the relay network; a writer that keeps up such a rate warns once.
  */
 export type FrameGrouping = 'keyframe' | 'duration' | 'frame';
 
@@ -69,9 +69,10 @@ export interface FrameOutcome {
 export interface FrameWriterOptions<F extends Frame = Frame> {
   /**
    * Default `'keyframe'`, for video. Use `'duration'` for audio. `'frame'` is for low-rate standalone values such as
-   * events, never media, because one group per media frame puts unnecessary load on the relay network: a writer that
-   * opens more than 20 groups a second for three seconds warns once (code `CAPRID_RELAY_FRAME_GROUPING_RATE`). It is
-   * unrelated to the frame sequencer's `grouping: 'frame'`, which is right for received audio.
+   * events, never media, because one group per media frame puts unnecessary load on the relay network. So does
+   * audio left at the default, since every Opus or AAC frame is a keyframe. Under any grouping, a writer that opens
+   * more than 20 single-frame groups a second for three seconds warns once (code `CAPRID_RELAY_FRAME_GROUPING_RATE`).
+   * `'frame'` is unrelated to the frame sequencer's `grouping: 'frame'`, which is right for received audio.
    */
   grouping?: FrameGrouping;
   /**
@@ -190,51 +191,68 @@ const mediaTimeUs = (frame: Frame): number | undefined => {
 };
 
 /**
- * Frame grouping at more than this many groups a second, in each of this many seconds in a row, is media rather than
- * standalone values. Duration-grouped audio opens 10 a second and 20 ms frames 50. Several seconds, because a burst is
- * no rate: a diagnostics replay is up to 32 groups at once.
+ * Single-frame groups at more than this many a second, in each of this many seconds in a row, are media sent one group
+ * per frame. Duration-grouped audio opens 10 a second and 20 ms frames 50. Several seconds, because a burst is no rate:
+ * a diagnostics replay is up to 32 groups at once.
  */
 const FRAME_RATE_LIMIT = 20;
 const FRAME_RATE_SECONDS = 3;
 
-/** Counts groups in consecutive seconds. Returns the rate once, when it has been over the limit for long enough. */
-const frameRateJudge = () => {
+interface FrameRateJudge {
+  /** A group opened with its first frame. Returns the rate once, when it has been over the limit for long enough. */
+  opened(now: number): number | undefined;
+  /** Another frame joined the group opened last, so it is not a single-frame group. */
+  joined(): void;
+}
+
+/** Counts single-frame groups in consecutive seconds. */
+const frameRateJudge = (): FrameRateJudge => {
   let startedAt: number | undefined;
   let count = 0;
   let seconds = 0;
   let total = 0;
   let done = false;
-  return (now: number): number | undefined => {
-    if (done) return undefined;
-    startedAt ??= now;
-    const elapsed = Math.floor((now - startedAt) / 1000);
-    if (elapsed > 0) {
-      const over = count > FRAME_RATE_LIMIT;
-      seconds = over ? seconds + 1 : 0;
-      total = over ? total + count : 0;
-      startedAt += elapsed * 1000;
-      count = 0;
-      if (seconds === FRAME_RATE_SECONDS) {
-        done = true;
-        return Math.round(total / FRAME_RATE_SECONDS);
+  /** The group opened last is counted. Only an opening ends a second, so `count` still holds it. */
+  let single = false;
+  return {
+    opened(now) {
+      if (done) return undefined;
+      startedAt ??= now;
+      const elapsed = Math.floor((now - startedAt) / 1000);
+      if (elapsed > 0) {
+        const over = count > FRAME_RATE_LIMIT;
+        seconds = over ? seconds + 1 : 0;
+        total = over ? total + count : 0;
+        startedAt += elapsed * 1000;
+        count = 0;
+        if (seconds === FRAME_RATE_SECONDS) {
+          done = true;
+          return Math.round(total / FRAME_RATE_SECONDS);
+        }
+        if (elapsed > 1) {
+          // The seconds between had no group at all.
+          seconds = 0;
+          total = 0;
+        }
       }
-      if (elapsed > 1) {
-        // The seconds between had no group at all.
-        seconds = 0;
-        total = 0;
-      }
-    }
-    count++;
-    return undefined;
+      count++;
+      single = true;
+      return undefined;
+    },
+    joined() {
+      if (single) count--;
+      single = false;
+    },
   };
 };
 
 /** Through Node's warning channel, where the code can be filtered, or the console where there is none. Never throws. */
-const warnOfFrameRate = (rate: number) => {
+const warnOfFrameRate = (grouping: FrameGrouping, rate: number) => {
   const code = 'CAPRID_RELAY_FRAME_GROUPING_RATE';
   const message =
-    `a frame writer with grouping: 'frame' is sending ${rate} groups a second, one per frame, which puts ` +
-    "unnecessary load on the relay network. Use grouping: 'duration' for audio; 'frame' is for low-rate values.";
+    `a frame writer with grouping: '${grouping}' is sending ${rate} groups a second, one per frame, which puts ` +
+    "unnecessary load on the relay network. For audio, use grouping: 'duration'" +
+    (grouping === 'duration' ? ' with a longer groupDurationUs.' : '.');
   const { process } = globalThis as {
     process?: { emitWarning?(message: string, options: { code: string }): void };
   };
@@ -291,7 +309,7 @@ export function createUnwarnedFrameWriter<F extends Frame = Frame>(
 function frameWriter<F extends Frame>(
   track: RelayTrackWriter,
   options: FrameWriterOptions<F>,
-  judgeFrameRate: ((now: number) => number | undefined) | undefined,
+  rateJudge: FrameRateJudge | undefined,
 ): FrameWriter<F> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
   const grouping = options.grouping ?? 'keyframe';
@@ -342,6 +360,8 @@ function frameWriter<F extends Frame>(
   let groups = 0;
   let objects = 0;
   let bytes = 0;
+  /** A rate to warn about once the frame being served is done. */
+  let frameRate: number | undefined;
   let keyframeRequests = 0;
   let idle: Promise<void> = Promise.resolve();
   let demand: AsyncIterableIterator<boolean> | undefined;
@@ -406,6 +426,18 @@ function frameWriter<F extends Frame>(
     return frame.properties ? { payload: frame.payload, properties: frame.properties } : { payload: frame.payload };
   };
 
+  const countOpened = (frame: F) => {
+    groups++;
+    objects++;
+    bytes += frame.payload.byteLength;
+    frameRate ??= rateJudge?.opened(performance.now());
+  };
+  const countJoined = (frame: F) => {
+    objects++;
+    bytes += frame.payload.byteLength;
+    rateJudge?.joined();
+  };
+
   const withGroup = (kind: FrameOutcomeKind, groupId: number | undefined): FrameOutcome =>
     groupId === undefined ? { kind } : { kind, groupId };
 
@@ -459,9 +491,7 @@ function frameWriter<F extends Frame>(
       } finally {
         if (opening === controller) opening = undefined;
       }
-      groups++;
-      objects++;
-      bytes += frame.payload.byteLength;
+      countOpened(frame);
       // From here the open group itself says whether a demand change was recovered from.
       keyOpening = false;
       if (droppedUnder()) {
@@ -507,8 +537,7 @@ function frameWriter<F extends Frame>(
       if (group === target) group = undefined;
       return failed(error, target.groupId);
     }
-    objects++;
-    bytes += frame.payload.byteLength;
+    countJoined(frame);
     // The transport took the object, but an overflow reset its group before this resumed: it will not arrive.
     if (droppedUnder()) return { kind: 'dropped', groupId: target.groupId };
     return { kind: 'sent', groupId: target.groupId };
@@ -525,10 +554,7 @@ function frameWriter<F extends Frame>(
       if (error instanceof RelayError) return failed(error, undefined);
       throw error;
     }
-    groups++;
-    objects++;
-    bytes += frame.payload.byteLength;
-    const rate = judgeFrameRate?.(performance.now());
+    countOpened(frame);
     // From here on the group holds the track's write slot: whatever happens, it is reset before this returns.
     try {
       if (stale(frame)) {
@@ -541,9 +567,6 @@ function frameWriter<F extends Frame>(
       opened.abort();
       if (error instanceof RelayError) return { ...failed(error, opened.groupId), namespace: opened.namespace };
       throw error;
-    } finally {
-      // Once the group has ended, so a slow channel holds neither it nor the write slot.
-      if (rate !== undefined) warnOfFrameRate(rate);
     }
     return { kind: 'sent', groupId: opened.groupId, namespace: opened.namespace };
   };
@@ -586,9 +609,7 @@ function frameWriter<F extends Frame>(
         if (error instanceof RelayError) return failed(error, undefined);
         throw error;
       }
-      groups++;
-      objects++;
-      bytes += frame.payload.byteLength;
+      countOpened(frame);
       group = opened;
       namespace = opened.namespace;
       groupStartUs = timeUs;
@@ -608,8 +629,7 @@ function frameWriter<F extends Frame>(
         if (group === target) group = undefined;
         return failed(error, target.groupId);
       }
-      objects++;
-      bytes += frame.payload.byteLength;
+      countJoined(frame);
     }
     const groupId = (group as RelayGroupWriter).groupId;
     // The frame reaches the span when it ends there, its length judged by the step from the frame before it in the
@@ -675,6 +695,10 @@ function frameWriter<F extends Frame>(
         next.reject(error);
       } finally {
         current = undefined;
+      }
+      if (frameRate !== undefined) {
+        warnOfFrameRate(grouping, frameRate);
+        frameRate = undefined;
       }
     }
   };

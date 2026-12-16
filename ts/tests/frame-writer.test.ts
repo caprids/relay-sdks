@@ -360,6 +360,9 @@ interface GroupingVector {
 }
 interface FrameRateVector {
   name: string;
+  grouping?: 'keyframe' | 'duration' | 'frame';
+  groupDurationUs?: string;
+  keyEvery?: number;
   runs: { startMs: string; everyMs: string; count: string }[];
   warning: { frame: number; groupsPerSecond: number } | null;
 }
@@ -425,13 +428,18 @@ describe('spec/vectors/frame-grouping.json', () => {
 describe('the frame grouping rate warning', () => {
   const CODE = 'CAPRID_RELAY_FRAME_GROUPING_RATE';
   /** Write frames at the given times, and return the index of the frame each warning came with. */
-  const drive = async (writer: { write(frame: Frame): Promise<FrameOutcome> }, times: number[], warned: Mock) => {
+  const drive = async (
+    writer: { write(frame: Frame): Promise<FrameOutcome> },
+    times: number[],
+    warned: Mock,
+    keyEvery = 1,
+  ) => {
     const now = vi.spyOn(performance, 'now');
     const at: number[] = [];
     for (const [index, time] of times.entries()) {
       now.mockReturnValue(time);
       const before = warned.mock.calls.length;
-      await writer.write(key());
+      await writer.write({ ...(index % keyEvery === 0 ? key() : delta()), timestampUs: time * 1000 });
       if (warned.mock.calls.length > before) at.push(index);
     }
     return at;
@@ -439,19 +447,24 @@ describe('the frame grouping rate warning', () => {
   const every20Ms = Array.from({ length: 500 }, (_, index) => index * 20);
   const emitWarning = () => vi.spyOn(process, 'emitWarning').mockImplementation(() => {}) as unknown as Mock;
 
-  it.each(groupingVectors.frameRates)('spec/vectors/frame-grouping.json: $name', async ({ runs, warning }) => {
+  it.each(groupingVectors.frameRates)('spec/vectors/frame-grouping.json: $name', async (vector) => {
+    const { grouping = 'frame', groupDurationUs, keyEvery, runs, warning } = vector;
     const warned = emitWarning();
     const track = slotTrack();
     const times = runs.flatMap(({ startMs, everyMs, count }) =>
       Array.from({ length: Number(count) }, (_, index) => Number(startMs) + index * Number(everyMs)),
     );
-    const writer = createFrameWriter(track.writer, { grouping: 'frame' });
-    expect(await drive(writer, times, warned)).toEqual(warning ? [warning.frame] : []);
-    expect(track.groups).toHaveLength(times.length);
+    const writer = createFrameWriter(track.writer, {
+      grouping,
+      ...(groupDurationUs === undefined ? {} : { groupDurationUs: Number(groupDurationUs) }),
+    });
+    expect(await drive(writer, times, warned, keyEvery)).toEqual(warning ? [warning.frame] : []);
+    expect(writer.objects).toBe(times.length);
     if (warning) {
       expect(warned).toHaveBeenCalledWith(expect.stringContaining(`${warning.groupsPerSecond} groups a second`), {
         code: CODE,
       });
+      expect(warned.mock.calls[0]?.[0]).toContain(`grouping: '${grouping}'`);
       expect(warned.mock.calls[0]?.[0]).toContain("grouping: 'duration'");
     }
   });
@@ -500,9 +513,9 @@ describe('the frame grouping rate warning', () => {
     expect(finished).toEqual([true]);
   });
 
-  it('is for frame grouping only', async () => {
+  it('is given for audio on a writer left at its default grouping', async () => {
     const warned = emitWarning();
-    expect(await drive(createFrameWriter(slotTrack().writer), every20Ms, warned)).toEqual([]);
+    expect(await drive(createFrameWriter(slotTrack().writer), every20Ms, warned)).toEqual([150]);
   });
 
   it("is never given by the SDK's own writers, whatever their rate", async () => {

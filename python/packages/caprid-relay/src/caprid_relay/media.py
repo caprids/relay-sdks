@@ -235,17 +235,17 @@ def _media_time_us(frame: object) -> float | None:
     return timestamp * _MICROSECONDS // timescale
 
 
-# Frame grouping at more than this many groups a second, in each of this many seconds in a row, is media rather than
-# standalone values. Duration-grouped audio opens 10 a second and 20 ms frames 50. Several seconds, because a burst is
+# Single-frame groups at more than this many a second, in each of this many seconds in a row, are media sent one group
+# per frame. Duration-grouped audio opens 10 a second and 20 ms frames 50. Several seconds, because a burst is
 # no rate: a diagnostics replay is up to 32 groups at once.
 _FRAME_RATE_LIMIT = 20
 _FRAME_RATE_SECONDS = 3
 
 
 class _FrameRateJudge:
-    """Counts groups in consecutive seconds. Returns the rate once, when it has been over the limit for long enough."""
+    """Counts single-frame groups in consecutive seconds."""
 
-    __slots__ = ("_count", "_done", "_seconds", "_started_ms", "_total")
+    __slots__ = ("_count", "_done", "_seconds", "_single", "_started_ms", "_total")
 
     def __init__(self) -> None:
         self._started_ms: float | None = None
@@ -253,8 +253,11 @@ class _FrameRateJudge:
         self._seconds = 0
         self._total = 0
         self._done = False
+        # The group opened last is counted. Only an opening ends a second, so `_count` still holds it.
+        self._single = False
 
     def opened(self, now_ms: float) -> int | None:
+        """A group opened with its first frame. Returns the rate once, when it has been over the limit long enough."""
         if self._done:
             return None
 
@@ -280,7 +283,15 @@ class _FrameRateJudge:
                 self._total = 0
 
         self._count += 1
+        self._single = True
         return None
+
+    def joined(self) -> None:
+        """Another frame joined the group opened last, so it is not a single-frame group."""
+        if self._single:
+            self._count -= 1
+
+        self._single = False
 
 
 class _BacklogDropped(Exception):
@@ -298,10 +309,11 @@ class FrameWriter(Generic[F]):
     streams, but a reset loses more audio and a late joiner, which the relay starts at the beginning
     of its latest group, receives more that is old. Each frame needs a media time (see :class:`Frame`).
     ``grouping="frame"`` sends every frame as its own single-object group: for low-rate values that
-    each stand alone, such as events, and never for media, where one group per
-    frame puts unnecessary load on the relay network. A writer that
-    opens more than 20 groups a second for three seconds warns once, with a ``RuntimeWarning`` whose
-    message starts with ``CAPRID_RELAY_FRAME_GROUPING_RATE``. It is unrelated to
+    each stand alone, such as events, and never for media, where one group per frame puts
+    unnecessary load on the relay network. So does audio left at the default grouping, since every
+    Opus or AAC frame is a keyframe. Under any grouping, a writer that opens more than 20
+    single-frame groups a second for three seconds warns once, with a ``RuntimeWarning`` whose
+    message starts with ``CAPRID_RELAY_FRAME_GROUPING_RATE``. ``"frame"`` is unrelated to
     ``moq_media.FrameSequencer``'s ``grouping="frame"``, which is right for received audio.
 
     :meth:`write` may be called again before the previous call returned, from any task: calls are
@@ -350,6 +362,7 @@ class FrameWriter(Generic[F]):
         "_ended",
         "_finishing",
         "_frame_rate",
+        "_frame_rate_due",
         "_gap_next",
         "_gap_turns",
         "_group",
@@ -454,6 +467,8 @@ class FrameWriter(Generic[F]):
         self._ended: RelayError | None = None
         self._groups = 0
         self._frame_rate: _FrameRateJudge | None = _FrameRateJudge()
+        # A rate to warn about once the frame being served is done.
+        self._frame_rate_due: int | None = None
         self._objects = 0
         self._bytes = 0
         self._keyframe_requests = 0
@@ -635,7 +650,26 @@ class FrameWriter(Generic[F]):
         try:
             return await self._take_turn(frame, gap=gap)
         finally:
+            rate, self._frame_rate_due = self._frame_rate_due, None
             self._next_turn()
+
+            if rate is not None:
+                self._warn_of_frame_rate(rate)
+
+    def _count_opened(self, payload: bytes) -> None:
+        self._groups += 1
+        self._objects += 1
+        self._bytes += len(payload)
+
+        if self._frame_rate is not None:
+            self._frame_rate_due = self._frame_rate.opened(monotonic_ms())
+
+    def _count_joined(self, frame: F) -> None:
+        self._objects += 1
+        self._bytes += len(frame.payload)
+
+        if self._frame_rate is not None:
+            self._frame_rate.joined()
 
     async def close(self) -> None:
         """Drop the backlog, FIN the open group, if any, and refuse further frames. Idempotent.
@@ -920,9 +954,7 @@ class FrameWriter(Generic[F]):
                 if self._opening is opening:
                     self._opening = None
 
-            self._groups += 1
-            self._objects += 1
-            self._bytes += len(payload)
+            self._count_opened(payload)
             # From here the open group itself says whether a demand change was recovered from.
             self._key_opening = False
 
@@ -973,8 +1005,7 @@ class FrameWriter(Generic[F]):
             self._group = None
             return self._failed(error, group_id=group.group_id)
 
-        self._objects += 1
-        self._bytes += len(frame.payload)
+        self._count_joined(frame)
 
         if self._drop_epoch != epoch:
             # Accepted, but the overflow reset the group around it.
@@ -1043,11 +1074,7 @@ class FrameWriter(Generic[F]):
         except RelayError as error:
             return self._failed(error, group_id=None)
 
-        self._groups += 1
-        self._objects += 1
-        self._bytes += len(payload)
-
-        rate = None if self._frame_rate is None else self._frame_rate.opened(monotonic_ms())
+        self._count_opened(payload)
 
         # From here on the group holds the track's write slot: whatever happens, including the
         # caller's own predicate raising, it is reset before this method is left.
@@ -1065,10 +1092,6 @@ class FrameWriter(Generic[F]):
         except BaseException:
             group.abort()
             raise
-        finally:
-            # Once the group has ended, so a slow warning hook holds neither it nor the write slot.
-            if rate is not None:
-                self._warn_of_frame_rate(rate)
 
         return FrameOutcome("sent", group_id=group.group_id, namespace=group.namespace)
 
@@ -1084,9 +1107,10 @@ class FrameWriter(Generic[F]):
                 stacklevel += 1
 
             warnings.warn(
-                f'CAPRID_RELAY_FRAME_GROUPING_RATE: a FrameWriter with grouping="frame" is sending {rate} groups a '
-                "second, one per frame, which puts unnecessary load on the relay network. Use "
-                'grouping="duration" for audio; "frame" is for low-rate values.',
+                f'CAPRID_RELAY_FRAME_GROUPING_RATE: a FrameWriter with grouping="{self._grouping}" is sending '
+                f"{rate} groups a second, one per frame, which puts unnecessary load on the relay network. "
+                'For audio, use grouping="duration"'
+                + (" with a longer group_duration_us." if self._grouping == "duration" else "."),
                 RuntimeWarning,
                 stacklevel=stacklevel,
             )
@@ -1144,9 +1168,7 @@ class FrameWriter(Generic[F]):
             except RelayError as error:
                 return self._failed(error, group_id=None)
 
-            self._groups += 1
-            self._objects += 1
-            self._bytes += len(payload)
+            self._count_opened(payload)
             self._group = opened
             namespace = opened.namespace
             self._group_start_us = time_us
@@ -1170,8 +1192,7 @@ class FrameWriter(Generic[F]):
 
                 return self._failed(error, group_id=target.group_id)
 
-            self._objects += 1
-            self._bytes += len(frame.payload)
+            self._count_joined(frame)
             group_id = target.group_id
 
         latest = self._group_latest_us

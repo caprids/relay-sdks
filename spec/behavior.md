@@ -2472,20 +2472,24 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   starts at the group's FIN, so a stall can add up to one group duration of audio lag before it
   fires; and moq-relay starts a plain subscription at the beginning of its latest group, so a late
   joiner receives up to one group duration of older audio first.
-- A writer under frame grouping warns once when it opens more than 20 groups a second for three
-  seconds in a row, because that is media sent one group per frame. The seconds are counted end to
-  end from the writer's first group, on the local clock. The first group opened after the third one,
-  however much later, brings the warning, given once that group has ended, and a second with 20 groups or fewer starts the count again. The limit lies
-  between duration-grouped audio, 10 groups a second, and 20 ms frames, 50; 60 ms frames, about 17,
-  stay under it. It takes three seconds because a burst is no rate. The warning says how many groups
-  a second the writer sends, that they put unnecessary load on the relay network, and to use duration grouping for audio. Its
-  code is `CAPRID_RELAY_FRAME_GROUPING_RATE`: TypeScript passes it to `process.emitWarning`, or puts
-  it before the message on `console.warn` where there is no such channel, and Python gives a
-  `RuntimeWarning` whose message starts with it. The warning changes no outcome, and a
-  warning channel that throws never fails a write: in Python, where a filter can also make the
-  warning an error, what was raised goes to the event loop's exception handler.
-  Groups that were never opened, for want of demand, do not count. The `frameRates` in
-  `spec/vectors/frame-grouping.json` hold the boundary cases.
+- A writer under any grouping warns once when it opens more than 20 single-frame groups a second
+  for three seconds in a row, because that is media sent one group per frame. Frame grouping does
+  this, and so does keyframe grouping, the default, with audio, where every Opus or AAC frame is a
+  keyframe, with all-intra video, and duration grouping with a group duration no longer than a
+  frame. A group that a second frame joins does not count. The seconds are counted end to end from
+  the writer's first group, on the local clock. The first group opened after the third one, however
+  much later, brings the warning, given once its frame's write is done, and a second with 20 such
+  groups or fewer starts the count again. The limit lies between duration-grouped audio, 10 groups
+  a second, and 20 ms frames, 50; 60 ms frames, about 17, stay under it. It takes three seconds,
+  because a burst is no rate. The warning says how many groups a second the writer sends, that they
+  put unnecessary load on the relay network, and to use duration grouping for audio. Its code is
+  `CAPRID_RELAY_FRAME_GROUPING_RATE`: TypeScript passes it to `process.emitWarning`, or puts it
+  before the message on `console.warn` where there is no such channel, and Python gives a
+  `RuntimeWarning` whose message starts with it. The warning changes no outcome, and a warning
+  channel that throws never fails a write: in Python, where a filter can also make the warning an
+  error, what was raised goes to the event loop's exception handler. Groups that were never opened,
+  for want of demand, do not count. The `frameRates` in `spec/vectors/frame-grouping.json` hold the
+  boundary cases.
 - The SDK's own frame-grouped writers, [client diagnostics](#client-diagnostics) and CMCD, never give
   that warning. They are normally far below the limit: a snapshot a second, a CMCD record every few
   seconds, and events as they happen. But a replay sends up to 32 objects at once, and the

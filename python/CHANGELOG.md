@@ -6,9 +6,11 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
-- `caprid-relay`: a `FrameWriter` with `grouping="frame"` now warns once when it sends more than 20 groups a second for
-  three seconds. That rate means media sent one group per frame, which puts unnecessary load on the relay network. If
-  you see the warning for audio, change the writer to `grouping="duration"`, whose frames need a timestamp. It is a `RuntimeWarning` whose message starts with `CAPRID_RELAY_FRAME_GROUPING_RATE`, so a warnings
+- `caprid-relay`: a `FrameWriter` now warns once when it sends more than 20 single-frame groups a second for three
+  seconds. That rate means media sent one group per frame, which puts unnecessary load on the relay network. Audio
+  does this with `grouping="frame"`, and also with the default `grouping="keyframe"`, because every Opus or AAC frame
+  is a keyframe. If you see the warning for audio, change the writer to `grouping="duration"`, whose frames need a
+  timestamp. It is a `RuntimeWarning` whose message starts with `CAPRID_RELAY_FRAME_GROUPING_RATE`, so a warnings
   filter can match it. Nothing else about the writer changes, and the SDK's own diagnostics and CMCD tracks never give
   it.
 
