@@ -902,8 +902,8 @@ export function watchBroadcast(
       },
     });
     run.hold.release(run.input.push);
-    // A feed without video is playing once its audio is, or once its root is back.
-    if (!gone) audioResumed(feed);
+    // A feed without video is playing once its audio is. With its root gone, that takes audio that had arrived.
+    if (!gone || run.hold.stats.released > 0) audioResumed(feed);
   };
 
   const statsOf = (feed: Feed): FeedStats => {

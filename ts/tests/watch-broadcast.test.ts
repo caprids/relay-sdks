@@ -992,6 +992,19 @@ describe('watchBroadcast while its root is gone', () => {
     expect(() => unplayed.watcher.feed('main')?.play({ render: () => {} })).toThrow(/ended/);
   });
 
+  it('plays audio that arrived while the audio player loaded, though the root left meanwhile', async () => {
+    const context = new GestureContext();
+    await context.resume();
+    const live = room({ render: undefined as never, audio: { context: context as unknown as AudioContext } });
+    live.arrive();
+    live.catalog([audio]);
+    live.hear();
+    live.leave();
+    expect(live.watcher.feed('main')?.state).toBe('loading');
+    await vi.waitFor(() => expect(live.watcher.feed('main')?.stats.audio).toBeDefined());
+    expect(live.watcher.feed('main')?.state).toBe('playing');
+  });
+
   it('stalls a feed that plays only audio while the root is gone, and not while it is merely silent', async () => {
     const context = new GestureContext();
     await context.resume();

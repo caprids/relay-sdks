@@ -3025,7 +3025,8 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
 - The broadcast ends (`ended`) at once at an end catalog (`isComplete`), or 30 s after its root is removed from the
   subscriber's `publishingRoots` after having been present. Until then every want stays. The root being present again,
   `close`, either final state, or the view's `onError` cancels the 30 s. While the subscriber's `status` is not `live`
-  they do not run, and they start again in full once it is. A subscriber passed without `status` counts as live.
+  they do not run, and they start again in full once it is. The watcher reads `status` every 250 ms, so it
+  can miss a shorter outage. A subscriber passed without `status` counts as live.
 - While the root is gone, a playing feed with video stalls by the rule above. One that plays only audio is `stalled`
   once the root has been gone and no audio has arrived for 1 s, and `playing` at the next audio frame or when the root
   is back. `play` works while the root is gone: the feed is `loading` until its first frame, or without video until
