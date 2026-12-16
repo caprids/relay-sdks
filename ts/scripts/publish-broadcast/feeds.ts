@@ -37,6 +37,9 @@ const BURST_OFFSETS = [0, 0.25, 0.1, 0.05, 0.3, 0.2, 0.15];
 export const burstAt = (n: number) => n * 0.5 + (BURST_OFFSETS[n % BURST_OFFSETS.length] as number);
 /** The longest lag told apart: the offsets repeat after 3.5 s. */
 const MAX_LAG_MS = 2_500;
+/** Two lags this near are one. A lag counts only if every other fits the onsets worse, by this much per onset. */
+const SAME_LAG_MS = 60;
+const CLEAR_BY_MS = 15;
 
 /** One feed's frames in a phase. */
 export interface FeedPhase {
@@ -120,6 +123,7 @@ async function tapOutput(context: AudioContext, onOnset: (index: number, atMs: n
 /**
  * How long after their capture bursts were heard, given when they were, both in ms, from the first burst's capture. Which
  * burst an onset is is unknown, so every lag is tried, and the one that puts the onsets nearest to bursts is right.
+ * `undefined` when another lag fits about as well, as it can when few bursts were heard.
  */
 export function burstLag(onsets: readonly number[]): number | undefined {
   if (onsets.length === 0) return undefined;
@@ -130,10 +134,13 @@ export function burstLag(onsets: readonly number[]): number | undefined {
       const near = [around - 1, around, around + 1].filter((n) => n >= 0).map((n) => at - burstAt(n) * 1000);
       return near.reduce((best, each) => (Math.abs(each - lag) < Math.abs(best - lag) ? each : best));
     });
-  let best = { lag: 0, error: Number.POSITIVE_INFINITY };
+  const fits: { lag: number; error: number }[] = [];
   for (let lag = 0; lag <= MAX_LAG_MS; lag += 5) {
-    const error = latenesses(lag).reduce((sum, each) => sum + Math.abs(each - lag), 0);
-    if (error < best.error) best = { lag, error };
+    fits.push({ lag, error: latenesses(lag).reduce((sum, each) => sum + Math.abs(each - lag), 0) / onsets.length });
+  }
+  const best = fits.reduce((least, fit) => (fit.error < least.error ? fit : least));
+  if (fits.some(({ lag, error }) => Math.abs(lag - best.lag) > SAME_LAG_MS && error < best.error + CLEAR_BY_MS)) {
+    return undefined;
   }
   return median(latenesses(best.lag));
 }

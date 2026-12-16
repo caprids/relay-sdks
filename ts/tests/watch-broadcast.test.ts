@@ -1413,6 +1413,12 @@ describe("watchBroadcast's target latency", () => {
     });
     /** The jitter-buffer ceiling in force: the last one posted, or the one the worklet was created with. */
     const ceiling = () => posted('ceiling').at(-1)?.maxTargetFrames;
+    /** Every playback rate posted to one feed's worklet. */
+    const rates = (node: number) =>
+      (FakeWorkletNode.instances[node]?.port.postMessage.mock.calls ?? [])
+        .map(([command]) => command)
+        .filter(({ type }) => type === 'rate')
+        .map(({ playbackRate }) => playbackRate);
     return {
       watcher,
       feed,
@@ -1427,6 +1433,7 @@ describe("watchBroadcast's target latency", () => {
       fallBehind,
       cuts,
       ceiling,
+      rates,
     };
   }
 
@@ -1662,7 +1669,9 @@ describe("watchBroadcast's target latency", () => {
     expect(decoded()).toBeGreaterThanOrEqual(68);
     expect(tab?.stats.audio?.late ?? 0).toBe(0);
     expect(tab?.state).toBe('playing');
-    // The first feed's audio plays on whole: it waits for the tab now, at a slightly lower rate.
+    // The tab leads now: the first feed's audio, 100 ms ahead of it, plays at a slightly lower rate, and whole.
+    expect(live.rates(0).at(-1)).toBe(0.97);
+    expect(live.rates(1)).toEqual([]);
     expect(live.feed.stats.audio?.decoded).toBeGreaterThanOrEqual(115);
     expect({ ...live.cuts(), worklets: 1 }).toEqual(before);
     expect(live.catchUp).not.toHaveBeenCalled();

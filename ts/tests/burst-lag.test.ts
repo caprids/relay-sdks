@@ -21,3 +21,9 @@ it('is not led by a first onset at another delay', () => {
   expect(burstLag(heard(8, [550, 550, 650, 650, 650, 650, 650, 650]))).toBe(650);
   expect(burstLag([])).toBeUndefined();
 });
+
+it('says nothing when the few bursts heard fit another delay as well', () => {
+  // Bursts 7 and 8 at 1,700 ms are also bursts 10 and 11 at 150 ms.
+  expect(burstLag(heard(7, [1_700, 1_700]))).toBeUndefined();
+  expect(burstLag(heard(7, [150]))).toBeUndefined();
+});

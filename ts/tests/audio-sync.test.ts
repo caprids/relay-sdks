@@ -180,6 +180,12 @@ it('counts an input as settled once it is level with the clock, until the clock 
   voice.report(1_000_000);
   tab.report(900_000);
   expect([voice.member.settled, tab.member.settled]).toEqual([true, false]);
+  // Level, without leading: a third input within 40 ms is settled at once.
+  const share = join();
+  share.report(950_000);
+  expect(share.member.settled).toBe(false);
+  share.report(970_000);
+  expect(share.member.settled).toBe(true);
   // Behind for long enough, the tab leads.
   advance(300_000);
   voice.report(1_300_000);
