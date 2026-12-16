@@ -25,7 +25,7 @@ from . import _diagnostics_report as _report
 from ._diagnostics_report import js_round
 from ._validation import DEFAULT_PUBLISHER_PRIORITY
 from ._write_slot import _observe
-from .media import FrameWriter
+from .media import FrameWriter, _UnwarnedFrameWriter
 
 if TYPE_CHECKING:
     from .diagnostics import DiagnosticEvent, Diagnostics, DiagnosticsPublication, DiagnosticsPublisher, _Frame
@@ -308,7 +308,7 @@ def publish_cmcd(
         track_properties=[KeyValuePair(DEFAULT_PUBLISHER_PRIORITY, priority)],
     )
     # Records carry no delivery timeout: a starvation's duration and an error code are reported once.
-    writer: FrameWriter[_Frame] = FrameWriter(track, grouping="frame", max_backlog=64)
+    writer: FrameWriter[_Frame] = _UnwarnedFrameWriter(track, max_backlog=64)
     sending: set[asyncio.Task[object]] = set()
 
     tracks: dict[str, _TrackState] = {}

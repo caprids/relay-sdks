@@ -76,6 +76,8 @@ subscriber.want(
 )
 ```
 
+The sequencer's `grouping="frame"` is right for received audio and unrelated to the `FrameWriter`'s: publish audio with `grouping="duration"`.
+
 A bot that only decodes audio without anchoring `clock` via `report_audio()` treats no frame as late.
 
 ## Voice bots with Opus, interrupts, and transcripts

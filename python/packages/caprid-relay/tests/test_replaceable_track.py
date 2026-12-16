@@ -11,7 +11,7 @@ import pytest
 from core_helpers.waiting import settle, wait_for
 from relay_helpers.fake_track_writer import FakeTrackWriter
 
-from caprid_relay import RelayError
+from caprid_relay import RelayError, media
 from caprid_relay.media import FrameOutcome, ReplaceableTrack, TrackReplacement
 from moq_core import KeyValuePair
 
@@ -503,3 +503,17 @@ class TestClose:
         await in_flight
         assert payloads(publisher.tracks["audio-2"]) == []
         assert all(track.closed for track in publisher.tracks.values())
+
+
+async def test_the_frame_rate_warning_points_at_the_applications_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr(media, "monotonic_ms", lambda: now)
+    reply = create(Publisher(), Catalog(), writer_options={"grouping": "frame"})
+
+    with pytest.warns(RuntimeWarning, match="CAPRID_RELAY_FRAME_GROUPING_RATE") as warned:
+        for index in range(151):
+            now = index * 20.0
+            await reply.write(frame("a"))
+
+    assert [warning.filename for warning in warned] == [__file__]
+    await reply.close()

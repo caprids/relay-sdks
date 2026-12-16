@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import type { LocFrame } from '@caprid/moq-media';
-import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it, type Mock, vi } from 'vitest';
 import { RelayError } from '../src/errors.js';
+import { createUnwarnedFrameWriter } from '../src/frame-writer.js';
 import type { RelayTrackWriter } from '../src/index.js';
 import { createFrameWriter, type Frame, type FrameOutcome } from '../src/media.js';
 import { settle, slotTrack } from './helpers/slot-track.js';
@@ -357,7 +358,15 @@ interface GroupingVector {
   groups: { frames: number[]; finished: boolean }[];
   refused?: number[];
 }
-const groupingVectors: { cases: GroupingVector[] } = JSON.parse(
+interface FrameRateVector {
+  name: string;
+  grouping?: 'keyframe' | 'duration' | 'frame';
+  groupDurationUs?: string;
+  keyEvery?: number;
+  runs: { startMs: string; everyMs: string; count: string }[];
+  warning: { frame: number; groupsPerSecond: number } | null;
+}
+const groupingVectors: { cases: GroupingVector[]; frameRates: FrameRateVector[] } = JSON.parse(
   readFileSync(new URL('../../spec/vectors/frame-grouping.json', import.meta.url), 'utf8'),
 );
 
@@ -413,6 +422,107 @@ describe('spec/vectors/frame-grouping.json', () => {
     expect(writer.objects).toBe(sent.length);
     await writer.close();
     expect(track.groups.every((group) => group.finished)).toBe(true);
+  });
+});
+
+describe('the frame grouping rate warning', () => {
+  const CODE = 'CAPRID_RELAY_FRAME_GROUPING_RATE';
+  /** Write frames at the given times, and return the index of the frame each warning came with. */
+  const drive = async (
+    writer: { write(frame: Frame): Promise<FrameOutcome> },
+    times: number[],
+    warned: Mock,
+    keyEvery = 1,
+  ) => {
+    const now = vi.spyOn(performance, 'now');
+    const at: number[] = [];
+    for (const [index, time] of times.entries()) {
+      now.mockReturnValue(time);
+      const before = warned.mock.calls.length;
+      await writer.write({ ...(index % keyEvery === 0 ? key() : delta()), timestampUs: time * 1000 });
+      if (warned.mock.calls.length > before) at.push(index);
+    }
+    return at;
+  };
+  const every20Ms = Array.from({ length: 500 }, (_, index) => index * 20);
+  const emitWarning = () => vi.spyOn(process, 'emitWarning').mockImplementation(() => {}) as unknown as Mock;
+
+  it.each(groupingVectors.frameRates)('spec/vectors/frame-grouping.json: $name', async (vector) => {
+    const { grouping = 'frame', groupDurationUs, keyEvery, runs, warning } = vector;
+    const warned = emitWarning();
+    const track = slotTrack();
+    const times = runs.flatMap(({ startMs, everyMs, count }) =>
+      Array.from({ length: Number(count) }, (_, index) => Number(startMs) + index * Number(everyMs)),
+    );
+    const writer = createFrameWriter(track.writer, {
+      grouping,
+      ...(groupDurationUs === undefined ? {} : { groupDurationUs: Number(groupDurationUs) }),
+    });
+    expect(await drive(writer, times, warned, keyEvery)).toEqual(warning ? [warning.frame] : []);
+    expect(writer.objects).toBe(times.length);
+    if (warning) {
+      expect(warned).toHaveBeenCalledWith(expect.stringContaining(`${warning.groupsPerSecond} groups a second`), {
+        code: CODE,
+      });
+      expect(warned.mock.calls[0]?.[0]).toContain(`grouping: '${grouping}'`);
+      expect(warned.mock.calls[0]?.[0]).toContain("grouping: 'duration'");
+    }
+  });
+
+  it('is given once by each writer', async () => {
+    const warned = emitWarning();
+    for (let i = 0; i < 2; i++) {
+      await drive(createFrameWriter(slotTrack().writer, { grouping: 'frame' }), every20Ms, warned);
+    }
+    expect(warned).toHaveBeenCalledTimes(2);
+  });
+
+  it('goes to the console, with its code, where there is no process.emitWarning', async () => {
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {}) as unknown as Mock;
+    vi.stubGlobal('process', undefined);
+    try {
+      const writer = createFrameWriter(slotTrack().writer, { grouping: 'frame' });
+      expect(await drive(writer, every20Ms, warned)).toEqual([150]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(warned.mock.calls[0]?.[0]).toMatch(new RegExp(`^\\[${CODE}\\] `));
+  });
+
+  it('counts only groups opened: none without demand', async () => {
+    const warned = emitWarning();
+    const writer = createFrameWriter(slotTrack({ demand: false }).writer, { grouping: 'frame' });
+    expect(await drive(writer, every20Ms, warned)).toEqual([]);
+  });
+
+  it('comes after the group has ended, and a channel that throws does not touch the frame', async () => {
+    const track = slotTrack();
+    let late = false;
+    const finished: (boolean | undefined)[] = [];
+    vi.spyOn(process, 'emitWarning').mockImplementation(() => {
+      finished.push(track.groups.at(-1)?.finished);
+      late = true;
+      throw new Error('broken warning channel');
+    });
+    const writer = createFrameWriter(track.writer, { grouping: 'frame', stale: () => late });
+    const now = vi.spyOn(performance, 'now');
+    for (const time of every20Ms.slice(0, 151)) {
+      now.mockReturnValue(time);
+      expect((await writer.write(key())).kind).toBe('sent');
+    }
+    expect(finished).toEqual([true]);
+  });
+
+  it('is given for audio on a writer left at its default grouping', async () => {
+    const warned = emitWarning();
+    expect(await drive(createFrameWriter(slotTrack().writer), every20Ms, warned)).toEqual([150]);
+  });
+
+  it("is never given by the SDK's own writers, whatever their rate", async () => {
+    const warned = emitWarning();
+    const writer = createUnwarnedFrameWriter(slotTrack().writer, {});
+    expect(await drive(writer, every20Ms, warned)).toEqual([]);
+    expect(writer.groups).toBe(every20Ms.length);
   });
 });
 

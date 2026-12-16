@@ -401,7 +401,7 @@ class VoiceBot:
 
 
 def reply_writer(track: RelayTrackWriter, clock: BroadcastClock) -> FrameWriter[OpusPacket]:
-    """The bot's audio frame writer: one packet per group, and a packet more than 100 ms late is dropped as stale.
+    """The bot's audio frame writer: 100 ms of packets per group, and a packet over 100 ms late is dropped as stale.
 
     A packet that a stalled write held back would be late at the listener too: dropping it adds no delay.
     """

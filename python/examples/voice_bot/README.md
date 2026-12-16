@@ -134,7 +134,7 @@ pause detection sees each one end. `Talker` in [the tests](tests/test_voice_bot.
 - **Speaking.** Each reply is one `OpusEncoder` run, stamped from the bot's broadcast clock when its
   first audio arrives, and each packet is written when the clock reaches its timestamp, as a
   microphone would send it. A listener then holds little of a reply at any moment, and a
-  `FrameWriter` maps one packet per group. A reply that comes more than two frames too slowly, as
+  `FrameWriter` puts 100 ms of packets in each group. A reply that comes more than two frames too slowly, as
   from a TTS that stalls, starts a new run at the clock rather than send late audio, and the frame
   writer drops a packet that a stalled write held back more than 100 ms (`stale`). Between replies
   the bot sends nothing. The player treats the gap as the talker going quiet.
