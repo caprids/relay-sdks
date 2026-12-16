@@ -5,7 +5,6 @@
  * broadcast, and audio held back until the application's `AudioContext` runs.
  */
 import {
-  type AudioInputClock,
   type AudioInputJoinPhases,
   type AudioInputStats,
   type AudioPlayerInput,
@@ -31,6 +30,7 @@ import {
   mediaSubscribeParameters,
 } from '@caprid/relay/media';
 import { type AudioOutput, createAudioOutput } from './audio-output.js';
+import { type AudioSyncMember, createAudioSync } from './audio-sync.js';
 import { type AudioChoice, type FeedLayout, feedsOf, sameDecoding, sameTrack, type VideoChoice } from './feeds.js';
 import { type BroadcastSubscriber, createWantScope } from './want-scope.js';
 
@@ -396,6 +396,8 @@ interface AudioRun {
   readonly reader: FrameReader;
   /** Keeps the frames that arrive while the audio player loads. */
   readonly hold: FrameHold<SequencedFrame>;
+  /** Keeps the input on the clock the broadcast's other audio plays on. */
+  sync: AudioSyncMember | undefined;
   input: AudioPlayerInput | undefined;
 }
 
@@ -482,6 +484,7 @@ export function watchBroadcast(
   const prefix = options.keyPrefix ?? `watch-broadcast/${++watchers}/`;
   const scope = createWantScope(subscriber, prefix);
   const clock = createPlayoutClock();
+  const audioSync = createAudioSync(clock);
   const startedUs = clock.localNow();
   const outputs = new Map<AudioContext, AudioOutput>();
   let state: BroadcastState = 'loading';
@@ -495,8 +498,6 @@ export function watchBroadcast(
   let shorthandStarted = !options.render && !options.audio;
   let ticker: ReturnType<typeof setInterval> | undefined;
   let roots: PublishingRoots | undefined;
-  /** The audio run whose reports pace the clock. */
-  let leader: AudioRun | undefined;
 
   const emit = (event: BroadcastEvent) => {
     if (closed || !options.onEvent) return;
@@ -739,29 +740,6 @@ export function watchBroadcast(
     }
   };
 
-  /**
-   * What an audio input reports to. One input at a time leads the shared clock: two jitter buffers never hold exactly
-   * the same, and taking both's reports would step the position back and forth between them, 50 times a second, for
-   * every feed's video. Another input takes over once the leader was removed or went quiet, which hands pacing to the
-   * wall clock.
-   */
-  const inputClock = (run: AudioRun): AudioInputClock => ({
-    get targetLatencyUs() {
-      return clock.targetLatencyUs;
-    },
-    localNow: clock.localNow,
-    reportAudio(timestampUs, atUs) {
-      if (leader !== run && clock.mode === 'audio') return;
-      leader = run;
-      clock.reportAudio(timestampUs, atUs);
-    },
-    stopAudio() {
-      if (leader !== run) return;
-      leader = undefined;
-      clock.stopAudio();
-    },
-  });
-
   const outputFor = (audio: FeedAudioOptions): AudioOutput => {
     let output = outputs.get(audio.context);
     if (!output) {
@@ -832,7 +810,7 @@ export function watchBroadcast(
         onFrame: hold.push,
         onCatchUp: () => scope.catchUp(key),
       });
-      const started: AudioRun = { choice, output, reader, hold, input: undefined };
+      const started: AudioRun = { choice, output, reader, hold, sync: undefined, input: undefined };
       run = started;
       playing.audioRun = started;
       scope.want(
@@ -842,6 +820,7 @@ export function watchBroadcast(
           ...reader,
           onRestarted: (info) => {
             reader.onRestarted();
+            started.sync?.reset();
             if (playing.audioRun === started) restarted(feed, 'audio', info.reason);
           },
           onError: (cause) => {
@@ -851,8 +830,9 @@ export function watchBroadcast(
       );
     }
     if (run.input || output.status.state !== 'ready') return;
+    run.sync = audioSync.join();
     run.input = output.status.player.addInput({
-      clock: inputClock(run),
+      clock: run.sync.clock,
       decoderConfig: choice.config,
       gain: feed.gain,
       onError: (cause) => {
@@ -862,7 +842,8 @@ export function watchBroadcast(
         else emit({ type: 'error', feed: feed.layout.name, kind: 'decode', fatal: false, error: cause });
       },
     });
-    run.hold.release(run.input.push);
+    run.sync.attach(run.input);
+    run.hold.release(run.sync.push);
     // A feed without video is playing once its audio is.
     if (!playing.video && feed.state === 'loading') setFeedState(feed, 'playing');
   };

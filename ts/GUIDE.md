@@ -1628,6 +1628,24 @@ The encoders keep running through a dropped connection, and viewers resume at th
 Close the broadcast before the publisher. Aborting the `signal` you gave `connectSupervisedPublisher` closes
 the publisher at once, and viewers get no end catalog.
 
+### Share a screen beside the camera
+
+A broadcast can have several feeds. Each is a picture and its sound, such as a camera and its microphone. Add the
+screen share to the broadcast you already have, rather than publishing a second one:
+
+```ts
+const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+const [screen] = display.getVideoTracks();
+broadcast.addFeed('screen', { video: screen, audio: display.getAudioTracks()[0], audioProfile: 'music' });
+screen.onended = () => broadcast.removeFeed('screen'); // the browser's own "stop sharing" button
+```
+
+Viewers of the same broadcast get the new feed in a catalog update and play it on the clock the camera already plays on, so
+the two stay in sync. See [picture-in-picture](#picture-in-picture) for their side. If the browser cannot encode the
+screen, `onEvent` gets `feed-failed`, and the camera goes on.
+
+### An example, and two limits
+
 The [WebCodecs example](examples/webcodecs/README.md) is a small room built this way. It has a roster, mute
 buttons, and a log line when somebody leaves.
 
@@ -1757,6 +1775,26 @@ A viewer can fall behind, for example when its network stalls and the relay then
 ```ts
 watchBroadcast(subscriber, namespace, { render, audio, catchUp: false });
 ```
+
+#### Picture-in-picture
+
+When a participant also shares a screen, the broadcast has two feeds, `main` and `screen`. Leave out `render` and `audio`, and
+play each feed where you want it:
+
+```ts
+const watcher = watchBroadcast(subscriber, namespace, {
+  onEvent(event) {
+    if (event.type !== 'feeds') return;
+    for (const feed of event.added) {
+      const canvas = feed.name === 'screen' ? largeCanvas : insetCanvas;
+      feed.play({ render: canvasRenderer(canvas), audio: { context } });
+    }
+    largeCanvas.hidden = !watcher.feed('screen'); // the share stopped
+  },
+});
+```
+
+Where the canvases go is up to your layout. `feed.pause()` stops a feed you don't show, and stops its download too.
 
 The rest of this section covers the building blocks, for a player of your own.
 

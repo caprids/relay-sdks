@@ -67,12 +67,12 @@ export interface PhaseResult {
 
 const WIDTH = 640;
 const HEIGHT = 360;
-const median = (values: number[]) =>
+export const median = (values: number[]) =>
   values.length === 0 ? undefined : Math.round(values.sort((a, b) => a - b)[Math.floor(values.length / 2)] as number);
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A canvas track with a moving square, drawn at 30 fps. */
-function animatedTrack(width: number, height: number, signal: AbortSignal): MediaStreamTrack {
+/** A canvas track with a moving square, drawn at 30 fps, on a background of one `hue` or of all in turn. */
+export function animatedTrack(width: number, height: number, signal: AbortSignal, hue?: number): MediaStreamTrack {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -81,7 +81,7 @@ function animatedTrack(width: number, height: number, signal: AbortSignal): Medi
   let frame = 0;
   const timer = setInterval(() => {
     frame++;
-    draw.fillStyle = `hsl(${(frame * 6) % 360} 70% 50%)`;
+    draw.fillStyle = `hsl(${hue ?? (frame * 6) % 360} 70% 50%)`;
     draw.fillRect(0, 0, width, height);
     draw.fillStyle = 'white';
     draw.fillRect((frame * 8) % width, height / 3, height / 6, height / 6);
@@ -91,7 +91,7 @@ function animatedTrack(width: number, height: number, signal: AbortSignal): Medi
 }
 
 /** A transport factory whose open transports the scenario can drop, as a network change would. */
-function droppable(factory: RelayTransportFactory) {
+export function droppable(factory: RelayTransportFactory) {
   const open = new Set<MoqtTransport>();
   const create: RelayTransportFactory = (url, protocols) => {
     const connection = factory(url, protocols);

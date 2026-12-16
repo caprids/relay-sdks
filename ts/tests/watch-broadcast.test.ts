@@ -518,6 +518,58 @@ describe('watchBroadcast over the relay hub', () => {
     expect(ofType(events, 'restart')).toEqual([]);
   }, 15_000);
 
+  it('plays two feeds on one clock, and plays one on while the other is dropped', async () => {
+    const screen: MediaTrackInfo = {
+      role: 'video',
+      name: 'screen-video',
+      codec: 'avc1.42E01F',
+      width: 1280,
+      height: 720,
+      initData: AVCC,
+      label: 'screen',
+      renderGroup: 2,
+    };
+    const broadcast = await publish(hub, TWO_RENDITIONS);
+    const { subscriber } = await subscribe(hub);
+    const screens: { timestamp: number; atMs: number }[] = [];
+    const cameras: { timestamp: number; atMs: number }[] = [];
+    const { watcher, events } = watch(subscriber, {
+      render: (frame) => cameras.push({ timestamp: frame.timestamp, atMs: performance.now() }),
+      onEvent: (event) => {
+        events.push(event);
+        if (event.type !== 'feeds') return;
+        for (const feed of event.added) {
+          if (feed.name === 'screen') {
+            feed.play({ render: (frame) => screens.push({ timestamp: frame.timestamp, atMs: performance.now() }) });
+          }
+        }
+      },
+    });
+    await waitFor(() => expect(cameras.length).toBeGreaterThan(2));
+    watcher.feed('main')?.select('video-180p');
+    broadcast.setCatalog([...TWO_RENDITIONS, screen]);
+    await waitFor(() => expect(screens.length).toBeGreaterThan(15));
+    expect(watcher.feed('screen')?.state).toBe('playing');
+    expect(watcher.feed('main')?.active).toBe('video-180p');
+    // The publisher stamps both tracks of a tick alike: each pair is shown at the same time.
+    const pairs = screens.flatMap(({ timestamp, atMs }) => {
+      const pair = cameras.find((frame) => frame.timestamp === timestamp);
+      return pair ? [Math.abs(pair.atMs - atMs)] : [];
+    });
+    expect(pairs.length).toBeGreaterThan(10);
+    expect(pairs.sort((a, b) => a - b)[Math.floor(pairs.length / 2)]).toBeLessThan(20);
+    watcher.feed('main')?.pause();
+    const paused = cameras.length;
+    const before = screens.length;
+    await waitFor(() => expect(screens.length).toBeGreaterThan(before + 5));
+    expect(cameras.length).toBe(paused);
+    broadcast.setCatalog(TWO_RENDITIONS);
+    await waitFor(() => expect(watcher.feed('screen')).toBeUndefined());
+    watcher.feed('main')?.play({ render: (frame) => cameras.push({ timestamp: frame.timestamp, atMs: 0 }) });
+    await waitFor(() => expect(cameras.length).toBeGreaterThan(paused + 3));
+    expect(ofType(events, 'error')).toEqual([]);
+  });
+
   it('pauses by unwanting the media and keeping the catalog, and plays again at the live edge', async () => {
     const broadcast = await publish(hub, TWO_RENDITIONS);
     const { subscriber } = await subscribe(hub);
@@ -649,6 +701,94 @@ describe('watchBroadcast without a relay', () => {
       generations: true,
     });
     expect(watcher.feed('main')?.state).toBe('idle');
+  });
+
+  it('names feeds by the label their tracks share, before their names', () => {
+    const fake = fakeSubscriber();
+    const { watcher } = watch(fake.subscriber);
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    const entry = (name: string, renderGroup: number, label?: string): MediaTrackInfo => ({
+      role: 'video',
+      name,
+      codec: 'vp8',
+      renderGroup,
+      ...(label === undefined ? {} : { label }),
+    });
+    fake.deliver(
+      catalogKey,
+      buildMsfCatalog({
+        namespace: NAMESPACE,
+        media: [
+          entry('one', 1, 'Overhead view'),
+          { ...entry('screen-video', 2, ''), altGroup: 2 },
+          // Labels of their own name no feed.
+          { ...entry('doc-video-hd', 3, '1080p'), altGroup: 3 },
+          { ...entry('doc-video-sd', 3, '480p'), altGroup: 3 },
+          // A name already taken gets the render group, until it is free.
+          entry('two', 4, 'Overhead view-5'),
+          entry('three', 5, 'Overhead view'),
+        ],
+      }),
+    );
+    expect(watcher.feeds.map(({ name }) => name)).toEqual([
+      'Overhead view',
+      'screen',
+      'doc',
+      'Overhead view-5',
+      'Overhead view-5-5',
+    ]);
+  });
+
+  it('reports the feeds each update added and dropped, and gives one listed again a new object', () => {
+    const fake = fakeSubscriber();
+    const { watcher, events } = watch(fake.subscriber);
+    const catalogKey = [...fake.wants.keys()][0] as string;
+    const main = video('video', 640, 360);
+    const screen = (name: string): MediaTrackInfo => ({
+      role: 'video',
+      name,
+      codec: 'vp8',
+      label: 'screen',
+      renderGroup: 2,
+    });
+    let groupId = 0;
+    const deliver = (media: MediaTrackInfo[]) => {
+      const payload = buildMsfCatalog({ namespace: NAMESPACE, media });
+      fake.wants
+        .get(catalogKey)?.[2]
+        ?.onObject?.({ status: 'normal', payload, groupId: groupId++, objectId: 0 } as never);
+    };
+    deliver([main]);
+    deliver([main, screen('screen-video')]);
+    const first = watcher.feed('screen');
+    first?.play({ render: () => {} });
+    expect(fake.log.at(-1)).toMatch(/\/screen\/video screen-video$/);
+    deliver([main]);
+    expect(first?.state).toBe('ended');
+    expect([...fake.wants.keys()].some((key) => key.includes('/screen/'))).toBe(false);
+    expect(() => first?.play({ render: () => {} })).toThrow(/ended/);
+    deliver([main, screen('screen-video-2')]);
+    const second = watcher.feed('screen');
+    expect(second).not.toBe(first);
+    expect(second?.state).toBe('idle');
+    second?.play({ render: () => {} });
+    expect(fake.log.at(-1)).toMatch(/\/screen\/video screen-video-2$/);
+    // A removal this viewer never saw: the playing feed follows to the next revision.
+    deliver([main, screen('screen-video-3')]);
+    expect(watcher.feed('screen')).toBe(second);
+    expect(fake.log.at(-1)).toMatch(/\/screen\/video screen-video-3$/);
+    expect(
+      ofType(events, 'feeds').map(({ added, removed }) => [
+        added.map(({ name }) => name),
+        removed.map(({ name }) => name),
+      ]),
+    ).toEqual([
+      [['main'], []],
+      [['screen'], []],
+      [[], ['screen']],
+      [['screen'], []],
+    ]);
+    expect(watcher.feed('main')?.state).toBe('loading');
   });
 
   it('keeps its wants when the catalog moves to a new generation of the root', () => {

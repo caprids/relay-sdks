@@ -38,6 +38,9 @@ is in [docs/releasing.md](../docs/releasing.md).
   (`video-360p` to `video-360p-2`, `audio-9` to `audio-10`). It falls back to the first track with the same namespace,
   role and render group only when the current track has no `alt_group`, and otherwise finds none, so a replaced
   rendition no longer resolves to a sibling rendition.
+- `caprid-moq-media`: catalog tracks have a `label` (msf-01 §5.2.10), a human-readable name. Set it on a `VideoTrackInfo`
+  or an `AudioTrackInfo`, and read it from the tracks `parse_msf_catalog` returns. `publishBroadcast` in
+  `@caprid/relay-browser` writes each track's feed name there.
 
 ## 0.8.0
 

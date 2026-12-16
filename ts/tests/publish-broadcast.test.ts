@@ -431,7 +431,8 @@ describe('publishBroadcast on a plain publisher', () => {
     expect(() => publishBroadcast(publisher, { video: camera() })).toThrow(/VideoEncoder/);
     expect(publisher.tracks.size).toBe(0);
     expect(() => publishBroadcast(publisher, { feeds: { main: {} }, video: camera() } as never)).toThrow();
-    expect(() => publishBroadcast(publisher, { feeds: { screen: {} } } as never)).toThrow(RangeError);
+    expect(() => publishBroadcast(publisher, { feeds: { screen: {} } })).toThrow(/screen needs/);
+    expect(() => publishBroadcast(publisher, { feeds: {} })).toThrow(TypeError);
     expect(() => publishBroadcast(publisher, { audio: microphone(), presence: { media: 1 } })).toThrow(RangeError);
   });
 
@@ -804,6 +805,190 @@ describe('publishBroadcast on a plain publisher', () => {
     const failure = new Error('gone');
     again.end(failure);
     expect(await second.closed).toEqual({ error: failure });
+  });
+});
+
+describe('several feeds', () => {
+  const presenceOf = (publisher: FakePublisher) =>
+    decode(publisher.tracks.get('presence')?.writes.at(-1) as Uint8Array);
+  function setup() {
+    const publisher = fakePublisher(['room', 'ada']);
+    cleanup.push(() => publisher.close());
+    for (const track of [CATALOG_TRACK, 'presence']) queueMicrotask(() => publisher.tracks.get(track)?.setDemand(true));
+    const catalogs = () => publisher.tracks.get(CATALOG_TRACK)?.writes ?? [];
+    const latest = () => catalogOf(catalogs().at(-1) as Uint8Array, publisher.namespace);
+    const listed = () => (catalogs().length === 0 ? [] : names(catalogs().at(-1) as Uint8Array));
+    return { publisher, catalogs, latest, listed };
+  }
+
+  it('adds a feed in its own render group, labelled with its name, and lists it whole', async () => {
+    const { publisher, catalogs, latest, listed } = setup();
+    const broadcast = start(
+      publishBroadcast(publisher, { video: camera(), audio: microphone(), presence: { name: 'Ada' } }),
+    );
+    await until(() => listed().length === 2, 'the first catalog');
+    const before = catalogs().length;
+    const screen = broadcast.addFeed('screen', {
+      video: camera(1280, 720),
+      audio: microphone(),
+      audioProfile: 'music',
+    });
+    expect(broadcast.feed('screen')).toBe(screen);
+    expect(broadcast.feeds.map(({ name }) => name)).toEqual(['main', 'screen']);
+    expect(screen.media).toEqual({ video: 'on', audio: 'on' });
+    await until(() => listed().length === 4, 'the screen in the catalog');
+    // Every catalog lists the screen with both of its tracks or not at all.
+    for (const bytes of catalogs().slice(before)) expect([2, 4]).toContain(names(bytes).length);
+    expect(latest().tracks.map(({ name, label, renderGroup }) => [name, label, renderGroup])).toEqual([
+      ['video', 'main', 1],
+      ['audio', 'main', 1],
+      ['screen-video', 'screen', 2],
+      ['screen-audio', 'screen', 2],
+    ]);
+    await until(
+      () => JSON.stringify(presenceOf(publisher)['media'])?.includes('screen') === true,
+      'the screen in presence',
+    );
+    expect(presenceOf(publisher)).toEqual({
+      name: 'Ada',
+      media: { main: { video: 'on', audio: 'on' }, screen: { video: 'on', audio: 'on' } },
+    });
+    // Both microphones share the broadcast's clock.
+    expect(fakes.microphones[0]?.clock).toBe(fakes.microphones[1]?.clock);
+  });
+
+  it('removes a feed from the catalog and presence, closes its tracks, and leaves the others running', async () => {
+    const { publisher, listed } = setup();
+    const broadcast = start(
+      publishBroadcast(publisher, {
+        feeds: { screen: { video: camera() }, main: { video: camera(), audio: null } },
+        presence: {},
+      }),
+    );
+    await until(() => listed().length === 2, 'the first catalog');
+    // `main` comes first whatever order the feeds were given in.
+    expect(listed()).toEqual(['video', 'screen-video']);
+    publisher.tracks.get('video')?.setDemand(true);
+    publisher.tracks.get('screen-video')?.setDemand(true);
+    const screen = broadcast.feed('screen');
+    await until(() => (publisher.tracks.get('screen-video')?.writes.length ?? 0) > 0, 'screen video');
+    await broadcast.removeFeed('screen');
+    expect(publisher.tracks.get('screen-video')?.closed).toBe(true);
+    expect(fakes.videos.filter(({ closed }) => closed)).toHaveLength(1);
+    expect(broadcast.feed('screen')).toBeUndefined();
+    await until(() => listed().length === 1, 'the catalog without the screen');
+    await until(() => JSON.stringify(presenceOf(publisher)['media'])?.includes('screen') === false, 'presence');
+    const sent = publisher.tracks.get('video')?.writes.length ?? 0;
+    await until(() => (publisher.tracks.get('video')?.writes.length ?? 0) > sent, 'camera video going on');
+    await expect(screen?.replace('video', camera())).rejects.toThrow(/removed/);
+    await broadcast.removeFeed('screen');
+    expect(broadcast.stats.feeds).not.toHaveProperty('screen');
+  });
+
+  it('never reuses a name or a render group: a feed added again publishes the next revision', async () => {
+    const { publisher, latest, listed } = setup();
+    const broadcast = start(publishBroadcast(publisher, { video: camera() }));
+    await until(() => listed().length === 1, 'the first catalog');
+    broadcast.addFeed('screen', { video: camera(), audio: microphone() });
+    await until(() => listed().length === 3, 'the screen');
+    // Not awaited: the new tracks register while the old ones still close.
+    void broadcast.removeFeed('screen');
+    broadcast.addFeed('screen', { video: camera() });
+    broadcast.addFeed('slides', { video: camera() });
+    await until(() => listed().length === 3 && listed().includes('slides-video'), 'both');
+    expect(latest().tracks.map(({ name, renderGroup }) => [name, renderGroup])).toEqual([
+      ['video', 1],
+      ['screen-video-2', 2],
+      ['slides-video', 3],
+    ]);
+    expect(broadcast.feed('screen')?.stats.video).toMatchObject({ track: 'screen-video-2', revision: 2 });
+    void broadcast.removeFeed('screen');
+    broadcast.addFeed('screen', { audio: microphone() });
+    await until(() => listed().includes('screen-audio-2'), 'the second screen audio');
+    // An encoder whose decoding changes takes the next number of the same count.
+    void broadcast.removeFeed('main');
+    broadcast.addFeed('main', { video: camera() });
+    await until(() => listed()[0] === 'video-2', 'main again, first');
+    FakeVideoEncoder.description = OTHER_AVCC;
+    FakeVideoEncoder.instances.at(-1)?.fail();
+    publisher.tracks.get('video-2')?.setDemand(true);
+    await until(() => listed()[0] === 'video-3', 'the revision after that');
+  });
+
+  it('stays open with no feed, saying so in an empty catalog', async () => {
+    const { publisher, listed, catalogs } = setup();
+    const broadcast = start(publishBroadcast(publisher, { video: camera() }));
+    await until(() => listed().length === 1, 'the first catalog');
+    await broadcast.removeFeed('main');
+    await until(() => listed().length === 0, 'the empty catalog');
+    expect(decode(catalogs().at(-1) as Uint8Array)).not.toHaveProperty('isComplete');
+    expect(broadcast.feeds).toEqual([]);
+    broadcast.addFeed('screen', { video: camera() });
+    await until(() => listed()[0] === 'screen-video', 'a feed again');
+  });
+
+  it('refuses a bad feed name, one in use, and a feed it cannot publish, registering nothing', async () => {
+    const { publisher } = setup();
+    const broadcast = start(publishBroadcast(publisher, { video: camera() }));
+    const registered = publisher.tracks.size;
+    for (const name of ['', 'Screen', 'my-screen', '42', 'video', 'audio', 'é', 'a b', 'screen\n']) {
+      expect(() => broadcast.addFeed(name, { video: camera() }), name).toThrow(RangeError);
+      expect(() => publishBroadcast(publisher, { feeds: { [name]: { video: camera() } } }), name).toThrow(RangeError);
+    }
+    expect(() => broadcast.addFeed('main', { video: camera() })).toThrow(/already/);
+    expect(() => broadcast.addFeed('screen', {})).toThrow(TypeError);
+    expect(() => broadcast.addFeed('screen', { video: microphone() })).toThrow(TypeError);
+    expect(() => broadcast.addFeed('screen', { video: camera(), videoEncoding: { codec: 'vp8' } })).toThrow(RangeError);
+    expect(publisher.tracks.size).toBe(registered);
+    expect(broadcast.feeds).toHaveLength(1);
+    // A track the publisher refuses: the one registered before it closes again.
+    publisher.registerTrack({ track: 'screen-audio' });
+    expect(() => broadcast.addFeed('screen', { video: camera(), audio: microphone() })).toThrow(RangeError);
+    await until(() => publisher.tracks.get('screen-video')?.closed === true, 'the video track closed');
+    expect(broadcast.feed('screen')).toBeUndefined();
+    // Digits are fine beside a letter, and so is a property every object has.
+    expect(broadcast.addFeed('cam2', { video: null }).name).toBe('cam2');
+    expect(broadcast.addFeed('constructor', { video: null }).name).toBe('constructor');
+    await broadcast.close();
+    expect(() => broadcast.addFeed('late', { video: camera() })).toThrow(/closed/);
+  });
+
+  it('drops a feed that fails and keeps the others; the only feed’s failure ends the broadcast', async () => {
+    const { publisher, listed } = setup();
+    const events: PublishEvent[] = [];
+    const broadcast = start(publishBroadcast(publisher, { video: camera(), onEvent: (event) => events.push(event) }));
+    let ended = false;
+    void broadcast.closed.then(() => {
+      ended = true;
+    });
+    await until(() => listed().length === 1, 'the first catalog');
+    const supported = vi
+      .spyOn(FakeVideoEncoder, 'isConfigSupported')
+      .mockImplementation(async (config) => ({ supported: config.width < 3840, config }));
+    broadcast.addFeed('screen', { video: camera(3840, 2160) });
+    await until(() => events.length === 1, 'the failure');
+    expect(events[0]).toMatchObject({ type: 'feed-failed', feed: 'screen', kind: 'video' });
+    expect(broadcast.feeds.map(({ name }) => name)).toEqual(['main']);
+    expect(listed()).toEqual(['video']);
+    expect(ended).toBe(false);
+    // A track of the wrong kind is the caller's mistake, and fails nothing.
+    await expect(broadcast.feed('main')?.replace('video', microphone())).rejects.toThrow(TypeError);
+    expect(broadcast.feeds).toHaveLength(1);
+    await broadcast.removeFeed('main');
+    broadcast.addFeed('screen', { video: camera(3840, 2160) });
+    expect((await broadcast.closed).error).toMatchObject({ name: 'NotSupportedError' });
+    supported.mockRestore();
+  });
+
+  it('goes out without a feed that is slow to start, and lists it when it is known', async () => {
+    const { listed, publisher } = setup();
+    const broadcast = start(publishBroadcast(publisher, { video: camera() }));
+    await until(() => listed().length === 1, 'the first catalog');
+    FakeVideoEncoder.holdOutput = true;
+    broadcast.addFeed('screen', { video: camera(), audio: microphone() });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(listed()).toEqual(['video']);
+    await until(() => listed().length > 1, 'the screen', 4_000);
   });
 });
 

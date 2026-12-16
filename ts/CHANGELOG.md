@@ -40,6 +40,15 @@ each section says what changed and what to do about it. How to cut a release is 
   its decoding changed. With `presence`, your document is published with a `media` key holding each kind's state.
   Microphone capture (`captureMicrophone`), `voiceConstraints` and `voiceEncoderConfig` are exported on their own.
   `@caprid/relay-browser/publish` and `@caprid/relay-browser/watch` import one half alone.
+- `@caprid/relay-browser`: a broadcast can have several feeds. `broadcast.addFeed('screen', { video, audio })` adds a
+  screen share beside the camera while it plays, and `removeFeed` takes it away; `{ feeds: { main, screen } }` starts with
+  both. A feed named `screen` publishes `screen-video` and `screen-audio`, and a feed added again takes the next names
+  (`screen-video-2`). A feed that fails while others run is dropped with a `feed-failed` event instead of ending the
+  broadcast. On the watch side, the `feeds` event says which feeds were `added` and `removed`, and feeds take their names
+  from the catalog's track labels. Feeds that play together share one clock, audio included: the input with the deepest
+  jitter buffer sets the pace, and the others wait for it.
+- `@caprid/moq-media`: catalog tracks have a `label` (msf-01 §5.2.10). Set it on an entry you pass to `buildMsfCatalog`,
+  and read it from the tracks `parseMsfCatalog` returns.
 - Examples: the WebCodecs example now runs on `@caprid/relay-browser`, and is a small room with a roster, mute buttons
   and supervised connections on both sides. Its helper files are gone. If you copied them, this is what replaces each:
 

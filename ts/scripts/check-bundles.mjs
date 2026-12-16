@@ -79,7 +79,7 @@ const ENCODERS = /\b(VideoEncoder|AudioEncoder|getUserMedia|MediaStreamTrackProc
 // What a publish-only bundle must not hold: the browser tier's watch modules, the media formats' players and
 // sequencer, and the SDK's frame and latest-value readers.
 const PLAYBACK =
-  /\/relay-browser\/dist\/(watch|feeds|audio-output|audio-modules|want-scope)\.js$|\/moq-media\/dist\/(audio-player|video-player|sequencer|opus-decoder|frame-hold|echo-loopback|parse-catalog)[\w-]*\.js$|\/(frame-reader|latest-value-reader)\.js$/;
+  /\/relay-browser\/dist\/(watch|feeds|audio-output|audio-sync|audio-modules|want-scope)\.js$|\/moq-media\/dist\/(audio-player|video-player|sequencer|opus-decoder|frame-hold|echo-loopback|parse-catalog)[\w-]*\.js$|\/(frame-reader|latest-value-reader)\.js$/;
 const DECODERS = /\b(VideoDecoder|AudioDecoder)\b/;
 
 for (const { name, budget, contents, subscriber, players, watchOnly, publishOnly } of consumers) {

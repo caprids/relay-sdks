@@ -52,7 +52,8 @@ without a codec, which no decoder can be built for. Narrow on `kind`, not `role`
 For simulcast layers or a second source, pass `media`: a list of `VideoTrackInfo` and
 `AudioTrackInfo`, each with a `render_group` (default 1, tracks played together) and an optional
 `alt_group` (alternate versions of one content, of which a viewer plays one). Members of an
-alternate group share a role and a render group. `parse_msf_catalog` returns both fields, and
+alternate group share a role and a render group. Each entry also takes a `label`, a human-readable name
+for the track. `parse_msf_catalog` returns all three fields, and
 `group_msf_tracks(catalog.tracks)` lists the sets a viewer picks one track from. See
 [several media tracks](https://github.com/caprids/relay-sdks/blob/main/spec/media-layer.md#several-media-tracks).
 

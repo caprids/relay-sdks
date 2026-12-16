@@ -2235,8 +2235,9 @@ to both languages.
   entry without its sample rate and channel configuration, since Opus's would misconfigure its
   decoder. In TypeScript the type requires both too; in Python `AudioTrackInfo` raises on
   construction. Video and audio
-  entries carry `renderGroup` (msf-01 §5.2.11), 1 unless the caller names another, and `altGroup`
-  (§5.2.12) when the caller names one. Both must be non-negative safe integers, and the members of
+  entries carry `label` (msf-01 §5.2.10) when the caller gives one, which must be a string, `renderGroup` (§5.2.11), 1
+  unless the caller names another, and `altGroup` (§5.2.12) when the caller names one. The reader returns a track's
+  `label` as declared when it is a string. Both must be non-negative safe integers, and the members of
   an alternate group must share a role and a render group ([media-layer.md](media-layer.md#several-media-tracks)). No target latency or buffer is set. Data entries have only name and optional role beyond the
   common fields, and reject the media roles `video`,
   `signlanguage`, `audio`, `audiodescription`, `caption`, and `subtitle`. Track names must be
@@ -2921,22 +2922,35 @@ is a subscription's or a want's handlers that deliver only values newer than the
 
 `publishBroadcast` in `@caprid/relay-browser` captures `MediaStreamTrack`s, encodes them with WebCodecs and publishes
 them as one broadcast ([media-layer.md](media-layer.md#browser-broadcasts),
-[ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md)). TypeScript only, one feed (`main`) for now.
+[ADR 0010](../docs/adr/0010-browser-capture-and-playback-package.md)). TypeScript only.
 Tested over a fake publisher, a supervised one and the in-memory relay hub (`ts/tests/publish-broadcast.test.ts`), and
 in browsers with `watchBroadcast` playing it (`ts/scripts/test-publish-broadcast.mjs`). The WebCodecs example page
 runs both halves in two tabs on the Relay (`ts/scripts/test-webcodecs-page.mjs`).
 
 - It takes the `registerTrack` and `closed` slice of a publisher, a `RelayPublisher` or a `SupervisedPublisher`, and
-  never closes it. `{ video, audio }` is the `main` feed; `{ feeds: { main } }` names it. Another feed name is a
+  never closes it. `{ video, audio }` is the `main` feed; `{ feeds: { main, screen } }` names each, at least one. A feed
+  name that is not lowercase ASCII letters and digits with at least one letter, or is `video` or `audio`, is a
   `RangeError`. A kind given as `null` is in the feed, muted. A browser without the encoder, frame and canvas (video)
   or encoder and audio data (audio) classes a given kind needs gets a `NotSupportedError` naming what is missing, and
   bad options a `TypeError` or `RangeError`, before anything is registered: among them a `videoEncoding` codec that is
   not `avc1`, a range out of bounds, an `audioEncoder` with other than 1 or 2 channels, and a presence document JSON
-  cannot encode. The catalog track is registered before presence, and closed again if presence cannot be.
-- `main`'s tracks are `video` and `audio`, in render group 1. The catalog is served on every relay subscription with a
+  cannot encode. The catalog track is registered first, then the feeds' tracks, then presence. If the publisher refuses one, its error
+  is thrown and the tracks registered before it are closed.
+- `main`'s tracks are `video` and `audio`, in render group 1. Another feed `F` has `F-video` and `F-audio`, in the next
+  free render group, which stays `F`'s for the broadcast's life. The catalog lists feeds by render group. Every track
+  carries its feed's name as its `label`. The catalog is served on every relay subscription with a
   `DocumentBuilder`, so each names the namespace it arrived on: the generation under a supervised publisher. The
   first catalog waits until every kind with a track knows its decoder configuration, for 2 s at most, after which
   whatever is known goes out; a muted kind does not hold it back. Later changes update it at once.
+- `addFeed(name, feed)` checks the feed as `publishBroadcast` does, refuses a name in use with a `RangeError`, and
+  registers its tracks. The catalog lists the feed once every kind with a track knows its decoder configuration, or 2 s
+  after it was added with what is known. `removeFeed(name)` updates the catalog and presence, then stops the feed's
+  encoders and capture and closes its tracks. Removing a feed that is not there does nothing. The last feed can be
+  removed: the catalog then lists no tracks, without `isComplete`. A removed feed's `replace` rejects. A feed added again
+  under its name publishes on the next revision of each track name, even while the old tracks still close.
+- A feed that cannot go on (a track the browser cannot encode, or three encoder errors with no output between them) is
+  removed and reported as `feed-failed` while the broadcast has other feeds, and ends the broadcast when it is the only
+  one. A `replace` with a track of the wrong kind rejects and changes nothing.
 - Video defaults: H.264 Constrained Baseline at the lowest level `correctAvcLevel` fits to the coded size and frame
   rate; the coded size from the track's settings, rounded down to even; the frame rate from the settings, at most 30;
   `40 × (w·h)^0.75 × fps/30` bits per second; `latencyMode: 'realtime'`; avcC framing. Every decoder configuration the
@@ -2953,7 +2967,7 @@ runs both halves in two tabs on the Relay (`ts/scripts/test-webcodecs-page.mjs`)
   `audioProfile: 'music'` Opus `audio`, DTX off, 96 kbps, stereo when the track's settings say two channels. An
   `audioEncoder` replaces the profile's configuration, its `numberOfChannels` deciding the capture's channels. The
   configuration is checked with `isConfigSupported` at the capture context's rate, then the minimal Opus
-  configuration with the same rate, channels and bitrate, else a `NotSupportedError` ends the broadcast. DTX is
+  configuration with the same rate, channels and bitrate, else the feed fails with a `NotSupportedError`. DTX is
   turned off when a probe (40 silent frames, then 3 of tone) shows the packets' timestamps and durations ending short
   of the last input, as Chromium's do. The catalog entry comes from the configuration, before the first
   packet.
@@ -2975,11 +2989,11 @@ runs both halves in two tabs on the Relay (`ts/scripts/test-webcodecs-page.mjs`)
 - An encoder error builds a new encoder. Its first decoder configuration keeps the track name when the codec, size and
   init data match the listed one; otherwise the track moves to its next revision: `video-2` is registered, listed in
   the catalog in place of `video`, then the old writer and track close. Revision numbers count from 2 and are never
-  reused. Three encoder errors with no output between them end the broadcast with the last error. Each is reported to
+  reused, also across a feed's removal. Three encoder errors with no output between them fail the feed. Each is reported to
   `onEvent` (`rebuild`, `revision`).
 - With `presence`, the document is published with `publishPresence` plus the reserved key `media`:
-  `{ "main": { "video": "on" | "muted", "audio": … } }`, a kind present only if the feed has it, updated on every
-  change. A document with its own `media` key is a `RangeError`. When the broadcast ends, the document goes on
+  `{ "main": { "video": "on" | "muted", "audio": … }, "screen": … }`, a kind present only if the feed has it and a feed
+  only while the broadcast does, updated on every change. A document with its own `media` key is a `RangeError`. When the broadcast ends, the document goes on
   without `media`, since the presence track lasts as long as the publisher.
 - The broadcast ends at `close()`, the signal, the publisher's `closed`, a track that ends under a writer, or a fatal
   failure. The signal starts the end like `close()` and does not cut the catalog off. It stops the encoders and
@@ -3001,8 +3015,17 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   move to a newer generation changes no want. A catalog whose groups arrive out of order does not undo a newer one.
 - Feeds are the catalog's render groups that list a video or an audio track with a codec, in catalog order. A feed's
   renditions are its first video alternate group; its audio is its first audio track a decoder can be configured for.
-  A feed takes its name from its tracks' names (`video`, `audio` and their renditions and revisions are `main`'s;
-  `F-video` and `F-audio` are `F`'s), else `group-<render group>`.
+  A feed takes its name from the non-empty `label` its labelled tracks all have, else from its tracks' names (`video`,
+  `audio` and their renditions and revisions are `main`'s; `F-video` and `F-audio` are `F`'s), else it is
+  `group-<render group>`. A name another feed has taken gets `-<render group>` appended.
+- A catalog update that adds or drops feeds is one `feeds` event with `feeds`, `added` and `removed`, after each dropped
+  feed became `ended`. A feed is followed by its name. One dropped and listed again is a new feed, `idle`; one whose
+  tracks changed to their next revision within one update keeps playing on the new tracks.
+- All feeds play on one playout clock, reset when the first of them starts to play. One audio input leads it: the first
+  to report, until it is removed or quiet for the clock's audio timeout. Another input's frames wait until they are no
+  more than its `playoutLeadUs` and 20 ms ahead of the position, or are further ahead than the target latency. It plays
+  at rate 0.97 from more than 20 ms ahead until less than 5 ms ahead, and takes the lead after 500 ms of reports
+  more than 40 ms behind (`ts/tests/audio-sync.test.ts`).
 - `play` wants the selected rendition (the first listed by default) with `mediaSubscribeParameters('video')` and a
   cutover at object 0, and the audio with `mediaSubscribeParameters('audio')` only while the feed's `AudioContext`
   runs; until then the feed reports `waitingForGesture`. `select` re-wants the same key with the new track, so the

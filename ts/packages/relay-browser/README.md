@@ -34,6 +34,25 @@ await main?.replace('video', otherCamera); // device switch: same encoder and tr
 await broadcast.close(); // an end catalog, then every track closes; the publisher stays yours
 ```
 
+### A screen share beside the camera
+
+A broadcast can carry several feeds, each a picture and its sound. Add a screen share while the camera goes on:
+
+```ts
+const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+const [screen] = display.getVideoTracks();
+broadcast.addFeed('screen', { video: screen, audio: display.getAudioTracks()[0], audioProfile: 'music' });
+// The browser's own "stop sharing" button ends the track.
+screen.onended = () => broadcast.removeFeed('screen');
+```
+
+Pass `{ feeds: { main: { video, audio }, screen: { ... } } }` to start with both. A feed name is lowercase letters and
+digits, and the tracks of `screen` are `screen-video` and `screen-audio`. You can add a removed feed again under the same
+name. If a feed fails, for example because the screen is too large for the browser's encoder, `onEvent` gets
+`feed-failed`, and the other feeds go on.
+
+### What it does for you
+
 - **Defaults.** H.264 Constrained Baseline at the size of the track, at most 30 fps, with a keyframe every 2 s and the
   bitrate scaled to the size and frame rate. Opus voice settings for a microphone, or `audioProfile: 'music'` for tab
   audio. `videoEncoding` and `audioEncoder` override any of them.
@@ -75,12 +94,35 @@ main?.pause(); // stops the media; the catalog stays followed
 watcher.close(); // unwants only the watcher's own keys
 ```
 
+### Picture-in-picture
+
+`watcher.feeds` follows the catalog, and the `feeds` event says which feeds an update `added` and `removed`. Play each one
+where you want it:
+
+```ts
+const watcher = watchBroadcast(subscriber, ['room', 'ada'], {
+  onEvent(event) {
+    if (event.type !== 'feeds') return;
+    for (const feed of event.added) {
+      const canvas = feed.name === 'screen' ? largeCanvas : insetCanvas;
+      feed.play({ render: canvasRenderer(canvas), audio: { context } });
+    }
+    largeCanvas.hidden = !watcher.feed('screen');
+  },
+});
+```
+
+`event.added` holds the feeds of the first catalog too. A feed that comes back after a removal is a new one to play.
+
+### How it behaves
+
 - **Feeds.** A broadcast is one MSF catalog. Each render group in it is a feed, with at most one video track
   (plus its alternates as renditions) and one audio track. A single-feed broadcast's feed is `main`. `watcher.feeds`
   tracks the catalog, and a feed dropped by a catalog update becomes `ended`.
 - **Playing.** `feed.play({ render, audio })` wants the feed's tracks at the live edge. `render` receives each decoded
   frame when the playout clock says it is due. Every feed of a broadcast plays on one clock, so feeds shown together
-  stay in sync, and video follows the audio. The `{ render, audio }` options of `watchBroadcast` play the first feed
+  stay in sync, and video follows the audio. With two feeds' audio playing, the one with the deepest jitter buffer sets
+  the pace, and the other waits for it. The `{ render, audio }` options of `watchBroadcast` play the first feed
   with video as soon as the catalog lists it.
 - **Renditions.** The watcher lists renditions and switches when you call `select`. It never picks one by itself. A
   switch is make-before-break, so the current rendition plays until the new one's keyframe arrives. When the publisher
