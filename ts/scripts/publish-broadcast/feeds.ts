@@ -25,8 +25,8 @@ import {
 import { animatedTrack, droppable, median, type ScenarioOptions, sleep } from './scenario.js';
 
 const CAMERA = { width: 320, height: 180, hue: 0, pitchHz: 600 };
-// No larger: in headless Chromium without a GPU, canvas draws of a 1280x720 picture block the page for up to a quarter
-// of a second now and then, with one feed as with two, and freeze both pictures.
+// No larger: Playwright has Chromium pass frames through files in /tmp, and on a busy disk drawing one can block the page
+// for seconds. The more pixels, the more often.
 const SCREEN = { width: 640, height: 360, hue: 240, pitchHz: 2_400 };
 /**
  * When burst `n` sounds and for how long, in seconds. The spacing is irregular, so bursts heard whole bursts late do not

@@ -200,7 +200,10 @@ async function openBrowser() {
   const playwright = await import('playwright');
   const launch = {
     chromium: () =>
-      playwright.chromium.launch({ headless: true, args: ['--autoplay-policy=no-user-gesture-required'] }),
+      playwright.chromium.launch({
+        headless: true,
+        args: ['--autoplay-policy=no-user-gesture-required'],
+      }),
     firefox: () =>
       playwright.firefox.launch({
         headless: true,
