@@ -3017,9 +3017,9 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   of a feed's track is a `restart` event with the subscriber's reason; one with reason `'catch-up'` also counts in
   `stats.catchUps`.
 - While the catalog lists no video track in any feed, the target latency the sequencers and the audio player read is
-  `AUDIO_ONLY_TARGET_LATENCY_US`; otherwise it is the clock's own, whether or not the video plays. Adding video raises it
-  at that catalog update. After the last video is dropped it returns once every audio input's output delay plus held
-  audio is at most the constant less 40 ms. Neither change restarts, flushes or trims the audio.
+  `AUDIO_ONLY_TARGET_LATENCY_US`; otherwise it is the clock's own, whether or not the video plays. A catalog update that
+  raises it applies at once. One that lowers it applies once every playing audio input has been added for 200 ms and its
+  output delay plus held audio is at most the new target less 80 ms. Neither restarts, flushes or trims the audio.
 - A playing feed with no frame shown for 1 s is `stalled`, and `playing` again at the next frame shown. Its position
   holds still meanwhile. Video that joins a feed playing audio has 1 s to show its first frame.
 - The broadcast ends (`ended`) at an end catalog (`isComplete`), or when its root is removed from the subscriber's

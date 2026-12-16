@@ -803,10 +803,13 @@ describe("watchBroadcast's target latency", () => {
       options = {},
       play = {},
       output = 'wired',
+      loading,
     }: {
       options?: Parameters<typeof watchBroadcast>[2];
       play?: { render?: (frame: VideoFrame) => void };
       output?: keyof typeof OUTPUT_DELAY_US;
+      /** Runs while the audio player still loads. */
+      loading?: (live: { setCatalog(list: MediaTrackInfo[]): void; deliverAudio(count: number): void }) => void;
     } = {},
   ) {
     const wants = new Map<string, WantHandlers>();
@@ -840,14 +843,20 @@ describe("watchBroadcast's target latency", () => {
     const feed = watcher.feed('main');
     if (!feed) throw new Error('No main feed');
     feed.play({ ...play, audio: { context: context as unknown as AudioContext } });
+    const startMs = performance.now();
+    let sent = 0;
+    const nowUs = () => Math.round((performance.now() - startMs) * 1000) + 1_000_000;
+    loading?.({
+      setCatalog,
+      deliverAudio: (count) => {
+        for (let index = 0; index < count; index++) deliver('main/audio', sent++, 0, nowUs() + index * 20_000);
+      },
+    });
     await vi.waitFor(() => expect(FakeWorkletNode.instances).toHaveLength(1));
     const worklet = FakeWorkletNode.instances[0] as FakeWorkletNode;
     const posted = (type: string) =>
       worklet.port.postMessage.mock.calls.map(([command]) => command).filter((command) => command.type === type);
 
-    const startMs = performance.now();
-    let sent = 0;
-    const nowUs = () => Math.round((performance.now() - startMs) * 1000) + 1_000_000;
     const report = (playing: boolean, bufferedMs = 60) => {
       const frame = Math.round((performance.now() - startMs) * 48);
       worklet.port.onmessage?.({
@@ -872,7 +881,7 @@ describe("watchBroadcast's target latency", () => {
         },
       });
     };
-    const deliver = (key: 'main/audio' | 'main/video', groupId: number, objectId: number, timestampUs: number) =>
+    function deliver(key: 'main/audio' | 'main/video', groupId: number, objectId: number, timestampUs: number) {
       wants.get(key)?.onObject?.({
         status: 'normal',
         payload: key === 'main/audio' ? OPUS_PACKETS[groupId % OPUS_PACKETS.length] : new Uint8Array([1]),
@@ -880,6 +889,7 @@ describe("watchBroadcast's target latency", () => {
         objectId,
         properties: locProperties(timestampUs),
       } as never);
+    }
     /** Live audio for `ms`: each frame lands 60 ms and the output delay ahead of what is heard. */
     const playAudio = async (ms: number, bufferedMs?: number) => {
       for (let at = 0; at < ms; at += STEP_MS) {
@@ -992,12 +1002,67 @@ describe("watchBroadcast's target latency", () => {
     // 350 ms held is over the 260 ms ceiling the shorter target allows: the ceiling waits for it.
     await playAudio(1_000, 350);
     expect(ceiling()).toBeUndefined();
-    await playAudio(1_000, 240);
+    // 250 ms fits the ceiling, but not with a frame that reached the worklet since its report.
+    await playAudio(200, 250);
+    expect(ceiling()).toBeUndefined();
+    await playAudio(1_000, 220);
     expect(ceiling()).toBe(AUDIO_ONLY_CEILING);
     // Once in force it stays, whatever the buffer does within its ceiling.
     await playAudio(200, 260);
     expect(ceiling()).toBe(AUDIO_ONLY_CEILING);
     expect(cuts()).toEqual(before);
     within(await fallBehind(3_000, () => catchUp.mock.calls.length > 0), 250);
+  });
+
+  it('counts audio held while the player loads as not fitting yet, then settles', async () => {
+    const { playAudio, cuts, ceiling } = await room([CAMERA, audio], {
+      output: 'bluetooth',
+      loading: ({ setCatalog, deliverAudio }) => {
+        deliverAudio(18);
+        setCatalog([audio]);
+      },
+    });
+    // The 360 ms held went to a worklet with the full ceiling, not the 260 ms one.
+    expect(FakeWorkletNode.options.at(-1)?.processorOptions.maxTargetFrames).toBe(FULL_CEILING);
+    await playAudio(100, 60);
+    expect(ceiling()).toBeUndefined();
+    const before = cuts();
+    await playAudio(1_000, 60);
+    expect(ceiling()).toBe(AUDIO_ONLY_CEILING);
+    expect(cuts()).toEqual(before);
+  });
+
+  it('is not held back by a second feed whose audio waits for its context', async () => {
+    const SCREEN = { role: 'audio', name: 'screen-audio', channelConfig: '1', renderGroup: 2 } as const;
+    const { watcher, setCatalog, playAudio, ceiling } = await room([CAMERA, audio, SCREEN], { output: 'bluetooth' });
+    watcher.feed('screen')?.play({ audio: { context: new GestureContext() as unknown as AudioContext } });
+    expect(watcher.feed('screen')?.waitingForGesture).toBe(true);
+    await playAudio(500);
+    setCatalog([audio, SCREEN]);
+    await playAudio(100);
+    expect(ceiling()).toBe(AUDIO_ONLY_CEILING);
+  });
+
+  it('waits for the held audio to fit when video with short keyframe intervals comes back', async () => {
+    const { wants, setCatalog, deliver, nowUs, playAudio, cuts, ceiling } = await room([CAMERA, audio], {
+      play: { render: () => {} },
+    });
+    // Keyframes 100 ms apart: a 200 ms target.
+    for (let at = 0; at < 10; at++) {
+      deliver('main/video', at, 0, nowUs());
+      wants.get('main/video')?.onObject?.({ status: 'end-of-group', groupId: at, objectId: 1 } as never);
+      await playAudio(100);
+    }
+    expect(ceiling()).toBe(0.16 * 48_000);
+    setCatalog([audio]);
+    await playAudio(500, 240);
+    expect(ceiling()).toBe(FULL_CEILING);
+    const before = cuts();
+    setCatalog([CAMERA, audio]);
+    await playAudio(500, 240);
+    expect(ceiling()).toBe(FULL_CEILING);
+    await playAudio(500, 100);
+    expect(ceiling()).toBe(0.16 * 48_000);
+    expect(cuts()).toEqual(before);
   });
 });

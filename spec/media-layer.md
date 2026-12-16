@@ -2286,10 +2286,15 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
   - Video can be added to a playing audio-only broadcast. The target rises at that catalog update. The
     audio keeps its subscription, decoder and buffer, and only the buffer's ceiling rises.
   - When the last video is dropped from the catalog, the target returns to 500 ms as soon as each audio
-    input's output delay and held audio come to 460 ms or less (the target less the audio player's 40 ms
-    margin). Sooner, the lower ceiling would trim held audio, or a frame further ahead than the target
-    would make the sequencer resync, and either is heard. Usually they fit at once. With a Bluetooth
-    output and a deep buffer it waits for the buffer to shrink.
+    input's output delay and held audio come to 420 ms or less: the target less the audio player's 40 ms
+    margin, and 40 ms more for audio that reached the worklet since its last report. Sooner, the lower
+    ceiling would trim held audio, or a frame further ahead than the target would make the sequencer
+    resync, and either is heard. Usually they fit at once. With a Bluetooth output and a deep buffer it
+    waits for the buffer to shrink. A feed whose audio player still loads, or got its first frames within
+    the last 200 ms, does not fit yet. One that is paused, failed or waiting for its context does not
+    hold the change back.
+  - The same wait applies when video is added back to a broadcast whose keyframes were under 250 ms
+    apart, since the clock remembers them and its own target is then the lower one.
   - The rule lives in the watcher, which overrides only the clock's `targetLatencyUs` reading. The
     clock's `due` keeps its own target, which only video asks for.
 - **The watcher picks nothing.** Which feeds play, where they render, and which rendition each uses

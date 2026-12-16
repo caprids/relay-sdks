@@ -370,8 +370,11 @@ export interface BroadcastWatcher {
 // Playing with no frame shown for this long is a stall.
 const STALL_AFTER_MS = 1_000;
 const TICK_MS = 250;
-// What the audio player keeps free under the target latency, for the frame in flight and the decoder.
-const AUDIO_MARGIN_US = 40_000;
+// Room held audio leaves under a lower target latency before it applies: the 40 ms the audio player keeps free, and as
+// much again for audio that reached the worklet since its last report.
+const AUDIO_MARGIN_US = 80_000;
+// A new audio input's counters say nothing of the frames it was just given until they decode and the worklet reports.
+const AUDIO_SETTLE_US = 200_000;
 
 let watchers = 0;
 
@@ -489,10 +492,14 @@ export function watchBroadcast(
   const clock: PlayoutClock = Object.create(playout, {
     targetLatencyUs: {
       get: () => {
-        // Once the video is gone, the shorter target waits until the audio held fits it: cutting the buffer down to it,
-        // or resyncing on a frame further ahead than it, would be heard.
-        audioOnly = !hasVideo && (audioOnly || heldAudioFits());
-        return audioOnly ? AUDIO_ONLY_TARGET_LATENCY_US : playout.targetLatencyUs;
+        const own = playout.targetLatencyUs;
+        if (audioOnly === hasVideo) {
+          // A lower target waits until the audio held fits it: cutting the buffer down to it, or resyncing on a frame
+          // further ahead than it, would be heard. The clock's own is the lower one after keyframes under 250 ms apart.
+          const [from, to] = hasVideo ? [AUDIO_ONLY_TARGET_LATENCY_US, own] : [own, AUDIO_ONLY_TARGET_LATENCY_US];
+          if (to >= from || heldAudioFits(to)) audioOnly = !hasVideo;
+        }
+        return audioOnly ? AUDIO_ONLY_TARGET_LATENCY_US : own;
       },
     },
   });
@@ -567,14 +574,20 @@ export function watchBroadcast(
     emit({ type: 'restart', feed: feed.layout.name, media, reason });
   };
 
-  /** Whether every audio input's output delay and held audio fit within the audio-only target latency. */
-  const heldAudioFits = () =>
+  /**
+   * Whether every feed's output delay and held audio fit within a target latency. Audio whose player still loads, or
+   * that was only just handed to it, does not fit yet. A feed whose audio is paused, failed, or waiting for its context
+   * has no run, and holds nothing.
+   */
+  const heldAudioFits = (targetUs: number) =>
     feeds.every(({ playing }) => {
-      const input = playing?.audioRun?.input;
-      if (!input) return true;
+      const run = playing?.audioRun;
+      if (!run) return true;
+      const { input } = run;
+      if (!input || clock.localNow() - input.joinPhases.addedUs < AUDIO_SETTLE_US) return false;
       const { bufferedUs, jitterTargetUs } = input.stats;
       const aheadUs = input.playoutLeadUs + Math.max(0, bufferedUs - jitterTargetUs);
-      return aheadUs <= AUDIO_ONLY_TARGET_LATENCY_US - AUDIO_MARGIN_US;
+      return aheadUs <= targetUs - AUDIO_MARGIN_US;
     });
 
   const anyPlaying = () => feeds.some((feed) => feed.playing);
@@ -1116,6 +1129,8 @@ export function watchBroadcast(
     const changed = next.length !== feeds.length || next.some((feed, index) => feed !== feeds[index]);
     feeds = next;
     if (changed) listed = feeds.map((feed) => feed.api);
+    // Read once before any feed plays on this catalog, so a first one that lists no video takes effect at once.
+    void clock.targetLatencyUs;
     setState('ready');
     for (const feed of feeds) {
       const layout = layouts.find((candidate) => candidate.name === feed.layout.name) as FeedLayout;

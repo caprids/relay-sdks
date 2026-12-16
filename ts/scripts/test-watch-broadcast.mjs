@@ -43,7 +43,8 @@ const verdict = (phase) =>
   phase.audioDecoded >= phaseSeconds * 25 &&
   phase.positionMs >= phaseSeconds * 500;
 
-// Audio keeps decoding through every phase with nothing that would be heard as a cut, video shows only while it is
+// Audio keeps decoding through every phase with no restart or decoder reset (underruns and trims are reported, not judged:
+// the jitter buffer makes both on a busy machine whatever the target), video shows only while it is
 // listed. Late audio asks to catch up after the audio-only target's 250 ms of late frames and comes back after 500 ms,
 // not the 1 s and 2 s of a 2 s target.
 const AUDIO_ONLY_CATCH_UP_LIMIT_MS = 900;
