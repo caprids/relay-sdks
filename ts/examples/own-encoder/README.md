@@ -7,9 +7,13 @@ For a camera or a microphone, use `publishBroadcast`. It also rebuilds a failed 
 
 ```ts
 import { connectSupervisedPublisher } from '@caprid/relay';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 import { publishCanvas } from './publish-canvas.js';
 
-const publisher = await connectSupervisedPublisher({ getToken, namespace: ['demo', 'live'] });
+// WebSocket in Safari, and elsewhere where WebTransport cannot connect. isSafari: your own browser check, as in
+// ../webcodecs/page.ts.
+const createTransport = isSafari ? createWebSocketTransport() : withWebSocketFallback();
+const publisher = await connectSupervisedPublisher({ getToken, namespace: ['demo', 'live'], createTransport });
 const stop = new AbortController(); // wire your stop button to stop.abort()
 try {
   await publishCanvas(canvas, publisher, { signal: stop.signal });

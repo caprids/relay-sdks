@@ -109,7 +109,7 @@ dir = "ts"
 run = "pnpm test:publish-broadcast"
 
 [tasks."ts:test:webcodecs-page"]
-description = "Opt-in live test of the WebCodecs example page: two tabs in one room publish, watch, mute, reconnect and leave, in Chromium through the Relay (RELAY_TOKEN); WEBCODECS_PAGE_BROWSER=firefox for Firefox, WEBCODECS_PAGE_WIRE=websocket for WebSocket"
+description = "Opt-in live test of the WebCodecs example page: two tabs in one room publish, watch, mute, reconnect and leave, in Chromium through the Relay (RELAY_TOKEN); WEBCODECS_PAGE_BROWSER=firefox for Firefox, WEBCODECS_PAGE_WIRE=websocket for WebSocket, or missing, blocked or safari for the page picking it by itself"
 depends = ["ts:install"]
 dir = "ts"
 run = "pnpm test:webcodecs-page"

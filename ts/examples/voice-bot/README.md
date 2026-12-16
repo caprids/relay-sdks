@@ -8,27 +8,30 @@ bot did not say.
 
 [`talk-to-bot.ts`](talk-to-bot.ts) is the part to copy. It imports [`listen-audio.ts`](listen-audio.ts), which
 imports [`read-catalog.ts`](read-catalog.ts). Copy those three files into one directory. They need nothing else from
-this repository. Install the packages they import:
+this repository. Install the packages they and the code below import:
 
 ```sh
-npm install @caprid/relay @caprid/moq-media @caprid/relay-browser
+npm install @caprid/relay @caprid/moq-media @caprid/relay-browser @caprid/relay-websocket
 ```
 
 ```ts
 import { connectSupervisedPublisher, connectSupervisedSubscriber } from '@caprid/relay';
 import { voiceConstraints } from '@caprid/relay-browser/publish';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 import { talkToBot } from './talk-to-bot.js';
 
 // In a click handler, so the context may play and the microphone prompt shows.
 const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
 const stream = await navigator.mediaDevices.getUserMedia({ audio: voiceConstraints });
+// isSafari is your own check; page.ts has one.
+const createTransport = isSafari ? createWebSocketTransport() : withWebSocketFallback();
 const publisher = await connectSupervisedPublisher({
-  url,
   namespace: ['demo', 'voice-bot', 'user'],
   generations: false, // the bot wants this namespace itself
   getToken,
+  createTransport,
 });
-const subscriber = await connectSupervisedSubscriber({ url, getToken });
+const subscriber = await connectSupervisedSubscriber({ getToken, createTransport });
 await talkToBot(publisher, subscriber, {
   signal: hangUp.signal,
   botNamespace: ['demo', 'voice-bot', 'bot'],
@@ -39,6 +42,9 @@ await talkToBot(publisher, subscriber, {
 });
 ```
 
+- `createTransport` picks WebSocket in Safari, whose WebTransport
+  [stops receiving after some minutes](../../GUIDE.md#safari). Elsewhere it falls back to WebSocket where WebTransport is
+  missing or cannot connect.
 - `publishBroadcast` from `@caprid/relay-browser` publishes the microphone alone, with the package's voice settings and
   DTX off. DTX sends almost nothing during a silence. The bot decides that the user stopped talking by counting quiet
   frames, so it needs them. `talkToBot` takes a plain publisher too. With a supervised one, the microphone
@@ -68,16 +74,18 @@ await talkToBot(publisher, subscriber, {
 
 [`page.ts`](page.ts) wraps `talkToBot` in a page with Talk and Hang up buttons, and
 [`serve.mjs`](serve.mjs) serves it on http://127.0.0.1:8320, a secure context as WebTransport
-needs. Start the bot before or after the page, with the same namespace inside your token's root:
+needs. Start the bot before or after the page, with the same namespace, relative to your token's root:
 
 ```sh
-RELAY_TOKEN=... mise run python:example:voice-bot -- --namespace acme/voice-bot
-RELAY_TOKEN=... mise run ts:example:voice-bot -- --namespace acme/voice-bot
+RELAY_TOKEN=... mise run python:example:voice-bot -- --namespace demo/voice-bot
+RELAY_TOKEN=... mise run ts:example:voice-bot -- --namespace demo/voice-bot
 ```
 
 Without `--namespace`, both default to `RELAY_NAMESPACE_PREFIX` (or `relay-sdk-example`) plus
-`voice-bot`. `--port` picks another port. `--room` roots `RELAY_URL` at the given fields with
-`roomEndpoint`, as the bot's `--room` does.
+`voice-bot`. `--port` picks another port. If you set `RELAY_URL`, include your token's root in
+it (`https://relay.mux.global/<root>`), for the bot too. `--room` appends the given fields to
+it with `roomEndpoint`, as the bot's `--room` does. With no `RELAY_URL`, start them with your token's root. Open the page with `?websocket` to force WebSocket. The log names the
+transport each side connected over.
 
 With `RELAY_TOKEN` set, the page holds the token. The server listens on the loopback interface only
 and never prints the token. Without `RELAY_TOKEN`, paste a token into the page.

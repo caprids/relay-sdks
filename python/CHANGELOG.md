@@ -16,6 +16,14 @@ is in [docs/releasing.md](../docs/releasing.md).
   set only when the frame opened its group. If you publish all-intra video and want one group per frame, or your
   video's codec configuration can change before its first delta, pass `grouping="keyframe"`. For audio,
   `grouping="duration"` is still the better choice, because it ends each group without waiting for the next frame.
+- Examples: with only `RELAY_TOKEN` set, the mux_global, voice_bot and videojs_stream examples connect at your token's
+  root. They used to dial the bare default relay, which refused their namespaces or left the room empty. `RELAY_URL`
+  and `--url` work as before. If you run one without either and give it a namespace that starts with your token's root,
+  drop the root from it: it would now nest below the root, and miss a peer that still connects to a bare `RELAY_URL`.
+  The player URL that `videojs_stream` prints has the root in it too.
+
+## 0.9.1
+
 - `caprid-relay`: a `FrameWriter` now warns once when it sends more than 20 single-frame groups a second for three
   seconds. That rate means media sent one group per frame, which puts unnecessary load on the relay network. Audio
   does this with `grouping="frame"`, with `grouping="keyframe"`, because every Opus or AAC frame is a keyframe, and

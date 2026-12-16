@@ -13,15 +13,16 @@ Media encoding uses PyAV's bundled FFmpeg (libx264, libopus), installed by the w
 ## Run it
 
 ```sh
-RELAY_TOKEN=... mise run python:example:videojs -- --namespace acme/relay-sdk-example/tv --show-token
+RELAY_TOKEN=... mise run python:example:videojs -- --namespace demo/tv --show-token
 ```
 
-Replace `acme/relay-sdk-example/tv` with a namespace your token can publish to. The script prints two
-lines worth copying:
+Replace `demo/tv` with a namespace of your own. It is relative to your token's root, here
+`acme`, where the script connects unless you pass `--url` or set `RELAY_URL`. The script prints two lines
+worth copying:
 
 ```
-player url             src=moqt://relay.mux.global/#msf:acme-relay.2dsdk.2dexample-tv--catalog&c4m=<RELAY_TOKEN>
-moqt://relay.mux.global/#msf:acme-relay.2dsdk.2dexample-tv--catalog&c4m=eyJ...   (only with --show-token)
+player url             src=moqt://relay.mux.global/acme#msf:demo-tv--catalog&c4m=<RELAY_TOKEN>
+moqt://relay.mux.global/acme#msf:demo-tv--catalog&c4m=eyJ...   (only with --show-token)
 ```
 
 The second line is the complete source URL, including your token. Give it to a Video.js v10 player
@@ -36,7 +37,8 @@ Options:
 
 | Flag | Meaning |
 | --- | --- |
-| `--room FIELDS` | Append these slash-separated fields to `--url` with `room_endpoint`, such as your token's root on the bare host. `--namespace` is then relative to them |
+| `--url URL` | Relay endpoint (default `RELAY_URL`, or `https://relay.mux.global` at your token's root) |
+| `--room FIELDS` | Append these slash-separated fields to `--url` with `room_endpoint`, or with no URL to the bare default relay, where they must start with your token's root. `--namespace` is then relative to them |
 | `--input FILE` | Transcode a media file. Video is scaled to `--width` by `--height`, and the file's audio becomes Opus with `--audio auto` |
 | `--loop` | Loop the input file |
 | `--width`, `--height`, `--fps`, `--bitrate`, `--gop` | Test-pattern size and encoder settings (defaults 640x360, 30 fps, 1.5 Mbit/s target, 1 s GOP) |
@@ -54,7 +56,7 @@ color bars at the 1.5 Mbit/s target may encode to roughly 130 kbit/s. The target
 rate or a strict peak limit. Use `--rate-control cbr` for bandwidth and congestion tests:
 
 ```sh
-RELAY_TOKEN=... mise run python:example:videojs -- --namespace acme/relay-sdk-example/tv \
+RELAY_TOKEN=... mise run python:example:videojs -- --namespace demo/tv \
   --rate-control cbr --bitrate 1500000 --audio off --duration 30
 ```
 

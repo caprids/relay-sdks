@@ -10,7 +10,7 @@ import { startModuleServer } from '../../scripts/module-server.js';
 // room: each tab can publish a test pattern and the microphone, and list and play everyone in the room, over the Relay
 // at RELAY_URL (default relay.mux.global at the token's root), under --namespace (default RELAY_NAMESPACE_PREFIX or
 // relay-sdk-example, plus webcodecs). Open it with ?watch to start watching without a click, and with ?websocket to
-// connect over WebSocket, as Safari needs. With RELAY_TOKEN set, the page holds the token; the server listens on the
+// force WebSocket, which the page picks by itself in Safari and where WebTransport cannot connect. With RELAY_TOKEN set, the page holds the token; the server listens on the
 // loopback interface only, and never prints it.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');

@@ -4,7 +4,7 @@
  * tracks `catalog`, `video`, `audio`, `index` is answered from the file. See README.md.
  *
  *   cd ts && pnpm build && pnpm --filter @caprid/relay-quic build:native
- *   RELAY_TOKEN=... node examples/vod-folder/serve-dir.mjs /srv/videos --room acme/rooms/42 --prefix vod/library
+ *   RELAY_TOKEN=... node examples/vod-folder/serve-dir.mjs /srv/videos --prefix vod/library
  *   node examples/vod-folder/serve-dir.mjs /srv/videos --prefix vod/library --print-addresses
  */
 import { appendFileSync } from 'node:fs';
@@ -19,8 +19,9 @@ import { fileRangeSource, versionOf } from './range-source.js';
 const usage = `Usage: node examples/vod-folder/serve-dir.mjs <dir> --prefix <a/b> [options]
 
   --prefix <a/b>        The namespace to announce, relative to the endpoint's path (required)
-  --url <https url>     Relay endpoint (default RELAY_URL or ${DEFAULT_ENDPOINT})
-  --room <a/b/c>        Root --url at these slash-separated fields with roomEndpoint (the token's root)
+  --url <https url>     Relay endpoint (default RELAY_URL, or the default relay at the token's root)
+  --room <a/b/c>        Append these slash-separated fields to --url with roomEndpoint, or with no URL to the bare
+                        default relay, where they must start with the token's root
   --duration <s>        Stop after this long (default: run until interrupted)
   --log <file>          Append every event (file opened, group read, not found, eviction) as JSON lines
   --max-files <n>       Opened files to keep (default 256)
@@ -101,8 +102,9 @@ async function readToken() {
   return token;
 }
 const token = await readToken();
-const endpoint = args.url ?? process.env.RELAY_URL ?? DEFAULT_ENDPOINT;
-const url = args.room ? roomEndpoint(endpoint, fields(args.room)) : endpoint;
+// Undefined, with no --url, RELAY_URL or --room, has the SDK root its default endpoint at the token's root.
+const endpoint = args.url ?? process.env.RELAY_URL;
+const url = args.room ? roomEndpoint(endpoint ?? DEFAULT_ENDPOINT, fields(args.room)) : endpoint;
 
 const source = fileRangeSource(location);
 const mapper = createFolderMapper({

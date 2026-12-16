@@ -14,15 +14,18 @@ writer's backlog never fills. Only a track that ends stops the example.
 
 After the [workspace setup](../../../README.md#development), run `mise run ts:build`. Import the function
 into a browser application built with a TypeScript-capable bundler, alongside the workspace packages
-`@caprid/relay`, `@caprid/moq-media`, `@caprid/moq-mediabunny`, and `mediabunny`:
+`@caprid/relay`, `@caprid/relay-websocket`, `@caprid/moq-media`, `@caprid/moq-mediabunny`, and `mediabunny`:
 
 ```ts
 import { connectRelayPublisher } from '@caprid/relay';
+import { createWebSocketTransport, withWebSocketFallback } from '@caprid/relay-websocket';
 import { composeMoqSource } from '@caprid/moq-media';
 import { publishVideoFile } from './publish-video.js';
 
 // file: a File from <input type="file">; namespace: authorized string[]; getToken: your auth callback.
-const publisher = await connectRelayPublisher({ url, namespace, getToken });
+// isSafari: your own browser check, as in ../webcodecs/page.ts.
+const createTransport = isSafari ? createWebSocketTransport() : withWebSocketFallback();
+const publisher = await connectRelayPublisher({ url, namespace, getToken, createTransport });
 const stop = new AbortController(); // Wire a Stop button to stop.abort().
 try {
   const source = composeMoqSource(url, namespace);
@@ -33,7 +36,8 @@ try {
 }
 ```
 
-Use a browser with WebTransport support on localhost or HTTPS, and a fresh authorized namespace.
+Serve the page on localhost or HTTPS, and use a fresh authorized namespace. The transport is WebSocket in
+[Safari](../../GUIDE.md#safari), and elsewhere WebTransport, with WebSocket where that cannot connect.
 The caller owns credentials and connection shutdown. This example contains no UI, server, or player.
 For endpoint and credential setup, see the [mux.global example](../mux-global/README.md).
 
