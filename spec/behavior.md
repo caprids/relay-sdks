@@ -3018,7 +3018,7 @@ TypeScript only. Tested over the in-memory relay hub (`ts/tests/watch-broadcast.
   `stats.catchUps`.
 - While the catalog lists no video track in any feed, the target latency the sequencers and the audio player read is
   `AUDIO_ONLY_TARGET_LATENCY_US`; otherwise it is the clock's own, whether or not the video plays. A catalog update that
-  raises it applies at once. One that lowers it applies once every playing audio input has been added for 200 ms and its
+  raises it applies at once. Once a catalog has listed no video, a lower one, also the clock's own, applies once every playing audio input has been added for 200 ms and its
   output delay plus held audio is at most the new target less 80 ms. Neither restarts, flushes or trims the audio.
 - A playing feed with no frame shown for 1 s is `stalled`, and `playing` again at the next frame shown. Its position
   holds still meanwhile. Video that joins a feed playing audio has 1 s to show its first frame.

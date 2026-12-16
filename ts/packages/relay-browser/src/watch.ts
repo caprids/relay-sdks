@@ -483,8 +483,9 @@ export function watchBroadcast(
   const playout = createPlayoutClock();
   /** Whether the latest catalog lists video, muted or not, and whether or not a feed plays it. */
   let hasVideo = false;
-  /** Whether the audio-only target latency is in force. */
-  let audioOnly = false;
+  /** Whether any catalog so far listed no video: from then on, a lower target latency waits for the audio to fit it. */
+  let guardAudio = false;
+  let targetLatencyUs = playout.targetLatencyUs;
   /**
    * The broadcast's clock, with the audio-only target latency while the catalog lists no video. Only this reading
    * changes: `due` still judges video by the clock's own target, and only video that plays asks it.
@@ -492,14 +493,12 @@ export function watchBroadcast(
   const clock: PlayoutClock = Object.create(playout, {
     targetLatencyUs: {
       get: () => {
-        const own = playout.targetLatencyUs;
-        if (audioOnly === hasVideo) {
-          // A lower target waits until the audio held fits it: cutting the buffer down to it, or resyncing on a frame
-          // further ahead than it, would be heard. The clock's own is the lower one after keyframes under 250 ms apart.
-          const [from, to] = hasVideo ? [AUDIO_ONLY_TARGET_LATENCY_US, own] : [own, AUDIO_ONLY_TARGET_LATENCY_US];
-          if (to >= from || heldAudioFits(to)) audioOnly = !hasVideo;
-        }
-        return audioOnly ? AUDIO_ONLY_TARGET_LATENCY_US : own;
+        const next = hasVideo ? playout.targetLatencyUs : AUDIO_ONLY_TARGET_LATENCY_US;
+        // Cutting the buffer down to a lower target, or resyncing on a frame further ahead than it, would be heard. The
+        // clock's own can be the lower one too: video that joins often starts with two keyframes a frame apart, which
+        // makes it a few tens of milliseconds until the next.
+        if (!guardAudio || next >= targetLatencyUs || heldAudioFits(next)) targetLatencyUs = next;
+        return targetLatencyUs;
       },
     },
   });
@@ -1115,6 +1114,7 @@ export function watchBroadcast(
     catalogUs ??= clock.localNow();
     const layouts = feedsOf(tracks);
     hasVideo = layouts.some(({ video }) => video.length > 0);
+    guardAudio ||= !hasVideo;
     const kept: Feed[] = [];
     for (const feed of feeds) {
       const layout = layouts.find((candidate) => candidate.name === feed.layout.name);

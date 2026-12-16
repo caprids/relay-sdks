@@ -2292,9 +2292,13 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     resync, and either is heard. Usually they fit at once. With a Bluetooth output and a deep buffer it
     waits for the buffer to shrink. A feed whose audio player still loads, or got its first frames within
     the last 200 ms, does not fit yet. One that is paused, failed or waiting for its context does not
-    hold the change back.
-  - The same wait applies when video is added back to a broadcast whose keyframes were under 250 ms
-    apart, since the clock remembers them and its own target is then the lower one.
+    hold the change back. An input that never fits keeps the higher target, such as AAC's 250 ms buffer on
+    a Bluetooth output with a 200 ms delay.
+  - Once a catalog has listed no video, the same wait applies whenever the target would fall, also while
+    video is listed. Video that joins often starts with two keyframes a frame apart, the one the new
+    subscription forces and the scheduled one. The clock's own target is then about 70 ms until the next
+    keyframe, which would resync the audio at the moment the video joins. A broadcast whose catalogs all
+    listed video reads the clock's own target unchanged.
   - The rule lives in the watcher, which overrides only the clock's `targetLatencyUs` reading. The
     clock's `due` keeps its own target, which only video asks for.
 - **The watcher picks nothing.** Which feeds play, where they render, and which rendition each uses

@@ -1014,6 +1014,33 @@ describe("watchBroadcast's target latency", () => {
     within(await fallBehind(3_000, () => catchUp.mock.calls.length > 0), 250);
   });
 
+  it('keeps the audio whole when joining video starts with two keyframes a frame apart', async () => {
+    const { wants, setCatalog, deliver, nowUs, playAudio, cuts, ceiling } = await room([audio], {
+      play: { render: () => {} },
+    });
+    await playAudio(1_000);
+    const before = cuts();
+    setCatalog([CAMERA, audio]);
+    // 40 ms apart, then a second: the clock's own target is 80 ms in between.
+    for (const [group, waitMs] of [40, 960, 1_000].entries()) {
+      deliver('main/video', group, 0, nowUs());
+      wants.get('main/video')?.onObject?.({ status: 'end-of-group', groupId: group, objectId: 1 } as never);
+      await playAudio(waitMs, 100);
+    }
+    expect(cuts()).toEqual(before);
+    expect(ceiling()).toBeUndefined();
+  });
+
+  it("follows the clock's own target as it is in a broadcast that always listed video", async () => {
+    const { wants, deliver, nowUs, playAudio, ceiling } = await room([CAMERA, audio], { play: { render: () => {} } });
+    for (let group = 0; group < 2; group++) {
+      deliver('main/video', group, 0, nowUs());
+      wants.get('main/video')?.onObject?.({ status: 'end-of-group', groupId: group, objectId: 1 } as never);
+      await playAudio(100, 240);
+    }
+    expect(ceiling()).toBe(0.16 * 48_000);
+  });
+
   it('counts audio held while the player loads as not fitting yet, then settles', async () => {
     const { playAudio, cuts, ceiling } = await room([CAMERA, audio], {
       output: 'bluetooth',
