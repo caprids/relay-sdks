@@ -2334,8 +2334,22 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
     is under 1 s: a 330 ms GOP gives a target of about 660 ms and a threshold of about 330 ms. With no
     video it is 250 ms.
 - **Ended is not stalled.** A feed is `stalled` when no frame was shown for about 1 s while
-  playing. The broadcast is `ended` when its end catalog arrives or its root leaves the publishing
-  roots. A feed is `ended` when a catalog update drops it.
+  playing. The broadcast is `ended` when its end catalog arrives, or when its root has been gone from
+  the publishing roots for 30 s. A feed is `ended` when a catalog update drops it.
+- **A root that leaves without an end catalog may come back.** A publisher that loses its connection
+  looks the same to the watcher as one that quit: the root leaves the roots 100 ms after its last
+  namespace is withdrawn, and a supervised publisher's first reconnect attempt waits 250 to 500 ms.
+  So the watcher keeps its wants and waits 30 s. The feeds that were playing are `stalled`, and they play on when
+  the root returns, under the same generation or a new one.
+  - A feed that plays only audio can be silent while live, so silence alone never stalls it. It is
+    `stalled` once its root has been gone and no audio has arrived for 1 s.
+  - The 30 s count only time the watcher's own connection is up. A connection that was down may have
+    missed the root's return, so the wait starts again in full once it is back. This needs the
+    subscriber's `status`. A root that leaves during the watcher's own outage is reported only by the
+    next connection's discovery, and the 30 s start there.
+  - The cost is that after a crash a viewer sees a stalled tile for up to 30 s after the relay
+    notices. An application that wants the tile gone sooner removes it when the [presence](#media-state-in-presence)
+    roster reports that the member left.
 - **Audio out.** The application owns the `AudioContext` and the gesture that starts it. The watcher
   holds audio input until the context runs, instead of buffering into a suspended context, and
   reports `waitingForGesture`. In Chromium it routes audio through `createEchoCancellationLoopback`

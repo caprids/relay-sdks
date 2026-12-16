@@ -24,7 +24,10 @@ each section says what changed and what to do about it. How to cut a release is 
   options)` reads the broadcast's catalog and lists its feeds and renditions. It plays the feeds you ask for with
   WebCodecs and Web Audio, on one playout clock. It switches renditions make-before-break at a keyframe, follows
   catalog updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind
-  and whether it was fatal) and the end of the broadcast. A viewer that falls behind catches up to the live edge
+  and whether it was fatal) and the end of the broadcast. When a publisher loses its connection, its feeds are
+  `stalled` and play on once it reconnects. The broadcast becomes `ended` at its end catalog, or once its root has been
+  gone for 30 s. After a crash, a tile therefore stays `stalled` for up to 30 s after the relay notices. An app can
+  remove it sooner when the presence roster reports that the member left. A viewer that falls behind catches up to the live edge
   unless you pass `catchUp: false`, which plays on from the late frames instead. While the catalog lists no video, the
   clock's target latency is `AUDIO_ONLY_TARGET_LATENCY_US` (500 ms), so late audio catches up after 250 ms instead of
   1 s, or resyncs after 500 ms instead of 2 s with `catchUp: false`. It holds audio back until your

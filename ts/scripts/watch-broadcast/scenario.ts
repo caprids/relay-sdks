@@ -37,6 +37,8 @@ export interface ScenarioOptions {
   token: string | undefined;
   /** Connect through the in-memory relay hub instead of the Relay at `endpoint`. */
   hub?: { publisher: RelayTransportFactory; subscriber: RelayTransportFactory } | undefined;
+  /** The transport each side dials the Relay with, when there is no `hub`. Default: WebTransport. */
+  createTransport?: { publisher: RelayTransportFactory; subscriber: RelayTransportFactory } | undefined;
   namespace: string[];
   /** Seconds per phase. Default 4. */
   phaseSeconds?: number;
@@ -284,12 +286,12 @@ export async function runWatchBroadcastScenario(options: ScenarioOptions) {
   let subscriber: SupervisedSubscriber | undefined;
   try {
     const getToken = () => options.token;
-    const { hub } = options;
+    const transports = options.hub ?? options.createTransport;
     const publisher = await connectRelayPublisher({
       url: options.endpoint,
       namespace: options.namespace,
       getToken,
-      ...(hub ? { createTransport: hub.publisher } : {}),
+      ...(transports ? { createTransport: transports.publisher } : {}),
     });
     closers.push(() => publisher.close());
     const { stop } = await publishBroadcast(publisher, options.namespace, fail);
@@ -300,7 +302,7 @@ export async function runWatchBroadcastScenario(options: ScenarioOptions) {
     subscriber = await connectSupervisedSubscriber({
       url: options.endpoint,
       getToken,
-      ...(hub ? { createTransport: hub.subscriber } : {}),
+      ...(transports ? { createTransport: transports.subscriber } : {}),
     });
     const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
     await context.resume();
@@ -436,12 +438,12 @@ export async function runAudioOnlyScenario(options: ScenarioOptions) {
   const closers: (() => unknown)[] = [];
   try {
     const getToken = () => options.token;
-    const { hub } = options;
+    const transports = options.hub ?? options.createTransport;
     const publisher = await connectRelayPublisher({
       url: options.endpoint,
       namespace: options.namespace,
       getToken,
-      ...(hub ? { createTransport: hub.publisher } : {}),
+      ...(transports ? { createTransport: transports.publisher } : {}),
     });
     closers.push(() => publisher.close());
     const broadcast = await publishBroadcast(publisher, options.namespace, fail, { listVideo: false });
@@ -450,7 +452,7 @@ export async function runAudioOnlyScenario(options: ScenarioOptions) {
     const subscriber = await connectSupervisedSubscriber({
       url: options.endpoint,
       getToken,
-      ...(hub ? { createTransport: hub.subscriber } : {}),
+      ...(transports ? { createTransport: transports.subscriber } : {}),
     });
     closers.push(() => subscriber.close());
     const context = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });

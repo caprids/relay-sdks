@@ -752,26 +752,280 @@ describe('watchBroadcast without a relay', () => {
     expect(ofType(events, 'error')).toMatchObject([{ kind: 'catalog', fatal: true }]);
     expect(fake.unwant).toHaveBeenCalledWith(catalogKey);
   });
+});
 
-  it('ends when the root stops publishing', () => {
-    const fake = fakeSubscriber();
-    let onChanged: ((change: never) => void) | undefined;
-    const close = vi.fn();
-    const subscriber: BroadcastSubscriber = {
-      ...fake.subscriber,
+describe('watchBroadcast while its root is gone', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ['performance', 'Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+  });
+  // Runs after the watchers close, which the top-level afterEach does.
+  afterEach(() => {
+    cleanup.unshift(() => vi.useRealTimers());
+  });
+
+  const CAMERA = video('video', 640, 360);
+  const GENERATION = [...NAMESPACE, 'g1'];
+  const NEXT_GENERATION = [...NAMESPACE, 'g2'];
+  const END_AFTER_MS = 30_000;
+
+  /** A watcher on a subscriber driven by hand: its wants, its view of the publishing roots, and its status. */
+  function room(options: Parameters<typeof watchBroadcast>[2] = {}) {
+    const wants = new Map<string, WantHandlers>();
+    const closeRoots = vi.fn();
+    let roots: PublishingRootsHandlers | undefined;
+    let stop: (closed: { error?: unknown }) => void = () => {};
+    const subscriber = {
+      status: 'live' as SupervisedSubscriber['status'],
+      want: (key: string, _options: WantOptions, handlers?: WantHandlers) => wants.set(key, handlers ?? {}),
+      unwant: (key: string) => wants.delete(key),
+      catchUp: vi.fn(),
+      closed: new Promise<{ error?: unknown }>((resolve) => {
+        stop = resolve;
+      }),
       publishingRoots: vi.fn((_options: PublishingRootsOptions, handlers?: PublishingRootsHandlers) => {
-        onChanged = handlers?.onChanged as never;
-        return { loaded: true, present: new Map(), close };
+        roots = handlers;
+        return { loaded: true, present: new Map(), close: closeRoots };
       }),
     };
-    const { watcher } = watch(subscriber);
-    expect(subscriber.publishingRoots).toHaveBeenCalledWith({ prefix: ['room'] }, expect.anything());
+    const watched = watch(subscriber as unknown as BroadcastSubscriber, {
+      generations: true,
+      keyPrefix: '',
+      ...options,
+    });
     const ada = { id: 'ada', namespace: NAMESPACE };
-    onChanged?.({ added: [ada], removed: [], present: new Map([['ada', ada]]), initial: true } as never);
-    expect(watcher.state).toBe('loading');
-    onChanged?.({ added: [], removed: [ada], present: new Map(), initial: false } as never);
-    expect(watcher.state).toBe('ended');
-    expect(close).toHaveBeenCalled();
+    const bob = { id: 'bob', namespace: ['room', 'bob'] };
+    const changed = (added: object[], removed: object[], present: { id: string }[]) =>
+      roots?.onChanged?.({
+        added,
+        removed,
+        present: new Map(present.map((root) => [root.id, root])),
+        initial: false,
+      } as never);
+    let group = 0;
+    const send = (key: string, payload: Uint8Array, timestampUs?: number) =>
+      wants.get(key)?.onObject?.({
+        status: 'normal',
+        payload,
+        groupId: group++,
+        objectId: 0,
+        ...(timestampUs === undefined ? {} : { properties: locProperties(timestampUs) }),
+      } as never);
+    return {
+      ...watched,
+      wants,
+      subscriber,
+      closeRoots,
+      stop: (error: unknown) => stop({ error }),
+      arrive: () => changed([ada], [], [ada]),
+      leave: () => changed([], [ada], []),
+      /** Another root comes and goes while this one is gone. */
+      otherRoot: () => {
+        changed([bob], [], [bob]);
+        changed([], [bob], []);
+      },
+      loseRoots: () => roots?.onError?.(new Error('NOT_SUPPORTED')),
+      catalog: (media = [CAMERA], at = GENERATION) => send('catalog', buildMsfCatalog({ namespace: at, media })),
+      end: () => send('catalog', buildMsfEndCatalog()),
+      /** Live keyframes, one every 40 ms. */
+      async showVideo(ms: number) {
+        for (let at = 0; at < ms; at += 40) {
+          send('main/video', new Uint8Array([1]), Date.now() * 1000);
+          await vi.advanceTimersByTimeAsync(40);
+        }
+      },
+      hear: () => send('main/audio', OPUS_PACKETS[0] as Uint8Array, Date.now() * 1000),
+    };
+  }
+
+  async function playing(options: Parameters<typeof watchBroadcast>[2] = {}) {
+    const live = room(options);
+    live.arrive();
+    live.catalog();
+    await live.showVideo(400);
+    expect(live.watcher.feed('main')?.state).toBe('playing');
+    return live;
+  }
+
+  const states = (events: BroadcastEvent[]) => ofType(events, 'state').map(({ state }) => state);
+
+  it('stalls the playing feeds, keeps every want, and plays on when the root returns', async () => {
+    const live = await playing();
+    live.leave();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(live.watcher.state).toBe('ready');
+    expect(live.watcher.feed('main')?.state).toBe('stalled');
+    expect([...live.wants.keys()]).toEqual(['catalog', 'main/video']);
+    live.arrive();
+    await live.showVideo(400);
+    expect(live.watcher.feed('main')?.state).toBe('playing');
+    await vi.advanceTimersByTimeAsync(2 * END_AFTER_MS);
+    expect(live.watcher.state).toBe('ready');
+    expect(states(live.events)).toEqual(['ready']);
+    expect(feedStates(live.events)).toEqual(['loading', 'playing', 'stalled', 'playing', 'stalled']);
+  });
+
+  it('plays on under a new generation of the root', async () => {
+    const live = await playing();
+    live.leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    live.arrive();
+    const restart = { reason: 'generation' as const, namespace: GENERATION };
+    const video = live.wants.get('main/video');
+    live.wants.get('catalog')?.onRestarted?.(restart);
+    video?.onRestarted?.(restart);
+    live.wants.get('catalog')?.onSubscribed?.({} as never, { namespace: NEXT_GENERATION, track: CATALOG_TRACK });
+    video?.onSubscribed?.({} as never, { namespace: NEXT_GENERATION, track: 'video' });
+    live.catalog([CAMERA], NEXT_GENERATION);
+    await live.showVideo(400);
+    expect(live.watcher.feed('main')?.state).toBe('playing');
+    // The same want carried on.
+    expect(live.wants.get('main/video')).toBe(video);
+  });
+
+  it('ends the broadcast once the root has been gone for 30 s', async () => {
+    const live = await playing();
+    live.leave();
+    await vi.advanceTimersByTimeAsync(END_AFTER_MS - 1_000);
+    expect(live.watcher.state).toBe('ready');
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(live.watcher.state).toBe('ended');
+    expect(feedStates(live.events)).toEqual(['loading', 'playing', 'stalled', 'ended']);
+    expect(live.wants.size).toBe(0);
+    expect(live.closeRoots).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('gives each drop its own 30 s', async () => {
+    const live = await playing();
+    for (let drop = 0; drop < 3; drop++) {
+      live.leave();
+      await vi.advanceTimersByTimeAsync(20_000);
+      live.arrive();
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    expect(live.watcher.state).toBe('ready');
+    live.leave();
+    live.otherRoot();
+    await vi.advanceTimersByTimeAsync(END_AFTER_MS + 500);
+    expect(live.watcher.state).toBe('ended');
+  });
+
+  it('keeps the feed stalled, and the broadcast ready, while a root that returned sends nothing', async () => {
+    const live = await playing();
+    live.leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    live.arrive();
+    await vi.advanceTimersByTimeAsync(2 * END_AFTER_MS);
+    expect(live.watcher.state).toBe('ready');
+    expect(live.watcher.feed('main')?.state).toBe('stalled');
+  });
+
+  it('ends at once at an end catalog, before and during the wait', async () => {
+    const before = await playing();
+    before.end();
+    expect(before.watcher.state).toBe('ended');
+    before.leave();
+    const during = await playing();
+    during.leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    during.end();
+    expect(during.watcher.state).toBe('ended');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not count the subscriber's own outage, and waits 30 s more from when it is back", async () => {
+    const live = await playing();
+    live.leave();
+    await vi.advanceTimersByTimeAsync(25_000);
+    live.subscriber.status = 'reconnecting';
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(live.watcher.state).toBe('ready');
+    live.subscriber.status = 'live';
+    await vi.advanceTimersByTimeAsync(END_AFTER_MS - 1_000);
+    expect(live.watcher.state).toBe('ready');
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(live.watcher.state).toBe('ended');
+  });
+
+  it('stops waiting at close, at a failure, and when the view of the roots is lost', async () => {
+    const closed = await playing();
+    closed.leave();
+    closed.watcher.close();
+    expect(vi.getTimerCount()).toBe(0);
+    const failed = await playing();
+    failed.leave();
+    failed.stop(new Error('stopped'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failed.watcher.state).toBe('errored');
+    expect(vi.getTimerCount()).toBe(0);
+    const blind = await playing();
+    blind.leave();
+    blind.loseRoots();
+    await vi.advanceTimersByTimeAsync(2 * END_AFTER_MS);
+    expect(blind.watcher.state).toBe('ready');
+    expect(states(closed.events)).toEqual(['ready']);
+    expect(states(failed.events)).toEqual(['ready', 'errored']);
+  });
+
+  it('leaves paused and unplayed feeds idle, and plays one that is asked to during the wait', async () => {
+    const live = await playing();
+    const main = live.watcher.feed('main');
+    main?.pause();
+    live.leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(main?.state).toBe('idle');
+    main?.play({ render: () => {} });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(main?.state).toBe('loading');
+    live.arrive();
+    await live.showVideo(400);
+    expect(main?.state).toBe('playing');
+
+    const unplayed = room({ render: undefined as never });
+    unplayed.arrive();
+    unplayed.catalog();
+    unplayed.leave();
+    await vi.advanceTimersByTimeAsync(END_AFTER_MS + 500);
+    expect(feedStates(unplayed.events)).toEqual(['ended']);
+    expect(() => unplayed.watcher.feed('main')?.play({ render: () => {} })).toThrow(/ended/);
+  });
+
+  it('stalls a feed that plays only audio while the root is gone, and not while it is merely silent', async () => {
+    const context = new GestureContext();
+    await context.resume();
+    const live = room({ render: undefined as never, audio: { context: context as unknown as AudioContext } });
+    live.arrive();
+    live.catalog([audio]);
+    await vi.waitFor(() => expect(live.watcher.feed('main')?.state).toBe('playing'));
+    const main = live.watcher.feed('main');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(main?.state).toBe('playing');
+    // Gone for less than a stall, or with audio still arriving: it plays on.
+    live.leave();
+    await vi.advanceTimersByTimeAsync(800);
+    live.hear();
+    await vi.advanceTimersByTimeAsync(800);
+    expect(main?.state).toBe('playing');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(main?.state).toBe('stalled');
+    expect(main?.stats.stalls).toBe(1);
+    live.arrive();
+    expect(main?.state).toBe('playing');
+    live.leave();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(main?.state).toBe('stalled');
+    live.hear();
+    expect(main?.state).toBe('playing');
+    // Played again during a wait, it loads until the root is back.
+    main?.pause();
+    await vi.advanceTimersByTimeAsync(5_000);
+    main?.play({ audio: { context: context as unknown as AudioContext } });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(main?.state).toBe('loading');
+    live.arrive();
+    expect(main?.state).toBe('playing');
   });
 });
 

@@ -3,10 +3,11 @@ import type { SupervisedSubscriber, WantHandlers, WantOptions } from '@caprid/re
 /**
  * What a watcher borrows from a supervised subscriber. It never closes or rotates it, so `close` and `rotate` are left
  * out, and a player can pass this `Pick` of the subscriber its application holds. With `publishingRoots`, the
- * watcher also learns that a broadcast ended when its root stops publishing.
+ * watcher also ends a broadcast whose root has been gone for 30 s. With `status`, which must read the subscriber's
+ * current value, time without a connection of its own does not count towards those 30 s.
  */
 export type BroadcastSubscriber = Pick<SupervisedSubscriber, 'want' | 'unwant' | 'catchUp' | 'closed'> &
-  Partial<Pick<SupervisedSubscriber, 'publishingRoots'>>;
+  Partial<Pick<SupervisedSubscriber, 'publishingRoots' | 'status'>>;
 
 /** One watcher's wants on a borrowed subscriber. Every key is prefixed, and only keys this scope holds are unwanted. */
 export interface WantScope {
