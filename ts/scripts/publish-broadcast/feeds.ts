@@ -34,7 +34,7 @@ const SCREEN = { width: 640, height: 360, hue: 240, pitchHz: 2_400 };
  */
 const BURST_LENGTH = 0.1;
 const BURST_OFFSETS = [0, 0.25, 0.1, 0.05, 0.3, 0.2, 0.15];
-const burstAt = (n: number) => n * 0.5 + (BURST_OFFSETS[n % BURST_OFFSETS.length] as number);
+export const burstAt = (n: number) => n * 0.5 + (BURST_OFFSETS[n % BURST_OFFSETS.length] as number);
 /** The longest lag told apart: the offsets repeat after 3.5 s. */
 const MAX_LAG_MS = 2_500;
 
@@ -119,12 +119,10 @@ async function tapOutput(context: AudioContext, onOnset: (index: number, atMs: n
 
 /**
  * How long after their capture bursts were heard, given when they were, both in ms, from the first burst's capture. Which
- * burst the first onset is is unknown, so each candidate's lateness is tried on them all, and the one that puts every
- * onset nearest a burst is right. A longer lag must fit twice as well: onsets disturbed by a reconnect fit none exactly.
+ * burst an onset is is unknown, so every lag is tried, and the one that puts the onsets nearest to bursts is right.
  */
 export function burstLag(onsets: readonly number[]): number | undefined {
-  const [first] = onsets;
-  if (first === undefined) return undefined;
+  if (onsets.length === 0) return undefined;
   /** How long after the burst nearest to `at - lag` each onset is. */
   const latenesses = (lag: number) =>
     onsets.map((at) => {
@@ -132,17 +130,12 @@ export function burstLag(onsets: readonly number[]): number | undefined {
       const near = [around - 1, around, around + 1].filter((n) => n >= 0).map((n) => at - burstAt(n) * 1000);
       return near.reduce((best, each) => (Math.abs(each - lag) < Math.abs(best - lag) ? each : best));
     });
-  let best: { lag: number; error: number } | undefined;
-  let n = 0;
-  while (burstAt(n + 1) * 1000 <= first) n++;
-  for (; n >= 0; n--) {
-    const lag = first - burstAt(n) * 1000;
-    if (lag < 0) continue;
-    if (lag > MAX_LAG_MS) break;
+  let best = { lag: 0, error: Number.POSITIVE_INFINITY };
+  for (let lag = 0; lag <= MAX_LAG_MS; lag += 5) {
     const error = latenesses(lag).reduce((sum, each) => sum + Math.abs(each - lag), 0);
-    if (!best || error < best.error / 2) best = { lag, error };
+    if (error < best.error) best = { lag, error };
   }
-  return best && median(latenesses(best.lag));
+  return median(latenesses(best.lag));
 }
 
 /** A canvas over or under the other, and what it showed. */
