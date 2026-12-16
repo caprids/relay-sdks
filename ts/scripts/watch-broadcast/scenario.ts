@@ -25,7 +25,11 @@ import {
 } from '@caprid/relay';
 import { createDocumentService, createFrameWriter, type FrameWriter, mediaTrackProperties } from '@caprid/relay/media';
 // The package's sources, which the module server transpiles, as the other browser tests load the examples.
-import { type BroadcastEvent, type BroadcastSubscriber, watchBroadcast } from '../../packages/relay-browser/src/index.js';
+import {
+  type BroadcastEvent,
+  type BroadcastSubscriber,
+  watchBroadcast,
+} from '../../packages/relay-browser/src/index.js';
 
 /** Options for {@link runWatchBroadcastScenario}. */
 export interface ScenarioOptions {
