@@ -6,7 +6,17 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: a `FrameWriter` now warns once when it sends more than 20 single-frame groups a second for three
+  seconds. That rate means media sent one group per frame, which puts unnecessary load on the relay network. Audio
+  does this with `grouping="frame"`, and also with the default `grouping="keyframe"`, because every Opus or AAC frame
+  is a keyframe. If you see the warning for audio, change the writer to `grouping="duration"`, whose frames need a
+  timestamp. It is a `RuntimeWarning` whose message starts with `CAPRID_RELAY_FRAME_GROUPING_RATE`, so a warnings
+  filter can match it. Nothing else about the writer changes, and the SDK's own diagnostics and CMCD tracks never give
+  it.
+
 ## 0.9.0
+
+> **Upgrading: check your audio frame writers.** Upgrading alone moves only `ReplaceableTrack`'s default writers to 100 ms groups. If you create an audio `FrameWriter` yourself with `grouping="frame"`, as earlier guides showed, it still sends one group per frame, about 50 a second per track, which puts unnecessary load on the relay network. Change it to `grouping="duration"`. Keep `grouping="frame"` on `FrameSequencer`: that is the receive side and needs no change.
 
 - **Breaking** (behavior), `caprid-relay`: audio now goes out in 100 ms groups instead of one group per frame. One
   group per 20 ms Opus frame meant 50 QUIC streams a second per audio track, which cost relays real CPU; 100 ms groups

@@ -1,11 +1,12 @@
-"""Duration grouping, the frame writer's mapping for audio, and the shared vectors in
-"spec/vectors/frame-grouping.json" that both SDKs run, so the group boundaries cannot drift between them."""
+"""Duration grouping, the frame writer's mapping for audio, the warning about frame grouping at a media rate, and the
+shared vectors in "spec/vectors/frame-grouping.json" that both SDKs run, so neither can drift between them."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,8 @@ from typing import Any
 import pytest
 from relay_helpers.fake_track_writer import FakeTrackWriter, closed_error, timeout_error
 
-from caprid_relay.media import DEFAULT_GROUP_DURATION_US, FrameOutcome, FrameWriter
+from caprid_relay import media
+from caprid_relay.media import DEFAULT_GROUP_DURATION_US, FrameOutcome, FrameWriter, _UnwarnedFrameWriter
 from moq_core import KeyValuePair
 
 REPO = Path(__file__).resolve().parents[4]
@@ -234,3 +236,133 @@ async def test_a_frame_stale_once_its_group_opened_names_the_reset_group_and_its
     assert await writer.write(audio(0)) == FrameOutcome("stale", group_id=0, namespace=("test",))
     assert track.groups[0].aborts == [None]
     assert await writer.write(audio(20_000)) == FrameOutcome("sent", group_id=1, namespace=("test",))
+
+
+EVERY_20_MS = [index * 20 for index in range(500)]
+CODE = "CAPRID_RELAY_FRAME_GROUPING_RATE"
+
+
+async def drive(
+    monkeypatch: pytest.MonkeyPatch, writer: FrameWriter[Audio], times: Sequence[int], key_every: int = 1
+) -> list[tuple[int, warnings.WarningMessage]]:
+    """Write frames at the given times, and return each warning with the index of the frame it came with."""
+    now = 0.0
+    monkeypatch.setattr(media, "monotonic_ms", lambda: now)
+    warned: list[tuple[int, warnings.WarningMessage]] = []
+
+    for index, time in enumerate(times):
+        now = float(time)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            await writer.write(audio(time * 1000, key=index % key_every == 0))
+
+        warned += [(index, warning) for warning in caught]
+
+    return warned
+
+
+@pytest.mark.parametrize("case", VECTORS["frameRates"], ids=[case["name"] for case in VECTORS["frameRates"]])
+async def test_frame_rate_vector(case: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    track = FakeTrackWriter()
+    times = [
+        int(run["startMs"]) + index * int(run["everyMs"]) for run in case["runs"] for index in range(int(run["count"]))
+    ]
+
+    grouping = case.get("grouping", "frame")
+    duration = int(case["groupDurationUs"]) if "groupDurationUs" in case else None
+    writer: FrameWriter[Audio] = FrameWriter(track, grouping=grouping, group_duration_us=duration)
+    warned = await drive(monkeypatch, writer, times, case.get("keyEvery", 1))
+
+    expected = case["warning"]
+    assert [index for index, _ in warned] == ([] if expected is None else [expected["frame"]])
+    assert writer.objects == len(times)
+
+    if expected is not None:
+        warning = warned[0][1]
+        message = str(warning.message)
+        assert warning.category is RuntimeWarning
+        # The code opens the message, so a warnings filter can match it.
+        assert message.startswith(f"{CODE}: ")
+        assert f"{expected['groupsPerSecond']} groups a second" in message
+        assert f'grouping="{grouping}"' in message
+        assert 'grouping="duration"' in message
+        # It points at the application's write call.
+        assert warning.filename == __file__
+
+
+async def test_each_writer_gives_the_rate_warning_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    for _ in range(2):
+        warned = await drive(monkeypatch, FrameWriter(FakeTrackWriter(), grouping="frame"), EVERY_20_MS)
+        assert [index for index, _ in warned] == [150]
+
+
+async def test_the_rate_warning_counts_only_groups_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    writer: FrameWriter[Audio] = FrameWriter(FakeTrackWriter(demand=False), grouping="frame")
+
+    assert await drive(monkeypatch, writer, EVERY_20_MS) == []
+
+
+async def test_audio_on_a_writer_left_at_its_default_grouping_is_warned_about(monkeypatch: pytest.MonkeyPatch) -> None:
+    warned = await drive(monkeypatch, FrameWriter(FakeTrackWriter()), EVERY_20_MS)
+
+    assert [index for index, _ in warned] == [150]
+
+
+async def test_the_sdks_own_writers_never_give_the_rate_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    writer: FrameWriter[Audio] = _UnwarnedFrameWriter(FakeTrackWriter())
+
+    assert await drive(monkeypatch, writer, EVERY_20_MS) == []
+    assert writer.groups == len(EVERY_20_MS)
+
+
+async def test_a_filter_that_makes_the_rate_warning_an_error_does_not_stop_media(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(media, "monotonic_ms", lambda: now)
+    reported: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: reported.append(context))
+    track = FakeTrackWriter()
+    writer: FrameWriter[Audio] = FrameWriter(track, grouping="frame")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        for time in EVERY_20_MS:
+            now = float(time)
+            assert (await writer.write(audio(None))).kind == "sent"
+
+    assert [type(context["exception"]) for context in reported] == [RuntimeWarning]
+    assert all(group.finished for group in track.groups)
+
+
+async def test_a_rate_warning_hook_that_raises_does_not_touch_the_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    late = False
+    finished: list[bool] = []
+    track = FakeTrackWriter()
+
+    def broken(*_: object, **__: object) -> None:
+        nonlocal late
+        late = True
+        finished.append(track.groups[-1].finished)
+        raise OSError("broken warning hook")
+
+    monkeypatch.setattr(media, "monotonic_ms", lambda: now)
+    reported: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: reported.append(context))
+    writer: FrameWriter[Audio] = FrameWriter(track, grouping="frame", stale=lambda _: late)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", broken)
+
+        for time in EVERY_20_MS[:151]:
+            now = float(time)
+            assert (await writer.write(audio(None))).kind == "sent"
+
+    assert finished == [True]
+    assert [type(context["exception"]) for context in reported] == [OSError]

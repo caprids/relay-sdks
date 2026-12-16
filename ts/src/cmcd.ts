@@ -6,7 +6,7 @@ import {
   type DiagnosticsPublisher,
   diagnosticsPriority,
 } from './client-diagnostics.js';
-import { createFrameWriter } from './frame-writer.js';
+import { createUnwarnedFrameWriter } from './frame-writer.js';
 import { encodeJSON } from './payload.js';
 import { DEFAULT_PUBLISHER_PRIORITY } from './validation.js';
 
@@ -263,7 +263,7 @@ export function publishCmcd(
     trackProperties: [{ type: DEFAULT_PUBLISHER_PRIORITY, value: priority }],
   });
   // Records carry no delivery timeout: a starvation's duration and an error code are reported once.
-  const writer = createFrameWriter(track, { grouping: 'frame', maxBacklog: 64 });
+  const writer = createUnwarnedFrameWriter(track, { maxBacklog: 64 });
 
   const tracks = new Map<string, TrackState>();
   const gaps = new Map<string, Starvations>();

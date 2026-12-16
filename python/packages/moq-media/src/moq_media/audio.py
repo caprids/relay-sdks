@@ -4,7 +4,7 @@ OPUS_SAMPLE_RATE = 48_000
 """The rate every Opus stream decodes at (RFC 7845 §5.1), whatever rate the encoder was fed."""
 
 OPUS_FRAME_US = 20_000
-"""The frame length :class:`moq_media.opus.OpusEncoder` emits, and the LOC mapping's one frame per group."""
+"""The frame length :class:`moq_media.opus.OpusEncoder` emits."""
 
 # SILK: 10, 20, 40, 60 ms; hybrid: 10, 20 ms; CELT: 2.5, 5, 10, 20 ms (RFC 6716 §3.1, Table 2).
 _SILK_US = (10_000, 20_000, 40_000, 60_000)

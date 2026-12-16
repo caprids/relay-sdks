@@ -4,7 +4,7 @@ Two-way voice calls and conversational AI voice agents have different requiremen
 
 ## Delivery policy per direction
 
-Configure each track's `FrameSequencer` independently without changing the shared broadcast `PlayoutClock`.
+Configure each track's `FrameSequencer` independently without changing the shared broadcast `PlayoutClock`. The sequencer's `grouping: 'frame'` below is right for received audio. It is unrelated to the frame writer's `grouping`: publish audio with `'duration'`.
 
 ### 1. To a human listener (low latency beats completeness)
 

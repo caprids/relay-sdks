@@ -37,7 +37,7 @@ export interface ReplaceableTrackOptions<F extends Frame = Frame> {
   trackProperties?: readonly PublishProperty[];
   /** Every track's write timeout, as `registerTrack` takes it. */
   writeTimeoutMs?: number;
-  /** Every track's frame writer options. Default `{ grouping: 'duration' }`, the mapping for audio. */
+  /** Every track's frame writer options. Default `{ grouping: 'duration' }`, the mapping for audio. Do not pass `'frame'` for audio. */
   writer?: FrameWriterOptions<F>;
   /** The catalog to list the current track in. */
   catalog: ReplaceableTrackCatalog;
