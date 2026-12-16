@@ -649,8 +649,8 @@ The SDK uses WebTransport in Safari unless you configure otherwise, and it does 
 browser. For Safari, configure the WebSocket transport yourself: pass `createWebSocketTransport()`
 as `createTransport`. Safari's WebTransport stops raising its incoming stream limit early in a
 connection, and the relay sends each group on a stream
-of its own, so a subscriber stops receiving once that limit is used up: after a minute or two with
-one audio group per frame. The connection stays `ready`, with no error and no close.
+of its own, so a subscriber stops receiving once that limit is used up: after about 5 to 12 minutes
+with 100 ms audio groups, or a minute or two with one audio group per frame. The connection stays `ready`, with no error and no close.
 
 `withWebSocketFallback()` does not catch this. It moves to WebSocket only when WebTransport fails or
 is slow to connect, and here WebTransport connects and works before it stalls. Longer groups
@@ -1539,14 +1539,18 @@ so do not rely on the first objects after demand begins. See
   such as a media timeline. It also sends the latest document on each update while the relay is
   subscribed.
 - `createFrameWriter(track)` maps encoded frames onto groups. By default a keyframe opens a group and
-  deltas append to it. `grouping: 'frame'` gives one group per frame. The writer skips frames the
+  deltas append to it. For audio pass `grouping: 'duration'`: frames append to a group until it holds
+  100 ms of media (`groupDurationUs` to change it), so the relay handles 10 groups a second rather
+  than 50, and every frame needs `timestampUs` or a LOC Timestamp. `grouping: 'frame'` gives one
+  group per frame, for standalone values such as events. The writer skips frames the
   relay has no subscription for instead of waiting on the deadline, and resumes at the next keyframe
   after any failure.
 - `createReplaceableTrack(publisher, { track, catalog: { service, build } })` publishes frames on a
   track that `replace()` swaps for a new one (`audio-2`, `audio-3`, ...), listed in the catalog in the
   old one's place, as a voice agent does when it is talked over. What the old track has not sent is
   dropped. A listener finds the new track with `@caprid/moq-media`'s `findReplacementTrack`
-  ([track replacement](../spec/media-layer.md#track-replacement)).
+  ([track replacement](../spec/media-layer.md#track-replacement)). Its frame writers send one group per
+  frame unless you pass `writer`. For audio, pass `writer: { grouping: 'duration' }`.
 
 A frame writer's `write(frame)` resolves to what became of the frame (`'sent'`, `'skipped'`,
 `'stale'`, `'dropped'`, `'interrupted'`, or `'ended'`) rather than rejecting. It rejects only for a
@@ -1554,7 +1558,7 @@ caller error, such as a malformed or oversized frame or an exception from your `
 and with `CLOSED` after your own `close()`. You may call it from a
 WebCodecs output callback without awaiting it. The writer serves frames in call order. When more
 than `maxBacklog` frames wait behind the one being written, it drops frames rather than queueing
-them. `maxBacklog` defaults to 8 under keyframe grouping; under frame grouping there is no default
+them. `maxBacklog` defaults to 8 under keyframe grouping; under duration and frame grouping there is no default
 bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked.
 For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced
 upstream—a pacing loop that stalls (for example during a GC pause) and bursts more than `maxBacklog`
@@ -1611,7 +1615,7 @@ subscription delivers them as they arrive.
 
 `createFrameSequencer({ clock })` from `@caprid/moq-media` turns one track's objects into frames in
 decode order, and drops what is too late against the broadcast's playout clock. Pass
-`grouping: 'frame'` for audio, where every group is one independently decodable frame.
+`grouping: 'frame'` for audio, where every frame decodes on its own, however many a group holds.
 `createFrameReader(sequencer, { onFrame })` from `@caprid/relay/media` returns subscription handlers
 that drive the sequencer. It feeds the sequencer each event, calls `onFrame` synchronously with each
 ready frame in decode order, and polls again when a wait the sequencer reports ends. Spread it into
@@ -2237,7 +2241,7 @@ publishDiagnostics(diagnostics, relay.publish(root));
 // Or, on separate connections:
 const subscriber = await connectSupervisedSubscriber({ getToken, diagnostics });
 const roster = await connectSupervisedSubscriber({ getToken, diagnostics: diagnostics.scope('roster') });
-const audio = createFrameWriter(track, { grouping: 'frame', diagnostics: diagnostics.scope('audio') });
+const audio = createFrameWriter(track, { grouping: 'duration', diagnostics: diagnostics.scope('audio') });
 const reader = createFrameReader(sequencer, { onFrame: input.push, diagnostics: diagnostics.scope(`${peer}/audio`) });
 watchAudioInput(diagnostics.scope(`${peer}/audio`), input);
 ```

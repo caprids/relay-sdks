@@ -123,6 +123,7 @@ PUBLIC_NAMES = [
 """The whole public interface. A name added here needs a row in ``spec/vocabulary.md`` first."""
 
 MEDIA_NAMES = [
+    "DEFAULT_GROUP_DURATION_US",
     "CatalogService",
     "DocumentService",
     "Frame",

@@ -73,6 +73,22 @@ describe('creation', () => {
     expect(labels(named('audio'))).toEqual(['a', 'b']);
   });
 
+  it('groups frames by duration when its writer options ask for it, on the first track and on a replacement', async () => {
+    const { create, named } = setup(true);
+    const reply = create({ writer: { grouping: 'duration' } });
+    const audio = (label: string, index: number): Frame => ({ ...text(label), timestampUs: index * 20_000 });
+    const write = (letters: string) =>
+      Promise.all([...letters].map((label, index) => reply.write(audio(label, index))));
+    const outcomes = await write('abcdef');
+    expect(outcomes.map((outcome) => outcome.kind)).toEqual(['sent', 'sent', 'sent', 'sent', 'sent', 'sent']);
+    expect(named('audio').groups.map((group) => group.objects.length)).toEqual([5, 1]);
+    expect(labels(named('audio'))).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    await reply.replace();
+    await write('ghijkl');
+    expect(named('audio-2').groups.map((group) => group.objects.length)).toEqual([5, 1]);
+    expect(labels(named('audio-2'))).toEqual(['g', 'h', 'i', 'j', 'k', 'l']);
+  });
+
   it('hands writer options to every frame writer', async () => {
     const { create, named } = setup(true);
     const reply = create({ writer: { grouping: 'keyframe' } });

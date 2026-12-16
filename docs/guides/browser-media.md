@@ -14,7 +14,7 @@ A media broadcast consists of:
 1. A **catalog track** describing available tracks and their decoder configurations (MSF format).
 2. One or more **media tracks** (`video`, `audio`, or alternate renditions) carrying LOC-framed encoded chunks.
 
-Use `createCatalogService` to re-send the catalog whenever relay demand starts, and `createFrameWriter` to map encoded frames onto MOQT groups (one group per GOP for video; one group per frame with `grouping: 'frame'` for audio).
+Use `createCatalogService` to re-send the catalog whenever relay demand starts, and `createFrameWriter` to map encoded frames onto MOQT groups (one group per GOP for video; 100 ms groups with `grouping: 'duration'` for audio, where each frame needs `timestampUs` or a LOC Timestamp).
 
 ```ts
 import { buildMsfCatalog, chunkToLocFrame, locTrackProperties } from '@caprid/moq-media';
@@ -55,7 +55,7 @@ if (!catalogPublished || videoTrack.hasDemand) {
 }
 ```
 
-`writer.write(frame)` resolves to an outcome (`'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, or `'ended'`) rather than rejecting on transient delivery issues, so you can call it from a WebCodecs output callback without awaiting. When more than `maxBacklog` frames wait behind the active write (default `8` for keyframe grouping; unbounded by default for `'frame'` grouping), the writer drops waiting frames and calls `onKeyframeNeeded`.
+`writer.write(frame)` resolves to an outcome (`'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, or `'ended'`) rather than rejecting on transient delivery issues, so you can call it from a WebCodecs output callback without awaiting. When more than `maxBacklog` frames wait behind the active write (default `8` for keyframe grouping; unbounded by default for `'duration'` and `'frame'` grouping), the writer drops waiting frames and calls `onKeyframeNeeded`.
 
 ### Self-paced publishers: avoid catch-up bursts after a stall
 
@@ -77,7 +77,7 @@ Objects on different group streams can arrive out of order after packet loss. Co
 
 Always pass `mediaSubscribeParameters('audio' | 'video')` on media subscriptions so the relay prioritizes audio (`16`) ahead of video (`96`) on a congested downlink.
 
-The SDK uses WebTransport in every browser unless you configure otherwise. If your page supports Safari, configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport` for Safari, not `withWebSocketFallback()`: each group travels on its own unidirectional stream, so one-group-per-frame audio (`grouping: 'frame'`, about 47 streams/s for AAC) hits Safari's fixed WebTransport incoming stream limit in roughly a minute or two and stalls silently ([Safari](connecting.md#safari)).
+The SDK uses WebTransport in every browser unless you configure otherwise. If your page supports Safari, configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport` for Safari, not `withWebSocketFallback()`: each group travels on its own unidirectional stream, so audio in 100 ms groups (`grouping: 'duration'`, about 10 streams/s) uses up Safari's fixed WebTransport incoming stream limit in roughly 5 to 12 minutes, and one group per frame (about 47 streams/s for AAC) in a minute or two, and then stalls silently ([Safari](connecting.md#safari)).
 
 ```ts
 import { createFrameSequencer, createPlayoutClock } from '@caprid/moq-media';

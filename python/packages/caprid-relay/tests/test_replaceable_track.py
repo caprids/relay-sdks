@@ -24,6 +24,7 @@ class Audio:
     key: bool = True
     properties: Sequence[KeyValuePair] = ()
     discontinuity: bool = False
+    timestamp_us: int | None = None
 
 
 def frame(label: str) -> Audio:
@@ -106,6 +107,22 @@ class TestCreation:
 
         assert [outcome.kind for outcome in outcomes] == ["sent", "sent"]
         assert [group.payloads for group in publisher.tracks["audio"].groups] == [[b"a"], [b"b"]]
+
+    async def test_frames_go_out_in_groups_by_duration_when_the_writer_options_ask_for_it(self) -> None:
+        publisher = Publisher()
+        reply = create(publisher, Catalog(), writer_options={"grouping": "duration"})
+
+        for track, letters in (("audio", b"abcdef"), ("audio-2", b"ghijkl")):
+            if track != "audio":
+                await reply.replace()
+
+            outcomes = [
+                await reply.write(Audio(bytes([letter]), timestamp_us=index * 20_000))
+                for index, letter in enumerate(letters)
+            ]
+
+            assert [outcome.kind for outcome in outcomes] == ["sent"] * 6
+            assert [b"".join(group.payloads) for group in publisher.tracks[track].groups] == [letters[:5], letters[5:]]
 
     async def test_writer_options_reach_the_frame_writer(self) -> None:
         publisher = Publisher()
