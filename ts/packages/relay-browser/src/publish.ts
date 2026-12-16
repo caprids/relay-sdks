@@ -849,6 +849,8 @@ interface FeedRuntime {
   readonly lanes: ReadonlyMap<FeedKind, Lane>;
   /** Every lane knows its decoding or is muted, or waited long enough: the catalog lists what is known. */
   readonly ready: boolean;
+  /** A catalog lists the feed: it stays ready. */
+  list(): void;
   /** Give each kind the feed was created with its first track. */
   start(): void;
   /** Stop capture and encoding, and close the feed's tracks. Idempotent. */
@@ -865,7 +867,8 @@ function createFeed(
   const lanes = new Map<FeedKind, Lane>();
   const endedListeners = new Map<FeedKind, () => void>();
   let closing: Promise<void> | undefined;
-  let ready = false;
+  /** Once in a catalog, or overdue, the feed stays in it while a kind added later starts. */
+  let listed = false;
   /** Presence says every kind's first state at once, not one kind at a time. */
   let starting = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -935,13 +938,15 @@ function createFeed(
     renderGroup,
     lanes,
     get ready() {
-      ready ||= [...lanes.values()].every((lane) => lane.settled);
-      return ready;
+      return listed || [...lanes.values()].every((lane) => lane.settled);
+    },
+    list() {
+      listed = true;
     },
     start() {
       deadline = setTimeout(() => {
         // From now on whatever is known goes out, even while a kind still starts.
-        ready = true;
+        listed = true;
         broadcast.catalogChanged(true);
       }, FIRST_CATALOG_WAIT_MS);
       starting = true;
@@ -1054,6 +1059,8 @@ export function publishBroadcast<P extends object = Record<string, unknown>>(
     // An empty catalog says the last feed left. While feeds have yet to learn their decoding there is nothing to say.
     if (tracks.length === 0 && !catalogOpen && feeds.size > 0) return;
     catalogOpen = true;
+    // Only now: a kind added while the first catalog still waits for another feed holds it too.
+    for (const feed of feeds.values()) if (feed.ready) feed.list();
     catalog.update((namespace) => buildMsfCatalog({ namespace, media: tracks }));
   };
 

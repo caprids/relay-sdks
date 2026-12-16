@@ -120,7 +120,7 @@ async function tapOutput(context: AudioContext, onOnset: (index: number, atMs: n
 /**
  * How long after their capture bursts were heard, given when they were, both in ms, from the first burst's capture. Which
  * burst the first onset is is unknown, so each candidate's lateness is tried on them all, and the one that puts every
- * onset nearest a burst is right.
+ * onset nearest a burst is right. A longer lag must fit twice as well: onsets disturbed by a reconnect fit none exactly.
  */
 export function burstLag(onsets: readonly number[]): number | undefined {
   const [first] = onsets;
@@ -133,11 +133,14 @@ export function burstLag(onsets: readonly number[]): number | undefined {
       return near.reduce((best, each) => (Math.abs(each - lag) < Math.abs(best - lag) ? each : best));
     });
   let best: { lag: number; error: number } | undefined;
-  for (let n = 0; burstAt(n) * 1000 <= first; n++) {
+  let n = 0;
+  while (burstAt(n + 1) * 1000 <= first) n++;
+  for (; n >= 0; n--) {
     const lag = first - burstAt(n) * 1000;
-    if (lag > MAX_LAG_MS) continue;
+    if (lag < 0) continue;
+    if (lag > MAX_LAG_MS) break;
     const error = latenesses(lag).reduce((sum, each) => sum + Math.abs(each - lag), 0);
-    if (!best || error < best.error) best = { lag, error };
+    if (!best || error < best.error / 2) best = { lag, error };
   }
   return best && median(latenesses(best.lag));
 }

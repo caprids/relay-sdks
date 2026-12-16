@@ -72,7 +72,8 @@ export function createAudioSync(clock: PlayoutClock): AudioSync {
   };
   let check: ReturnType<typeof setTimeout> | undefined;
   const checkLater = () => {
-    check ??= setTimeout(() => {
+    if (check !== undefined) return;
+    check = setTimeout(() => {
       check = undefined;
       releaseAll();
       if ([...members].some(({ input, waiting }) => input && waiting.length > 0)) checkLater();

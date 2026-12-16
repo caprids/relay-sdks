@@ -990,6 +990,40 @@ describe('several feeds', () => {
     supported.mockRestore();
   });
 
+  it('holds the first catalog for a kind added while it waits for another feed', async () => {
+    const { publisher, catalogs, listed } = setup();
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      return { promise, resolve };
+    };
+    const gates = { video: gate(), audio: gate() };
+    const video = vi.spyOn(FakeVideoEncoder, 'isConfigSupported').mockImplementation(async (config) => {
+      if (config.width === 1280) await gates.video.promise;
+      return { supported: true, config };
+    });
+    const audio = vi.spyOn(FakeAudioEncoder, 'isConfigSupported').mockImplementation(async (config) => {
+      await gates.audio.promise;
+      return { supported: true, config };
+    });
+    const broadcast = start(
+      publishBroadcast(publisher, { feeds: { main: { video: camera() }, screen: { video: camera(1280, 720) } } }),
+    );
+    // The camera is ready and the screen is not, when the microphone comes.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    void broadcast.feed('main')?.replace('audio', microphone());
+    gates.video.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(catalogs()).toHaveLength(0);
+    gates.audio.resolve();
+    await until(() => listed().length > 0, 'the first catalog');
+    expect(listed()).toEqual(['video', 'audio', 'screen-video']);
+    video.mockRestore();
+    audio.mockRestore();
+  });
+
   it('goes out without a feed that is slow to start, and lists it when it is known', async () => {
     const { listed, publisher } = setup();
     const broadcast = start(publishBroadcast(publisher, { video: camera() }));
