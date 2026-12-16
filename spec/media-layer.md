@@ -52,7 +52,7 @@ TypeScript. Each row is now a helper or SDK behavior:
 | Bitstream contract | Every access unit re-framed from Annex B start codes to 4-byte length prefixes, without SPS, PPS and AUD, because `avc1` promises parameter sets out of band | `H264Config.to_avcc` (Python); WebCodecs outputs AVC format | ISO/IEC 14496-15 |
 | Catalog document | `version`, a namespace per track, `packaging: "loc"`, `isLive`, `role`, codec and dimensions, `initDataList` with inline base64 entries and per-track `initRef`; no `isComplete`, which would declare a live broadcast over | `buildMsfCatalog` | draft-ietf-moq-msf-01 §5, read against the Video.js parser |
 | Catalog track | The document re-sent on every relay subscription, transient failures retried while demand remains | Catalog service | Video.js `parse-source.ts`; the demand semantics in behavior.md |
-| Group mapping | A video group opened on each keyframe, deltas appended; audio in 100 ms groups (duration grouping); after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts`; moq-dev's 100 ms audio groups |
+| Group mapping | A video group opened on each keyframe the package asked for, or any keyframe while the writer needs one; other frames appended, the encoder's own keyframes included ([why](behavior.md#publishing-a-broadcast)); audio in 100 ms groups (duration grouping); after a failure or loss of demand, deltas discarded until the next keyframe | Frame writer | MSF group mapping; Video.js `track-publisher.ts`; moq-dev's 100 ms audio groups |
 | Source URL | `moqt://host/path#msf:<ns>--catalog&c4m=<token>`, with every byte outside `[A-Za-z0-9_]` in a namespace field escaped as `.xx` | `composeMoqSource` | msf-01 §11.1; Video.js `parse-source.ts` |
 | Relay reality | The avcC carried in the catalog as well as on keyframes, because the relay drops odd-typed object properties | The builder rejects an `avc1` entry without init data | Observed against relay 0.14.17 and on production since (behavior.md); on relay.mux.global on 2026-11-09, Video Config arrived on none of 10 keyframes |
 
@@ -2218,7 +2218,7 @@ Every default can be overridden per feed.
   constant are a starting point that live tests tune. An explicit `bitrate` wins.
 - **Video pacing.** The encoder runs with `latencyMode: 'realtime'`. The frame rate comes from the
   track's settings, capped at 30. The package requests a keyframe every 2 s and whenever a frame
-  writer needs one, and skips a frame while the encoder is busy, the writer has a backlog, or the
+  writer needs one, unless one is already in the encoder, and skips a frame while the encoder is busy, the writer has a backlog, or the
   track has no demand.
 - **Audio.** Opus, `application: 'voip'`, 20 ms frames, DTX on, in-band FEC off (WebCodecs
   `AudioDecoder` cannot recover it), 32 kbps mono at 48 kHz. The package checks this config with
@@ -2277,6 +2277,16 @@ that the Video.js adapter passes with prefixed want keys. The watcher never clos
 - **One clock per broadcast.** Every feed plays on the broadcast's single playout clock, so two feeds
   shown at once stay in sync. Picture-in-picture is two playing feeds: `screen` large, and `main`
   inset on its smallest rendition. Where each canvas goes is the application's.
+- **Audio that arrives after the picture.** Audio reaches the viewer older than the picture captured
+  with it. In the hub test it is about 60 ms old on arrival and the picture about 5 ms. When a picture
+  anchors the clock before any audio is heard, every audio frame is then later than `lateDropUs` (40 ms),
+  and the sequencer dropped it before the player could hold enough to start and report. Catch-up did not
+  help: the subscription was already at the live edge, so its replacement brought nothing new. The viewer
+  heard nothing until the resync, 2 to 4 s later. So until audio has reported since the clock's last
+  reset, the watcher's audio sequencers read a `lateDropUs` of a quarter of the target latency, the bound
+  for [audio after a silence](#frame-reader). The audio plays, its first report moves the clock onto it,
+  and the limit is 40 ms again. Later audio than that is still dropped and caught up with. The clock and
+  the sequencer are unchanged, and video is judged as before.
 - **Target latency.** While the catalog lists no video in any feed, the clock's target latency reads
   `AUDIO_ONLY_TARGET_LATENCY_US`, 500 ms ([Audio player](#audio-player)). Otherwise it is the clock's
   own: 2 s, then twice the keyframe interval ([#692](https://github.com/muxinc/relay-sdks/issues/692)).

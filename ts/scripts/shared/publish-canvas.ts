@@ -25,6 +25,7 @@ import {
   voiceEncoderConfig,
 } from '../../packages/relay-browser/src/encode-audio.js';
 import { createVideoEncoding, resolveVideoEncoding } from '../../packages/relay-browser/src/encode-video.js';
+import { createKeyframeSchedule } from '../../packages/relay-browser/src/keyframe-schedule.js';
 
 const KEYFRAME_INTERVAL_MS = 1_000;
 
@@ -67,6 +68,7 @@ export async function publishCanvas(
   const videoWriter = createFrameWriter<LocFrame>(videoTrack);
   const audioWriter = createFrameWriter<LocFrame>(audioTrack, { grouping: 'duration' });
 
+  const keyframes = createKeyframeSchedule(KEYFRAME_INTERVAL_MS * 1000);
   let initData: Uint8Array | undefined;
   const video = createVideoEncoding({
     encoding,
@@ -86,7 +88,8 @@ export async function publishCanvas(
         );
         catalog.serve({ signal }).catch((error) => signal.aborted || fail(error));
       }
-      videoWriter.write(chunkToLocFrame(chunk, { videoConfig: initData })).then(check, fail);
+      const key = keyframes.output(chunk, videoWriter.keyframeNeeded);
+      videoWriter.write({ ...chunkToLocFrame(chunk, { videoConfig: initData }), key }).then(check, fail);
     },
   });
   const audio = createAudioEncoding({
@@ -97,12 +100,10 @@ export async function publishCanvas(
     },
   });
   microphone.onblock = audio.encode;
-  let lastKeyframeUs = Number.NEGATIVE_INFINITY;
   const capture = () => {
     if ((initData && !videoTrack.hasDemand) || !video.ready || videoWriter.backlog > 0) return;
     const timestamp = clock.now();
-    const keyFrame = videoWriter.keyframeNeeded || timestamp - lastKeyframeUs >= KEYFRAME_INTERVAL_MS * 1000;
-    if (keyFrame) lastKeyframeUs = timestamp;
+    const keyFrame = keyframes.request(timestamp, videoWriter.keyframeNeeded);
     const frame = new VideoFrame(canvas, { timestamp });
     video.encode(frame, keyFrame);
     frame.close();

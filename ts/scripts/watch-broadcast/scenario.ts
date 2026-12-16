@@ -30,6 +30,7 @@ import {
   type BroadcastSubscriber,
   watchBroadcast,
 } from '../../packages/relay-browser/src/index.js';
+import { createKeyframeSchedule } from '../../packages/relay-browser/src/keyframe-schedule.js';
 
 /** Options for {@link runWatchBroadcastScenario}. */
 export interface ScenarioOptions {
@@ -101,18 +102,13 @@ async function publishBroadcast(
   const videos = RENDITIONS.map((rendition) => {
     const canvas = new OffscreenCanvas(rendition.width, rendition.height);
     const track = register(rendition.name, 'video');
-    const writer: FrameWriter<LocFrame> = createFrameWriter<LocFrame>(track, {
-      onKeyframeNeeded: () => {
-        state.forceKeyframe = true;
-      },
-    });
+    const writer: FrameWriter<LocFrame> = createFrameWriter<LocFrame>(track);
     const state = {
       ...rendition,
       canvas,
       track,
       writer,
-      forceKeyframe: false,
-      lastKeyframeUs: Number.NEGATIVE_INFINITY,
+      keyframes: createKeyframeSchedule(KEYFRAME_INTERVAL_US),
       initData: undefined as Uint8Array | undefined,
       encoder: undefined as unknown as VideoEncoder,
     };
@@ -135,7 +131,9 @@ async function publishBroadcast(
           serveCatalog();
         }
         if (!state.initData) return;
-        writer.write(chunkToLocFrame(chunk, { videoConfig: state.initData })).catch(fail);
+        // Firefox makes a keyframe after each flush: only the ones asked for open a group.
+        const key = state.keyframes.output(chunk, writer.keyframeNeeded);
+        writer.write({ ...chunkToLocFrame(chunk, { videoConfig: state.initData }), key }).catch(fail);
       },
     });
     state.encoder.configure({
@@ -205,11 +203,7 @@ async function publishBroadcast(
         if (video.encoder.encodeQueueSize > 1 || video.writer.backlog > 0) continue;
         const context = video.canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
         context.drawImage(source, 0, 0, video.width, video.height);
-        const keyFrame = video.forceKeyframe || timestamp - video.lastKeyframeUs >= KEYFRAME_INTERVAL_US;
-        if (keyFrame) {
-          video.forceKeyframe = false;
-          video.lastKeyframeUs = timestamp;
-        }
+        const keyFrame = video.keyframes.request(timestamp, video.writer.keyframeNeeded);
         const picture = new VideoFrame(video.canvas, { timestamp });
         try {
           video.encoder.encode(picture, { keyFrame });
