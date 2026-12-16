@@ -911,7 +911,13 @@ async def publish_media(
             account(sample, outcome, writer, stats, log)
             pending = None
 
-            if on_group is not None and outcome.kind == "sent" and sample.key and outcome.group_id is not None:
+            if (
+                on_group is not None
+                and outcome.kind == "sent"
+                # Set only for a frame that opened its group, which not every keyframe does.
+                and outcome.namespace is not None
+                and outcome.group_id is not None
+            ):
                 on_group(sample, outcome.group_id)
 
             if outcome.kind == "ended" and not reported:

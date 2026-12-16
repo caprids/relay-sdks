@@ -6,16 +6,19 @@ import type { PublishProperty, RelayGroupWriter, RelayTrackWriter } from './publ
 import { type MaybeMovedOff, MOVED_OFF } from './write-slot.js';
 
 /**
- * How a {@link FrameWriter} maps frames onto groups. `'keyframe'` is the LOC mapping for video: a keyframe FINs the
+ * How a {@link FrameWriter} maps frames onto groups. `'auto'`, the default, suits video and audio alike: a keyframe
+ * opens a new group, as under `'keyframe'`, except that until the first delta it joins an open group that spans less than
+ * `groupDurationUs` (default 100 ms). Audio, whose every frame is a keyframe, so goes
+ * out in 100 ms groups, and video with deltas one GOP per group. `'keyframe'` is the LOC mapping for video: a keyframe FINs the
  * open group and opens a new one, deltas append to it. `'duration'` is the mapping for audio: frames append to the open
  * group until it holds `groupDurationUs` of media (default 100 ms), so a relay carries a few groups a second rather
  * than one per frame. `'frame'` sends every frame as its own single-object group: for low-rate values that each stand
  * alone, such as events, and never for media, where one group per frame puts unnecessary
  * load on the relay network; a writer that keeps up such a rate warns once.
  */
-export type FrameGrouping = 'keyframe' | 'duration' | 'frame';
+export type FrameGrouping = 'auto' | 'keyframe' | 'duration' | 'frame';
 
-/** The media a duration-grouped group holds by default, in microseconds: five 20 ms Opus frames. */
+/** The media a duration group, or an `'auto'` group of keyframes, holds by default, in microseconds: five 20 ms Opus frames. */
 export const DEFAULT_GROUP_DURATION_US = 100_000;
 
 /**
@@ -25,19 +28,22 @@ export const DEFAULT_GROUP_DURATION_US = 100_000;
 export interface Frame {
   /** The object payload. Keep it unchanged until the frame's write settles. */
   readonly payload: ArrayBufferView;
-  /** A random-access point: under keyframe grouping it starts a new group. Duration and frame grouping ignore it. */
+  /** A random-access point: under keyframe grouping it starts a new group, and under `'auto'` it does unless it
+   * joins a group of keyframes. Duration and frame grouping ignore it. */
   readonly key: boolean;
   /** The object properties sent with the frame, already built (for LOC media, `locProperties`). */
   readonly properties?: readonly PublishProperty[];
   /**
    * Frames before this one were dropped. Under keyframe grouping the open group can no longer be completed and is
-   * reset; under duration grouping the open group is FINed and this frame opens the next.
+   * reset; under duration grouping the open group is FINed and this frame opens the next. Under `'auto'` a keyframe
+   * after a group of keyframes does the latter, and any other frame the former.
    */
   readonly discontinuity?: boolean;
   /**
-   * The frame's presentation time in microseconds, as `LocFrame` has it. Duration grouping reads it to decide where a
-   * group ends, and diagnostics to see gaps in what the encoder hands over; without it both read the LOC Timestamp
-   * (0x10) among `properties`. Under duration grouping a frame with neither is refused.
+   * The frame's presentation time in microseconds, as `LocFrame` has it. Duration and `'auto'` grouping read it to
+   * decide where a group ends, and diagnostics to see gaps in what the encoder hands over; without it both read the LOC Timestamp
+   * (0x10) among `properties`. Under duration grouping a frame with neither is refused; under `'auto'` a
+   * keyframe with neither opens its own group.
    */
   readonly timestampUs?: number;
 }
@@ -68,16 +74,18 @@ export interface FrameOutcome {
 /** Options for {@link createFrameWriter}. */
 export interface FrameWriterOptions<F extends Frame = Frame> {
   /**
-   * Default `'keyframe'`, for video. Use `'duration'` for audio. `'frame'` is for low-rate standalone values such as
+   * Default `'auto'`, for video and for audio whose frames have timestamps. `'duration'` is best for audio: it ends each
+   * group with its last frame rather than when the next one comes, and refuses a frame without a timestamp. `'frame'` is for low-rate standalone values such as
    * events, never media, because one group per media frame puts unnecessary load on the relay network. So does
-   * audio left at the default, since every Opus or AAC frame is a keyframe. Under any grouping, a writer that opens
+   * audio under `'keyframe'`, since every Opus or AAC frame is a keyframe. Under any grouping, a writer that opens
    * more than 20 single-frame groups a second for three seconds warns once (code `CAPRID_RELAY_FRAME_GROUPING_RATE`).
    * `'frame'` is unrelated to the frame sequencer's `grouping: 'frame'`, which is right for received audio.
    */
   grouping?: FrameGrouping;
   /**
-   * Duration grouping only: how much media one group holds, in microseconds. A positive integer; default
-   * {@link DEFAULT_GROUP_DURATION_US} (100 ms). The frame that brings a group to it FINs the group at once. A longer
+   * Duration grouping, and groups of keyframes under `'auto'`: how much media one group holds, in microseconds. A positive integer; default
+   * {@link DEFAULT_GROUP_DURATION_US} (100 ms). Under duration grouping the frame that brings a group to it
+   * FINs the group at once. A longer
    * group means fewer streams for the relay, but a reset loses more audio and a late joiner, which the relay starts at
    * the beginning of its latest group, receives more that is old.
    */
@@ -89,8 +97,8 @@ export interface FrameWriterOptions<F extends Frame = Frame> {
   stale?: (frame: F) => boolean;
   /**
    * How many frames may wait behind the one being written before the writer drops. A positive integer; default 8
-   * under keyframe grouping; no bound under duration and frame grouping, where memory is then unbounded while delivery
-   * is blocked.
+   * under keyframe grouping, and under `'auto'` once the writer has been given a delta; no bound otherwise, where memory
+   * is then unbounded while delivery is blocked.
    */
   maxBacklog?: number;
   /**
@@ -153,7 +161,7 @@ interface Pending<F> {
 }
 
 /** Duration and frame grouping have no default bound: a bound of its own dropped voice frames in outages of 2 s or more. */
-const DEFAULT_BACKLOG: Record<FrameGrouping, number> = {
+const DEFAULT_BACKLOG: Record<Exclude<FrameGrouping, 'auto'>, number> = {
   keyframe: 8,
   duration: Number.POSITIVE_INFINITY,
   frame: Number.POSITIVE_INFINITY,
@@ -252,7 +260,11 @@ const warnOfFrameRate = (grouping: FrameGrouping, rate: number) => {
   const message =
     `a frame writer with grouping: '${grouping}' is sending ${rate} groups a second, one per frame, which puts ` +
     "unnecessary load on the relay network. For audio, use grouping: 'duration'" +
-    (grouping === 'duration' ? ' with a longer groupDurationUs.' : '.');
+    (grouping === 'duration'
+      ? ' with a longer groupDurationUs.'
+      : grouping === 'auto'
+        ? ', and give each frame its timestampUs.'
+        : '.');
   const { process } = globalThis as {
     process?: { emitWarning?(message: string, options: { code: string }): void };
   };
@@ -277,10 +289,10 @@ const reaching = (group: RelayGroupWriter | undefined): boolean =>
  *
  * A frame the relay has no subscription for is `'skipped'` at once, because an encoder loop cannot block on the write
  * deadline; publishing resumes at the next keyframe. When the backlog is full the transport has fallen behind:
- * keyframe grouping drops the backlog and the open group, duration and frame grouping drop the oldest frame when
- * `maxBacklog` is set (they have no bound by default). Under duration grouping, for audio, frames append to the open
- * group until it holds `groupDurationUs` of media, and each needs a timestamp. Under keyframe grouping the writer watches the track's demand from now until it
- * closes, and says when it needs a keyframe; with diagnostics it watches demand under either grouping.
+ * the backlog and the open group are dropped, or only the oldest frame where no frame depends on another: under duration
+ * and frame grouping, and under `'auto'` until the first delta (these have no bound by default). Under duration grouping, for audio, frames append to the open
+ * group until it holds `groupDurationUs` of media, and each needs a timestamp. Under `'auto'` and keyframe grouping the writer watches the track's demand from
+ * now until it closes, and says when it needs a keyframe; with diagnostics it watches demand under any grouping.
  *
  * ```ts
  * const writer = createFrameWriter(track, { onKeyframeNeeded: () => (forceKeyframe = true) });
@@ -312,10 +324,10 @@ function frameWriter<F extends Frame>(
   rateJudge: FrameRateJudge | undefined,
 ): FrameWriter<F> {
   if (typeof options !== 'object' || options === null) throw new TypeError('options must be an object');
-  const grouping = options.grouping ?? 'keyframe';
-  if (typeof grouping !== 'string') throw new TypeError("grouping must be 'keyframe', 'duration' or 'frame'");
-  if (grouping !== 'keyframe' && grouping !== 'duration' && grouping !== 'frame') {
-    throw new RangeError("grouping must be 'keyframe', 'duration' or 'frame'");
+  const grouping = options.grouping ?? 'auto';
+  if (typeof grouping !== 'string') throw new TypeError("grouping must be 'auto', 'keyframe', 'duration' or 'frame'");
+  if (grouping !== 'auto' && grouping !== 'keyframe' && grouping !== 'duration' && grouping !== 'frame') {
+    throw new RangeError("grouping must be 'auto', 'keyframe', 'duration' or 'frame'");
   }
   const givenDuration = options.groupDurationUs ?? undefined;
   if (givenDuration !== undefined) {
@@ -323,14 +335,22 @@ function frameWriter<F extends Frame>(
     if (!Number.isSafeInteger(givenDuration) || givenDuration < 1) {
       throw new RangeError('groupDurationUs must be a positive integer');
     }
-    if (grouping !== 'duration') throw new RangeError("groupDurationUs applies to grouping 'duration' only");
+    if (grouping !== 'auto' && grouping !== 'duration') {
+      throw new RangeError("groupDurationUs applies to grouping 'auto' and 'duration' only");
+    }
   }
   const groupDurationUs = givenDuration ?? DEFAULT_GROUP_DURATION_US;
   const given = options.maxBacklog ?? undefined;
   if (given !== undefined && typeof given !== 'number') throw new TypeError('maxBacklog must be a positive integer');
   if (given !== undefined && (!Number.isSafeInteger(given) || given < 1))
     throw new RangeError('maxBacklog must be a positive integer');
-  const maxBacklog = given ?? DEFAULT_BACKLOG[grouping];
+  const auto = grouping === 'auto';
+  /**
+   * Under `'auto'`, whether a delta has been handed over. Until then no frame depends on another and keyframes share
+   * groups; from then on the writer is exactly one under keyframe grouping.
+   */
+  let deltas = !auto;
+  const backlogBound = () => given ?? DEFAULT_BACKLOG[auto ? (deltas ? 'keyframe' : 'duration') : grouping];
   if (options.stale !== undefined && typeof options.stale !== 'function')
     throw new TypeError('stale must be a function');
   if (options.onKeyframeNeeded !== undefined && typeof options.onKeyframeNeeded !== 'function') {
@@ -339,7 +359,7 @@ function frameWriter<F extends Frame>(
   const diagnostics = diagnosticsOption(options.diagnostics);
   const stale: (frame: F) => boolean = options.stale ?? never;
   const onKeyframeNeeded = options.onKeyframeNeeded;
-  const keyframes = grouping === 'keyframe';
+  const keyframes = auto || grouping === 'keyframe';
 
   const waiting: Pending<F>[] = [];
   let current: Pending<F> | undefined;
@@ -365,8 +385,9 @@ function frameWriter<F extends Frame>(
   let keyframeRequests = 0;
   let idle: Promise<void> = Promise.resolve();
   let demand: AsyncIterableIterator<boolean> | undefined;
-  /** Duration grouping: the media time of the open group's first frame, and of its latest. */
+  /** Duration grouping and `'auto'`: the media time of the open group's first frame, NaN when `'auto'` does not know it. */
   let groupStartUs = 0;
+  /** Duration grouping: the media time of the open group's latest frame. */
   let groupLatestUs: number | undefined;
 
   const needKeyframe = () => {
@@ -441,12 +462,26 @@ function frameWriter<F extends Frame>(
   const withGroup = (kind: FrameOutcomeKind, groupId: number | undefined): FrameOutcome =>
     groupId === undefined ? { kind } : { kind, groupId };
 
+  /** `'auto'`: whether a keyframe joins the open group: no delta has come, and the group does not span the duration. */
+  const joinsKeys = (frame: F): boolean => {
+    if (deltas || !reaching(group) || frame.discontinuity) return false;
+    const timeUs = mediaTimeUs(frame);
+    // Never, when either time is unknown: NaN compares false.
+    return timeUs !== undefined && timeUs >= groupStartUs && timeUs - groupStartUs < groupDurationUs;
+  };
+
   const intoGop = async (frame: F): Promise<FrameOutcome> => {
     const epoch = drops;
     const droppedUnder = () => drops !== epoch;
     const late = stale(frame);
     let reset: number | undefined;
-    if (late || frame.discontinuity) {
+    if (!deltas) {
+      // Nothing depends on the frames lost: the open group stands. Deltas that come after a late keyframe do.
+      if (late) {
+        recovering = 'stale';
+        needKeyframe();
+      }
+    } else if (late || frame.discontinuity) {
       // Whatever group is open depended on frames that will never be sent.
       reset = resetGroup();
       recovering = 'stale';
@@ -456,8 +491,8 @@ function frameWriter<F extends Frame>(
     if (late) return withGroup('stale', reset);
     if (recovering && !frame.key) return withGroup(recovering, reset);
 
-    if (frame.key) {
-      recovering = undefined;
+    if (frame.key) recovering = undefined;
+    if (frame.key && !joinsKeys(frame)) {
       const previous = group?.groupId;
       const failure = await endGroup();
       if (droppedUnder()) return { kind: 'dropped' };
@@ -501,6 +536,7 @@ function frameWriter<F extends Frame>(
       }
       // Held before the predicate runs, so a predicate that throws still has the group reset.
       group = opened;
+      if (auto) groupStartUs = mediaTimeUs(frame) ?? Number.NaN;
       // The track moved to another generation while this keyframe opened its group on the old one, and no keyframe
       // waiting opens one there.
       if (!reaching(opened) && !waiting.some(({ frame }) => frame.key)) {
@@ -520,7 +556,10 @@ function frameWriter<F extends Frame>(
 
     // No demand when the GOP started, or the group was lost: wait for the next keyframe.
     if (!group) return { kind: 'skipped' };
-    if (stale(frame)) {
+    if (frame.key) {
+      // Joining opens nothing, so from here the open group itself says whether a demand change was recovered from.
+      keyOpening = false;
+    } else if (stale(frame)) {
       recovering = 'stale';
       const groupId = resetGroup();
       needKeyframe();
@@ -722,8 +761,9 @@ function frameWriter<F extends Frame>(
     if (ended) return Promise.resolve({ kind: 'ended', error: ended });
     const callbacks: (() => void)[] = [];
     let arriving: FrameOutcome | undefined;
-    if (waiting.length >= maxBacklog) {
-      if (keyframes) {
+    if (auto && !frame.key) deltas = true;
+    if (waiting.length >= backlogBound()) {
+      if (keyframes && deltas) {
         // Deltas cannot be skipped: throw the backlog away with the group it was feeding, and restart at a keyframe.
         drops++;
         for (const dropped of waiting.splice(0)) dropped.resolve({ kind: 'dropped' });

@@ -126,7 +126,7 @@ class TestKeyframeGrouping:
     async def test_staleness_is_asked_again_after_the_fin_and_after_the_stream_opens(self) -> None:
         # Time passes inside those awaits; a keyframe that was fresh before them may not be after.
         track = FakeTrackWriter()
-        writer = FrameWriter(track, stale=answers(False, False, False, False, True))
+        writer = FrameWriter(track, grouping="keyframe", stale=answers(False, False, False, False, True))
 
         assert await kinds(writer, [key(0)]) == ["sent"]  # asked before, after the FIN, before the write
         # Asked before, then after the FIN of group 0: nothing is open any more, so nothing is reset.
@@ -648,7 +648,7 @@ class TestBacklog:
     async def test_a_gap_from_a_cancelled_delta_starts_after_it_not_at_the_head_of_the_backlog(self) -> None:
         gate = asyncio.Event()
         track = FakeTrackWriter(block=gate)
-        writer: FrameWriter[Sample] = FrameWriter(track)
+        writer: FrameWriter[Sample] = FrameWriter(track, grouping="keyframe")
 
         first = asyncio.create_task(writer.write(key(0)))
         await track.blocked.wait()

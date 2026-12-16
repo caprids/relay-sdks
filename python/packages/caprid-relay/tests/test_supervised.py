@@ -1850,6 +1850,32 @@ async def test_rotation_asks_a_frame_writer_for_a_keyframe_and_finishes_the_open
     await writer.close()
 
 
+async def test_rotation_opens_a_group_on_the_new_generation_with_the_next_audio_frame_under_the_default_grouping(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    publisher, p = await start_rotating_publisher(cleanup, [])
+    track = publisher.register_track("audio")
+    old = p.connections[0].tracks["audio"]
+    old.set_demand(True)
+    await until(lambda: track.has_demand, "demand on the first generation")
+    writer: FrameWriter[_Frame] = FrameWriter(track)
+
+    def frame(index: int) -> _Frame:
+        return _Frame(bytes([index]), key=True, properties=(KeyValuePair(0x10, index * 20_000),))
+
+    assert [(await writer.write(frame(index))).kind for index in (1, 2)] == ["sent", "sent"]
+
+    publisher.rotate()
+    await until(lambda: len(p.connections) == 2 and "audio" in p.connections[1].tracks, "registered on the next")
+    following = p.connections[1].tracks["audio"]
+    following.set_demand(True)
+    await until(lambda: writer.keyframe_needed, "the move seen")
+    assert (await writer.write(frame(3))).kind == "sent"
+    assert [group.objects for group in old.groups] == [[b"\x01", b"\x02"]]
+    assert [group.objects for group in following.groups] == [[b"\x03"]]
+    await writer.close()
+
+
 async def test_rotation_asks_a_frame_writer_for_a_keyframe_when_the_move_lands_while_one_opens_its_group(
     cleanup: list[Callable[[], object]],
 ) -> None:

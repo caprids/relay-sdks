@@ -90,7 +90,7 @@ def test_the_default_is_100_ms() -> None:
     assert DEFAULT_GROUP_DURATION_US == 100_000
 
 
-async def test_group_duration_is_checked_and_taken_under_duration_grouping_only() -> None:
+async def test_group_duration_is_checked_and_taken_under_auto_and_duration_grouping_only() -> None:
     track = FakeTrackWriter()
 
     for bad in (0, -1):
@@ -104,7 +104,7 @@ async def test_group_duration_is_checked_and_taken_under_duration_grouping_only(
     with pytest.raises(ValueError, match="duration"):
         FrameWriter(track, grouping="frame", group_duration_us=100_000)
     with pytest.raises(ValueError, match="duration"):
-        FrameWriter(track, group_duration_us=100_000)
+        FrameWriter(track, grouping="keyframe", group_duration_us=100_000)
 
     FrameWriter(track, grouping="duration", group_duration_us=1)
 
@@ -238,12 +238,154 @@ async def test_a_frame_stale_once_its_group_opened_names_the_reset_group_and_its
     assert await writer.write(audio(20_000)) == FrameOutcome("sent", group_id=1, namespace=("test",))
 
 
+KEYFRAME_CASES = [(grouping, case) for case in VECTORS["keyframeCases"] for grouping in case["groupings"]]
+
+
+@pytest.mark.parametrize(
+    ("grouping", "case"), KEYFRAME_CASES, ids=[f"{grouping}: {case['name']}" for grouping, case in KEYFRAME_CASES]
+)
+async def test_keyframe_vector(grouping: Any, case: dict[str, Any]) -> None:
+    track = FakeTrackWriter()
+    late = False
+    options: dict[str, Any] = {} if grouping == "auto" else {"grouping": grouping}
+
+    if "groupDurationUs" in case:
+        options["group_duration_us"] = int(case["groupDurationUs"])
+
+    # Left out for "auto", so the cases hold for the default.
+    writer: FrameWriter[Audio] = FrameWriter(track, stale=lambda _: late, **options)
+    unsent: list[int] = []
+
+    for index, vector in enumerate(case["frames"]):
+        late = vector.get("stale", False)
+        timestamp = int(vector["timestampUs"]) if "timestampUs" in vector else None
+        frame = Audio(
+            bytes([index]),
+            timestamp,
+            key=vector.get("key", True),
+            discontinuity=vector.get("discontinuity", False),
+        )
+
+        if (await writer.write(frame)).kind != "sent":
+            unsent.append(index)
+
+    assert [
+        {
+            "frames": [payload[0] for payload in group.payloads],
+            "end": "reset" if group.aborts else "fin" if group.finished else "open",
+        }
+        for group in track.groups
+    ] == case["groups"]
+    assert unsent == case.get("unsent", [])
+
+
+async def test_auto_has_no_backlog_bound_for_audio() -> None:
+    gate = asyncio.Event()
+    track = FakeTrackWriter(block=gate)
+    writer: FrameWriter[Audio] = FrameWriter(track)
+
+    pending = [asyncio.ensure_future(writer.write(audio(index * 20_000))) for index in range(50)]
+    await track.blocked.wait()
+    await asyncio.sleep(0)
+    assert writer.backlog == 49
+    gate.set()
+
+    assert all(outcome.kind == "sent" for outcome in await asyncio.gather(*pending))
+    assert [len(group.objects) for group in track.groups] == [5] * 10
+
+
+async def test_auto_drops_the_oldest_waiting_audio_frame_at_a_given_bound_and_keeps_the_open_group() -> None:
+    gate = asyncio.Event()
+    track = FakeTrackWriter()
+    writer: FrameWriter[Audio] = FrameWriter(track, max_backlog=2)
+
+    await writer.write(audio(0))
+    track.block = gate
+    pending = [asyncio.ensure_future(writer.write(audio(time))) for time in (20_000, 40_000, 60_000, 80_000)]
+    await track.blocked.wait()
+    await asyncio.sleep(0)
+    gate.set()
+
+    assert [outcome.kind for outcome in await asyncio.gather(*pending)] == ["sent", "dropped", "sent", "sent"]
+    assert [(len(group.objects), group.aborts) for group in track.groups] == [(4, [])]
+
+
+async def test_auto_has_the_keyframe_bound_with_its_drop_from_the_first_delta() -> None:
+    gate = asyncio.Event()
+    track = FakeTrackWriter(block=gate)
+    called: list[None] = []
+    writer: FrameWriter[Audio] = FrameWriter(track, on_keyframe_needed=lambda: called.append(None))
+
+    pending = [asyncio.ensure_future(writer.write(audio(0)))]
+    await track.blocked.wait()
+    pending += [asyncio.ensure_future(writer.write(audio(index * 33_333, key=False))) for index in range(1, 10)]
+    await asyncio.sleep(0)
+    gate.set()
+
+    assert [outcome.kind for outcome in await asyncio.gather(*pending)] == ["dropped"] * 10
+    assert called == [None]
+
+
+async def test_auto_opens_a_group_with_the_next_audio_frame_after_a_demand_change() -> None:
+    track = FakeTrackWriter()
+    writer: FrameWriter[Audio] = FrameWriter(track)
+
+    await writer.write(audio(0))
+    track.bind(True)
+
+    assert await writer.write(audio(20_000)) == FrameOutcome("sent", group_id=1, namespace=("test",))
+    assert await writer.write(audio(40_000)) == FrameOutcome("sent", group_id=1)
+    assert not writer.keyframe_needed
+
+
+async def test_auto_keeps_a_group_of_keyframes_when_a_waiting_audio_frame_is_cancelled() -> None:
+    gate = asyncio.Event()
+    track = FakeTrackWriter()
+    writer: FrameWriter[Audio] = FrameWriter(track)
+
+    await writer.write(audio(0))
+    track.block = gate
+    first, second, third = (asyncio.ensure_future(writer.write(audio(time))) for time in (20_000, 40_000, 60_000))
+    await track.blocked.wait()
+    await asyncio.sleep(0)
+    second.cancel()
+    await asyncio.sleep(0)
+    gate.set()
+
+    assert [(await first).kind, (await third).kind] == ["sent", "sent"]
+    assert [(len(group.objects), group.aborts) for group in track.groups] == [(3, [])]
+
+
+async def test_a_cancelled_delta_ends_the_group_as_under_keyframe_grouping() -> None:
+    gate = asyncio.Event()
+    track = FakeTrackWriter(block=gate)
+    writer: FrameWriter[Audio] = FrameWriter(track)
+
+    first = asyncio.ensure_future(writer.write(audio(0)))
+    await track.blocked.wait()
+    second, third, fourth = (
+        asyncio.ensure_future(writer.write(audio(time, key=key)))
+        for time, key in ((20_000, False), (40_000, True), (60_000, False))
+    )
+    await asyncio.sleep(0)
+    second.cancel()
+    await asyncio.sleep(0)
+    gate.set()
+
+    assert [outcome.kind for outcome in await asyncio.gather(first, third, fourth)] == ["sent"] * 3
+    assert [len(group.objects) for group in track.groups] == [1, 2]
+
+
 EVERY_20_MS = [index * 20 for index in range(500)]
 CODE = "CAPRID_RELAY_FRAME_GROUPING_RATE"
 
 
 async def drive(
-    monkeypatch: pytest.MonkeyPatch, writer: FrameWriter[Audio], times: Sequence[int], key_every: int = 1
+    monkeypatch: pytest.MonkeyPatch,
+    writer: FrameWriter[Audio],
+    times: Sequence[int],
+    key_every: int = 1,
+    media_times: bool = True,
 ) -> list[tuple[int, warnings.WarningMessage]]:
     """Write frames at the given times, and return each warning with the index of the frame it came with."""
     now = 0.0
@@ -255,7 +397,7 @@ async def drive(
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            await writer.write(audio(time * 1000, key=index % key_every == 0))
+            await writer.write(audio(time * 1000 if media_times else None, key=index % key_every == 0))
 
         warned += [(index, warning) for warning in caught]
 
@@ -272,7 +414,7 @@ async def test_frame_rate_vector(case: dict[str, Any], monkeypatch: pytest.Monke
     grouping = case.get("grouping", "frame")
     duration = int(case["groupDurationUs"]) if "groupDurationUs" in case else None
     writer: FrameWriter[Audio] = FrameWriter(track, grouping=grouping, group_duration_us=duration)
-    warned = await drive(monkeypatch, writer, times, case.get("keyEvery", 1))
+    warned = await drive(monkeypatch, writer, times, case.get("keyEvery", 1), case.get("mediaTimes", True))
 
     expected = case["warning"]
     assert [index for index, _ in warned] == ([] if expected is None else [expected["frame"]])
@@ -301,12 +443,6 @@ async def test_the_rate_warning_counts_only_groups_opened(monkeypatch: pytest.Mo
     writer: FrameWriter[Audio] = FrameWriter(FakeTrackWriter(demand=False), grouping="frame")
 
     assert await drive(monkeypatch, writer, EVERY_20_MS) == []
-
-
-async def test_audio_on_a_writer_left_at_its_default_grouping_is_warned_about(monkeypatch: pytest.MonkeyPatch) -> None:
-    warned = await drive(monkeypatch, FrameWriter(FakeTrackWriter()), EVERY_20_MS)
-
-    assert [index for index, _ in warned] == [150]
 
 
 async def test_the_sdks_own_writers_never_give_the_rate_warning(monkeypatch: pytest.MonkeyPatch) -> None:

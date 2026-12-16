@@ -84,11 +84,11 @@ if (!catalogPublished || videoTrack.hasDemand) {
 }
 ```
 
-`writer.write(frame)` resolves to an outcome (`'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, or `'ended'`) rather than rejecting on transient delivery issues, so you can call it from a WebCodecs output callback without awaiting. When more than `maxBacklog` frames wait behind the active write (default `8` for keyframe grouping; unbounded by default for `'duration'` and `'frame'` grouping), the writer drops waiting frames and calls `onKeyframeNeeded`.
+`writer.write(frame)` resolves to an outcome (`'sent'`, `'skipped'`, `'stale'`, `'dropped'`, `'interrupted'`, or `'ended'`) rather than rejecting on transient delivery issues, so you can call it from a WebCodecs output callback without awaiting. When more than `maxBacklog` frames wait behind the active write (default `8` for video with deltas; unbounded by default for audio), the writer drops waiting frames and calls `onKeyframeNeeded`.
 
 ### Self-paced publishers: avoid catch-up bursts after a stall
 
-Live camera and microphone capture is already wall-clock paced upstream, so a brief main-thread stall does not produce a catch-up burst. This matters for **synthetic or file-backed publishers** that drive their own pacing loop (for example, a Node server streaming recorded files or generated channels): because keyframe grouping defaults `maxBacklog` to `8`, a loop that stalls (such as during a GC pause) and then bursts more than 8 frames to catch up will overflow the backlog, drop the waiting frames and the open GOP, and wait for the next keyframe.
+Live camera and microphone capture is already wall-clock paced upstream, so a brief main-thread stall does not produce a catch-up burst. This matters for **synthetic or file-backed publishers** that drive their own pacing loop (for example, a Node server streaming recorded files or generated channels): because `maxBacklog` defaults to `8` for video, a loop that stalls (such as during a GC pause) and then bursts more than 8 frames to catch up will overflow the backlog, drop the waiting frames and the open GOP, and wait for the next keyframe.
 
 - Advance your timer from `now` and skip missed ticks instead of looping to catch up.
 - For multi-channel server publishers that can tolerate more queuing, raise `maxBacklog`.
@@ -101,7 +101,7 @@ The [bring-your-own-encoder example](../../ts/examples/own-encoder/README.md) pu
 Objects on different group streams can arrive out of order after packet loss. Combine three pieces per broadcast:
 
 - **`createPlayoutClock()`** (`@caprid/moq-media`): shared timeline across all tracks of a broadcast. Audio is the master clock; without audio, it paces by wall clock. For audio-only broadcasts, pass `{ targetLatencyUs: AUDIO_ONLY_TARGET_LATENCY_US }` (500 ms) so a delay increase resyncs in 500 ms instead of the 2 s video default (`watchBroadcast` does this for you).
-- **`createFrameSequencer({ clock })`** (`@caprid/moq-media`): reorders objects into decode order and drops late frames against `clock`. Use `grouping: 'frame'` for audio. This is unrelated to the frame writer's `grouping`, which should be `'duration'` for audio, never `'frame'`.
+- **`createFrameSequencer({ clock })`** (`@caprid/moq-media`): reorders objects into decode order and drops late frames against `clock`. Use `grouping: 'frame'` for audio. This is unrelated to the frame writer's `grouping`, which is best set to `'duration'` for audio, and never to `'frame'`.
 - **`createFrameReader(sequencer, { onFrame })`** (`@caprid/relay/media`): returns subscription handlers you spread straight into `subscriber.want(...)` or `subscriber.subscribe(...)` (keep `drainMs` at `0`).
 
 Always pass `mediaSubscribeParameters('audio' | 'video')` on media subscriptions so the relay prioritizes audio (`16`) ahead of video (`96`) on a congested downlink.
