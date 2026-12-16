@@ -11,7 +11,8 @@ import { startModuleServer } from './module-server.js';
 // hand-wired WebCodecs and plays it with @caprid/relay-browser's watchBroadcast in the same page, in headless Chromium,
 // switching renditions (WATCH_BROADCAST_BROWSER=firefox or webkit for another engine). It runs through the in-memory relay hub inside the page by default, or through the Relay with
 // WATCH_BROADCAST_TRANSPORT=relay (RELAY_URL, RELAY_TOKEN, RELAY_NAMESPACE_PREFIX). WATCH_BROADCAST_PHASE_SECONDS sets
-// each phase's length; WATCH_BROADCAST_OUT writes the full result as JSON.
+// each phase's length; WATCH_BROADCAST_OUT writes the full result as JSON. WATCH_BROADCAST_SCENARIO=audio-only plays a
+// broadcast with no video instead, adds video, drops it, and sends the audio late.
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const transport = process.env.WATCH_BROADCAST_TRANSPORT ?? 'hub';
@@ -23,6 +24,8 @@ if (transport === 'relay') assert(token, 'RELAY_TOKEN is required');
 const prefix = (process.env.RELAY_NAMESPACE_PREFIX ?? 'relay-sdk-smoke').split('/').filter(Boolean);
 const browserName = process.env.WATCH_BROADCAST_BROWSER ?? 'chromium';
 assert(['chromium', 'firefox', 'webkit'].includes(browserName), `Unknown WATCH_BROADCAST_BROWSER: ${browserName}`);
+const scenario = process.env.WATCH_BROADCAST_SCENARIO ?? 'renditions';
+assert(['renditions', 'audio-only'].includes(scenario), `Unknown WATCH_BROADCAST_SCENARIO: ${scenario}`);
 const phaseSeconds = Number(process.env.WATCH_BROADCAST_PHASE_SECONDS ?? 4);
 const redact = (value) => (token ? String(value).replaceAll(token, '[redacted]') : String(value));
 const report = (value) => console.log(redact(typeof value === 'string' ? value : JSON.stringify(value)));
@@ -39,6 +42,19 @@ const verdict = (phase) =>
   phase.longestGapMs <= MAX_GAP_MS &&
   phase.audioDecoded >= phaseSeconds * 25 &&
   phase.positionMs >= phaseSeconds * 500;
+
+// Audio keeps decoding through every phase with no restart or decoder reset (underruns and trims are reported, not judged:
+// the jitter buffer makes both on a busy machine whatever the target), video shows only while it is
+// listed. Late audio asks to catch up after the audio-only target's 250 ms of late frames and comes back after 500 ms,
+// not the 1 s and 2 s of a 2 s target.
+const AUDIO_ONLY_CATCH_UP_LIMIT_MS = 900;
+const AUDIO_ONLY_BACK_LIMIT_MS = 1_500;
+const audioVerdict = (phase) =>
+  phase.audioDecoded >= phaseSeconds * 40 &&
+  phase.decoderResets === 0 &&
+  phase.restarts === 0 &&
+  phase.stalls === 0 &&
+  (phase.phase === 'video added' ? phase.shown >= phaseSeconds * 15 : phase.shown <= 15);
 
 const server = await startModuleServer({
   modules: {
@@ -92,8 +108,8 @@ try {
     watchdog = setTimeout(() => reject(new Error(`No result within ${budgetMs / 1000} s`)), budgetMs);
   });
   const evaluation = page.evaluate(
-    async ({ transport, endpoint, token, namespace, phaseSeconds }) => {
-      const { runWatchBroadcastScenario } = await import('/scripts/watch-broadcast/scenario.js');
+    async ({ transport, endpoint, token, namespace, phaseSeconds, scenario }) => {
+      const { runAudioOnlyScenario, runWatchBroadcastScenario } = await import('/scripts/watch-broadcast/scenario.js');
       let hub;
       if (transport === 'hub') {
         const { createRelayHub } = await import('/tests/helpers/relay-hub.js');
@@ -101,7 +117,7 @@ try {
         hub = { publisher: created.connectPublisher, subscriber: created.connectSubscriber };
       }
       try {
-        return await runWatchBroadcastScenario({
+        return await (scenario === 'audio-only' ? runAudioOnlyScenario : runWatchBroadcastScenario)({
           endpoint,
           token,
           hub,
@@ -118,19 +134,22 @@ try {
         throw new Error(describe(error));
       }
     },
-    { transport, endpoint, token, namespace, phaseSeconds },
+    { transport, endpoint, token, namespace, phaseSeconds, scenario },
   );
   evaluation.catch(() => {});
   const result = await Promise.race([evaluation, expired]).finally(() => clearTimeout(watchdog));
-  const phases = result.phases.map((phase) => ({ result: verdict(phase) ? 'PASS' : 'FAIL', ...phase }));
+  const judge = scenario === 'audio-only' ? audioVerdict : verdict;
+  const phases = result.phases.map((phase) => ({ result: judge(phase) ? 'PASS' : 'FAIL', ...phase }));
   for (const phase of phases) report(phase);
   failed =
     phases.some((phase) => phase.result === 'FAIL') ||
-    result.renditions.length !== 2 ||
-    result.errors > 0 ||
+    (scenario === 'audio-only'
+      ? result.listedVideo ||
+        !(result.catchUpMs <= AUDIO_ONLY_CATCH_UP_LIMIT_MS && result.audioBackMs <= AUDIO_ONLY_BACK_LIMIT_MS)
+      : result.renditions.length !== 2 || result.errors > 0) ||
     result.state !== 'ready';
   const { phases: _, ...summary } = result;
-  report({ browser: browserName, transport, result: failed ? 'FAIL' : 'PASS', ...summary });
+  report({ browser: browserName, transport, scenario, result: failed ? 'FAIL' : 'PASS', ...summary });
   if (process.env.WATCH_BROADCAST_OUT) {
     await writeFile(process.env.WATCH_BROADCAST_OUT, redact(JSON.stringify(result, null, 2)));
   }

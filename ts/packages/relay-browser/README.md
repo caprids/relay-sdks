@@ -101,7 +101,8 @@ watcher.close(); // unwants only the watcher's own keys
     breaks the conversation. Each catch-up is a `restart` event with reason `'catch-up'`, counted in
     `feed.stats.catchUps`.
   - `catchUp: false` does not skip to live because the viewer fell behind. Frames that arrive too late are dropped, so
-    the picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with).
+    the picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with, or
+    500 ms while the broadcast has no video).
     Playback then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If
     the backlog clears, the viewer jumps forward. This suits one-to-many viewing, such as a broadcast or a watch-along
     stream, where being live matters less than not skipping ahead after each stall. A Video.js-style player usually
@@ -109,6 +110,9 @@ watcher.close(); // unwants only the watcher's own keys
 
   If you're building a video call, leave it on. If you're building a player for a live stream, pass
   `catchUp: false`.
+- **Audio-only broadcasts.** While the catalog lists no video, the watcher uses `AUDIO_ONLY_TARGET_LATENCY_US` (500 ms)
+  as the clock's target latency, so late audio catches up after 250 ms instead of 1 s. Adding or dropping video changes
+  the target without interrupting the audio. Muted video is still listed, so it doesn't count as dropped.
 - **A borrowed subscriber.** Pass a `SupervisedSubscriber`, or a `Pick` of its `want`, `unwant`, `catchUp`, `closed`
   and, optionally, `publishingRoots`. Every want key has a prefix (`keyPrefix`), and the watcher never closes or
   rotates the subscriber.

@@ -25,7 +25,9 @@ each section says what changed and what to do about it. How to cut a release is 
   WebCodecs and Web Audio, on one playout clock. It switches renditions make-before-break at a keyframe, follows
   catalog updates and replaced tracks, and resets at restarts. It reports stalls, decoder failures (each with a kind
   and whether it was fatal) and the end of the broadcast. A viewer that falls behind catches up to the live edge
-  unless you pass `catchUp: false`, which plays on from the late frames instead. It holds audio back until your
+  unless you pass `catchUp: false`, which plays on from the late frames instead. While the catalog lists no video, the
+  clock's target latency is `AUDIO_ONLY_TARGET_LATENCY_US` (500 ms), so late audio catches up after 250 ms instead of
+  1 s, or resyncs after 500 ms instead of 2 s with `catchUp: false`. It holds audio back until your
   `AudioContext` runs. It borrows a `SupervisedSubscriber`, or a `Pick` of one, and only unwants its own keys.
   `{ render, audio }` plays the first feed with video. Install it at the same version as `@caprid/relay`, which it
   takes as a peer dependency.

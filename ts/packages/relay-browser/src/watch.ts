@@ -5,6 +5,7 @@
  * broadcast, and audio held back until the application's `AudioContext` runs.
  */
 import {
+  AUDIO_ONLY_TARGET_LATENCY_US,
   type AudioInputJoinPhases,
   type AudioInputStats,
   type AudioPlayerInput,
@@ -16,6 +17,7 @@ import {
   type FrameHold,
   findReplacementTrack,
   type MsfCatalogTrack,
+  type PlayoutClock,
   parseMsfCatalog,
   type SequencedFrame,
   type VideoPlayer,
@@ -320,8 +322,8 @@ export interface WatchBroadcastOptions {
    *   at the next keyframe, so the picture cuts briefly, but the viewer stays live. This fits interactive applications
    *   such as calls and live chat, where lag breaks the conversation.
    * - `false`: do not skip to live because the viewer fell behind. Frames that arrive too late are dropped, so the
-   *   picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with). Playback
-   *   then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If the
+   *   picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with, or 500 ms
+   *   while the broadcast has no video). Playback then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If the
    *   backlog clears, the viewer jumps forward. This suits one-to-many viewing such as a broadcast or a watch-along
    *   stream, where being live matters less than not skipping ahead after each stall. A Video.js-style live player
    *   usually wants this.
@@ -329,8 +331,11 @@ export interface WatchBroadcastOptions {
    * Leave it on for a video call, and turn it off for a live-stream player.
    *
    * A track counts as behind once its frames have arrived late for `min(1 s, target latency / 2)`, read from the
-   * playout clock's current target latency, which follows the broadcast's keyframe interval. It stays below the
-   * target latency, so the watcher catches up before the clock would re-anchor on the late frames.
+   * playout clock's current target latency. It stays below the target latency, so the watcher catches up before the
+   * clock would re-anchor on the late frames. The target latency follows the broadcast's keyframe interval. While the
+   * catalog lists no video, it is `AUDIO_ONLY_TARGET_LATENCY_US` (500 ms), so audio catches up after 250 ms. It changes
+   * without interrupting the audio when video is added or removed. Muted video is still listed, and so is video that
+   * no feed plays.
    */
   catchUp?: boolean;
   /** Shorthand to play the first feed with video, with this `render`, as soon as the catalog lists it. */
@@ -365,6 +370,11 @@ export interface BroadcastWatcher {
 // Playing with no frame shown for this long is a stall.
 const STALL_AFTER_MS = 1_000;
 const TICK_MS = 250;
+// Room held audio leaves under a lower target latency before it applies: the 40 ms the audio player keeps free, and as
+// much again for audio that reached the worklet since its last report.
+const AUDIO_MARGIN_US = 80_000;
+// A new audio input's counters say nothing of the frames it was just given until they decode and the worklet reports.
+const AUDIO_SETTLE_US = 200_000;
 
 let watchers = 0;
 
@@ -470,7 +480,28 @@ export function watchBroadcast(
   const catchUp = options.catchUp ?? true;
   const prefix = options.keyPrefix ?? `watch-broadcast/${++watchers}/`;
   const scope = createWantScope(subscriber, prefix);
-  const clock = createPlayoutClock();
+  const playout = createPlayoutClock();
+  /** Whether the latest catalog lists video, muted or not, and whether or not a feed plays it. */
+  let hasVideo = false;
+  /** Whether any catalog so far listed no video: from then on, a lower target latency waits for the audio to fit it. */
+  let guardAudio = false;
+  let targetLatencyUs = playout.targetLatencyUs;
+  /**
+   * The broadcast's clock, with the audio-only target latency while the catalog lists no video. Only this reading
+   * changes: `due` still judges video by the clock's own target, and only video that plays asks it.
+   */
+  const clock: PlayoutClock = Object.create(playout, {
+    targetLatencyUs: {
+      get: () => {
+        const next = hasVideo ? playout.targetLatencyUs : AUDIO_ONLY_TARGET_LATENCY_US;
+        // Cutting the buffer down to a lower target, or resyncing on a frame further ahead than it, would be heard. The
+        // clock's own can be the lower one too: video that joins often starts with two keyframes a frame apart, which
+        // makes it a few tens of milliseconds until the next.
+        if (!guardAudio || next >= targetLatencyUs || heldAudioFits(next)) targetLatencyUs = next;
+        return targetLatencyUs;
+      },
+    },
+  });
   const startedUs = clock.localNow();
   const outputs = new Map<AudioContext, AudioOutput>();
   let state: BroadcastState = 'loading';
@@ -541,6 +572,22 @@ export function watchBroadcast(
     if (reason === 'catch-up') feed.catchUps++;
     emit({ type: 'restart', feed: feed.layout.name, media, reason });
   };
+
+  /**
+   * Whether every feed's output delay and held audio fit within a target latency. Audio whose player still loads, or
+   * that was only just handed to it, does not fit yet. A feed whose audio is paused, failed, or waiting for its context
+   * has no run, and holds nothing.
+   */
+  const heldAudioFits = (targetUs: number) =>
+    feeds.every(({ playing }) => {
+      const run = playing?.audioRun;
+      if (!run) return true;
+      const { input } = run;
+      if (!input || clock.localNow() - input.joinPhases.addedUs < AUDIO_SETTLE_US) return false;
+      const { bufferedUs, jitterTargetUs } = input.stats;
+      const aheadUs = input.playoutLeadUs + Math.max(0, bufferedUs - jitterTargetUs);
+      return aheadUs <= targetUs - AUDIO_MARGIN_US;
+    });
 
   const anyPlaying = () => feeds.some((feed) => feed.playing);
 
@@ -702,6 +749,8 @@ export function watchBroadcast(
         feedError(feed, 'unsupported', true, new Error('This browser cannot decode video with WebCodecs'));
         return;
       }
+      // Video can join audio that has played for a while: a stall counts from here.
+      playing.lastShownMs = performance.now();
       playing.video = startVideo(feed, playing, desired);
       return;
     }
@@ -1064,6 +1113,8 @@ export function watchBroadcast(
     tracks = parsed.tracks.map((track) => (sameNamespace(track.namespace, at) ? { ...track, namespace: root } : track));
     catalogUs ??= clock.localNow();
     const layouts = feedsOf(tracks);
+    hasVideo = layouts.some(({ video }) => video.length > 0);
+    guardAudio ||= !hasVideo;
     const kept: Feed[] = [];
     for (const feed of feeds) {
       const layout = layouts.find((candidate) => candidate.name === feed.layout.name);
@@ -1078,6 +1129,8 @@ export function watchBroadcast(
     const changed = next.length !== feeds.length || next.some((feed, index) => feed !== feeds[index]);
     feeds = next;
     if (changed) listed = feeds.map((feed) => feed.api);
+    // Read once before any feed plays on this catalog, so a first one that lists no video takes effect at once.
+    void clock.targetLatencyUs;
     setState('ready');
     for (const feed of feeds) {
       const layout = layouts.find((candidate) => candidate.name === feed.layout.name) as FeedLayout;
