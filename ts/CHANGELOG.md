@@ -7,6 +7,12 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+## 0.12.0
+
+> **Upgrading:** a frame writer created without a `grouping` now sends audio in 100 ms groups instead of one group
+> per frame. Video is grouped as before once its first delta arrives. If your code takes every sent keyframe as the
+> start of a group, use `outcome.namespace` instead. Writers that pass a `grouping` are unchanged.
+
 - **Breaking** (behavior), `@caprid/relay`: a frame writer's default `grouping` is now `auto`, so audio on a writer
   created without a `grouping` goes out in 100 ms groups. It used to send one group per frame, because every Opus or
   AAC frame is a keyframe. Until the writer is given its first delta, a keyframe now joins an open group that spans
