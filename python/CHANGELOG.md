@@ -6,6 +6,12 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+## 0.10.0
+
+> **Upgrading:** a `FrameWriter` created without a `grouping` now sends audio in 100 ms groups instead of one group
+> per frame. Video is grouped as before once its first delta arrives. If your code takes every sent keyframe as the
+> start of a group, use `outcome.namespace` instead. Writers that pass a `grouping` are unchanged.
+
 - **Breaking** (behavior), `caprid-relay`: a `FrameWriter`'s default `grouping` is now `auto`, so audio on a writer
   created without a `grouping` goes out in 100 ms groups. It used to send one group per frame, because every Opus or
   AAC frame is a keyframe. Until the writer is given its first delta, a keyframe now joins an open group that spans
