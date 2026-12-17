@@ -60,10 +60,7 @@ from caprid_relay.media import FrameReader, media_subscribe_parameters
 from moq_media import AUDIO_ONLY_TARGET_LATENCY_US, FrameSequencer, PlayoutClock
 
 clock = PlayoutClock(target_latency_us=AUDIO_ONLY_TARGET_LATENCY_US)
-reader = FrameReader(
-    FrameSequencer(clock=clock, grouping="frame"),
-    on_frame=handle_audio_frame,
-)
+reader = FrameReader(FrameSequencer(clock=clock, grouping="frame"))
 
 subscriber = await connect_supervised_subscriber(get_token=get_token)
 subscriber.want(
@@ -74,6 +71,10 @@ subscriber.want(
     generations=True,
     parameters=media_subscribe_parameters("audio"),
 )
+
+# Iterate the reader for frames in order. reader.close() ends the loop.
+async for frame in reader:
+    handle_audio_frame(frame)
 ```
 
 The sequencer's `grouping="frame"` is right for received audio and unrelated to the `FrameWriter`'s: publish audio with `grouping="duration"`.
