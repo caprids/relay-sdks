@@ -4,8 +4,8 @@
 `MediaStreamTrack`s, encodes them with WebCodecs and publishes them as one broadcast that survives reconnects.
 `watchBroadcast` reads a broadcast's catalog, lists its feeds and their renditions, and plays the feeds you ask for
 with WebCodecs and Web Audio. It handles catalog updates, rendition switches, publisher restarts and generations,
-decoder failures, stalls and the end of the broadcast, so a player maps one object onto its own API instead of wiring
-readers, sequencers and players itself.
+decoder failures, stalls and the end of the broadcast. You don't wire up frame readers, sequencers and decoders
+yourself.
 
 Install it next to `@caprid/relay`, at the same version. The package takes `@caprid/relay` as a peer dependency, so
 your application and the package share one copy.
@@ -36,7 +36,7 @@ await broadcast.close(); // an end catalog, then every track closes; the publish
 
 ### A screen share beside the camera
 
-A broadcast can carry several feeds, each a picture and its sound. Add a screen share while the camera goes on:
+A broadcast can carry several feeds, each a picture and its sound. Add a screen share while the camera keeps running:
 
 ```ts
 const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
@@ -49,23 +49,23 @@ screen.onended = () => broadcast.removeFeed('screen');
 Pass `{ feeds: { main: { video, audio }, screen: { ... } } }` to start with both. A feed name is lowercase letters and
 digits, and the tracks of `screen` are `screen-video` and `screen-audio`. You can add a removed feed again under the same
 name. If a feed fails, for example because the screen is too large for the browser's encoder, `onEvent` gets
-`feed-failed`, and the other feeds go on.
+`feed-failed`, and the other feeds keep running.
 
 ### What it does for you
 
-- **Defaults.** H.264 Constrained Baseline at the size of the track, at most 30 fps, with a keyframe every 2 s and the
-  bitrate scaled to the size and frame rate. Opus voice settings for a microphone, or `audioProfile: 'music'` for tab
-  audio. `videoEncoding` and `audioEncoder` override any of them.
+- **Defaults.** Video is H.264 Constrained Baseline at the size of the track and at most 30 fps. It has a keyframe
+  every 2 s, and its bitrate scales with the size and frame rate. Audio is Opus with voice settings. For tab audio,
+  pass `audioProfile: 'music'`. Override any of these with `videoEncoding` and `audioEncoder`.
 - **Reconnects.** Pass a `SupervisedPublisher` and the encoders keep running across reconnects and rotations. Each
   viewer gets a catalog naming the generation it is watching, and video resumes at a keyframe.
-- **Failures.** A failed encoder is rebuilt. If the new one encodes differently, the track moves to a new name
-  (`video-2`) and the catalog follows, so watchers switch to it.
-- **Yours to own.** `getUserMedia`, device choice, the user gesture and the publisher. Microphone capture runs in the
-  `audioContext` you pass, or in one the broadcast creates. `captureMicrophone`, `voiceConstraints` and
-  `voiceEncoderConfig` are exported for applications that encode on their own.
+- **Failures.** The broadcast rebuilds a failed encoder. If the new one encodes differently, the track moves to a new
+  name (`video-2`) and the catalog follows, so watchers switch to it.
+- **What you handle.** You call `getUserMedia`, choose the devices, handle the user gesture and own the publisher.
+  Microphone capture runs in the `audioContext` you pass, or in one the broadcast creates. If your application encodes
+  on its own, the package also exports `captureMicrophone`, `voiceConstraints` and `voiceEncoderConfig`.
 
-Import `@caprid/relay-browser/publish` or `@caprid/relay-browser/watch` for one half alone: some bundlers, esbuild
-among them, otherwise keep the watch half's lazily loaded audio player in a publish-only bundle.
+If you only publish or only watch, import `@caprid/relay-browser/publish` or `@caprid/relay-browser/watch`. Otherwise
+some bundlers, including esbuild, keep the watch half's lazily loaded audio player in a publish-only bundle.
 
 ## Watching
 
@@ -136,24 +136,23 @@ const watcher = watchBroadcast(subscriber, ['room', 'ada'], {
 - **A publisher that drops out.** A publisher that loses its connection sends no end catalog. Its playing feeds become
   `stalled`, and they play on by themselves when it reconnects. After a crash, a tile therefore stays `stalled` for up
   to 30 s after the relay notices. To remove it sooner, follow the presence roster with `createPresenceView` and close
-  the watcher when the member leaves. The 30 s don't run while your own connection is down (with a subscriber that has
-  `status`), and start again once it is back.
+  the watcher when the member leaves. If your own connection drops, the 30 s
+  count starts over from zero once it is back (with a subscriber that has `status`).
 - **Audio.** You own the `AudioContext` and the user gesture that starts it. Until the context runs, the feed holds its
   audio back and reports `waitingForGesture`. Set `echoCancellation` when the page also sends a microphone, so
   Chromium's echo canceller hears the audio.
 - **Catch-up or continuity.** A viewer can fall behind the live edge, for example when the relay delivers a backlog
   after a stall. `catchUp` (default `true`) decides what happens then:
-  - `catchUp: true` drops the backlog and rejoins the live edge. Video resumes at the next keyframe, so there is a
-    short cut, but the viewer stays live. This fits interactive applications such as calls and live chat, where lag
-    breaks the conversation. Each catch-up is a `restart` event with reason `'catch-up'`, counted in
-    `feed.stats.catchUps`.
+  - `catchUp: true` drops the backlog and rejoins the live edge. Video resumes at the next keyframe, so the picture
+    jumps, but the viewer stays live. This fits interactive applications such as calls and live chat, where lag breaks
+    the conversation. Each catch-up is a `restart` event with reason `'catch-up'`, counted in `feed.stats.catchUps`.
   - `catchUp: false` does not skip to live because the viewer fell behind. Frames that arrive too late are dropped, so
     the picture can freeze, until the delay has held steady for the clock's target latency (2 s to start with, or
     500 ms while the broadcast has no video).
-    Playback then goes on from the late frames, that far behind live for as long as frames keep arriving that late. If
-    the backlog clears, the viewer jumps forward. This suits one-to-many viewing, such as a broadcast or a watch-along
-    stream, where being live matters less than not skipping ahead after each stall. A Video.js-style player usually
-    wants this.
+    Playback then continues from the late frames. It stays that far behind live for as long as frames keep arriving that
+    late. If the backlog clears, the viewer jumps forward. This suits one-to-many viewing, such as a broadcast or
+    a watch-along stream, where being live matters less than not skipping ahead after each stall. A Video.js-style
+    player usually wants this.
 
   If you're building a video call, leave it on. If you're building a player for a live stream, pass
   `catchUp: false`.
@@ -174,12 +173,13 @@ reports the time played since the first frame and pauses while the feed stalls.
 ## Limits
 
 - **Background tabs.** Browsers throttle timers in a background tab, and video capture runs on a timer. The video a
-  hidden tab publishes can slow to about a frame a second. Microphone capture runs on the audio thread and goes on.
+  hidden tab publishes can slow to about a frame a second. Microphone capture runs on the audio
+  thread, so this doesn't affect it.
 - **Safari.** Configure `createWebSocketTransport()` from `@caprid/relay-websocket` as `createTransport` in Safari, on
   the publisher and the subscriber. Safari's WebTransport stops receiving after some minutes, with no error.
 
 The [WebCodecs example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/webcodecs/README.md) is a small room
-built on both halves, with a roster and mute. To run your own encoder, see the
+that publishes and watches, with a roster and mute. To run your own encoder, see the
 [bring-your-own-encoder example](https://github.com/caprids/relay-sdks/blob/main/ts/examples/own-encoder/README.md).
 
 The players run on the main thread. The package declares no side effects, so a bundler keeps only what you import.
