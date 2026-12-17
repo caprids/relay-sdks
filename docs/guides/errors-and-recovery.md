@@ -141,7 +141,7 @@ from caprid_relay.quic import connect_quic
 open_transports: set[MoqtTransport] = set()
 
 
-# A plain function: connect_quic returns at once, and the SDK awaits the handshake.
+# Not async, because connect_quic returns at once and the SDK awaits the handshake.
 def create_transport(url: str, protocols: Sequence[str]) -> ConnectingTransport:
     connection = connect_quic(url, protocols)
     open_transports.add(connection.transport)
