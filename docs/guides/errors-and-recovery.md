@@ -133,16 +133,19 @@ for (const transport of open) transport.close({ closeCode: 0, reason: 'simulated
 <!-- tab: Python -->
 
 ```python
-from caprid_relay import connect_supervised_subscriber
+from collections.abc import Sequence
+
+from caprid_relay import ConnectingTransport, MoqtTransport, connect_supervised_subscriber
 from caprid_relay.quic import connect_quic
 
-open_transports = set()
+open_transports: set[MoqtTransport] = set()
 
 
-async def create_transport(url: str, protocols: tuple[str, ...]):
-    transport = await connect_quic(url, protocols)
-    open_transports.add(transport)
-    return transport
+# A plain function: connect_quic returns at once, and the SDK awaits the handshake.
+def create_transport(url: str, protocols: Sequence[str]) -> ConnectingTransport:
+    connection = connect_quic(url, protocols)
+    open_transports.add(connection.transport)
+    return connection
 
 
 subscriber = await connect_supervised_subscriber(get_token=get_token, create_transport=create_transport)

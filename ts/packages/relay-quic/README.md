@@ -43,11 +43,11 @@ By default a dial trusts the platform's root certificates.
 
 `anticipatedConcurrentIncomingUnidirectionalStreams` is how many unidirectional streams the relay may have open to the
 connection at once: the MAX_STREAMS credit this end grants (RFC 9000 §4.6). It is an integer from 1 to 65535, and the
-default is 1000. quinn's own default is 100. The relay sends each group on a stream of its own, so a voice track at 50
-frames a second takes 50 streams a second, and the credit for each closed stream returns over your uplink. In relay-dev's
-voice benchmark (finding P-06), a subscriber whose own upload queued its uplink for about 2 s ran out of credit at 100:
-locally, the median arrival delay was 2865 ms, and 21.5 ms with more credit. 1000 covers a 20 s stall of the uplink on
-one such track.
+default is 1000. quinn's own default is 100. The relay sends each group on a stream of its own, so a voice track in 100
+ms groups takes 10 streams a second, and one group per 20 ms frame takes 50. The credit for each closed stream returns
+over your uplink. In relay-dev's voice benchmark (finding P-06), a subscriber whose own upload queued its uplink for
+about 2 s ran out of credit at 100: locally, the median arrival delay was 2865 ms, and 21.5 ms with more credit. 1000
+covers a 20 s stall of the uplink on one track at 50 streams a second, or 100 s in 100 ms groups.
 
 quinn sets aside an entry per allowed stream up front, so a higher value costs memory on every connection. Unlike the
 W3C WebTransport option of the same name, which is a hint that the browser may round up, this is the exact limit. A
