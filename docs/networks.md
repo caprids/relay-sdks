@@ -162,11 +162,12 @@ encoder. They provide signals and track switching.
 On the publisher, a frame writer (`createFrameWriter`) reports congestion.
 
 - When the transport falls behind, frames wait behind the one being written. Past `maxBacklog` (8
-  frames, or 25 for one-frame groups), the writer drops frames rather than queue seconds of video.
+  frames for video by default; audio has no default bound), the writer drops frames rather than queue
+  seconds of video.
   Each `write()` resolves to what happened to the frame (`'sent'`, `'dropped'`, `'stale'`, and
   others), and `writer.backlog` counts the frames waiting.
 - After a drop, a failure, or a change in demand, `onKeyframeNeeded` asks for a keyframe, so viewers
-  resume at a keyframe ([publishing media](guides/browser-media.md#publishing-media-with-webcodecs)).
+  resume at a keyframe ([publishing media](guides/browser-media.md#publishing-with-your-own-encoder)).
 - The writer skips frames that no viewer has asked for, and `track.hasDemand` tells you when to pause
   the encoder because nobody is watching.
 
