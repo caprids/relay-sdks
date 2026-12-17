@@ -178,7 +178,10 @@ replace one another, and only the last goes out. It never skips one with the sam
 The frame writer is the mechanism the example's `publish_media()` had on 2026-09-18, without the
 example's time-based staleness policy:
 
-- Keyframe grouping (video, the default): a keyframe closes the open group and opens a new one, and a
+- Auto grouping (the default, for video and audio): keyframe grouping, except that until the first
+  delta a keyframe joins an open group that spans less than `groupDurationUs` / `group_duration_us`, so
+  audio goes out in 100 ms groups ([the rule](behavior.md#media-publishing)).
+- Keyframe grouping (video): a keyframe closes the open group and opens a new one, and a
   delta appends to it. While the relay has no demand, each frame is reported `skipped` at once,
   without waiting on the write deadline, because an encoder loop cannot block for ten seconds.
   When demand returns, and after any group failure, deltas are skipped until the next keyframe.
@@ -197,11 +200,11 @@ example's time-based staleness policy:
   stays the copy players rely on.
 - Calls on one writer are served in arrival order, so a callback-driven encoder can call it without
   tracking a pending write. The backlog is bounded in frames, not groups: Video.js's three queued
-  groups are seconds of video, too much for live. Under keyframe grouping the bound defaults to 8
-  frames, and a full backlog drops it with the open group and resumes at the next keyframe. Duration
+  groups are seconds of video, too much for live. Under keyframe grouping, and auto
+  grouping once a delta came, the bound defaults to 8 frames, and a full backlog drops it with the open group and resumes at the next keyframe. Duration
   and frame grouping have no default bound, so they drop no frame for the backlog unless the
   application sets one, and then drop the oldest.
-- Under keyframe grouping the writer says when it needs a keyframe (`keyframeNeeded` /
+- Under keyframe and auto grouping the writer says when it needs a keyframe (`keyframeNeeded` /
   `keyframe_needed`), and `onKeyframeNeeded` / `on_keyframe_needed` fires on each entry into that
   state, so the encoder can force one rather than wait out its interval. A new relay subscription,
   an interruption, a drop, and a supervised track's move to a new generation all count.
@@ -1782,10 +1785,10 @@ that is one entry per video keyframe group, so there is an entry at every random
 nowhere else. That is what a seek needs, at one record per GOP, typically every one or two seconds.
 
 The entries' locations point into video, the first track in `depends`. Audio is one group per
-frame, 50 or more a second, and an entry for each would multiply the document for no gain: every
+100 ms, 10 a second, and an entry for each would multiply the document for no gain: every
 track in the render group is stamped on the same broadcast timeline, so a player that has found the
 video location for a media time finds the audio for it by timestamp. A location cannot address
-audio anyway: it is a bare `[group, object]`, and audio's group numbers (one per frame) do not line
+audio anyway: it is a bare `[group, object]`, and audio's group numbers (one per 100 ms) do not line
 up with video's (one per GOP). msf-01's example 5.6.10 gives each track its own timeline for that.
 A player here seeks audio by timestamp instead. msf-01 §7.2 still requires
 `depends` to list every track the timeline applies to, so audio is listed after video. An

@@ -1,5 +1,5 @@
 {
-  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector. frameRates drives one frame writer with the case's grouping (default 'frame') and groupDurationUs, if given, under a clock the test sets: each run writes count frames, the first at startMs and the rest everyMs apart, each written and awaited at its time, with that time as its media time. Every keyEvery-th frame of the case, from the first, is a keyframe (default 1: all of them). warning is the one warning the writer gives, by the index across all runs of the frame whose group brought it and the groups a second it names; null when there is none.",
+  "source": "Derived from spec/behavior.md, Media publishing: duration grouping. Each case drives one frame writer with grouping 'duration' (groupDurationUs / group_duration_us as given, else the default 100000) over a track the relay subscribes to, writing the frames in order and awaiting each. A frame has timestampUs (timestamp_us in Python), or loc: [Timestamp, Timescale?], its LOC Timestamp (0x10) and, when given, Timescale (0x08) properties and no timestampUs, or neither. A LOC Timestamp becomes whole microseconds rounded down, computed exactly. groups lists each group the writer opened, by the indexes of the frames it holds, and whether it was FINed after the last write and before close(). refused lists the frames whose write was refused with a TypeError (a missing timestamp). Payloads are not part of the vector. keyframeCases does the same for each of its groupings (groupDurationUs applies to 'auto' only): a frame is a keyframe unless key is false, stale marks one the writer's stale predicate rejects, end says whether a group was FINed, reset or still open after the last write, and unsent lists the frames whose outcome was not sent. unawaited true writes every frame without awaiting the one before, while the transport holds up the first: the rest are all in the backlog when the last is written. frameRates drives one frame writer with the case's grouping (default 'frame') and groupDurationUs, if given, under a clock the test sets: each run writes count frames, the first at startMs and the rest everyMs apart, each written and awaited at its time, with that time as its media time. Every keyEvery-th frame of the case, from the first, is a keyframe (default 1: all of them). mediaTimes false leaves every media time out. warning is the one warning the writer gives, by the index across all runs of the frame whose group brought it and the groups a second it names; null when there is none.",
   "cases": [
     {
       "name": "20 ms Opus at the default 100 ms: five frames a group, the fifth FINs it at once",
@@ -212,6 +212,299 @@
       "refused": [2]
     }
   ],
+  "keyframeCases": [
+    {
+      "name": "audio, every 20 ms frame a keyframe: five to a group",
+      "groupings": ["auto"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000"},
+        {"timestampUs": "80000"},
+        {"timestampUs": "100000"},
+        {"timestampUs": "120000"},
+        {"timestampUs": "140000"},
+        {"timestampUs": "160000"},
+        {"timestampUs": "180000"},
+        {"timestampUs": "200000"},
+        {"timestampUs": "220000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3, 4], "end": "fin"},
+        {"frames": [5, 6, 7, 8, 9], "end": "fin"},
+        {"frames": [10, 11], "end": "open"}
+      ]
+    },
+    {
+      "name": "the same audio under keyframe grouping: one group per frame",
+      "groupings": ["keyframe"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"}
+      ],
+      "groups": [
+        {"frames": [0], "end": "fin"},
+        {"frames": [1], "end": "fin"},
+        {"frames": [2], "end": "open"}
+      ]
+    },
+    {
+      "name": "a given duration of 40 ms: two 20 ms frames to a group",
+      "groupings": ["auto"],
+      "groupDurationUs": "40000",
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000"},
+        {"timestampUs": "80000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2, 3], "end": "fin"},
+        {"frames": [4], "end": "open"}
+      ]
+    },
+    {
+      "name": "30 fps video: one GOP per group",
+      "groupings": ["auto", "keyframe"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "33333", "key": false},
+        {"timestampUs": "66666", "key": false},
+        {"timestampUs": "100000", "key": false},
+        {"timestampUs": "133333"},
+        {"timestampUs": "166666", "key": false}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3], "end": "fin"},
+        {"frames": [4, 5], "end": "open"}
+      ]
+    },
+    {
+      "name": "60 fps video with GOPs of two frames, far shorter than the duration: still one GOP per group",
+      "groupings": ["auto", "keyframe"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "16666", "key": false},
+        {"timestampUs": "33333"},
+        {"timestampUs": "50000", "key": false},
+        {"timestampUs": "66666"},
+        {"timestampUs": "83333", "key": false}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2, 3], "end": "fin"},
+        {"frames": [4, 5], "end": "open"}
+      ]
+    },
+    {
+      "name": "two keyframes in a row, then deltas: the second joins, and the next keyframe opens a group",
+      "groupings": ["auto"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "33333"},
+        {"timestampUs": "66666", "key": false},
+        {"timestampUs": "90000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2], "end": "fin"},
+        {"frames": [3], "end": "open"}
+      ]
+    },
+    {
+      "name": "keyframes without a media time: one group each, as under keyframe grouping",
+      "groupings": ["auto", "keyframe"],
+      "frames": [
+        {},
+        {},
+        {}
+      ],
+      "groups": [
+        {"frames": [0], "end": "fin"},
+        {"frames": [1], "end": "fin"},
+        {"frames": [2], "end": "open"}
+      ]
+    },
+    {
+      "name": "a pause: the first keyframe after it opens a group",
+      "groupings": ["auto"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "5000000"},
+        {"timestampUs": "5020000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2, 3], "end": "open"}
+      ]
+    },
+    {
+      "name": "a timestamp before the group's first opens a group",
+      "groupings": ["auto"],
+      "frames": [
+        {"timestampUs": "1000000"},
+        {"timestampUs": "1020000"},
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2, 3], "end": "open"}
+      ]
+    },
+    {
+      "name": "a discontinuity on a keyframe FINs a group of keyframes, whose frames all stand",
+      "groupings": ["auto"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000", "discontinuity": true},
+        {"timestampUs": "60000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2, 3], "end": "open"}
+      ]
+    },
+    {
+      "name": "a stale keyframe leaves a group of keyframes open",
+      "groupings": ["auto"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000", "stale": true},
+        {"timestampUs": "60000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 3], "end": "open"}
+      ],
+      "unsent": [2]
+    },
+    {
+      "name": "a delta after a stale keyframe depends on it, and waits for the next keyframe, which opens a group",
+      "groupings": ["auto"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000", "stale": true},
+        {"timestampUs": "40000", "key": false},
+        {"timestampUs": "60000"},
+        {"timestampUs": "80000", "key": false}
+      ],
+      "groups": [
+        {"frames": [0], "end": "fin"},
+        {"frames": [3, 4], "end": "open"}
+      ],
+      "unsent": [1, 2]
+    },
+    {
+      "name": "two keyframes in a row once a delta has come: one group each, as under keyframe grouping",
+      "groupings": ["auto", "keyframe"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "16666", "key": false},
+        {"timestampUs": "33333"},
+        {"timestampUs": "50000"},
+        {"timestampUs": "66666", "key": false}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2], "end": "fin"},
+        {"frames": [3, 4], "end": "open"}
+      ]
+    },
+    {
+      "name": "a stale keyframe leaves a keyframe without a media time open",
+      "groupings": ["auto"],
+      "frames": [
+        {},
+        {"stale": true},
+        {}
+      ],
+      "groups": [
+        {"frames": [0], "end": "fin"},
+        {"frames": [2], "end": "open"}
+      ],
+      "unsent": [1]
+    },
+    {
+      "name": "a discontinuity FINs a keyframe without a media time",
+      "groupings": ["auto"],
+      "frames": [
+        {},
+        {"discontinuity": true}
+      ],
+      "groups": [
+        {"frames": [0], "end": "fin"},
+        {"frames": [1], "end": "open"}
+      ]
+    },
+    {
+      "name": "a stale keyframe after deltas resets the GOP",
+      "groupings": ["auto", "keyframe"],
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000", "key": false},
+        {"timestampUs": "40000", "stale": true},
+        {"timestampUs": "60000", "key": false},
+        {"timestampUs": "80000"}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "reset"},
+        {"frames": [4], "end": "open"}
+      ],
+      "unsent": [2, 3]
+    },
+    {
+      "name": "keyframes still waiting when the first delta is written: they join, and the keyframe after it opens a group",
+      "groupings": ["auto"],
+      "unawaited": true,
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000", "key": false},
+        {"timestampUs": "80000"}
+      ],
+      "groups": [
+        {"frames": [0, 1, 2, 3], "end": "fin"},
+        {"frames": [4], "end": "open"}
+      ]
+    },
+    {
+      "name": "a stale keyframe still waiting when the first delta is written: the group stays open",
+      "groupings": ["auto"],
+      "unawaited": true,
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000", "stale": true},
+        {"timestampUs": "40000"},
+        {"timestampUs": "60000", "key": false}
+      ],
+      "groups": [
+        {"frames": [0, 2, 3], "end": "open"}
+      ],
+      "unsent": [1]
+    },
+    {
+      "name": "a discontinuity on a keyframe still waiting when the first delta is written: the group is FINed",
+      "groupings": ["auto"],
+      "unawaited": true,
+      "frames": [
+        {"timestampUs": "0"},
+        {"timestampUs": "20000"},
+        {"timestampUs": "40000", "discontinuity": true},
+        {"timestampUs": "60000", "key": false}
+      ],
+      "groups": [
+        {"frames": [0, 1], "end": "fin"},
+        {"frames": [2, 3], "end": "open"}
+      ]
+    }
+  ],
   "frameRates": [
     {
       "name": "20 ms Opus: warned once, by the first group after three seconds",
@@ -316,6 +609,19 @@
       "name": "duration grouping shorter than a frame: one group per frame",
       "grouping": "duration",
       "groupDurationUs": "1",
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": {"frame": 150, "groupsPerSecond": 50}
+    },
+    {
+      "name": "the default grouping with 20 ms audio: 100 ms groups",
+      "grouping": "auto",
+      "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
+      "warning": null
+    },
+    {
+      "name": "the default grouping with audio whose frames have no media time: one group per frame",
+      "grouping": "auto",
+      "mediaTimes": false,
       "runs": [{"startMs": "0", "everyMs": "20", "count": "400"}],
       "warning": {"frame": 150, "groupsPerSecond": 50}
     }

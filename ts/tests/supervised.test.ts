@@ -1914,6 +1914,28 @@ describe('rotation before the credential expires (#261)', () => {
     await writer.close();
   });
 
+  it('opens a group on the new generation with the next audio frame under the default grouping', async () => {
+    const { publisher, connections } = await publishers([]);
+    const track = publisher.registerTrack({ track: 'audio' });
+    const old = connections[0]!.tracks.get('audio')!;
+    old.setDemand(true);
+    await until(() => track.hasDemand, 'demand on the first generation');
+    const writer = createFrameWriter(track);
+    const frame = (byte: number) => ({ payload: Uint8Array.of(byte), key: true, timestampUs: byte * 20_000 });
+    const groups = [(await writer.write(frame(1))).groupId, (await writer.write(frame(2))).groupId];
+    expect(groups[1]).toBe(groups[0]);
+
+    publisher.rotate();
+    await until(() => connections[1]?.tracks.has('audio') === true, 'track registered on the next generation');
+    const next = connections[1]!.tracks.get('audio')!;
+    next.setDemand(true);
+    await until(() => writer.keyframeNeeded, 'the move seen');
+    expect((await writer.write(frame(3))).kind).toBe('sent');
+    expect(old.writes).toEqual([Uint8Array.of(1), Uint8Array.of(2)]);
+    expect(next.writes).toEqual([Uint8Array.of(3)]);
+    await writer.close();
+  });
+
   it('asks a frame writer for a keyframe when its track moves while a keyframe opens a group on the old generation', async () => {
     const { publisher, connections } = await publishers([]);
     const track = publisher.registerTrack({ track: 'video' });

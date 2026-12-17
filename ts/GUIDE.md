@@ -1544,15 +1544,16 @@ so do not rely on the first objects after demand begins. See
   such as a media timeline. It also sends the latest document on each update while the relay is
   subscribed.
 - `createFrameWriter(track)` maps encoded frames onto groups. By default a keyframe opens a group
-  and deltas append to it. For audio pass `grouping: 'duration'`: frames append to a group until it
-  holds 100 ms of media (`groupDurationUs` to change it), so the relay handles 10 groups a second
-  rather than 50, and every frame needs `timestampUs` or a LOC Timestamp. `grouping: 'frame'` gives
-  one group per frame, for low-rate standalone values such as events. Never use it for audio or
-  video: one group per media frame puts unnecessary load on the relay network. Audio left at the
-  default does the same, because every Opus or AAC frame is a keyframe. A writer that keeps up more
-  than 20 single-frame groups a second warns once (`CAPRID_RELAY_FRAME_GROUPING_RATE`). The writer
-  skips frames the relay has no subscription for instead of waiting on the deadline, and resumes at
-  the next keyframe after any failure.
+  and deltas append to it, and audio, whose every frame is a keyframe, goes out in 100 ms groups
+  (`groupDurationUs` to change it), so the relay handles 10 groups a second rather than 50. For
+  audio, `grouping: 'duration'` is better still: it ends each group with its last frame instead of
+  when the next one comes, and refuses a frame that has neither `timestampUs` nor a LOC Timestamp.
+  `grouping: 'frame'` gives one group per frame, for low-rate standalone values such as events.
+  Never use it for audio or video: one group per media frame puts unnecessary load on the relay
+  network. So does audio under `grouping: 'keyframe'`, or under the default when its frames have no
+  timestamps. A writer that keeps up more than 20 single-frame groups a second warns once
+  (`CAPRID_RELAY_FRAME_GROUPING_RATE`). The writer skips frames the relay has no subscription for
+  instead of waiting on the deadline, and resumes at the next keyframe after any failure.
 - `createReplaceableTrack(publisher, { track, catalog: { service, build } })` publishes frames on a
   track that `replace()` swaps for a new one (`audio-2`, `audio-3`, ...), listed in the catalog in the
   old one's place, as a voice agent does when it is talked over. What the old track has not sent is
@@ -1565,8 +1566,8 @@ caller error, such as a malformed or oversized frame or an exception from your `
 and with `CLOSED` after your own `close()`. You may call it from a
 WebCodecs output callback without awaiting it. The writer serves frames in call order. When more
 than `maxBacklog` frames wait behind the one being written, it drops frames rather than queueing
-them. `maxBacklog` defaults to 8 under keyframe grouping; under duration and frame grouping there is no default
-bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked.
+them. `maxBacklog` defaults to 8 for video with deltas; for audio at the default grouping, and under
+`'duration'` and `'frame'`, there is no default bound, so no frame is dropped for the backlog, and memory is unbounded while delivery is blocked.
 For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced
 upstream—a pacing loop that stalls (for example during a GC pause) and bursts more than `maxBacklog`
 frames to catch up will drop the backlog and open GOP; skip missed ticks instead of bursting, raise

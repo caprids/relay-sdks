@@ -358,17 +358,26 @@ interface GroupingVector {
   groups: { frames: number[]; finished: boolean }[];
   refused?: number[];
 }
+interface KeyframeVector {
+  name: string;
+  groupings: ('auto' | 'keyframe')[];
+  groupDurationUs?: string;
+  unawaited?: boolean;
+  frames: { timestampUs?: string; key?: boolean; discontinuity?: boolean; stale?: boolean }[];
+  groups: { frames: number[]; end: 'fin' | 'reset' | 'open' }[];
+  unsent?: number[];
+}
 interface FrameRateVector {
   name: string;
-  grouping?: 'keyframe' | 'duration' | 'frame';
+  mediaTimes?: boolean;
+  grouping?: 'auto' | 'keyframe' | 'duration' | 'frame';
   groupDurationUs?: string;
   keyEvery?: number;
   runs: { startMs: string; everyMs: string; count: string }[];
   warning: { frame: number; groupsPerSecond: number } | null;
 }
-const groupingVectors: { cases: GroupingVector[]; frameRates: FrameRateVector[] } = JSON.parse(
-  readFileSync(new URL('../../spec/vectors/frame-grouping.json', import.meta.url), 'utf8'),
-);
+const groupingVectors: { cases: GroupingVector[]; keyframeCases: KeyframeVector[]; frameRates: FrameRateVector[] } =
+  JSON.parse(readFileSync(new URL('../../spec/vectors/frame-grouping.json', import.meta.url), 'utf8'));
 
 /** An audio frame at `timestampUs`, carried the way `LocFrame` carries it. */
 const audio = (timestampUs: number, extra: Partial<Frame> = {}): Frame => ({
@@ -425,6 +434,91 @@ describe('spec/vectors/frame-grouping.json', () => {
   });
 });
 
+describe('auto grouping, the default', () => {
+  const cases = groupingVectors.keyframeCases.flatMap((vector) =>
+    vector.groupings.map((grouping) => ({ ...vector, grouping })),
+  );
+  it.each(cases)('spec/vectors/frame-grouping.json, $grouping: $name', async (vector) => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, {
+      // Left out for 'auto', so the cases hold for the default.
+      ...(vector.grouping === 'auto' ? {} : { grouping: vector.grouping }),
+      ...(vector.groupDurationUs === undefined ? {} : { groupDurationUs: Number(vector.groupDurationUs) }),
+      stale: (frame: Frame) => vector.frames[(frame.payload as Uint8Array)[0] as number]?.stale === true,
+    });
+    const outcomes: Promise<FrameOutcome>[] = [];
+    if (vector.unawaited) track.stall();
+    for (const [index, frame] of vector.frames.entries()) {
+      const outcome = writer.write({
+        payload: Uint8Array.of(index),
+        key: frame.key !== false,
+        ...(frame.timestampUs === undefined ? {} : { timestampUs: Number(frame.timestampUs) }),
+        ...(frame.discontinuity ? { discontinuity: true } : {}),
+      });
+      outcomes.push(outcome);
+      if (!vector.unawaited) await outcome;
+    }
+    if (vector.unawaited) {
+      expect(writer.backlog).toBe(vector.frames.length - 1);
+      track.release();
+    }
+    const unsent = kinds(await Promise.all(outcomes)).flatMap((kind, index) => (kind === 'sent' ? [] : [index]));
+    expect(
+      track.groups.map((group) => ({
+        frames: group.objects.map((object) => object.bytes[0]),
+        end: group.aborted ? 'reset' : group.finished ? 'fin' : 'open',
+      })),
+    ).toEqual(vector.groups);
+    expect(unsent).toEqual(vector.unsent ?? []);
+  });
+
+  it('has no backlog bound for audio', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer);
+    track.stall();
+    const outcomes = Array.from({ length: 50 }, (_, index) => writer.write(audio(index * 20_000)));
+    expect(writer.backlog).toBe(49);
+    track.release();
+    expect(kinds(await Promise.all(outcomes)).every((kind) => kind === 'sent')).toBe(true);
+    expect(track.groups.map((group) => group.objects.length)).toEqual(new Array(10).fill(5));
+  });
+
+  it('drops the oldest waiting audio frame at a given bound, and keeps the open group', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer, { maxBacklog: 2 });
+    await writer.write(audio(0));
+    track.stall();
+    const outcomes = [20_000, 40_000, 60_000, 80_000].map((time) => writer.write(audio(time)));
+    await settle();
+    track.release();
+    expect(kinds(await Promise.all(outcomes))).toEqual(['sent', 'dropped', 'sent', 'sent']);
+    expect(track.groups.map((group) => [group.objects.length, group.aborted])).toEqual([[4, false]]);
+  });
+
+  it('has the keyframe bound of 8, with its drop, from the first delta', async () => {
+    const track = slotTrack();
+    const onKeyframeNeeded = vi.fn();
+    const writer = createFrameWriter(track.writer, { onKeyframeNeeded });
+    track.stall();
+    const outcomes = [writer.write(key({ timestampUs: 0 }))];
+    for (let i = 1; i <= 9; i++) outcomes.push(writer.write(delta({ timestampUs: i * 33_333 })));
+    expect(writer.backlog).toBe(0);
+    expect(onKeyframeNeeded).toHaveBeenCalledOnce();
+    track.release();
+    expect(kinds(await Promise.all(outcomes))).toEqual(new Array(10).fill('dropped'));
+  });
+
+  it('opens a group with the next audio frame after a demand change', async () => {
+    const track = slotTrack();
+    const writer = createFrameWriter(track.writer);
+    await writer.write(audio(0));
+    track.demand(true);
+    expect(await writer.write(audio(20_000))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
+    expect(await writer.write(audio(40_000))).toEqual({ kind: 'sent', groupId: 1 });
+    expect(writer.keyframeNeeded).toBe(false);
+  });
+});
+
 describe('the frame grouping rate warning', () => {
   const CODE = 'CAPRID_RELAY_FRAME_GROUPING_RATE';
   /** Write frames at the given times, and return the index of the frame each warning came with. */
@@ -433,13 +527,15 @@ describe('the frame grouping rate warning', () => {
     times: number[],
     warned: Mock,
     keyEvery = 1,
+    mediaTimes = true,
   ) => {
     const now = vi.spyOn(performance, 'now');
     const at: number[] = [];
     for (const [index, time] of times.entries()) {
       now.mockReturnValue(time);
       const before = warned.mock.calls.length;
-      await writer.write({ ...(index % keyEvery === 0 ? key() : delta()), timestampUs: time * 1000 });
+      const frame = index % keyEvery === 0 ? key() : delta();
+      await writer.write(mediaTimes ? { ...frame, timestampUs: time * 1000 } : frame);
       if (warned.mock.calls.length > before) at.push(index);
     }
     return at;
@@ -448,7 +544,7 @@ describe('the frame grouping rate warning', () => {
   const emitWarning = () => vi.spyOn(process, 'emitWarning').mockImplementation(() => {}) as unknown as Mock;
 
   it.each(groupingVectors.frameRates)('spec/vectors/frame-grouping.json: $name', async (vector) => {
-    const { grouping = 'frame', groupDurationUs, keyEvery, runs, warning } = vector;
+    const { grouping = 'frame', groupDurationUs, keyEvery, mediaTimes, runs, warning } = vector;
     const warned = emitWarning();
     const track = slotTrack();
     const times = runs.flatMap(({ startMs, everyMs, count }) =>
@@ -458,7 +554,7 @@ describe('the frame grouping rate warning', () => {
       grouping,
       ...(groupDurationUs === undefined ? {} : { groupDurationUs: Number(groupDurationUs) }),
     });
-    expect(await drive(writer, times, warned, keyEvery)).toEqual(warning ? [warning.frame] : []);
+    expect(await drive(writer, times, warned, keyEvery, mediaTimes)).toEqual(warning ? [warning.frame] : []);
     expect(writer.objects).toBe(times.length);
     if (warning) {
       expect(warned).toHaveBeenCalledWith(expect.stringContaining(`${warning.groupsPerSecond} groups a second`), {
@@ -513,11 +609,6 @@ describe('the frame grouping rate warning', () => {
     expect(finished).toEqual([true]);
   });
 
-  it('is given for audio on a writer left at its default grouping', async () => {
-    const warned = emitWarning();
-    expect(await drive(createFrameWriter(slotTrack().writer), every20Ms, warned)).toEqual([150]);
-  });
-
   it("is never given by the SDK's own writers, whatever their rate", async () => {
     const warned = emitWarning();
     const writer = createUnwarnedFrameWriter(slotTrack().writer, {});
@@ -527,7 +618,7 @@ describe('the frame grouping rate warning', () => {
 });
 
 describe('duration grouping', () => {
-  it('checks groupDurationUs, and takes it under duration grouping only', () => {
+  it('checks groupDurationUs, and takes it under auto and duration grouping only', () => {
     const track = slotTrack();
     expect(() => createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: 0 })).toThrow(RangeError);
     expect(() => createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: 1.5 })).toThrow(RangeError);
@@ -538,7 +629,9 @@ describe('duration grouping', () => {
       createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: '100000' as unknown as number }),
     ).toThrow(TypeError);
     expect(() => createFrameWriter(track.writer, { grouping: 'frame', groupDurationUs: 100_000 })).toThrow(RangeError);
-    expect(() => createFrameWriter(track.writer, { groupDurationUs: 100_000 })).toThrow(RangeError);
+    expect(() => createFrameWriter(track.writer, { grouping: 'keyframe', groupDurationUs: 100_000 })).toThrow(
+      RangeError,
+    );
     expect(() => createFrameWriter(track.writer, { grouping: 'duration', groupDurationUs: 1 })).not.toThrow();
   });
 
@@ -746,7 +839,7 @@ describe('lateness and discontinuity', () => {
   it('resets on a discontinuity and lets a discontinuous keyframe start the next group', async () => {
     const onKeyframeNeeded = vi.fn();
     const track = slotTrack();
-    const writer = createFrameWriter(track.writer, { onKeyframeNeeded });
+    const writer = createFrameWriter(track.writer, { grouping: 'keyframe', onKeyframeNeeded });
     await writer.write(key());
     expect(await writer.write(key({ discontinuity: true }))).toEqual({ kind: 'sent', groupId: 1, namespace: ['test'] });
     expect(track.groups[0]?.aborted).toBe(true);

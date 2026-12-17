@@ -359,7 +359,7 @@ connection state, because it depends on the connection's registry.
 | Media track timing | A media kind, `'audio'` or `'video'`; every duration a positive integer number of microseconds (a safe integer in TypeScript, an `int` other than a boolean in Python) of at most 2147483647000, the deadline bound in whole milliseconds. Video needs a keyframe interval, and a target latency is at least the keyframe interval. A publisher priority, when given, is an integer from 0 to 255. | a kind that is not a string; video without a keyframe interval; a duration or publisher priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a target latency below the keyframe interval; a duration that is zero, negative or above the bound, and in TypeScript also fractional, NaN or infinite; a publisher priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaTrackProperties` / `media_track_properties` |
 | Media subscribe parameters | A media kind, `'audio'` or `'video'`; overrides that are message parameters (an object in TypeScript, `MessageParameters` in Python); a subscriber priority in them, when given, is an integer from 0 to 255. | a kind that is not a string; overrides that are not an object (TypeScript) or not `MessageParameters` (Python); a subscriber priority that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python) | another kind; a subscriber priority below 0 or above 255, and in TypeScript also fractional, NaN or infinite | `mediaSubscribeParameters` / `media_subscribe_parameters` |
 | Object status | `normal`, `end-of-group` or `end-of-track`; defaults to `normal`. The status is sent only with an empty payload, where it marks the end of the group or track; an object with a payload is sent as `normal`. An object sent with another status carries no properties ([draft-22 protocol boundaries](#draft-22-protocol-boundaries)). | not a string | any other string; `end-of-group` or `end-of-track` with an empty payload and a non-empty property list | `write`, `writeText`, `writeJSON` on a group writer |
-| Frame writer options | `grouping` is `'keyframe'` (the default), `'duration'` or `'frame'`. `maxBacklog` / `max_backlog` and `groupDurationUs` / `group_duration_us`, when given, are positive integers: a safe integer in TypeScript, an `int` other than a boolean in Python, so Python refuses `2.0` where TypeScript takes it. `groupDurationUs` is given only with `grouping: 'duration'`. `stale` and `onKeyframeNeeded` / `on_keyframe_needed`, when given, are callable. | a `grouping` that is not a string; a `maxBacklog` or `groupDurationUs` that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python); a `stale` or `onKeyframeNeeded` that is not callable | another `grouping` string; a `maxBacklog` or `groupDurationUs` below 1, and in TypeScript also fractional, NaN or infinite; a `groupDurationUs` with any other grouping | `createFrameWriter` / `FrameWriter`, before the track is touched |
+| Frame writer options | `grouping` is `'auto'` (the default), `'keyframe'`, `'duration'` or `'frame'`. `maxBacklog` / `max_backlog` and `groupDurationUs` / `group_duration_us`, when given, are positive integers: a safe integer in TypeScript, an `int` other than a boolean in Python, so Python refuses `2.0` where TypeScript takes it. `groupDurationUs` is given only with `grouping` `'auto'` or `'duration'`. `stale` and `onKeyframeNeeded` / `on_keyframe_needed`, when given, are callable. | a `grouping` that is not a string; a `maxBacklog` or `groupDurationUs` that is not a number (TypeScript) or not an `int`, including a boolean and any float (Python); a `stale` or `onKeyframeNeeded` that is not callable | another `grouping` string; a `maxBacklog` or `groupDurationUs` below 1, and in TypeScript also fractional, NaN or infinite; a `groupDurationUs` with any other grouping | `createFrameWriter` / `FrameWriter`, before the track is touched |
 | Frame under duration grouping | a media time: `timestampUs` / `timestamp_us`, a finite number (a Python `int` or `float` other than a boolean), else a LOC Timestamp (`0x10`) among its properties, read in the frame's LOC Timescale (`0x08`) or microseconds and converted exactly to whole microseconds, rounded down; in TypeScript the Timestamp is a safe integer | a frame with neither, or with a `timestampUs` that is not a finite number | — | `write`, before the frame joins the backlog; the open group is left as it was |
 | Replaceable track demand wait | `demandWaitMs` / `demand_wait`: a number from 0 to 2147483647 milliseconds in TypeScript, 0 to 2147483.647 seconds in Python, the Deadline bound; default 2 s. Frame writer options, when given, are an object (`writer`, TypeScript) or a mapping (`writer_options`, Python); the frame writer checks what they hold when the first track is registered. | a demand wait that is not a number, including a boolean; frame writer options that are not an object or a mapping | a demand wait that is negative, NaN, infinite, or above the bound | `createReplaceableTrack` / `ReplaceableTrack`, before the first track is registered |
 | Event capacity | A positive integer (a safe integer in TypeScript); defaults to 64. | not a number, including a boolean | zero, negative, fractional, NaN, or infinite | `subscribeEvents` / `subscribe_events`, `namespaceEvents` / `namespace_events` |
@@ -2457,7 +2457,8 @@ object properties and a catalog is bytes. Implemented in both SDKs.
 - A group writer says which namespace its group goes out on (`namespace`): the publisher's, or under
   a supervised publisher the generation the group was opened on, which a later move of the track
   does not change.
-- A frame writer maps encoded frames onto one track's groups. Under keyframe grouping, the LOC
+- A frame writer maps encoded frames onto one track's groups. Its default, auto grouping, suits video
+  and audio alike, as the next item describes. Under keyframe grouping, the LOC
   mapping for video, a keyframe FINs the open group and opens a new one, and deltas append to it.
   Under duration grouping, the mapping for audio, frames append to the open group until it holds
   the group duration of media (`groupDurationUs` / `group_duration_us`, default 100 ms,
@@ -2472,17 +2473,46 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   starts at the group's FIN, so a stall can add up to one group duration of audio lag before it
   fires; and moq-relay starts a plain subscription at the beginning of its latest group, so a late
   joiner receives up to one group duration of older audio first.
+- Auto grouping is keyframe grouping with one exception, for media whose every frame is a keyframe,
+  as every Opus and AAC frame is. Until the writer is given its first delta, a keyframe joins the
+  open group, rather than opening the next, when its media time is at or after that of the group's
+  first frame and less than the group duration (`groupDurationUs` / `group_duration_us`, default
+  100 ms) past it. Such audio goes out in the same 100 ms groups as under duration grouping. From
+  the first delta on, the writer behaves exactly as under keyframe grouping, so video is grouped
+  one GOP to a group, however short its GOPs, and every group starts with a keyframe.
+  - What counts is the order of the `write` calls, not when each frame's turn comes. A keyframe
+    written before the first delta and still waiting in the backlog when the delta is written is
+    grouped, and dropped when stale, as one before any delta. The backlog's bound and what a full
+    backlog drops change at once, with the `write` call that brings the delta.
+  - A keyframe opens a group as always when none is open or the open one was ended under it (a
+    demand change), when the track moved to another generation, when it is flagged as following a
+    discontinuity, and when it or the group's first frame has no media time. So audio without
+    timestamps still goes out one group per frame, and gets the warning below.
+  - A group is FINed when a keyframe opens the next, about one frame later than under duration
+    grouping, which is why that stays the better choice for audio. It also refuses frames without a
+    media time.
+  - Until the first delta no frame depends on another. A stale keyframe is dropped and leaves the
+    group open, a discontinuity FINs the group rather than resetting it, and in Python
+    cancelling a write that is still waiting leaves it open. A delta that follows a stale keyframe still waits for the next keyframe.
+  - A keyframe that joins a group is not its first object, and a receiver under keyframe grouping
+    reports it as a delta, so the SDK's video player does not reconfigure its decoder there. This
+    can happen to video only where keyframes follow one another before the first delta: at its
+    start, or in all-intra video. A publisher whose codec configuration can change there uses
+    keyframe grouping, or a viewer may not decode the new configuration until the next group.
+  - An outcome's `namespace` says that a frame opened its group, where its being a keyframe does
+    not.
+  - `keyframeCases` in `spec/vectors/frame-grouping.json` holds the cases.
 - A writer under any grouping warns once when it opens more than 20 single-frame groups a second
   for three seconds in a row, because that is media sent one group per frame. Frame grouping does
-  this, and so does keyframe grouping, the default, with audio, where every Opus or AAC frame is a
-  keyframe, with all-intra video, and duration grouping with a group duration no longer than a
-  frame. A group that a second frame joins does not count. The seconds are counted end to end from
-  the writer's first group, on the local clock. The first group opened after the third one, however
-  much later, brings the warning, given once its frame's write is done, and a second with 20 such
-  groups or fewer starts the count again. The limit lies between duration-grouped audio, 10 groups
-  a second, and 20 ms frames, 50; 60 ms frames, about 17, stay under it. It takes three seconds,
-  because a burst is no rate. The warning says how many groups a second the writer sends, that they
-  put unnecessary load on the relay network, and to use duration grouping for audio. Its code is
+  this, and so do keyframe grouping with audio, auto grouping with audio that has no timestamps,
+  with all-intra video, and duration grouping with a group duration no longer than a frame. A group
+  that a second frame joins does not count. The seconds are counted end to end from the writer's
+  first group, on the local clock. The first group opened after the third one, however much later,
+  brings the warning, given once its frame's write is done, and a second with 20 such groups or
+  fewer starts the count again. The limit lies between duration-grouped audio, 10 groups a second,
+  and 20 ms frames, 50; 60 ms frames, about 17, stay under it. It takes three seconds, because a
+  burst is no rate. The warning says how many groups a second the writer sends, that they put
+  unnecessary load on the relay network, and to use duration grouping for audio. Its code is
   `CAPRID_RELAY_FRAME_GROUPING_RATE`: TypeScript passes it to `process.emitWarning`, or puts it
   before the message on `console.warn` where there is no such channel, and Python gives a
   `RuntimeWarning` whose message starts with it. The warning changes no outcome, and a warning
@@ -2511,27 +2541,29 @@ object properties and a catalog is bytes. Implemented in both SDKs.
   an interruption, a demand change or a drop the next frame simply opens a new group: no keyframe
   is ever needed.
 - Writes on one writer are served one at a time, in the order they were called, so an encoder whose
-  output callback cannot await may call `write` without waiting for the previous one. Frames waiting
-  behind the one being written are the writer's backlog, bounded by `maxBacklog` / `max_backlog` (a
-  positive integer, default 8 under keyframe grouping; a value that is not a number is a
-  `TypeError` and one below 1 is a `RangeError` / `ValueError`, as [Arguments](#arguments) lists). Under duration and frame grouping there is no bound unless
-  one is given, so no frame is dropped for the backlog, and memory is then unbounded while delivery is
-  blocked (open). A caller that awaits every
-  write never has a backlog. A waiting write that is cancelled (in Python only, because a TypeScript
-  promise cannot be cancelled) leaves the backlog, and under keyframe grouping leaves a gap: the frame after it is
-  treated as following a discontinuity, and a keyframe is needed.
-- A frame that arrives at a full backlog means the transport has fallen behind, and the writer drops
-  rather than queues. Under keyframe grouping every waiting frame is dropped and the open group is
-  reset at once. The frame being written into it, if any, is dropped too. The arriving frame then
-  opens the next group if it is a keyframe, and is dropped otherwise, as is every delta after it
-  until the next keyframe. Under duration and frame grouping, when a bound is set, the oldest waiting frame is
-  dropped and the arriving frame takes its place at the back.
+  output callback cannot await may call `write` without waiting for the previous one. Frames
+  waiting behind the one being written are the writer's backlog, bounded by `maxBacklog` /
+  `max_backlog` (a positive integer, default 8 under keyframe grouping, and under auto grouping
+  from the first delta the writer is given; a value that is not a number is a `TypeError` and one
+  below 1 is a `RangeError` / `ValueError`, as [Arguments](#arguments) lists). Under duration and
+  frame grouping, and auto grouping before any delta, there is no bound unless one is given, so no
+  frame is dropped for the backlog, and memory is then unbounded while delivery is blocked (open).
+  A caller that awaits every write never has a backlog. A waiting write that is cancelled (in
+  Python only, because a TypeScript promise cannot be cancelled) leaves the backlog, and under
+  keyframe and auto grouping leaves a gap: the frame after it is treated as following a
+  discontinuity, and a keyframe is needed.
+- A frame that arrives at a full backlog means the transport has fallen behind, and the writer
+  drops rather than queues. Under keyframe grouping, and auto grouping from the first delta, every
+  waiting frame is dropped and the open group is reset at once. The frame being written into it, if
+  any, is dropped too. The arriving frame then opens the next group if it is a keyframe, and is
+  dropped otherwise, as is every delta after it until the next keyframe. Otherwise, when a bound is
+  set, the oldest waiting frame is dropped and the arriving frame takes its place at the back.
 - A frame the relay has no subscription for when its turn comes is skipped at once. The writer never
   waits on the write deadline, because an encoder loop cannot block. A relay demand change (a new or
   replacement subscription, or its end) ends the open group in the write slot at once. The writer
   finds it ended at the next frame, even one written before it has seen the change, and skips deltas
   until the next keyframe. The open group is not replayed.
-- Under keyframe grouping a writer says when it needs a keyframe (`keyframeNeeded` /
+- Under keyframe and auto grouping a writer says when it needs a keyframe (`keyframeNeeded` /
   `keyframe_needed`): from its start until a keyframe arrives, and again from each demand change,
   interruption, stale or discontinuous frame, or drop until the next keyframe arrives. A keyframe
   arrives when `write` is called with it, whether or not it is later sent. A demand change that a

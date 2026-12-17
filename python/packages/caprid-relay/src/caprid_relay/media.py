@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import sys
 import warnings
 from collections import deque
@@ -52,12 +53,14 @@ if TYPE_CHECKING:
 FrameOutcomeKind = Literal["sent", "skipped", "stale", "dropped", "interrupted", "ended"]
 """What became of a frame: sent, or one of the five ways it was not."""
 
-Grouping = Literal["keyframe", "duration", "frame"]
-"""How a :class:`FrameWriter` maps frames onto groups: by keyframe (video), duration (audio) or one per frame
+Grouping = Literal["auto", "keyframe", "duration", "frame"]
+"""How a :class:`FrameWriter` maps frames onto groups: ``auto`` (the default, for video and audio),
+by keyframe (video), duration (audio) or one per frame
 (low-rate standalone values, never media)."""
 
 DEFAULT_GROUP_DURATION_US = 100_000
-"""The media a duration-grouped group holds by default, in microseconds: five 20 ms Opus frames."""
+"""The media a duration group, or an ``"auto"`` group of keyframes, holds by default, in microseconds: five
+20 ms Opus frames."""
 
 
 class Frame(Protocol):
@@ -201,7 +204,8 @@ F = TypeVar("F", bound=Frame)
 T = TypeVar("T")
 
 # Duration and frame grouping have no default bound: a bound of its own dropped voice frames in outages of 2 s or more.
-_DEFAULT_BACKLOG: dict[Grouping, int | None] = {"keyframe": 8, "duration": None, "frame": None}
+# Under "auto" frames depend on one another only once a delta came, and the keyframe bound holds from then.
+_DEFAULT_BACKLOG: dict[Grouping, int | None] = {"auto": None, "keyframe": 8, "duration": None, "frame": None}
 
 
 def _media_time_us(frame: object) -> float | None:
@@ -301,6 +305,14 @@ class _BacklogDropped(Exception):
 class FrameWriter(Generic[F]):
     """Map encoded frames onto a registered track's groups, one frame at a time.
 
+    ``grouping="auto"``, the default, suits video and audio alike: a keyframe opens a new group, as
+    under ``"keyframe"``, except that until the first delta it joins an open group that spans less
+    than ``group_duration_us`` (default 100 ms). Audio, whose every
+    frame is a keyframe, so goes out in 100 ms groups, and video with deltas one GOP per group. A
+    keyframe without a media time opens its own group. ``grouping="duration"`` is still best for
+    audio: it ends each group with its last frame rather than when the next one comes, and refuses a
+    frame without a media time.
+
     ``grouping="keyframe"`` is the LOC mapping for video: a keyframe FINs the open group and opens a
     new one, deltas append to it. ``grouping="duration"`` is the mapping for audio: frames append to
     the open group until it holds ``group_duration_us`` of media (default
@@ -318,11 +330,12 @@ class FrameWriter(Generic[F]):
 
     :meth:`write` may be called again before the previous call returned, from any task: calls are
     served one at a time in call order, and the frames waiting meanwhile are the writer's backlog,
-    at most ``max_backlog`` of them (default 8 under keyframe grouping; no bound under duration and
-    frame grouping, where memory is then unbounded while delivery is blocked). A frame arriving at a
-    full backlog means the transport fell behind, and frames are ``dropped`` rather than queued: under keyframe grouping
-    the backlog and the open group (with the frame being written into it) go, and deltas are dropped
-    until the next keyframe; under duration and frame grouping, when ``max_backlog`` is set, the
+    at most ``max_backlog`` of them (default 8 under keyframe grouping, and under ``"auto"`` once the
+    writer has been given a delta; no bound otherwise, where memory is then
+    unbounded while delivery is blocked). A frame arriving at a full backlog means the transport fell
+    behind, and frames are ``dropped`` rather than queued: under keyframe grouping, and ``"auto"``
+    after a delta, the backlog and the open group (with the frame being written into it) go, and
+    deltas are dropped until the next keyframe; otherwise, when ``max_backlog`` is set, the
     oldest waiting frame goes.
 
     :meth:`write` never waits for relay demand. A frame the relay has no subscription for is
@@ -334,7 +347,7 @@ class FrameWriter(Generic[F]):
     track (see ``CONTEXT.md``: retirement) is ``ended``, with the error, and every later frame is
     ``ended`` too, as is the first frame after the track closed with nothing in flight.
 
-    Under keyframe grouping, :attr:`keyframe_needed` says the next frame the writer can send must be a
+    Under ``"auto"`` and keyframe grouping, :attr:`keyframe_needed` says the next frame the writer can send must be a
     keyframe, and ``on_keyframe_needed`` is called each time it becomes true after the start, so an
     encoder can force one instead of waiting out its interval. The writer watches the track's demand
     from its creation, so it must be created with an event loop running.
@@ -355,6 +368,7 @@ class FrameWriter(Generic[F]):
         "_bytes",
         "_closed",
         "_closing",
+        "_deltas",
         "_diagnostics",
         "_drop_epoch",
         "_dropped_group",
@@ -376,6 +390,7 @@ class FrameWriter(Generic[F]):
         "_key_opening",
         "_keyframe_needed",
         "_keyframe_requests",
+        "_keyframes",
         "_loop",
         "_max_backlog",
         "_objects",
@@ -394,7 +409,7 @@ class FrameWriter(Generic[F]):
         self,
         track: _TrackWriter,
         *,
-        grouping: Grouping = "keyframe",
+        grouping: Grouping = "auto",
         group_duration_us: int | None = None,
         stale: Callable[[F], bool] | None = None,
         max_backlog: int | None = None,
@@ -404,10 +419,10 @@ class FrameWriter(Generic[F]):
         reporting = diagnostics_option(diagnostics)
 
         if not isinstance(grouping, str):
-            raise TypeError("grouping must be 'keyframe', 'duration' or 'frame'")
+            raise TypeError("grouping must be 'auto', 'keyframe', 'duration' or 'frame'")
 
-        if grouping not in ("keyframe", "duration", "frame"):
-            raise ValueError("grouping must be 'keyframe', 'duration' or 'frame'")
+        if grouping not in ("auto", "keyframe", "duration", "frame"):
+            raise ValueError("grouping must be 'auto', 'keyframe', 'duration' or 'frame'")
 
         if group_duration_us is not None:
             if isinstance(group_duration_us, bool) or not isinstance(group_duration_us, int):
@@ -416,8 +431,8 @@ class FrameWriter(Generic[F]):
             if group_duration_us < 1:
                 raise ValueError("group_duration_us must be a positive integer")
 
-            if grouping != "duration":
-                raise ValueError("group_duration_us applies to grouping 'duration' only")
+            if grouping not in ("auto", "duration"):
+                raise ValueError("group_duration_us applies to grouping 'auto' and 'duration' only")
 
         if max_backlog is not None:
             if isinstance(max_backlog, bool) or not isinstance(max_backlog, int):
@@ -439,8 +454,14 @@ class FrameWriter(Generic[F]):
 
         self._track = track
         self._grouping: Grouping = grouping
+        self._keyframes = grouping in ("auto", "keyframe")
+        # Under "auto", whether a delta has been handed over. Until then no frame depends on another and keyframes
+        # share groups; from then on the writer is exactly one under keyframe grouping. Each frame is grouped by
+        # what this was when it was written: a keyframe may still be waiting when the first delta comes.
+        self._deltas = grouping != "auto"
         self._group_duration_us = group_duration_us if group_duration_us is not None else DEFAULT_GROUP_DURATION_US
-        # Duration grouping: the media time of the open group's first frame, and of its latest.
+        # Duration grouping and "auto": the media time of the open group's first frame, NaN when unknown.
+        # Duration grouping: that of its latest.
         self._group_start_us: float = 0
         self._group_latest_us: float | None = None
         self._stale: Callable[[F], bool] = stale if stale is not None else _never
@@ -462,7 +483,7 @@ class FrameWriter(Generic[F]):
         self._finishing: _GroupWriter | None = None
         # The open_group a keyframe is opening its group with: an overflow cancels it, which resets the group.
         self._opening: asyncio.Task[_GroupWriter] | None = None
-        self._keyframe_needed = grouping == "keyframe"
+        self._keyframe_needed = self._keyframes
         self._closed = False
         self._ended: RelayError | None = None
         self._groups = 0
@@ -486,7 +507,7 @@ class FrameWriter(Generic[F]):
         # GOPs care about demand changes, and so do input gaps; an independent frame needs nothing reset.
         self._watch: asyncio.Task[None] | None = (
             loop.create_task(self._watch_demand(track.demand_changes()))
-            if grouping == "keyframe" or reporting is not None
+            if self._keyframes or reporting is not None
             else None
         )
 
@@ -598,9 +619,17 @@ class FrameWriter(Generic[F]):
                 "grouping 'duration' needs each frame's timestamp_us, or a LOC Timestamp among its properties"
             )
 
-        if self._grouping == "keyframe" and frame.key:
+        if self._keyframes and frame.key:
             # A keyframe has arrived, whether or not it is sent later.
             self._keyframe_needed = False
+
+        if self._grouping == "auto" and not frame.key and not self._deltas:
+            self._deltas = True
+
+            if self._max_backlog is None:
+                self._max_backlog = _DEFAULT_BACKLOG["keyframe"]
+
+        deltas = self._deltas
 
         if self._busy:
             if self._max_backlog is not None and len(self._backlog) >= self._max_backlog:
@@ -648,7 +677,7 @@ class FrameWriter(Generic[F]):
             gap, self._gap_next = self._gap_next, False
 
         try:
-            return await self._take_turn(frame, gap=gap)
+            return await self._take_turn(frame, gap=gap, deltas=deltas)
         finally:
             rate, self._frame_rate_due = self._frame_rate_due, None
             self._next_turn()
@@ -710,7 +739,7 @@ class FrameWriter(Generic[F]):
 
     def _mark_gap(self, index: int) -> None:
         """A waiting frame was cancelled: the frame now at ``index`` (or the next to arrive) follows a gap."""
-        if self._grouping != "keyframe":
+        if not self._keyframes:
             return
 
         if index < len(self._backlog):
@@ -744,7 +773,7 @@ class FrameWriter(Generic[F]):
 
     def _overflow(self, frame: F) -> FrameOutcome | None:
         """A frame arrived at a full backlog. Returns its outcome when it is dropped at once."""
-        if self._grouping != "keyframe":
+        if not (self._keyframes and self._deltas):
             _, turn = self._backlog.popleft()
             self._gap_turns.discard(turn)
             _settle(turn, FrameOutcome("dropped"))
@@ -772,7 +801,7 @@ class FrameWriter(Generic[F]):
     # ------------------------------------------------------------------ keyframe needed
 
     def _need_keyframe(self) -> None:
-        if self._grouping != "keyframe" or self._keyframe_needed or self.closed:
+        if not self._keyframes or self._keyframe_needed or self.closed:
             return
 
         self._keyframe_needed = True
@@ -798,7 +827,7 @@ class FrameWriter(Generic[F]):
                 # Demand ended: no frame is wanted until it returns, so a jump in media time across it is no input gap.
                 self._input_gaps.forget()
 
-            if self._grouping != "keyframe":
+            if not self._keyframes:
                 continue
 
             if first:
@@ -818,7 +847,7 @@ class FrameWriter(Generic[F]):
 
     # ------------------------------------------------------------------ one frame's turn
 
-    async def _take_turn(self, frame: F, *, gap: bool = False) -> FrameOutcome:
+    async def _take_turn(self, frame: F, *, gap: bool, deltas: bool) -> FrameOutcome:
         if self._closed:
             # The turn was handed over before close() ran but this frame had not started: it is part of the backlog.
             return FrameOutcome("dropped")
@@ -848,17 +877,17 @@ class FrameWriter(Generic[F]):
         self._key_opening = frame.key
 
         try:
-            return await self._write_into_gop(frame, gap)
+            return await self._write_into_gop(frame, gap=gap, deltas=deltas)
         finally:
             self._key_opening = False
 
     # ------------------------------------------------------------------ keyframe grouping
 
-    async def _write_into_gop(self, frame: F, gap: bool) -> FrameOutcome:
+    async def _write_into_gop(self, frame: F, *, gap: bool, deltas: bool) -> FrameOutcome:
         epoch = self._drop_epoch
 
         try:
-            return await self._map_into_gop(frame, epoch, gap)
+            return await self._map_into_gop(frame, epoch, gap=gap, deltas=deltas)
         except BaseException as error:
             if self._drop_epoch != epoch and not isinstance(error, asyncio.CancelledError):
                 # The backlog overflowed while this frame was in flight and its group was reset for it.
@@ -873,7 +902,7 @@ class FrameWriter(Generic[F]):
             self._need_keyframe()
             raise
 
-    async def _map_into_gop(self, frame: F, epoch: int, gap: bool) -> FrameOutcome:
+    async def _map_into_gop(self, frame: F, epoch: int, *, gap: bool, deltas: bool) -> FrameOutcome:
         if self._group is not None and self._group.closed:
             # The write slot ended the group when relay demand changed (before the demand watch may
             # have run): the GOP in progress cannot continue. A keyframe here is the recovery.
@@ -885,8 +914,13 @@ class FrameWriter(Generic[F]):
         stale = self._stale(frame)
         reset: int | None = None
 
+        if not deltas:
+            # Nothing depends on the frames lost: the open group stands. Deltas that come after a late keyframe do.
+            if stale:
+                self._recovering = True
+                self._need_keyframe()
         # A cancelled frame before this one is a discontinuity the caller did not flag.
-        if stale or frame.discontinuity or gap:
+        elif stale or frame.discontinuity or gap:
             # Whatever group is open depended on frames that will never be sent.
             reset = self._reset_group()
             self._recovering = True
@@ -904,6 +938,8 @@ class FrameWriter(Generic[F]):
         if frame.key:
             self._recovering = False
             self._dropping = False
+
+        if frame.key and (deltas or not self._joins_keys(frame)):
             previous = self._group.group_id if self._group is not None else None
             failure = await self._end_group()
 
@@ -965,6 +1001,11 @@ class FrameWriter(Generic[F]):
 
             # Held before the predicate runs, so a predicate that raises still has the group reset.
             self._group = group
+
+            if self._grouping == "auto":
+                start_us = _media_time_us(frame)
+                self._group_start_us = math.nan if start_us is None else start_us
+
             # The track moved to another generation while this keyframe opened its group on the old one,
             # and no keyframe waiting opens one there.
             if not _reaching(group) and not any(waiting.key for waiting, _ in self._backlog):
@@ -987,7 +1028,10 @@ class FrameWriter(Generic[F]):
             # No demand when the GOP started, or the group was lost: wait for the next keyframe.
             return FrameOutcome("skipped")
 
-        if self._stale(frame):
+        if frame.key:
+            # Joining opens nothing, so from here the open group itself says whether a demand change was recovered from.
+            self._key_opening = False
+        elif self._stale(frame):
             self._recovering = True
             reset = self._reset_group()
             self._need_keyframe()
@@ -1012,6 +1056,15 @@ class FrameWriter(Generic[F]):
             return FrameOutcome("dropped", group_id=group.group_id)
 
         return FrameOutcome("sent", group_id=group.group_id)
+
+    def _joins_keys(self, frame: F) -> bool:
+        """``"auto"``, before any delta: whether a keyframe joins the open group, which spans less than the duration."""
+        if not _reaching(self._group) or frame.discontinuity:
+            return False
+
+        time_us = _media_time_us(frame)
+        # Never, when either time is unknown: NaN compares false.
+        return time_us is not None and 0 <= time_us - self._group_start_us < self._group_duration_us
 
     def _reset_group(self, reason: BaseException | None = None) -> int | None:
         """Abort the open group, or the one a keyframe's write is FINning, and say which one it was."""
@@ -1110,7 +1163,10 @@ class FrameWriter(Generic[F]):
                 f'CAPRID_RELAY_FRAME_GROUPING_RATE: a FrameWriter with grouping="{self._grouping}" is sending '
                 f"{rate} groups a second, one per frame, which puts unnecessary load on the relay network. "
                 'For audio, use grouping="duration"'
-                + (" with a longer group_duration_us." if self._grouping == "duration" else "."),
+                + {
+                    "duration": " with a longer group_duration_us.",
+                    "auto": ", and give each frame its timestamp_us.",
+                }.get(self._grouping, "."),
                 RuntimeWarning,
                 stacklevel=stacklevel,
             )

@@ -14,7 +14,7 @@ uv add "caprid-moq-media[opus]"
 
 - **`CatalogService(track, document)`**: re-sends the MSF catalog on every relay subscription and retries failed sends while demand persists.
 - **`DocumentService(track)`**: re-sends a mutable document (such as an MSF `MediaTimeline` or telemetry snapshot) on each `update()` and on every new relay subscription.
-- **`FrameWriter(track)`**: maps encoded frames onto MOQT groups (one group per GOP by default, or 100 ms groups with `grouping="duration"` for audio), skips frames when there is no relay demand, drops waiting frames past `max_backlog`, and signals `keyframe_needed` / `on_keyframe_needed`.
+- **`FrameWriter(track)`**: maps encoded frames onto MOQT groups (one group per GOP for video, 100 ms groups for audio; pass `grouping="duration"` for audio to end each group without waiting for the next frame), skips frames when there is no relay demand, drops waiting frames past `max_backlog`, and signals `keyframe_needed` / `on_keyframe_needed`.
 
 ```python
 import asyncio
@@ -48,7 +48,7 @@ outcome = await writer.write(encoded_frame)
 
 Serve the catalog before gating encoding on `video_track.has_demand`: viewers subscribe to the catalog first, and only then subscribe to `video`. For manual GOP management without `FrameWriter`, see [Multi-object groups](pub-sub.md#multi-object-groups).
 
-For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced upstream—note that `max_backlog` defaults to `8` under keyframe grouping: if your pacing loop stalls and then bursts more than 8 frames to catch up, the writer drops the backlog and the open GOP and waits for the next keyframe. Advance your timer from `now` and skip missed ticks instead of bursting, raise `max_backlog` for multi-channel server publishers if needed, and monitor event-loop lag.
+For self-paced (synthetic or file-backed) publishers—live capture is already wall-clock paced upstream—note that `max_backlog` defaults to `8` for video: if your pacing loop stalls and then bursts more than 8 frames to catch up, the writer drops the backlog and the open GOP and waits for the next keyframe. Advance your timer from `now` and skip missed ticks instead of bursting, raise `max_backlog` for multi-channel server publishers if needed, and monitor event-loop lag.
 
 ## Subscribing to media
 
