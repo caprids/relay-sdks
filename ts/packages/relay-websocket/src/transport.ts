@@ -132,11 +132,15 @@ export class WebSocketTransport implements MoqtTransport {
       },
     );
 
-    this.incomingUnidirectionalStreams = this.#incoming(session.incomingUnidirectionalStreams, (stream) =>
-      recvReadable(stream, this.#mapFailure, this.#sessionEnd),
+    this.incomingUnidirectionalStreams = this.#incoming(
+      session.incomingUnidirectionalStreams,
+      (stream) => recvReadable(stream, this.#mapFailure, this.#sessionEnd),
+      (stream, reason) => stream.cancel(reason),
     );
-    this.incomingBidirectionalStreams = this.#incoming(session.incomingBidirectionalStreams, (stream) =>
-      bidirectional(stream, this.#mapFailure, this.#sessionEnd),
+    this.incomingBidirectionalStreams = this.#incoming(
+      session.incomingBidirectionalStreams,
+      (stream) => bidirectional(stream, this.#mapFailure, this.#sessionEnd),
+      (stream, reason) => Promise.all([stream.readable.cancel(reason), stream.writable.abort(reason)]),
     );
   }
 
@@ -206,10 +210,17 @@ export class WebSocketTransport implements MoqtTransport {
    * receive stream outstanding for the same reason (TA-19); this drains the whole queue, since every stream the peer
    * opens must appear, in order (TA-13).
    */
-  #incoming<Inner, Outer>(inner: ReadableStream<Inner>, wrap: (stream: Inner) => Outer): ReadableStream<Outer> {
+  #incoming<Inner, Outer>(
+    inner: ReadableStream<Inner>,
+    wrap: (stream: Inner) => Outer,
+    cancelOuter: (stream: Outer, reason: unknown) => unknown,
+  ): ReadableStream<Outer> {
     const reader = inner.getReader();
     let ended = false;
     let cancelled = false;
+    /** The reason the consumer cancelled the readable with, so a stream still arriving as it cancels can be cancelled
+     *  with the same reason rather than abandoned (TA-18). */
+    let cancelReason: unknown;
     /** Wrapped streams accepted from qmux ahead of the consumer, in arrival order; drained before the end (TA-13). */
     const buffered: Outer[] = [];
     /** Set once the inner queue ended: `true` for a clean end (close), `false` to error with the session error. */
@@ -255,17 +266,26 @@ export class WebSocketTransport implements MoqtTransport {
       reader
         .read()
         .then((result) => {
-          if (cancelled) return;
           if (result.done) {
+            if (cancelled) return;
             cleanEnd = true;
             deliver();
             return;
           }
+          let stream: Outer;
           try {
-            buffered.push(wrap(result.value));
+            stream = wrap(result.value);
           } catch {
             // `wrap` does not throw for the qmux stream halves this is called with.
+            return;
           }
+          if (cancelled) {
+            try {
+              Promise.resolve(cancelOuter(stream, cancelReason)).catch(() => {});
+            } catch {}
+            return;
+          }
+          buffered.push(stream);
           deliver();
           drain();
         })
@@ -293,7 +313,10 @@ export class WebSocketTransport implements MoqtTransport {
           });
         },
         cancel: async (reason) => {
+          cancelReason = reason;
           cancelled = true;
+          const held = buffered.splice(0);
+          await Promise.all(held.map((stream) => Promise.resolve(cancelOuter(stream, reason)).catch(() => {})));
           await reader.cancel(reason).catch(() => {});
         },
       },
