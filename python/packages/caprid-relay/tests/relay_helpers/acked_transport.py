@@ -72,6 +72,12 @@ class AckedTransport:
         async for stream in self._inner.incoming_bidirectional_streams():
             yield BidirectionalStream(readable=stream.readable, writable=AckedSend(stream.writable, self._request_gate))
 
+    @property
+    def protocol_id(self) -> object:
+        """The negotiated identifier the inner transport reports (TA-8), forwarded so the connecting layer's
+        check sees it rather than the default."""
+        return getattr(self._inner, "protocol_id", None)
+
     def incoming_unidirectional_streams(self) -> Any:
         return self._inner.incoming_unidirectional_streams()
 
