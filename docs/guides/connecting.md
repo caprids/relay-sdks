@@ -273,6 +273,29 @@ const subscriber = await connectSupervisedSubscriber({
 });
 ```
 
+In a browser, pass a `createTransport` that pins the SHA-256 hash of a short-lived (≤ 14 days) ECDSA self-signed certificate via `serverCertificateHashes` (see [Reproduce against a local relay](../../spec/relay-interop.md#reproduce-against-a-local-relay) for generating the certificate and hash):
+
+```ts
+import { connectSupervisedSubscriber } from '@caprid/relay';
+
+const hashHex = '0123...'; // 64 hex chars (SHA-256 digest of the DER-encoded certificate)
+const value = Uint8Array.from(hashHex.match(/../g)!, (byte) => Number.parseInt(byte, 16));
+
+const subscriber = await connectSupervisedSubscriber({
+  url: 'https://127.0.0.1:4443/org',
+  getToken,
+  createTransport: (url, protocols) => {
+    const transport = new WebTransport(url, {
+      protocols,
+      serverCertificateHashes: [{ algorithm: 'sha-256', value }],
+    });
+    return { transport, ready: transport.ready, framing: 'webtransport' };
+  },
+});
+```
+
+Browser `WebSocket` cannot pin a certificate at all: if you connect over `@caprid/relay-websocket` from a browser, the relay's TLS certificate must be trusted by the operating system or browser (for example, issued by a public CA or a locally installed CA).
+
 <!-- tab: Python -->
 
 ```python

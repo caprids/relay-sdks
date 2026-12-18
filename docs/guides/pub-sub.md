@@ -148,6 +148,8 @@ Track and group writers support three payload helpers:
 
 Await each `write()` before starting the next. A concurrent write on the same track fails immediately with `WRITE_PENDING` instead of growing an unbounded queue.
 
+Each `write()` creates its own group on its own stream, so separate writes can arrive out of order (for example, a small object overtaking a larger one written just before it). If order matters, sort by `groupId` / `objectId` (`group_id` / `object_id`) rather than arrival order, or put objects that must stay in order into one group with `openGroup()` / `open_group()`.
+
 ## Typed tracks
 
 Pair a track name with a `PayloadCodec` once using `defineTrack` / `define_track`, and pass that typed track to both publishers and subscribers so the value type flows end to end. `jsonCodec(parse)` / `json_codec(parse)` wraps any schema validator or parse function:

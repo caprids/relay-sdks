@@ -17,6 +17,7 @@ or media catalog.
 ## Install
 
 ```sh
+uv init --bare   # once, in a new directory
 uv add caprid-relay
 ```
 

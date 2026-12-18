@@ -174,8 +174,8 @@ versions speak which draft:
 
 | SDK | Version | MOQT draft |
 | --- | --- | --- |
-| `@caprid/relay` (`ts/`) | 0.1.0 to 0.9.0 | `moqt-22`, falling back to `moqt-20` |
-| `caprid-relay` (`python/`) | 0.1.0 to 0.7.2 | `moqt-22`, falling back to `moqt-20` |
+| `@caprid/relay` (`ts/`) | 0.1.0+ | `moqt-22`, falling back to `moqt-20` |
+| `caprid-relay` (`python/`) | 0.1.0+ | `moqt-22`, falling back to `moqt-20` |
 
 Publishers end a track with `PUBLISH_DONE`. For relay version floors, interop notes, and a
 reproducible local test, see [relay interoperability](spec/relay-interop.md).
