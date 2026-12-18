@@ -431,26 +431,37 @@ export class SupervisedTrack {
   #demandChanges(): AsyncIterableIterator<boolean> {
     const queue: boolean[] = [this.writer.hasDemand];
     let done = this.#closed;
-    let wake: (() => void) | undefined;
+    // Every pending `next()` caller's resolver, FIFO: a second concurrent `next()` no longer overwrites the first.
+    // Mirrors `write-slot.ts`'s `demandChanges()` iterator, which serves one waiter per change.
+    const waiting: ((result: IteratorResult<boolean>) => void)[] = [];
     const listener = (value: boolean | undefined) => {
-      if (value === undefined) done = true;
-      else queue.push(value);
-      wake?.();
+      if (done) return;
+      if (value === undefined) {
+        done = true;
+        for (const resolve of waiting.splice(0)) resolve({ done: true, value: undefined });
+        this.#demandListeners.delete(listener);
+      } else {
+        const resolve = waiting.shift();
+        if (resolve) resolve({ done: false, value });
+        else queue.push(value);
+      }
     };
     if (!done) this.#demandListeners.add(listener);
     const finish = (): IteratorResult<boolean> => {
       done = true;
       queue.length = 0;
       this.#demandListeners.delete(listener);
-      wake?.();
+      for (const resolve of waiting.splice(0)) resolve({ done: true, value: undefined });
       return { done: true, value: undefined };
     };
     const iterator: AsyncIterableIterator<boolean> = {
-      async next() {
-        while (queue.length === 0 && !done) await new Promise<void>((resolve) => (wake = resolve));
-        wake = undefined;
+      next() {
         const value = queue.shift();
-        return value === undefined ? finish() : { done: false, value };
+        if (value !== undefined) return Promise.resolve({ done: false, value });
+        if (done) return Promise.resolve({ done: true, value: undefined });
+        return new Promise((resolve) => {
+          waiting.push(resolve);
+        });
       },
       async return() {
         return finish();

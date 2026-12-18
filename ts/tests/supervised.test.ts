@@ -3372,6 +3372,75 @@ describe('rotation before the credential expires (#261)', () => {
   });
 });
 
+describe('a supervised track writer demandChanges() iterator under concurrent reads', () => {
+  async function start() {
+    const connections: FakePublisher[] = [];
+    const publisher = await superviseRelayPublisher(
+      async (options) => {
+        const fake = fakePublisher([...options.namespace]);
+        connections.push(fake);
+        return fake;
+      },
+      { url: 'https://relay.example.com/moq', namespace: ['room'], reconnect: fast },
+    );
+    cleanup.push(() => publisher.close());
+    return { publisher, connections };
+  }
+
+  async function withTrack(track = 'catalog') {
+    const { publisher, connections } = await start();
+    const writer = publisher.registerTrack({ track });
+    await until(() => publisher.status === 'live', 'live');
+    const fake = () => connections[0]!.tracks.get(track)!;
+    return { writer, fake };
+  }
+
+  it('serves every pending next() on one iterator, one value each, in arrival order', async () => {
+    const { writer, fake } = await withTrack();
+    const changes = writer.demandChanges();
+    expect((await changes.next()).value).toBe(false);
+    // Two pending next() calls on the same iterator: the second must not overwrite the first caller's resolver.
+    const first = changes.next();
+    const second = changes.next();
+    fake().setDemand(true);
+    expect(await first).toEqual({ done: false, value: true });
+    fake().setDemand(false);
+    expect(await second).toEqual({ done: false, value: false });
+    // A change with no pending reader queues, and a later next() takes it.
+    fake().setDemand(true);
+    expect((await changes.next()).value).toBe(true);
+    await changes.return?.();
+  });
+
+  it('resolves every pending next() at once with done when the track closes', async () => {
+    const { writer, fake } = await withTrack();
+    const changes = writer.demandChanges();
+    expect((await changes.next()).value).toBe(false);
+    fake().setDemand(true);
+    expect((await changes.next()).value).toBe(true);
+    const first = changes.next();
+    const second = changes.next();
+    writer.close();
+    expect(await first).toEqual({ done: true, value: undefined });
+    expect(await second).toEqual({ done: true, value: undefined });
+    // A further read returns done without resolving the listener.
+    expect(await changes.next()).toEqual({ done: true, value: undefined });
+  });
+
+  it('resolves every pending next() at once with done when return() is called', async () => {
+    const { writer, fake } = await withTrack();
+    const changes = writer.demandChanges();
+    expect((await changes.next()).value).toBe(false);
+    fake().setDemand(true);
+    expect((await changes.next()).value).toBe(true);
+    const first = changes.next();
+    const second = changes.next();
+    await changes.return?.();
+    expect(await first).toEqual({ done: true, value: undefined });
+    expect(await second).toEqual({ done: true, value: undefined });
+  });
+});
+
 describe('SupervisedSubscriber.catchUp', () => {
   async function start() {
     const connections: FakeSubscriber[] = [];
