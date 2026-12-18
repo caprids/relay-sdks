@@ -194,44 +194,107 @@ export class WebSocketTransport implements MoqtTransport {
     return new WebSocketSessionError(message, { cause: error, close });
   }
 
-  /** Streams the peer opens. The readable closes after a clean end and errors otherwise (TA-12), with no read pending. */
+  /**
+   * Streams the peer opens. Every stream the peer opened before the session ended is yielded, in arrival order, before
+   * the readable closes after a clean end or errors otherwise (TA-12, TA-13).
+   *
+   * `@moq/qmux`'s incoming-stream queue transfers ownership of a stream only in response to a read, and drops every
+   * un-pulled entry when the session ends — even on a clean close. So this drains that queue eagerly: it keeps a read
+   * of the inner queue outstanding at all times and buffers the wrapped streams the peer opened while the consumer had
+   * no read pending, so qmux accepts each one at once rather than leaving it pending. On the end, the buffered streams
+   * are yielded first, then the readable closes or errors. The same package's `recvReadable` keeps one read of a
+   * receive stream outstanding for the same reason (TA-19); this drains the whole queue, since every stream the peer
+   * opens must appear, in order (TA-13).
+   */
   #incoming<Inner, Outer>(inner: ReadableStream<Inner>, wrap: (stream: Inner) => Outer): ReadableStream<Outer> {
     const reader = inner.getReader();
+    let ended = false;
+    let cancelled = false;
+    /** Wrapped streams accepted from qmux ahead of the consumer, in arrival order; drained before the end (TA-13). */
+    const buffered: Outer[] = [];
+    /** Set once the inner queue ended: `true` for a clean end (close), `false` to error with the session error. */
+    let cleanEnd: boolean | undefined;
+    /** The error the inner queue rejected with, to report once the buffer has drained on an unclean end. */
+    let endError: unknown;
+    /** Resolves the pending pull once a stream is buffered or the inner queue ends. */
+    let demand: (() => void) | undefined;
+    let controller!: ReadableStreamDefaultController<Outer>;
+
+    const settleDemand = (): void => {
+      const waiting = demand;
+      demand = undefined;
+      waiting?.();
+    };
+    /** Close or error the readable once every buffered stream it still owed has been yielded (TA-13). */
+    const finish = (): void => {
+      if (ended || buffered.length > 0 || cleanEnd === undefined) return;
+      ended = true;
+      settleDemand();
+      try {
+        if (cleanEnd) controller.close();
+        else controller.error(this.#sessionError(endError));
+      } catch {}
+    };
+    /** Deliver one buffered stream to a waiting pull, then finish the readable if its end has been reached. */
+    const deliver = (): void => {
+      if (demand && buffered.length > 0) {
+        const stream = buffered.shift() as Outer;
+        try {
+          controller.enqueue(stream);
+        } catch {
+          // The readable was cancelled; the session is going with it.
+          return;
+        }
+        settleDemand();
+      }
+      if (buffered.length === 0 && cleanEnd !== undefined) finish();
+    };
+    /** Pulls the streams the peer opens from qmux as it opens them, buffering each so qmux accepts it at once and
+     *  drops none at session end. The inner queue ends with a `done` read on a clean close and rejects otherwise. */
+    const drain = (): void => {
+      reader
+        .read()
+        .then((result) => {
+          if (cancelled) return;
+          if (result.done) {
+            cleanEnd = true;
+            deliver();
+            return;
+          }
+          try {
+            buffered.push(wrap(result.value));
+          } catch {
+            // `wrap` does not throw for the qmux stream halves this is called with.
+          }
+          deliver();
+          drain();
+        })
+        .catch((error: unknown) => {
+          if (cancelled) return;
+          // The informative mapping notes `@moq/qmux` errors its incoming queues after a peer's application close too;
+          // the session end decides whether the readable closes (a clean end) or errors (TA-12).
+          endError = error;
+          cleanEnd = this.#cleanEnd;
+          deliver();
+        });
+    };
+
     return new ReadableStream<Outer>(
       {
-        start: (controller) => {
-          // Either throws once the readable already ended, which needs nothing more.
-          reader.closed.then(
-            () => {
-              try {
-                controller.close();
-              } catch {}
-            },
-            (error: unknown) => {
-              try {
-                // `@moq/qmux` errors its incoming queues after a peer's application close too.
-                if (this.#cleanEnd) controller.close();
-                else controller.error(this.#sessionError(error));
-              } catch {}
-            },
-          );
+        start: (started) => {
+          controller = started;
+          drain();
         },
-        pull: async (controller) => {
-          let result: ReadableStreamReadResult<Inner>;
-          try {
-            result = await reader.read();
-          } catch {
-            return; // `start` errors the readable as the inner one errors.
-          }
-          if (result.done) return;
-          try {
-            controller.enqueue(wrap(result.value));
-          } catch {
-            // The readable was cancelled while the stream arrived; the session is going with it.
-          }
+        pull() {
+          if (ended) return;
+          return new Promise<void>((resolve) => {
+            demand = resolve;
+            deliver();
+          });
         },
         cancel: async (reason) => {
-          await reader.cancel(reason);
+          cancelled = true;
+          await reader.cancel(reason).catch(() => {});
         },
       },
       { highWaterMark: 0 },
