@@ -1,9 +1,9 @@
 /** A `MoqtTransport` over one QMux-over-WebSocket dial (spec/transport-adapter.md, "Session lifetime"). */
 
 import type { BidirectionalStreamLike, MoqtSendStreamOptions, MoqtTransport } from '@caprid/moq-core';
-import { Session } from '@moq/qmux';
 import { type CloseInfo, isStreamError, WebSocketSessionError } from './errors.js';
-import { bidirectional, type MapFailure, recvReadable, type SessionEnd, sendWritable } from './streams.js';
+import { Session } from './qmux.js';
+import { bidirectional, type MapFailure, recvReadable, sendWritable } from './streams.js';
 
 /**
  * The QMux wire format every MOQT protocol is offered on. moq-relay pairs `moqt-18` and newer only with `qmux-01`
@@ -51,8 +51,6 @@ export class WebSocketTransport implements MoqtTransport {
   /** Set once the session ended by an application close from either end (TA-9). */
   #cleanEnd = false;
   readonly #fail: (error: WebSocketSessionError) => void;
-  /** Settles once the session is over, by either end, with the error a receive stream still open reports (TA-12). */
-  readonly #sessionEnd: SessionEnd;
 
   /**
    * @param url The `wss:` (or `ws:`) URL, path and query included: the relay reads both from the upgrade request.
@@ -88,16 +86,14 @@ export class WebSocketTransport implements MoqtTransport {
     };
 
     // Registered before any stream exists, so the session's end is known by the time a stream fails because of it.
-    this.#sessionEnd = session.closed.then(
+    session.closed.then(
       (info) => {
         this.#ended = true;
         this.#cleanEnd = true;
         if (!this.#closeRequested) this.#peerClose = { closeCode: info.closeCode ?? 0, reason: info.reason ?? '' };
-        return this.#sessionError(new Error('the session closed'));
       },
-      (error: unknown) => {
+      () => {
         this.#ended = true;
-        return this.#sessionError(error);
       },
     );
 
@@ -134,13 +130,13 @@ export class WebSocketTransport implements MoqtTransport {
 
     this.incomingUnidirectionalStreams = this.#incoming(
       session.incomingUnidirectionalStreams,
-      (stream) => recvReadable(stream, this.#mapFailure, this.#sessionEnd),
+      (stream) => recvReadable(stream, this.#mapFailure),
       (stream, reason) => stream.cancel(reason),
     );
     this.incomingBidirectionalStreams = this.#incoming(
       session.incomingBidirectionalStreams,
-      (stream) => bidirectional(stream, this.#mapFailure, this.#sessionEnd),
-      (stream, reason) => Promise.all([stream.readable.cancel(reason), stream.writable.abort(reason)]),
+      (stream) => bidirectional(stream, this.#mapFailure),
+      (stream, reason) => Promise.allSettled([stream.readable.cancel(reason), stream.writable.abort(reason)]),
     );
   }
 
@@ -162,7 +158,7 @@ export class WebSocketTransport implements MoqtTransport {
   async createBidirectionalStream(): Promise<BidirectionalStreamLike> {
     await this.ready;
     try {
-      return bidirectional(await this.#session.createBidirectionalStream(), this.#mapFailure, this.#sessionEnd);
+      return bidirectional(await this.#session.createBidirectionalStream(), this.#mapFailure);
     } catch (error) {
       throw this.#mapFailure(error);
     }
@@ -198,126 +194,45 @@ export class WebSocketTransport implements MoqtTransport {
     return new WebSocketSessionError(message, { cause: error, close });
   }
 
-  /**
-   * Streams the peer opens. Every stream the peer opened before the session ended is yielded, in arrival order, before
-   * the readable closes after a clean end or errors otherwise (TA-12, TA-13).
-   *
-   * `@moq/qmux`'s incoming-stream queue transfers ownership of a stream only in response to a read, and drops every
-   * un-pulled entry when the session ends — even on a clean close. So this drains that queue eagerly: it keeps a read
-   * of the inner queue outstanding at all times and buffers the wrapped streams the peer opened while the consumer had
-   * no read pending, so qmux accepts each one at once rather than leaving it pending. On the end, the buffered streams
-   * are yielded first, then the readable closes or errors. The same package's `recvReadable` keeps one read of a
-   * receive stream outstanding for the same reason (TA-19); this drains the whole queue, since every stream the peer
-   * opens must appear, in order (TA-13).
-   */
+  /** Leave unclaimed streams in QMux's credit-bounded queue, including through session end (TA-12/13). */
   #incoming<Inner, Outer>(
     inner: ReadableStream<Inner>,
     wrap: (stream: Inner) => Outer,
-    cancelOuter: (stream: Outer, reason: unknown) => unknown,
+    discard: (stream: Outer, reason: unknown) => Promise<unknown>,
   ): ReadableStream<Outer> {
     const reader = inner.getReader();
-    let ended = false;
     let cancelled = false;
-    /** The reason the consumer cancelled the readable with, so a stream still arriving as it cancels can be cancelled
-     *  with the same reason rather than abandoned (TA-18). */
     let cancelReason: unknown;
-    /** Wrapped streams accepted from qmux ahead of the consumer, in arrival order; drained before the end (TA-13). */
-    const buffered: Outer[] = [];
-    /** Set once the inner queue ended: `true` for a clean end (close), `false` to error with the session error. */
-    let cleanEnd: boolean | undefined;
-    /** The error the inner queue rejected with, to report once the buffer has drained on an unclean end. */
-    let endError: unknown;
-    /** Resolves the pending pull once a stream is buffered or the inner queue ends. */
-    let demand: (() => void) | undefined;
-    let controller!: ReadableStreamDefaultController<Outer>;
-
-    const settleDemand = (): void => {
-      const waiting = demand;
-      demand = undefined;
-      waiting?.();
-    };
-    /** Close or error the readable once every buffered stream it still owed has been yielded (TA-13). */
-    const finish = (): void => {
-      if (ended || buffered.length > 0 || cleanEnd === undefined) return;
-      ended = true;
-      settleDemand();
-      try {
-        if (cleanEnd) controller.close();
-        else controller.error(this.#sessionError(endError));
-      } catch {}
-    };
-    /** Deliver one buffered stream to a waiting pull, then finish the readable if its end has been reached. */
-    const deliver = (): void => {
-      if (demand && buffered.length > 0) {
-        const stream = buffered.shift() as Outer;
-        try {
-          controller.enqueue(stream);
-        } catch {
-          // The readable was cancelled; the session is going with it.
-          return;
-        }
-        settleDemand();
-      }
-      if (buffered.length === 0 && cleanEnd !== undefined) finish();
-    };
-    /** Pulls the streams the peer opens from qmux as it opens them, buffering each so qmux accepts it at once and
-     *  drops none at session end. The inner queue ends with a `done` read on a clean close and rejects otherwise. */
-    const drain = (): void => {
-      reader
-        .read()
-        .then((result) => {
-          if (result.done) {
-            if (cancelled) return;
-            cleanEnd = true;
-            deliver();
-            return;
-          }
-          let stream: Outer;
-          try {
-            stream = wrap(result.value);
-          } catch {
-            // `wrap` does not throw for the qmux stream halves this is called with.
-            return;
-          }
-          if (cancelled) {
-            try {
-              Promise.resolve(cancelOuter(stream, cancelReason)).catch(() => {});
-            } catch {}
-            return;
-          }
-          buffered.push(stream);
-          deliver();
-          drain();
-        })
-        .catch((error: unknown) => {
-          if (cancelled) return;
-          // The informative mapping notes `@moq/qmux` errors its incoming queues after a peer's application close too;
-          // the session end decides whether the readable closes (a clean end) or errors (TA-12).
-          endError = error;
-          cleanEnd = this.#cleanEnd;
-          deliver();
-        });
-    };
-
+    let pending: Promise<void> | undefined;
     return new ReadableStream<Outer>(
       {
-        start: (started) => {
-          controller = started;
-          drain();
+        start: (controller) => {
+          // The final read can settle in the same turn as reader.closed. Forward its value first.
+          const finish = async (error?: unknown) => {
+            await pending;
+            if (cancelled) return;
+            // QMux can error its queues even on a peer application close.
+            if (this.#cleanEnd || error === undefined) controller.close();
+            else controller.error(this.#sessionError(error));
+          };
+          reader.closed.then(() => finish(), finish).catch((error) => controller.error(error));
         },
-        pull() {
-          if (ended) return;
-          return new Promise<void>((resolve) => {
-            demand = resolve;
-            deliver();
-          });
+        pull(controller) {
+          pending = reader.read().then(
+            async (result) => {
+              if (result.done) return;
+              const stream = wrap(result.value);
+              if (cancelled) await discard(stream, cancelReason);
+              else controller.enqueue(stream);
+            },
+            () => {},
+          ); // reader.closed reports session errors after the last delivery.
+          return pending;
         },
-        cancel: async (reason) => {
-          cancelReason = reason;
+        async cancel(reason) {
           cancelled = true;
-          const held = buffered.splice(0);
-          await Promise.all(held.map((stream) => Promise.resolve(cancelOuter(stream, reason)).catch(() => {})));
-          await reader.cancel(reason).catch(() => {});
+          cancelReason = reason;
+          await Promise.allSettled([reader.cancel(reason), pending]);
         },
       },
       { highWaterMark: 0 },

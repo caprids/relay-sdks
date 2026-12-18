@@ -21,7 +21,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json && esbuild src/qmux.ts --bundle --format=esm --target=es2022 --sourcemap --outfile=dist/qmux.js --banner:js=\"/*! @moq/qmux (modified for Relay #713) and @moq/clock, Apache-2.0, https://github.com/moq-dev/moq */\""
   },
   "dependencies": {
     "@moq/qmux": "0.4.0",
