@@ -6,6 +6,12 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: `register_track` on both plain and supervised publishers and `want` on supervised
+  subscribers now raise `TypeError` for a directly constructed `TypedTrack` whose name is empty or
+  not a string. Previously, a supervised publisher could return a writer that kept raising
+  `RECONNECTING` even on a live connection. `subscribe`, `subscribe_events`, `subscribe_switchable`
+  and `define_track` already rejected invalid names.
+
 ## 0.10.0
 
 > **Upgrading:** a `FrameWriter` created without a `grouping` now sends audio in 100 ms groups instead of one group

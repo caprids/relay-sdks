@@ -336,7 +336,7 @@ class _WantSurface:
             raise TypeError("generations must be a bool")
         if generations:
             namespace_fields((*fields_, "x"))
-        name = track_name(track) if typed is None else typed.name
+        name = track_name(track) if typed is None else track_name(typed.name)
         if parameters is not None and not isinstance(parameters, MessageParameters):
             raise TypeError("parameters must be MessageParameters")
         if stale_after is not None:

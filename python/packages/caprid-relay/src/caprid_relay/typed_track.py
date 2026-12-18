@@ -329,9 +329,13 @@ def _value_delivery(
 
 
 def _typed_name(track: object) -> tuple[str, TypedTrack[Any] | None]:
-    """The track name a call admits, and the typed track when it was given one."""
+    """The track name a call admits, and the typed track when it was given one.
+
+    A ``TypedTrack`` is a public frozen dataclass, so the name is rechecked: a directly constructed one
+    with an invalid name is rejected the same way a plain invalid name is, at every entry point.
+    """
     if isinstance(track, TypedTrack):
-        return track.name, track
+        return track_name(track.name), track
     return track_name(track), None
 
 
