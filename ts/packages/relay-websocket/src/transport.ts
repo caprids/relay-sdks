@@ -222,7 +222,7 @@ export class WebSocketTransport implements MoqtTransport {
             async (result) => {
               if (result.done) return;
               const stream = wrap(result.value);
-              if (cancelled) await discard(stream, cancelReason);
+              if (cancelled) await discard(stream, cancelReason).catch(() => {});
               else controller.enqueue(stream);
             },
             () => {},
