@@ -240,6 +240,12 @@ class ServerRequestIdTransport:
         await self._inner.wait_closed()
 
     @property
+    def protocol_id(self) -> object:
+        """The negotiated identifier the inner transport reports (TA-8), forwarded so the connecting layer's
+        check sees it rather than the default."""
+        return getattr(self._inner, "protocol_id", None)
+
+    @property
     def ended(self) -> bool:
         return transport_ended(self._inner)
 
