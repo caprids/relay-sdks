@@ -6,6 +6,15 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: a `TypedTrack` constructed directly with an invalid name (empty string or a
+  non-string) is now rejected at `register_track`, `subscribe`, `subscribe_events`,
+  `subscribe_switchable` and `want`, the same as a plain invalid track name. The SDK's `_typed_name`
+  helper returned a `TypedTrack`'s name without rechecking it, so the publish-side entry points and
+  `want` accepted an invalid name while the same value passed as a plain string raised `TypeError`.
+  On a supervised publisher an invalid name was swallowed into a writer that raised `RECONNECTING`
+  forever on a live connection, with no diagnostic. A `TypedTrack` from `define_track` was always
+  checked and is unaffected.
+
 ## 0.10.0
 
 > **Upgrading:** a `FrameWriter` created without a `grouping` now sends audio in 100 ms groups instead of one group

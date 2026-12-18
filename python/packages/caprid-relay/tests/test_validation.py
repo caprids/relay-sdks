@@ -21,8 +21,10 @@ from caprid_relay import (
     RelayError,
     RelayPublisher,
     RelaySubscriber,
+    TypedTrack,
     connect_relay_publisher,
     connect_relay_subscriber,
+    json_codec,
     room_endpoint,
 )
 from caprid_relay._validation import (
@@ -237,6 +239,15 @@ class TestTrackNameVectors:
             with pytest.raises(ERROR_CLASS[case["error"]]):
                 publisher.register_track(case["track"])
         assert publisher.register_track("events").closed is False
+
+    @pytest.mark.parametrize("case", rejected(VECTORS["trackNames"]), ids=case_id)
+    async def test_rejected_by_register_track_when_wrapped_in_a_typed_track(self, cleanup: Cleanup, case: Case) -> None:
+        # A TypedTrack is a public frozen dataclass, so it can be built by hand with an invalid name;
+        # register_track must recheck the name, as the plain-string path does (issue #633's validation gap).
+        publisher = await connect_hub_publisher(cleanup)
+        with pytest.raises(ERROR_CLASS[case["error"]]):
+            publisher.register_track(TypedTrack(name=case["track"], codec=json_codec()))
+        assert publisher.register_track(TypedTrack(name="events", codec=json_codec())).closed is False
 
 
 class TestArgumentsBeforeState:
