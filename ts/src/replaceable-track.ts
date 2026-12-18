@@ -1,4 +1,5 @@
 import { MAX_TIMEOUT_MS } from './connect-session.js';
+import { RelayError } from './errors.js';
 import {
   createFrameWriter,
   type Frame,
@@ -260,7 +261,7 @@ export function createReplaceableTrack<F extends Frame = Frame>(
     throw error;
   }
 
-  const closedError = () => new Error('The replaceable track is closed');
+  const closedError = () => new RelayError('CLOSED', 'The replaceable track is closed', 'waiting-for-demand');
 
   return {
     get track() {
