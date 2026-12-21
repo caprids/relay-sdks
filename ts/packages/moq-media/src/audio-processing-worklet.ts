@@ -141,7 +141,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
   const resolution = precise ? 0 : 1;
   const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
 
-  /** A kernel with its frame buffering: input and reference fill a frame, output drains a delay line. */
+  /** A kernel with its frame buffering: input and reference fill a frame, output retains its unplayed tail. */
   interface Running {
     kernel: AudioKernel;
     input: Float32Array;
@@ -150,10 +150,8 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
     referenced: boolean;
     output: Float32Array;
     filled: number;
-    /** The delay line: `delay` zeros at the start, then each processed frame, read one quantum at a time. */
-    line: Float32Array;
-    head: number;
-    held: number;
+    /** Until the first active render, the reported delay is based on the last known quantum. */
+    started: boolean;
     delay: number;
   }
 
@@ -250,9 +248,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
         referenced: false,
         output: new Float32Array(size),
         filled: 0,
-        line: new Float32Array(delay + size + this.quantum),
-        head: 0,
-        held: delay,
+        started: false,
         delay,
       };
       this.state = 'active';
@@ -280,8 +276,20 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
     /** Run `frames` samples of `input` through the kernel into `output`; false when the kernel threw. */
     run(running: Running, input: Float32Array | undefined, reference: Float32Array | undefined, output: Float32Array) {
       const frames = output.length;
-      const { kernel, line } = running;
+      const { kernel } = running;
       const size = kernel.frameSize;
+      if (!running.started) {
+        running.delay = size - gcd(size, frames);
+        running.started = true;
+      }
+      // Of the delayed samples, `filled` are still in the input. The rest are the previous output's tail
+      // (initially zeros). Since delay < size, this tail always drains before the next frame completes.
+      const tail = running.delay - running.filled;
+      let written = 0;
+      while (written < tail && written < frames) {
+        output[written] = running.output[size - tail + written] as number;
+        written++;
+      }
       let spent = 0;
       for (let offset = 0; offset < frames; ) {
         const count = Math.min(frames - offset, size - running.filled);
@@ -306,19 +314,17 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
         this.timed++;
         this.blocks++;
         this.processedFrames += size;
-        // Append the frame after what the line holds.
-        for (let index = 0; index < size; index++) {
-          line[(running.head + running.held + index) % line.length] = running.output[index] as number;
+        // Play as much as fits directly, leaving only the last frame's tail for the next quantum.
+        for (let index = 0; index < size && written < frames; index++) {
+          output[written++] = running.output[index] as number;
         }
-        running.held += size;
       }
-      // Never short when the quantum keeps its length; if it changed, the gap plays as silence.
-      const available = Math.min(frames, running.held);
-      for (let index = 0; index < available; index++)
-        output[index] = line[(running.head + index) % line.length] as number;
-      output.fill(0, available);
-      running.head = (running.head + available) % line.length;
-      running.held -= available;
+      // A changed quantum can leave more input unfinished than before. Cover only the shortfall with
+      // silence and retain the resulting delay: shortening it would discard queued audio.
+      if (written < frames) {
+        output.fill(0, written);
+        running.delay += frames - written;
+      }
       // Date.now() reads whole milliseconds: a quantum counts only when it surely took longer than it lasts.
       if (((spent - resolution) * sampleRate) / 1000 > frames) this.overruns++;
     }
@@ -368,6 +374,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
       const reference = inputs[1]?.[0];
       if (reference) this.referenceFrames += frames;
       const running = this.running;
+      const delay = running?.delay;
       let passed = !running;
       if (running) {
         try {
@@ -386,7 +393,7 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
       for (let channel = 1; channel < channels.length; channel++) (channels[channel] as Float32Array).set(output);
       this.frames += frames;
       this.sinceReport += frames;
-      if (this.sinceReport >= this.reportFrames) this.report();
+      if (this.sinceReport >= this.reportFrames || running?.delay !== delay) this.report();
       return true;
     }
   }

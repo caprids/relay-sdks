@@ -551,9 +551,11 @@ the same processing runs in every engine with Web Audio worklets:
   Chromium (153) cannot post a compiled `WebAssembly.Module` to a worklet (the port's
   `messageerror` fires), and it compiles asynchronously so a quantum does not stall.
 - **Frames.** A kernel processes fixed frames of `frameSize` samples. The processor fills them from
-  the 128-frame render quanta and delays its output by `frameSize − gcd(frameSize, quantum)`
-  samples, the most the processed audio can fall behind: 640 for 768-sample frames, 448 for 480.
-  `latencyUs` is that plus the kernel's own `latencyFrames`; 0 when off. Add it to the source
+  render quanta and delays its output by `frameSize − gcd(frameSize, quantum)` samples, the most
+  the processed audio can fall behind at a fixed quantum. At the default 128 samples, that's 640
+  for 768-sample frames, 448 for 480. Until the first render the processor assumes 128. If the
+  quantum changes midstream, it preserves queued audio and adds silence only for any shortfall.
+  `latencyUs` reflects the actual buffering plus the kernel's own `latencyFrames`; 0 when off. Add it to the source
   timeline's `captureLatencyUs`, or audio is stamped late by it.
 - **Switching.** `setMode` switches between `off` and the engines while audio flows. The output
   jumps by the change in delay, a gap or a skip of up to a few tens of milliseconds, so it is for a

@@ -20,7 +20,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // A fake Web Audio graph that runs the processor's real worklet source and each engine's real kernel module: the
-// context renders 128-frame quanta through the node, with what the test puts on its microphone and reference inputs,
+// context renders configurable quanta through the node, with what the test puts on its microphone and reference inputs,
 // and ports deliver messages synchronously.
 const RATE = 48_000;
 const QUANTUM = 128;
@@ -62,6 +62,8 @@ let node: FakeWorkletNode;
 class FakeWorkletNode {
   processor: ProcessorInstance;
   alive = true;
+  quantum = QUANTUM;
+  latencyFrames = 0;
   options: { numberOfInputs: number; outputChannelCount: number[]; channelCount: number };
   connections: unknown[][] = [];
   connect = vi.fn((...args: unknown[]) => this.connections.push(args));
@@ -77,17 +79,21 @@ class FakeWorkletNode {
       postMessage: (message) => this.processor.port.onmessage?.({ data: message }),
       close: vi.fn(),
     };
-    this.processor.port.postMessage = (message) => this.port.onmessage?.({ data: message });
+    this.processor.port.postMessage = (message) => {
+      this.latencyFrames = (message as { latencyFrames: number }).latencyFrames;
+      this.port.onmessage?.({ data: message });
+    };
     node = this;
   }
   /** Render `input` (and `reference`, when given) through the processor, quantum by quantum; returns the output. */
   render(input: Float32Array | null, reference?: Float32Array, frames = input?.length ?? 0): Float32Array {
     const out = new Float32Array(frames);
-    for (let at = 0; at + QUANTUM <= frames; at += QUANTUM) {
-      const channel = new Float32Array(QUANTUM);
+    const { quantum } = this;
+    for (let at = 0; at + quantum <= frames; at += quantum) {
+      const channel = new Float32Array(quantum);
       const inputs = [
-        input ? [input.slice(at, at + QUANTUM)] : [],
-        reference ? [reference.slice(at, at + QUANTUM)] : [],
+        input ? [input.slice(at, at + quantum)] : [],
+        reference ? [reference.slice(at, at + quantum)] : [],
       ];
       this.alive = this.processor.process(inputs, [[channel]]);
       out.set(channel, at);
@@ -201,6 +207,62 @@ describe('createAudioProcessor', () => {
     expect(output[639]).toBe(0);
     expect(output[640]).toBeCloseTo((input[0] as number) * 0.5, 6);
     expect(processor.latencyUs).toBe(Math.round(((640 + 890) * 1e6) / RATE));
+  });
+
+  it.each([
+    // Kernel size, render quantum, expected buffering delay (size − gcd(size, quantum)).
+    [256, 128, 128],
+    [256, 512, 0],
+    [256, 1024, 0],
+    [480, 128, 448],
+    [480, 512, 448],
+    [480, 1024, 448],
+    [768, 128, 640],
+    [768, 512, 512],
+    [768, 1024, 512],
+  ])(
+    'preserves samples when a %i-frame kernel starts before the first %i-frame render',
+    async (frameSize, quantum, delay) => {
+      const processor = await create({ engines: [scaleEngine({ frameSize, latencyFrames: 10 })] });
+      await processor.setMode('scale');
+      node.quantum = quantum;
+      const input = ramp(quantum * 16);
+      const output = node.render(input);
+      const expected = new Float32Array(input.length);
+      expected.set(
+        input.subarray(0, input.length - delay).map((sample) => sample * 0.5),
+        delay,
+      );
+      expect(output.findIndex((sample, i) => sample !== expected[i])).toBe(-1);
+      expect(node.latencyFrames).toBe(delay + 10);
+      expect(processor.latencyUs).toBe(Math.round(((delay + 10) * 1e6) / RATE));
+    },
+  );
+
+  it('keeps queued output and partial input across quantum changes and reports any extra silence immediately', async () => {
+    const processor = await create({
+      engines: [scaleEngine({ frameSize: 768, latencyFrames: 10 })],
+      reportIntervalMs: 1000,
+    });
+    await processor.setMode('scale');
+    const input = ramp(1024 + 384 + 4096);
+    node.quantum = 512;
+    const first = node.render(input.slice(0, 1024));
+    expect(node.latencyFrames).toBe(512 + 10);
+    // 256 samples remain queued and 256 are in the next input frame. Three short quanta exhaust
+    // the queue before the next frame completes, requiring 128 more samples of delay.
+    node.quantum = 128;
+    const short = node.render(input.slice(1024, 1408));
+    expect(node.latencyFrames).toBe(640 + 10);
+    node.quantum = 1024;
+    const large = node.render(input.slice(1408));
+    const scaled = input.map((sample) => sample * 0.5);
+    expect(first.slice(0, 512)).toEqual(new Float32Array(512));
+    expect(first.slice(512)).toEqual(scaled.slice(0, 512));
+    expect(short.slice(0, 256)).toEqual(scaled.slice(512, 768));
+    expect(short.slice(256)).toEqual(new Float32Array(128));
+    expect(large).toEqual(scaled.slice(768, 768 + large.length));
+    expect(node.latencyFrames).toBe(640 + 10);
   });
 
   it('hands the kernel the reference only while something feeds the reference input', async () => {
