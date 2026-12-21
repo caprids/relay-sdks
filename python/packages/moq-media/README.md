@@ -6,6 +6,7 @@ connection. The one encoder, `moq_media.opus`, needs the `opus` extra (see [Opus
 `import moq_media` never loads it.
 
 ```sh
+uv init --bare   # once, in a new directory
 uv add caprid-moq-media
 ```
 

@@ -37,12 +37,13 @@ from caprid_relay import (
     WantHandlers,
     connect_relay_publisher,
     connect_relay_subscriber,
+    connect_supervised_publisher,
     define_track,
     json_codec,
 )
 from caprid_relay.media import LatestValueReader, LatestValueStats, TypedDocumentService
 from caprid_relay.supervised_subscriber import _supervise_relay_subscriber
-from caprid_relay.typed_track import _value_delivery
+from caprid_relay.typed_track import _typed_name, _value_delivery
 from moq_core import MoqtObject
 
 NAMESPACE = ["testing", "typed"]
@@ -161,6 +162,87 @@ class TestDefinitions:
             json_codec("nope")  # ty: ignore[invalid-argument-type]
         with pytest.raises(TypeError, match="track name"):
             define_track(1, json_codec())  # ty: ignore[invalid-argument-type]
+
+
+class TestTypedNameValidation:
+    """A directly constructed ``TypedTrack`` is rechecked at every entry point (issue #633's gap).
+
+    ``TypedTrack`` is a public frozen dataclass, so a hand-built one with an invalid name must be rejected by
+    ``register_track`` (both publishers) and ``want`` the same way a plain invalid name is, rather than registered
+    as a dead track or swallowed into a silent ``RECONNECTING``.
+    """
+
+    def test_typed_name_rechecks_a_typed_tracks_name(self) -> None:
+        assert _typed_name("chat") == ("chat", None)
+        track = TypedTrack(name="chat", codec=json_codec())
+        name, typed = _typed_name(track)
+        assert name == "chat" and typed is track
+        for invalid in ("", 1, None, ["events"]):
+            with pytest.raises(TypeError, match="track name"):
+                _typed_name(TypedTrack(name=invalid, codec=json_codec()))  # ty: ignore[invalid-argument-type]
+            with pytest.raises(TypeError, match="track name"):
+                _typed_name(invalid)
+
+    async def test_register_track_rejects_an_empty_name_typed_track(self, cleanup: Cleanup) -> None:
+        publisher, _ = await connect_hub(cleanup)
+        with pytest.raises(TypeError, match="track name"):
+            publisher.register_track(TypedTrack(name="", codec=json_codec()))
+        # A non-string name carries the same rule: the plain path raises, the typed path must too.
+        with pytest.raises(TypeError, match="track name"):
+            publisher.register_track(TypedTrack(name=123, codec=json_codec()))  # ty: ignore[invalid-argument-type]
+        # The publisher is still usable, and a valid typed track registers as before (no regression).
+        assert publisher.register_track(ChatTrack).name == "chat"
+
+    async def test_supervised_register_track_rejects_an_invalid_name_typed_track(self, cleanup: Cleanup) -> None:
+        hub = create_relay_hub()
+        cleanup.append(hub.destroy)
+        publisher = await connect_supervised_publisher(
+            URL, namespace=NAMESPACE, generations=False, create_transport=hub.connect_publisher
+        )
+        cleanup.append(publisher.close)
+        # On the supervised path an unvalidated name used to be swallowed into a dead writer that raised
+        # RECONNECTING forever; it is now a synchronous TypeError, before any generation is touched.
+        with pytest.raises(TypeError, match="track name"):
+            publisher.register_track(TypedTrack(name="", codec=json_codec()))
+        with pytest.raises(TypeError, match="track name"):
+            publisher.register_track(TypedTrack(name=123, codec=json_codec()))  # ty: ignore[invalid-argument-type]
+        assert publisher.register_track(ChatTrack).name == "chat"
+
+    async def test_want_rejects_an_invalid_name_typed_track_synchronously(self) -> None:
+        connections: list[FakeSubscriber] = []
+
+        async def connect(_attempt: CancellationToken) -> Any:
+            fake = FakeSubscriber()
+            connections.append(fake)
+            return fake
+
+        subscriber = await _supervise_relay_subscriber(
+            connect, reconnect=SupervisionBackoff(initial_delay=0, max_delay=0)
+        )
+        try:
+            # The argument check is synchronous, before the want loop runs: an invalid name never reaches the wire.
+            with pytest.raises(TypeError, match="track name"):
+                subscriber.want(  # ty: ignore[no-matching-overload]
+                    "chat", ["room"], TypedTrack(name="", codec=json_codec()), WantHandlers()
+                )
+            # A non-string name is rejected the same way, synchronously.
+            bad = TypedTrack(name=123, codec=json_codec())  # ty: ignore[invalid-argument-type]
+            with pytest.raises(TypeError, match="track name"):
+                subscriber.want("chat", ["room"], bad, WantHandlers())  # ty: ignore[no-matching-overload]
+            # No subscribe was attempted: the want never registered nor ran.
+            assert connections[0].subscriptions == []
+        finally:
+            subscriber.close()
+
+    async def test_subscriber_entry_points_still_reject_an_invalid_name_typed_track(self, cleanup: Cleanup) -> None:
+        # The subscribe side was already safe (``_admit`` rechecks the resolved name); the fix keeps it so.
+        _, subscriber = await connect_hub(cleanup)
+        with pytest.raises(TypeError, match="track name"):
+            subscriber.subscribe(NAMESPACE, TypedTrack(name="", codec=json_codec()))
+        with pytest.raises(TypeError, match="track name"):
+            subscriber.subscribe(NAMESPACE, TypedTrack(name=123, codec=json_codec()))  # ty: ignore[invalid-argument-type]
+        # A valid typed track still subscribes (no regression in the recheck).
+        subscriber.subscribe(NAMESPACE, ChatTrack)
 
 
 class TestPublishAndSubscribe:

@@ -8,3 +8,5 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - '@moq/clock@0.22.0'
   - '@moq/qmux@0.4.0'
+patchedDependencies:
+  '@moq/qmux@0.4.0': patches/@moq__qmux@0.4.0.patch

@@ -15,9 +15,6 @@ import { isStreamError, resetReason } from './errors.js';
 /** Turns an error `@moq/qmux` raised on a stream into the one the contract wants (TA-22). */
 export type MapFailure = (error: unknown) => unknown;
 
-/** Settles, with the error to report, once the session is over (TA-12). */
-export type SessionEnd = Promise<unknown>;
-
 /** A writable over `inner`, one of `@moq/qmux`'s send streams. */
 export function sendWritable(inner: WritableStream<Uint8Array>, mapFailure: MapFailure): WritableStream<Uint8Array> {
   const writer = inner.getWriter();
@@ -91,14 +88,10 @@ function errorOf(promise: Promise<unknown>): Promise<unknown> {
  * A readable over `inner`, one of `@moq/qmux`'s receive streams. It keeps one read of the inner stream outstanding, so a
  * peer reset (TA-19) lands without a read pending: `@moq/qmux` reports one only to a read, after the bytes before it.
  * That holds at most one chunk ahead of the application, which the flow control window already counts as delivered.
- * The session's end errors the readable at once, a chunk held ahead or not (TA-12). Cancelling sends STOP_SENDING with
- * the reason's code and ends the readable (TA-18).
+ * QMux errors unfinished receive halves on session end (TA-12), but retains bytes through FIN (TA-13).
+ * Cancelling sends STOP_SENDING with the reason's code and ends the readable (TA-18).
  */
-export function recvReadable(
-  inner: ReadableStream<Uint8Array>,
-  mapFailure: MapFailure,
-  sessionEnd: SessionEnd,
-): ReadableStream<Uint8Array> {
+export function recvReadable(inner: ReadableStream<Uint8Array>, mapFailure: MapFailure): ReadableStream<Uint8Array> {
   const reader = inner.getReader();
   let ended = false;
   let buffered: Uint8Array | undefined;
@@ -147,7 +140,7 @@ export function recvReadable(
       start(started) {
         controller = started;
         readAhead();
-        sessionEnd.then(fail);
+        reader.closed.catch(fail);
       },
       pull() {
         if (ended) return;
@@ -171,10 +164,9 @@ export function recvReadable(
 export function bidirectional(
   stream: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> },
   mapFailure: MapFailure,
-  sessionEnd: SessionEnd,
 ): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
   return {
-    readable: recvReadable(stream.readable, mapFailure, sessionEnd),
+    readable: recvReadable(stream.readable, mapFailure),
     writable: sendWritable(stream.writable, mapFailure),
   };
 }

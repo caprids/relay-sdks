@@ -1,9 +1,9 @@
 /** A `MoqtTransport` over one QMux-over-WebSocket dial (spec/transport-adapter.md, "Session lifetime"). */
 
 import type { BidirectionalStreamLike, MoqtSendStreamOptions, MoqtTransport } from '@caprid/moq-core';
-import { Session } from '@moq/qmux';
 import { type CloseInfo, isStreamError, WebSocketSessionError } from './errors.js';
-import { bidirectional, type MapFailure, recvReadable, type SessionEnd, sendWritable } from './streams.js';
+import { Session } from './qmux.js';
+import { bidirectional, type MapFailure, recvReadable, sendWritable } from './streams.js';
 
 /**
  * The QMux wire format every MOQT protocol is offered on. moq-relay pairs `moqt-18` and newer only with `qmux-01`
@@ -51,8 +51,6 @@ export class WebSocketTransport implements MoqtTransport {
   /** Set once the session ended by an application close from either end (TA-9). */
   #cleanEnd = false;
   readonly #fail: (error: WebSocketSessionError) => void;
-  /** Settles once the session is over, by either end, with the error a receive stream still open reports (TA-12). */
-  readonly #sessionEnd: SessionEnd;
 
   /**
    * @param url The `wss:` (or `ws:`) URL, path and query included: the relay reads both from the upgrade request.
@@ -88,16 +86,14 @@ export class WebSocketTransport implements MoqtTransport {
     };
 
     // Registered before any stream exists, so the session's end is known by the time a stream fails because of it.
-    this.#sessionEnd = session.closed.then(
+    session.closed.then(
       (info) => {
         this.#ended = true;
         this.#cleanEnd = true;
         if (!this.#closeRequested) this.#peerClose = { closeCode: info.closeCode ?? 0, reason: info.reason ?? '' };
-        return this.#sessionError(new Error('the session closed'));
       },
-      (error: unknown) => {
+      () => {
         this.#ended = true;
-        return this.#sessionError(error);
       },
     );
 
@@ -132,11 +128,15 @@ export class WebSocketTransport implements MoqtTransport {
       },
     );
 
-    this.incomingUnidirectionalStreams = this.#incoming(session.incomingUnidirectionalStreams, (stream) =>
-      recvReadable(stream, this.#mapFailure, this.#sessionEnd),
+    this.incomingUnidirectionalStreams = this.#incoming(
+      session.incomingUnidirectionalStreams,
+      (stream) => recvReadable(stream, this.#mapFailure),
+      (stream, reason) => stream.cancel(reason),
     );
-    this.incomingBidirectionalStreams = this.#incoming(session.incomingBidirectionalStreams, (stream) =>
-      bidirectional(stream, this.#mapFailure, this.#sessionEnd),
+    this.incomingBidirectionalStreams = this.#incoming(
+      session.incomingBidirectionalStreams,
+      (stream) => bidirectional(stream, this.#mapFailure),
+      (stream, reason) => Promise.allSettled([stream.readable.cancel(reason), stream.writable.abort(reason)]),
     );
   }
 
@@ -158,7 +158,7 @@ export class WebSocketTransport implements MoqtTransport {
   async createBidirectionalStream(): Promise<BidirectionalStreamLike> {
     await this.ready;
     try {
-      return bidirectional(await this.#session.createBidirectionalStream(), this.#mapFailure, this.#sessionEnd);
+      return bidirectional(await this.#session.createBidirectionalStream(), this.#mapFailure);
     } catch (error) {
       throw this.#mapFailure(error);
     }
@@ -194,44 +194,45 @@ export class WebSocketTransport implements MoqtTransport {
     return new WebSocketSessionError(message, { cause: error, close });
   }
 
-  /** Streams the peer opens. The readable closes after a clean end and errors otherwise (TA-12), with no read pending. */
-  #incoming<Inner, Outer>(inner: ReadableStream<Inner>, wrap: (stream: Inner) => Outer): ReadableStream<Outer> {
+  /** Leave unclaimed streams in QMux's credit-bounded queue, including through session end (TA-12/13). */
+  #incoming<Inner, Outer>(
+    inner: ReadableStream<Inner>,
+    wrap: (stream: Inner) => Outer,
+    discard: (stream: Outer, reason: unknown) => Promise<unknown>,
+  ): ReadableStream<Outer> {
     const reader = inner.getReader();
+    let cancelled = false;
+    let cancelReason: unknown;
+    let pending: Promise<void> | undefined;
     return new ReadableStream<Outer>(
       {
         start: (controller) => {
-          // Either throws once the readable already ended, which needs nothing more.
-          reader.closed.then(
-            () => {
-              try {
-                controller.close();
-              } catch {}
-            },
-            (error: unknown) => {
-              try {
-                // `@moq/qmux` errors its incoming queues after a peer's application close too.
-                if (this.#cleanEnd) controller.close();
-                else controller.error(this.#sessionError(error));
-              } catch {}
-            },
-          );
+          // The final read can settle in the same turn as reader.closed. Forward its value first.
+          const finish = async (error?: unknown) => {
+            await pending;
+            if (cancelled) return;
+            // QMux can error its queues even on a peer application close.
+            if (this.#cleanEnd || error === undefined) controller.close();
+            else controller.error(this.#sessionError(error));
+          };
+          reader.closed.then(() => finish(), finish).catch((error) => controller.error(error));
         },
-        pull: async (controller) => {
-          let result: ReadableStreamReadResult<Inner>;
-          try {
-            result = await reader.read();
-          } catch {
-            return; // `start` errors the readable as the inner one errors.
-          }
-          if (result.done) return;
-          try {
-            controller.enqueue(wrap(result.value));
-          } catch {
-            // The readable was cancelled while the stream arrived; the session is going with it.
-          }
+        pull(controller) {
+          pending = reader.read().then(
+            async (result) => {
+              if (result.done) return;
+              const stream = wrap(result.value);
+              if (cancelled) await discard(stream, cancelReason).catch(() => {});
+              else controller.enqueue(stream);
+            },
+            () => {},
+          ); // reader.closed reports session errors after the last delivery.
+          return pending;
         },
-        cancel: async (reason) => {
-          await reader.cancel(reason);
+        async cancel(reason) {
+          cancelled = true;
+          cancelReason = reason;
+          await Promise.allSettled([reader.cancel(reason), pending]);
         },
       },
       { highWaterMark: 0 },

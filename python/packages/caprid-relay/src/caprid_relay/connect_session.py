@@ -682,6 +682,18 @@ async def open_relay_session(
 
         await ready
         assert_open()
+        # The core reads `protocol_id` to pick its parameter codec, and the connecting layer backs up
+        # TA-7/TA-8 by failing unless the transport negotiated one of the offered protocols, before any
+        # SETUP is sent or a session starts (the TypeScript SDK's `assertNegotiatedProtocol`).
+        protocol_id = getattr(transport, "protocol_id", None)
+        if protocol_id not in MOQT_PROTOCOL_IDS:
+            received = f'"{protocol_id}"' if isinstance(protocol_id, str) and protocol_id else "none"
+            offered = ", ".join(f'"{protocol}"' for protocol in MOQT_PROTOCOL_IDS)
+            raise RelayError(
+                f"Relay transport negotiated {received}, not one of the offered protocols {offered}",
+                code="TRANSPORT_ERROR",
+                phase="connecting",
+            )
         # Read once, so the connection reports the framing its SETUP was built for.
         state.framing = created.framing
         setup_options = _endpoint_setup_options(state.framing, connect_url)
