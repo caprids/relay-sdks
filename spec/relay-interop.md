@@ -1218,10 +1218,11 @@ fleets themselves could not be reached from where this was measured.
 
 Requires Docker, OpenSSL, the repository's installed dependencies, and Playwright Chromium
 (`cd ts && pnpm exec playwright install chromium`). Run from the repository root. These commands
-create an anonymous `moqdev/moq-relay:0.17.0` test relay, the version the retired Fly fleet ran, on loopback and
-a short-lived ECDSA certificate trusted explicitly by the test clients. The certificate is copied
-into the container rather than bind-mounted, so the recipe also works when the Docker daemon cannot
-see the local filesystem.
+create an anonymous `moqdev/moq-relay:0.17.18` test relay (the fleet's version as of 2026-12-08;
+it has the `LOCATION_FILTER` framing fix from 0.17.3 and the [duplicate-announce](#duplicate-announce)
+preference from 0.17.16) on loopback and a short-lived ECDSA certificate trusted explicitly by the
+test clients. The certificate is copied into the container rather than bind-mounted, so the recipe
+also works when the Docker daemon cannot see the local filesystem.
 
 ```sh
 interop_dir=$(mktemp -d)
@@ -1229,7 +1230,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -keyout "$interop_dir/key.pem" -out "$interop_dir/cert.pem" -days 7 \
   -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1
 
-docker create --name relay-sdk-interop -p 127.0.0.1:4443:4443/udp moqdev/moq-relay:0.17.0 \
+docker create --name relay-sdk-interop -p 127.0.0.1:4443:4443/udp moqdev/moq-relay:0.17.18 \
   --listen '[::]:4443' --listen-tls-cert /tls/cert.pem --listen-tls-key /tls/key.pem \
   --auth-public '**'
 docker cp "$interop_dir/." relay-sdk-interop:/tls
@@ -1257,8 +1258,8 @@ If the Docker daemon runs in another network namespace, such as a sidecar or a V
 ports do not reach this machine's loopback, replace `-p 127.0.0.1:4443:4443/udp` with
 `--network host`; the relay listens on `[::]`, so `127.0.0.1` still reaches it. On 2026-10-01 the
 recipe passed for Python, Node and Chromium both as written and with `--network host`, on a host
-where `localhost` resolves to `::1` first; on 2026-10-05 it passed for all three as written with
-the 0.17.0 image.
+where `localhost` resolves to `::1` first; on 2026-10-05 it was verified with the then-pinned 0.17.0
+image.
 
 Both tests publish binary, text, and empty payloads, then connect a second subscriber
 **after** the relay has received content. They require `SUBSCRIBE_OK` to contain
@@ -1267,7 +1268,7 @@ This exercises the relay's encoder independently of the SDK codecs and in-proces
 Successful output includes `lateSubscriberLargestObject`.
 
 Current SDK builds need moq-relay 0.15.4 or later to end a track cleanly (see the PUBLISH_DONE row
-above), so the image tag should not go below that. The flags are those of 0.15.x and 0.17.0:
+above), so the image tag should not go below that. The flags are those of 0.15.x and 0.17.x:
 moq-relay 0.14.17 took `--server-bind`, `--tls-cert`, `--tls-key` and `--web-http-listen` instead,
 and `--auth-public ''` for an anonymous relay, which 0.15.8 rejects. The PUBLISH_DONE table above
 was measured against local 0.15.x images; to reproduce it, use those tags.

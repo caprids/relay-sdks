@@ -3,6 +3,7 @@
 Python services—such as live video ingest pipelines, media bridges, and conversational AI voice bots—can publish and subscribe to LOC/MSF media tracks using `caprid-relay` and `caprid-moq-media`.
 
 ```sh
+uv init --bare   # once, in a new directory
 uv add caprid-relay caprid-moq-media
 # For Opus encoding/decoding (adds PyAV):
 uv add "caprid-moq-media[opus]"
@@ -20,7 +21,7 @@ uv add "caprid-moq-media[opus]"
 import asyncio
 from caprid_relay import connect_supervised_publisher
 from caprid_relay.media import CatalogService, FrameWriter, media_track_properties
-from moq_media import AudioTrackInfo, VideoTrackInfo, build_msf_catalog, loc_properties, loc_track_properties
+from moq_media import AudioTrackInfo, H264Config, VideoTrackInfo, build_msf_catalog, loc_track_properties
 
 publisher = await connect_supervised_publisher(namespace=namespace, get_token=get_token)
 catalog_track = publisher.register_track("catalog")
@@ -32,14 +33,19 @@ video_track = publisher.register_track(
     ],
 )
 
+# Build the avcC record and codec string from your H.264 encoder's Annex B SPS/PPS
+# (or pass raw avcC bytes directly to H264Config(avcc)).
+h264 = H264Config.from_annexb(extradata)
+
 catalog_bytes = build_msf_catalog(
     namespace,
     video=VideoTrackInfo(codec=h264.codec, width=640, height=360, init_data=h264.avcc),
-    audio=AudioTrackInfo(),
+    audio=AudioTrackInfo(),  # Opus 48 kHz stereo by default; pass channel_config="1" for mono
 )
 catalog_service = CatalogService(catalog_track, catalog_bytes)
 catalog_task = asyncio.create_task(catalog_service.serve())
 
+# Pass a callback that asks your encoder to emit an IDR keyframe on the next frame.
 writer = FrameWriter(video_track, on_keyframe_needed=encoder.request_keyframe)
 
 # For each encoded frame (any object with payload, key, properties, discontinuity):
@@ -86,7 +92,7 @@ A bot that only decodes audio without anchoring `clock` via `report_audio()` tre
 With `caprid-moq-media[opus]`, `moq_media.opus` provides `OpusEncoder` and `OpusDecoder` for 20 ms voice packets stamped on the shared `BroadcastClock`:
 
 - **Decode user speech**: feed received `audio` frames into `OpusDecoder` to get PCM audio for VAD and STT.
-- **Encode agent speech**: pass TTS PCM audio into `OpusEncoder`, publish each packet with `FrameWriter(audio_track, grouping="duration")`, and send timestamped text segments on `TRANSCRIPT_TRACK` with `build_transcript_segment(...)`.
+- **Encode agent speech**: pass TTS PCM audio into `OpusEncoder`, publish each packet with `FrameWriter(audio_track, grouping="duration")`, and send timestamped text segments on `TRANSCRIPT_TRACK` with `build_transcript_segment(...)`. `OpusEncoder` encodes mono by default, so declare `AudioTrackInfo(channel_config="1")` in the catalog; `AudioTrackInfo()` alone declares stereo.
 - **Handle barge-in**: when the user speaks over the bot, publish `build_interrupt(until_us=last_end_us)` on `INTERRUPT_TRACK` so browser listeners call `input.cut(interrupt)` and stop playback immediately.
 
 See the runnable examples in the repository:

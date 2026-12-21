@@ -83,7 +83,7 @@ If you prefer `for await` / `async for` over callbacks, use `subscribeEvents()` 
 
 ```ts
 for await (const event of subscriber.subscribeEvents({ namespace, track: 'chat' }, { capacity: 128 })) {
-  if (event.type === 'object') console.log(readText(event.object));
+  if (event.type === 'object') console.log(readText(event.value));
 }
 ```
 
@@ -93,7 +93,7 @@ for await (const event of subscriber.subscribeEvents({ namespace, track: 'chat' 
 async with subscriber.subscribe_events(namespace, "chat", capacity=128) as events:
     async for event in events:
         if event.type == "object":
-            print(read_text(event.object))
+            print(read_text(event.value))
 ```
 
 <!-- /tabs -->
