@@ -1096,6 +1096,9 @@ taken over.
     is cancelled. This relies on the relay sending the track's first object on both subscriptions
     when it is published around that moment. The draft does not promise that. Relay did it in every
     trial measured on ord (#524).
+  - **Rediscovering the same target**: the new connection can announce a finished generation
+    before the one still delivering. Keep the live subscription while waiting for an eligible
+    generation. The earlier announcement alone does not cause a restart.
   - **Another target**, a newer generation announced on the new connection or a re-want: an
     ordinary move, with `until`, the drain and `onSwitched`.
   - The old connection closing under the old subscription leaves the replacement to carry on, and

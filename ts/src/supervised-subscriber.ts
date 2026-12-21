@@ -1561,6 +1561,9 @@ async function follow(
     return opened;
   };
 
+  const stillWanted = (slot: Slot) =>
+    slot.key === targetKey(slot.namespace, want.options.track, want.options.parameters);
+
   /** Bring the subscriptions in line with what the want asks for now: its options and the newest generation. */
   const reconcile = () => {
     if (over()) return;
@@ -1576,10 +1579,12 @@ async function follow(
         return;
       }
       targetGeneration = discovery.current();
-      // A rotation's discovery on the next connection has found nothing yet: wait for it, the old one still delivers.
-      if (targetGeneration === undefined && rotationTo) return;
-      // An announced but finished target is not an empty snapshot: stop any obsolete pending move.
+      // An empty snapshot says nothing yet, even about a move already in progress.
+      if (rotationTo && targetGeneration === undefined) return;
       if (targetGeneration === undefined || finished(want, want.options.track, targetGeneration)) {
+        // Rotation can rediscover a finished generation before the live one. Keep delivering while the
+        // snapshot catches up, but never let a re-want inherit an obsolete subscription.
+        if (rotationTo && stillWanted(active) && (!pending || stillWanted(pending))) return;
         settle({ kind: 'moved', accepted: accepted() });
         return;
       }
@@ -1693,8 +1698,7 @@ async function follow(
     );
   };
   const changed = () => {
-    if (finalDrain && active.key !== targetKey(active.namespace, want.options.track, want.options.parameters))
-      finishDrain();
+    if (finalDrain && !stillWanted(active)) finishDrain();
     watchStale();
     reconcile();
   };

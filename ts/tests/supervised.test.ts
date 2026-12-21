@@ -3118,6 +3118,37 @@ describe('rotation before the credential expires (#261)', () => {
       return { connections, seen, replacement };
     }
 
+    it('keeps the live subscription when rotation rediscovers a finished generation first', async () => {
+      const { subscriber, connections, seen } = await following();
+      const ended = newGeneration(1_000);
+      const live = newGeneration(2_000);
+      const old = connections[0]!;
+      old.discoveries[0]!.push({ type: 'announced', namespace: ['room', ended] });
+      await until(() => old.subscriptions.length === 1, 'first generation');
+      old.subscriptions[0]!.accept();
+      old.subscriptions[0]!.done();
+      await until(() => seen.includes('restarted publisher-done'), 'restart');
+      old.discoveries[0]!.push({ type: 'announced', namespace: ['room', live] });
+      await until(() => old.subscriptions.length === 2, 'live generation');
+      const active = old.subscriptions[1]!;
+      active.accept();
+      active.object(1);
+      subscriber.rotate();
+      await until(() => connections[1]?.discoveries.length === 1, 'rotation');
+      const next = connections[1]!;
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', ended] });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(active.cancelled).toBe(false);
+      expect(next.subscriptions).toHaveLength(0);
+      active.object(2);
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', live] });
+      await until(() => next.subscriptions.length === 1, 'live replacement');
+      next.subscriptions[0]!.accept();
+      next.subscriptions[0]!.object(2);
+      next.subscriptions[0]!.object(3);
+      expect(seen).toEqual(['restarted publisher-done', 'object 1', 'object 2', 'object 3']);
+    });
+
     it('stops a pending rotation when re-wanting a finished track', async () => {
       const { subscriber, connections, seen } = await following();
       const generation = newGeneration(1_000);

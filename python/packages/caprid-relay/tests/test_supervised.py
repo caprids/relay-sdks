@@ -3155,6 +3155,38 @@ async def _rotating_generation(
     return s, seen, replacement
 
 
+async def test_keeps_the_live_subscription_when_rotation_rediscovers_a_finished_generation_first(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    subscriber, s, seen = await _following(cleanup)
+    ended = new_generation(1_000)
+    live = new_generation(2_000)
+    s.first.discoveries[0].push("announced", ["room", ended])
+    await until(lambda: len(s.first.subscriptions) == 1, "first generation")
+    s.first.latest.accept()
+    s.first.latest.done()
+    await until(lambda: "restarted publisher-done" in seen, "restart")
+    s.first.discoveries[0].push("announced", ["room", live])
+    await until(lambda: len(s.first.subscriptions) == 2, "live generation")
+    active = s.first.latest
+    active.accept()
+    active.send_object(1)
+    subscriber.rotate()
+    await until(lambda: len(s.connections) == 2 and len(s.connections[1].discoveries) == 1, "rotation")
+    nxt = s.connections[1]
+    nxt.discoveries[0].push("announced", ["room", ended])
+    await asyncio.sleep(0.02)
+    assert not active.cancelled
+    assert not nxt.subscriptions
+    active.send_object(2)
+    nxt.discoveries[0].push("announced", ["room", live])
+    await until(lambda: len(nxt.subscriptions) == 1, "live replacement")
+    nxt.latest.accept()
+    nxt.latest.send_object(2)
+    nxt.latest.send_object(3)
+    assert seen == ["restarted publisher-done", "object 1", "object 2", "object 3"]
+
+
 async def test_stops_a_pending_rotation_when_rewanting_a_finished_track(cleanup: list[Callable[[], object]]) -> None:
     subscriber, s, seen = await _following(cleanup)
     generation = new_generation(1_000)

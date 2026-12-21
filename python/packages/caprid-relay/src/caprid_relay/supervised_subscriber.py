@@ -1634,6 +1634,9 @@ async def _follow(
         subscription.ended.add_done_callback(lambda _: on_ended(slot, subscription.ended.result()))
         return slot
 
+    def still_wanted(slot: _Slot) -> bool:
+        return slot.made_with(slot.namespace, want.options.track, want.options.parameters)
+
     def reconcile() -> None:
         """Bring the subscriptions in line with what the want asks for now: its options and the newest generation."""
         nonlocal pending, move_failures, move_target
@@ -1652,12 +1655,14 @@ async def _follow(
                 )
                 return
             target_generation = discovery.current()
-            # A rotation's discovery on the next connection has found nothing yet: wait for it, the old one still
-            # delivers.
-            if target_generation is None and rotation_to is not None:
+            # An empty snapshot says nothing yet, even about a move already in progress.
+            if rotation_to is not None and target_generation is None:
                 return
-            # An announced but finished target is not an empty snapshot: stop any obsolete pending move.
             if target_generation is None or want.finished(want.options.track, target_generation):
+                # Rotation can rediscover a finished generation before the live one. Keep delivering while the
+                # snapshot catches up, but never let a re-want inherit an obsolete subscription.
+                if rotation_to is not None and still_wanted(active) and (pending is None or still_wanted(pending)):
+                    return
                 settle(_Outcome("moved", accepted=accepted()))
                 return
             target = (*target, target_generation)
@@ -1784,9 +1789,7 @@ async def _follow(
         stale_task = asyncio.ensure_future(check())
 
     def changed() -> None:
-        if final_drain is not None and not active.made_with(
-            active.namespace, want.options.track, want.options.parameters
-        ):
+        if final_drain is not None and not still_wanted(active):
             finish_drain()
         watch_stale()
         reconcile()
