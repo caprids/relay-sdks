@@ -1341,7 +1341,7 @@ async function follow(
       if (atOrBefore(object, slot.skipThrough)) {
         if (!renumbered(slot, object)) return;
         restartNumbering(slot, object);
-        if (over() || active !== slot) return;
+        if (over(slot) || active !== slot) return;
       }
       // Something new: what is skipped from here on is an earlier object arriving late.
       slot.repeats = undefined;
@@ -1437,6 +1437,8 @@ async function follow(
     slot.firstGroup = object.groupId;
     slot.largestGroup = object.groupId;
     slot.progressed = false;
+    // During the final drain, deliver the trailing object but let TRACK_ENDED report the only restart.
+    if (finalDrain) return;
     try {
       handlers().onRestarted?.({ reason: 'publisher-done', namespace: [...slot.namespace] });
     } catch (error) {

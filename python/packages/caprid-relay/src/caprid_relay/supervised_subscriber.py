@@ -1441,7 +1441,7 @@ async def _follow(
                 if not renumbered(slot, obj):
                     return
                 restart_numbering(slot, obj)
-                if over() or active is not slot:
+                if over(slot) or active is not slot:
                     return
             # Something new: what is skipped from here on is an earlier object arriving late.
             slot.repeats_since = slot.repeats_latest = None
@@ -1515,6 +1515,9 @@ async def _follow(
         slot.first_group = obj.group_id
         slot.largest_group = obj.group_id
         slot.progressed = False
+        # During the final drain, deliver the trailing object but let TRACK_ENDED report the only restart.
+        if final_drain is not None:
+            return
         try:
             want.call("on_restarted", "publisher-done", slot.namespace)
         except Exception:

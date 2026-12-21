@@ -1339,7 +1339,9 @@ taken over.
   unless the application asks. A move leaves no gap only as far as its `until` and drain allow.
   `PUBLISH_DONE` can arrive before the last data streams. When `TRACK_ENDED` leaves a want following
   generations with no eligible replacement pending, report `onPublisherDone` immediately and keep
-  delivering the current subscription's trailing objects before `onRestarted`. Finish when the number
+  delivering the current subscription's trailing objects before `onRestarted`. If a trailing object
+  shows that the publisher restarted numbering after a rotation, deliver it without an extra restart
+  or `onSubscribed`: the want reports one restart at the end of the drain. Finish when the number
   of subgroup streams that ended or reset reaches the reported Stream Count, or after 1 s, whichever
   comes first. An unknown count gets the same 1 s limit. Cancellation, changing target or the
   subscription ending cuts the wait short. Otherwise trailing objects are discarded when the

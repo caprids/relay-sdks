@@ -3118,6 +3118,23 @@ describe('rotation before the credential expires (#261)', () => {
       return { connections, seen, replacement };
     }
 
+    it('delivers a renumbered object during the final drain and restarts only after it', async () => {
+      const { seen, replacement } = await rotatingGeneration();
+      replacement.object(0); // cut over below the previous subscription's group 3
+      replacement.handlers.onPublisherDone?.({ statusCode: 2, streamCount: 2, reason: 'track ended' });
+      const now = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + RENUMBERED_AFTER_MS);
+      try {
+        replacement.object(0); // still a repeat
+        replacement.object(1); // moving forward past the renumbering window
+      } finally {
+        now.mockRestore();
+      }
+      expect(seen).toEqual(['object 3', 'object 1']);
+      for (const groupId of [0, 1]) replacement.handlers.onSubgroupEnd?.({ groupId, subgroupId: 0, endOfGroup: true });
+      await until(() => replacement.cancelled, 'final drain finished', 500);
+      expect(seen).toEqual(['object 3', 'object 1', 'restarted publisher-done']);
+    });
+
     it('keeps the live subscription when rotation rediscovers a finished generation first', async () => {
       const { subscriber, connections, seen } = await following();
       const ended = newGeneration(1_000);

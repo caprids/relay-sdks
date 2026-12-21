@@ -3155,6 +3155,24 @@ async def _rotating_generation(
     return s, seen, replacement
 
 
+async def test_delivers_a_renumbered_object_during_the_final_drain_and_restarts_only_after_it(
+    cleanup: list[Callable[[], object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, seen, replacement = await _rotating_generation(cleanup)
+    replacement.send_object(0)  # cut over below the previous subscription's group 3
+    assert replacement.handlers.on_publisher_done is not None
+    replacement.handlers.on_publisher_done(PublishDone(status_code=2, stream_count=2, reason="track ended"))
+    monkeypatch.setattr(supervised_subscriber, "_RENUMBERED_AFTER", 0)
+    replacement.send_object(0)  # still a repeat
+    replacement.send_object(1)  # moving forward past the renumbering window
+    assert seen == ["object 3", "object 1"]
+    assert replacement.handlers.on_subgroup_end is not None
+    for group_id in (0, 1):
+        replacement.handlers.on_subgroup_end(SubgroupEnd(group_id=group_id, subgroup_id=0, end_of_group=True))
+    await until(lambda: replacement.cancelled, "final drain finished", timeout=0.5)
+    assert seen == ["object 3", "object 1", "restarted publisher-done"]
+
+
 async def test_keeps_the_live_subscription_when_rotation_rediscovers_a_finished_generation_first(
     cleanup: list[Callable[[], object]],
 ) -> None:
