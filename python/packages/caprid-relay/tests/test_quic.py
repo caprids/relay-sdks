@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -329,6 +330,10 @@ class TestLifetime:
         with pytest.raises(QuicTransportError):
             await asyncio.wait_for(session.wait_closed(), 5)
 
+        # ``close()`` marked the teardown before its CONNECTION_CLOSE went out, so it is not the peer's.
+        assert session.close_info is None
+        assert session._peer_close_error is None
+
         await peer.peer.releaseHandshake()
         await asyncio.sleep(0.2)
         assert peer.peer._session is None  # no session was established afterwards
@@ -357,6 +362,42 @@ class TestLifetime:
 
         assert isinstance(failure.value.__cause__, ConnectionRefusedError)
         assert loop.time() - started < 2
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux reports ICMP to an unconnected socket")
+    async def test_a_failed_dial_is_not_misreported_as_a_peer_application_close(self) -> None:
+        # The teardown of a failed dial sends a *local* application close, which aioquic reports with no
+        # frame type — indistinguishable from a peer's application close unless the teardown marks it
+        # (TA-9, TA-24). ``_teardown_connection`` does, so its close lands in the local branch: nobody
+        # sent the peer's close, and ``check_live`` raises the real dial failure instead of masking it.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        created = connect_quic(f"https://127.0.0.1:{port}/moq", [MOQT])
+
+        with pytest.raises(QuicTransportError, match="QUIC connect failed") as failure:
+            await asyncio.wait_for(asyncio.ensure_future(created.ready), 5)
+
+        assert isinstance(failure.value.__cause__, ConnectionRefusedError)
+
+        session = cast(QuicSession, created.transport)
+        protocol = session._protocol
+        assert protocol is not None
+        # The local teardown close is delivered before the socket is released.
+        await asyncio.wait_for(protocol.terminated_event.wait(), 5)
+
+        assert session.close_info is None
+        assert session._peer_close_error is None
+
+        with pytest.raises(QuicTransportError, match="QUIC connect failed") as live:
+            session.check_live()
+        assert live.value.source == "session"
+        assert isinstance(live.value.__cause__, ConnectionRefusedError)
+        # The peer-close error never displaced the dial failure from the session's error either.
+        with pytest.raises(QuicTransportError, match="QUIC connect failed"):
+            await asyncio.wait_for(session.wait_closed(), 5)
+
+        await asyncio.wait_for(protocol.transport_closed.wait(), 5)
 
 
 class TestStreamCodes:

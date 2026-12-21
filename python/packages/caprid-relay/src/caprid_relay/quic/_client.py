@@ -321,6 +321,11 @@ class QuicSession(QuicStreamSession[NativeQuicProtocol]):
         self._finish(None if self.ready.done() else error, stream_error=error)
 
     def _teardown_connection(self) -> None:
+        # This end initiated the close: mark it, so the resulting CONNECTION_CLOSE is not taken for the
+        # peer's. aioquic reports no frame type for an application close (0x1d) from either end (see
+        # ``_on_terminated``), so without this the local teardown close of a failed dial lands in the
+        # peer-close branch and pollutes ``close_info`` / ``_peer_close_error`` with ``(0, "")``.
+        self._closing = True
         protocol = self._protocol
 
         if protocol is not None and protocol.terminated is None:
