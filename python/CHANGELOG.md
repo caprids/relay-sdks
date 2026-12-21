@@ -6,6 +6,10 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: after `TRACK_ENDED`, a want with `generations=True` waits for a newer generation
+  instead of replaying the cached last group. Trailing streams can deliver objects for up to one
+  second between `on_publisher_done` and `on_restarted` ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
+
 ## 0.10.0
 
 > **Upgrading:** a `FrameWriter` created without a `grouping` now sends audio in 100 ms groups instead of one group

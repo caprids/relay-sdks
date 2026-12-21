@@ -147,7 +147,8 @@ class WantHandlers:
     on_publisher_done: Callable[[PublishDone], None] | None = None
     """The relay sent PUBLISH_DONE on the current subscription.
 
-    With ``generations=True``, TRACK_ENDED waits for a newer generation of this track. Other statuses
+    With ``generations=True``, TRACK_ENDED waits for a newer generation of this track. Trailing streams
+    may still deliver objects for up to one second before ``on_restarted``. Other statuses
     retry after backoff or when a new generation appears.
 
     On a fixed namespace the want retries immediately after progress to pick up a replacement publisher,
@@ -208,12 +209,6 @@ class _WantOptions:
     parameters: MessageParameters | None
 
 
-@dataclass(slots=True, frozen=True)
-class _EndedTrack:
-    track: str
-    generation: str
-
-
 @dataclass(slots=True, eq=False)
 class _Want:
     """One want as the supervisor holds it."""
@@ -230,8 +225,8 @@ class _Want:
     """The namespace the latest subscription was made on: the generation's when following one."""
     generation: str | None = None
     """The generation the latest subscription was made on, when following one."""
-    ended_track: _EndedTrack | None = None
-    """The finished track and generation, kept across subscriber reconnects."""
+    ended_tracks: dict[str, str] = field(default_factory=dict)
+    """Last finished generation per track, kept across re-wants and subscriber reconnects."""
     connection: _Connection | None = None
     """The connection the latest subscription was made on: a rotation moves it to the new one."""
     deferred: BaseException | None = None
@@ -260,8 +255,8 @@ class _Want:
 
     def finished(self, track: str, generation: str | None) -> bool:
         """Neither discovery nor an in-flight replacement may take us back to a finished generation."""
-        ended = self.ended_track
-        return ended is not None and ended.track == track and generation is not None and generation <= ended.generation
+        ended = self.ended_tracks.get(track)
+        return ended is not None and generation is not None and generation <= ended
 
     def changed(self) -> None:
         for listener in list(self.changes):
@@ -923,8 +918,8 @@ async def _backoff(want: _Want, connection: _Connection, delay: float, track_end
                 wake.cancel()
             return
         # A fresh discovery starts empty; no generation yet is not a newer one.
-        newest = watch.current(want)
-        if newest is not None and newest != want.generation:
+        newest = watch.current()
+        if newest is not None and newest != want.generation and not want.finished(want.options.track, newest):
             wake.cancel()
 
     unwatch = held[0].on_change(changed) if held is not None else None
@@ -1075,6 +1070,8 @@ class _Slot:
     publisher that numbers lower than the one before it, restarted on the same namespace."""
     repeats_latest: tuple[int, int] | None = None
     """The latest of the repeats it skipped since ``repeats_since``."""
+    closed_streams: int = 0
+    """Completed streams on this subscription only, including resets and repeats hidden at cutover."""
     ends: dict[tuple[int, int], None] = field(default_factory=dict)
     """The subgroup ends it reported, as (group, subgroup), newest last. A rotation's replacement takes them
     over and does not report them again."""
@@ -1253,8 +1250,17 @@ async def _follow(
             want.settled_target = (want.options.track, want.options.parameters)
             settled.cancel()
 
-    def over() -> bool:
-        return outcome is not None or any(token.cancelled for token in scope)
+    # PUBLISH_DONE can overtake the last data streams. Only the active subscription's data callbacks
+    # may run during this final drain, never a pending rotation, catch-up or stale retry.
+    final_drain: asyncio.TimerHandle | None = None
+    final_count: int | None = None
+
+    def over(data_from: _Slot | None = None) -> bool:
+        return (
+            outcome is not None
+            or any(token.cancelled for token in scope)
+            or (final_drain is not None and data_from is not active)
+        )
 
     def accepted() -> bool:
         return active.accepted is not None
@@ -1275,19 +1281,20 @@ async def _follow(
 
     def reaches(slot: _Slot, group_id: int) -> bool:
         """Whether a subgroup event of ``slot`` reaches the handlers."""
-        if over():
-            return False
         if slot is active:
             return slot.ended is None
         return slot in draining and slot.drain_through is not None and group_id <= slot.drain_through
 
     def active_ended(reason: RestartReason) -> None:
         """A pending move can carry on, unless it would replay the track that just ended."""
-        if pending is not None and not want.finished(pending.track, pending.generation):
+        if pending is not None:
             active.ended = reason
             active.cancel()
             return
         settle(_Outcome("retry", accepted=accepted(), progressed=active.progressed, reason=reason))
+
+    def finish_drain() -> None:
+        settle(_Outcome("retry", accepted=accepted(), progressed=active.progressed, reason="publisher-done"))
 
     def pending_failed(slot: _Slot, end: SubscriptionEnd | None) -> None:
         """A move's replacement ended before its cutover."""
@@ -1303,6 +1310,10 @@ async def _follow(
             settle(failed)
             return
         if active.ended is not None:
+            # Report the old restart, but back off the replacement that actually failed. Its announcement is not new.
+            if slot.generation is not None:
+                want.generation = slot.generation
+                want.done_status = None
             settle(_Outcome("retry", accepted=True, progressed=active.progressed, reason=active.ended))
             return
         # The active subscription keeps delivering; the move is retried after the backoff.
@@ -1421,7 +1432,7 @@ async def _follow(
 
     def on_object(slot: _Slot, obj: MoqtObject) -> None:
         nonlocal last_object_at
-        if over():
+        if over(slot):
             return
         if slot is active:
             if slot.ended is not None:
@@ -1535,15 +1546,23 @@ async def _follow(
         want.call("on_subscribed", info, slot.namespace, slot.track)
 
     def on_subgroup_event(slot: _Slot, event: SubgroupEndEvent | SubgroupResetEvent) -> None:
-        if slot is pending and not over():
-            _hold(slot.held, event)
-        elif reaches(slot, event.value.group_id):
-            if isinstance(event, SubgroupResetEvent):
-                want.call("on_subgroup_reset", event.value)
-            elif slot.reports_end(event.value):
-                want.call("on_subgroup_end", event.value)
+        if over(slot):
+            return
+        try:
+            if slot is pending:
+                _hold(slot.held, event)
+            elif reaches(slot, event.value.group_id):
+                if isinstance(event, SubgroupResetEvent):
+                    want.call("on_subgroup_reset", event.value)
+                elif slot.reports_end(event.value):
+                    want.call("on_subgroup_end", event.value)
+        finally:
+            slot.closed_streams += 1
+            if slot is active and final_count is not None and slot.closed_streams >= final_count:
+                finish_drain()
 
     def on_publisher_done(slot: _Slot, info: PublishDone) -> None:
+        nonlocal pending, final_count, final_drain
         if over():
             return
         # Heard on the replacement: the publisher behind both ended. An old subscription a move left behind
@@ -1554,11 +1573,21 @@ async def _follow(
         elif slot is active and slot.ended is None:
             want.done_status = info.status_code
             if info.status_code == PUBLISH_DONE_STATUS.TRACK_ENDED and slot.generation is not None:
-                want.ended_track = _EndedTrack(slot.track, slot.generation)
-            active_ended("publisher-done")
+                want.ended_tracks[slot.track] = slot.generation
+                if pending is not None and want.finished(pending.track, pending.generation):
+                    pending.cancel()
+                    pending = None
+                if pending is None and (info.stream_count is None or slot.closed_streams < info.stream_count):
+                    final_count = info.stream_count
+                    final_drain = loop.call_later(1, finish_drain)
+            if final_drain is None:
+                active_ended("publisher-done")
             want.call("on_publisher_done", info)
 
     def on_ended(slot: _Slot, end: SubscriptionEnd) -> None:
+        if final_drain is not None and slot is active:
+            finish_drain()
+            return
         if over():
             return
         if slot in draining:
@@ -1622,13 +1651,13 @@ async def _follow(
                     _discovery_failed(failure[0], _any_cancelled(scope), cancelled_or_connection, accepted=accepted())
                 )
                 return
-            target_generation = discovery.current(want)
+            target_generation = discovery.current()
             # A rotation's discovery on the next connection has found nothing yet: wait for it, the old one still
             # delivers.
             if target_generation is None and rotation_to is not None:
                 return
-            # None announced: nothing to move to, so the want waits for one, as after a withdrawal.
-            if target_generation is None:
+            # An announced but finished target is not an empty snapshot: stop any obsolete pending move.
+            if target_generation is None or want.finished(want.options.track, target_generation):
                 settle(_Outcome("moved", accepted=accepted()))
                 return
             target = (*target, target_generation)
@@ -1755,6 +1784,10 @@ async def _follow(
         stale_task = asyncio.ensure_future(check())
 
     def changed() -> None:
+        if final_drain is not None and not active.made_with(
+            active.namespace, want.options.track, want.options.parameters
+        ):
+            finish_drain()
         watch_stale()
         reconcile()
 
@@ -1778,6 +1811,8 @@ async def _follow(
         settle(_CANCELLED)
         if want.catch_up is catch_up:
             want.catch_up = None
+        if final_drain is not None:
+            final_drain.cancel()
         if stale_task is not None:
             stale_task.cancel()
         clear_retry()
@@ -1887,10 +1922,9 @@ class _RootWatch:
         for listener in list(self._listeners):
             listener()
 
-    def current(self, want: _Want) -> str | None:
-        """The newest generation eligible for this track, or ``None``."""
-        newest = max(self._generations, default=None)
-        return None if want.finished(want.options.track, newest) else newest
+    def current(self) -> str | None:
+        """The newest generation announced now, or ``None``."""
+        return max(self._generations, default=None)
 
     def failure(self) -> tuple[BaseException | None] | None:
         """How discovery ended, once it has: the error, ``None`` inside when the relay ended it cleanly."""
@@ -1913,8 +1947,8 @@ class _RootWatch:
             failure = self.failure()
             if failure is not None:
                 return _Failed(failure[0])
-            found = self.current(want)
-            if found is not None:
+            found = self.current()
+            if found is not None and not want.finished(want.options.track, found):
                 return found
             if any(token.cancelled for token in scope):
                 return None

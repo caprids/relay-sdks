@@ -1617,13 +1617,40 @@ describe('make-before-break moves (#282)', () => {
     expect(subs(next)[0]!.options.namespace).toEqual(['room', replacement]);
   });
 
-  it('can want another track on the same generation while waiting after TRACK_ENDED', async () => {
+  it('drains the final stream after TRACK_ENDED without replaying it', async () => {
+    const { first, seen } = await onOldGeneration();
+    first.handlers.onSubgroupEnd?.({ groupId: 10, subgroupId: 0, endOfGroup: true });
+    first.handlers.onPublisherDone?.({ statusCode: 2, streamCount: 2, reason: 'track ended' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    first.object(11);
+    first.handlers.onSubgroupEnd?.({ groupId: 11, subgroupId: 0, endOfGroup: true });
+    await until(() => first.cancelled, 'stream count reached', 500);
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    expect(seen.slice(-4)).toEqual(['done', 'object 11', 'end 11', 'restarted publisher-done']);
+  });
+
+  it('bounds the final drain when TRACK_ENDED has no stream count', async () => {
+    const { first } = await onOldGeneration();
+    first.handlers.onPublisherDone?.({ statusCode: 2, streamCount: undefined, reason: 'track ended' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(first.cancelled).toBe(false);
+    await until(() => first.cancelled, 'drain timed out', 2_000);
+  });
+
+  it('remembers both finished tracks when re-wanting on the same generation', async () => {
     const { subscriber, connections, seen, old, first } = await onOldGeneration();
     first.done();
     await until(() => seen.includes('restarted publisher-done'), 'restart');
     subscriber.want('v', { namespace: ['room'], track: 'audio', generations: true });
     await until(() => subs(connections[0]!).length === 2, 'audio opened');
-    expect(subs(connections[0]!)[1]!.options).toMatchObject({ namespace: ['room', old], track: 'audio' });
+    const audio = subs(connections[0]!)[1]!;
+    expect(audio.options).toMatchObject({ namespace: ['room', old], track: 'audio' });
+    audio.accept();
+    audio.done();
+    await until(() => audio.cancelled, 'audio ended');
+    subscriber.want('v', { namespace: ['room'], track: 'v', generations: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(subs(connections[0]!)).toHaveLength(2);
   });
 
   it('cuts over on the next object, whatever until says, once the old subscription has ended', async () => {
@@ -1639,13 +1666,17 @@ describe('make-before-break moves (#282)', () => {
     expect(seen.slice(1)).toEqual(['object 10', 'done', expect.stringMatching(/^switched/), 'object 1']);
   });
 
-  it("reports the old subscription's ending as a restart when the replacement then fails", async () => {
-    const { connections, seen, discovery, replacement, first } = await onOldGeneration();
+  it('backs off a rejected replacement after TRACK_ENDED and reports the old restart', async () => {
+    const { connections, seen, discovery, replacement, first } = await onOldGeneration({
+      retry: { initialDelayMs: 200, maxDelayMs: 200 },
+    });
     discovery.push({ type: 'announced', namespace: ['room', replacement] });
     await until(() => subs(connections[0]!).length === 2, 'replacement opened');
     first.done();
     subs(connections[0]!)[1]!.reject(UNROUTABLE);
     await until(() => seen.includes('restarted publisher-done'), 'restart');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(subs(connections[0]!)).toHaveLength(2);
     await until(() => subs(connections[0]!).length === 3, 'resubscribe');
     expect(subs(connections[0]!)[2]!.options.namespace).toEqual(['room', replacement]);
   });
@@ -3086,6 +3117,39 @@ describe('rotation before the credential expires (#261)', () => {
       replacement.accept();
       return { connections, seen, replacement };
     }
+
+    it('stops a pending rotation when re-wanting a finished track', async () => {
+      const { subscriber, connections, seen } = await following();
+      const generation = newGeneration(1_000);
+      const old = connections[0]!;
+      old.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => old.subscriptions.length === 1, 'video');
+      old.subscriptions[0]!.accept();
+      old.subscriptions[0]!.done();
+      await until(() => seen.includes('restarted publisher-done'), 'restart');
+      subscriber.want('v', { namespace: ['room'], track: 'audio', generations: true });
+      await until(() => old.subscriptions.length === 2, 'audio');
+      old.subscriptions[1]!.accept();
+      old.subscriptions[1]!.object(1);
+      subscriber.rotate();
+      await until(() => connections[1]?.discoveries.length === 1, 'rotation');
+      const next = connections[1]!;
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => next.subscriptions.length === 1, 'pending audio');
+      const audio = next.subscriptions[0]!;
+      audio.accept();
+      const objects: number[] = [];
+      subscriber.want(
+        'v',
+        { namespace: ['room'], track: 'v', generations: true },
+        {
+          onObject: (obj) => objects.push(obj.groupId),
+        },
+      );
+      audio.object(2);
+      expect(objects).toEqual([]);
+      await until(() => audio.cancelled, 'pending audio cancelled');
+    });
 
     it('stops a pending rotation on the same generation at TRACK_ENDED', async () => {
       const { connections, seen, replacement } = await rotatingGeneration();

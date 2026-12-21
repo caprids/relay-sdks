@@ -1338,7 +1338,8 @@ class OldGeneration:
 async def on_old_generation(cleanup: list[Callable[[], object]], **options: Any) -> tuple[OldGeneration, Any]:
     subscriber, s = await start_subscriber(cleanup)
     r = MoveRecorder()
-    subscriber.want("v", ["room"], "v", r.handlers, generations=True, retry=FAST, **options)
+    options.setdefault("retry", FAST)
+    subscriber.want("v", ["room"], "v", r.handlers, generations=True, **options)
     await until(lambda: len(s.first.discoveries) == 1, "discovery")
     g = OldGeneration(subscriber, s, r)
     s.first.discoveries[0].push("announced", ["room", g.old])
@@ -1544,7 +1545,31 @@ async def test_skips_the_ended_generation_and_older_ones_when_rediscovering_afte
     assert nxt.subscriptions[0].namespace == ("room", g.replacement)
 
 
-async def test_can_want_another_track_on_the_same_generation_while_waiting_after_track_ended(
+async def test_drains_the_final_stream_after_track_ended_without_replaying_it(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    g, first = await on_old_generation(cleanup)
+    first.handlers.on_subgroup_end(SubgroupEnd(group_id=10, subgroup_id=0, end_of_group=True))
+    first.handlers.on_publisher_done(PublishDone(status_code=2, stream_count=2, reason="track ended"))
+    await asyncio.sleep(0.01)
+    first.send_object(11)
+    first.handlers.on_subgroup_end(SubgroupEnd(group_id=11, subgroup_id=0, end_of_group=True))
+    await until(lambda: first.cancelled, "stream count reached", timeout=0.5)
+    await until(lambda: "restarted publisher-done" in g.r.seen, "restart")
+    assert g.r.seen[-4:] == ["done", "object 11", "end 11", "restarted publisher-done"]
+
+
+async def test_bounds_the_final_drain_when_track_ended_has_no_stream_count(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    _, first = await on_old_generation(cleanup)
+    first.handlers.on_publisher_done(PublishDone(status_code=2, stream_count=None, reason="track ended"))
+    await asyncio.sleep(0.01)
+    assert not first.cancelled
+    await until(lambda: first.cancelled, "drain timed out", timeout=2)
+
+
+async def test_remembers_both_finished_tracks_when_rewanting_on_the_same_generation(
     cleanup: list[Callable[[], object]],
 ) -> None:
     g, first = await on_old_generation(cleanup)
@@ -1553,7 +1578,14 @@ async def test_can_want_another_track_on_the_same_generation_while_waiting_after
     g.subscriber.want("v", ["room"], "audio", generations=True)
     await until(lambda: len(g.subs) == 2, "audio opened")
     assert g.subs[1].namespace == ("room", g.old)
-    assert g.subs[1].track == "audio"
+    audio = g.subs[1]
+    assert audio.track == "audio"
+    audio.accept()
+    audio.done()
+    await until(lambda: audio.cancelled, "audio ended")
+    g.subscriber.want("v", ["room"], "v", generations=True)
+    await asyncio.sleep(0.02)
+    assert len(g.subs) == 2
 
 
 async def test_a_move_cuts_over_once_the_old_subscription_ended_whatever_until_says(
@@ -1569,14 +1601,16 @@ async def test_a_move_cuts_over_once_the_old_subscription_ended_whatever_until_s
     assert switched_at(g.r.seen[1:]) == ["object 10", "done", SWITCHED, "object 1"]
 
 
-async def test_a_failed_replacement_after_the_old_one_ended_reports_its_restart(
+async def test_backs_off_a_rejected_replacement_after_track_ended_and_reports_the_old_restart(
     cleanup: list[Callable[[], object]],
 ) -> None:
-    g, first = await on_old_generation(cleanup)
+    g, first = await on_old_generation(cleanup, retry=SupervisionBackoff(initial_delay=0.2, max_delay=0.2))
     second = await g.announce_replacement()
     first.done()
     second.reject(0x10, "unroutable")
     await until(lambda: "restarted publisher-done" in g.r.seen, "restart")
+    await asyncio.sleep(0.02)
+    assert len(g.subs) == 2
     await until(lambda: len(g.subs) == 3, "resubscribe")
     assert g.subs[2].namespace == ("room", g.replacement)
 
@@ -3119,6 +3153,32 @@ async def _rotating_generation(
     assert replacement.namespace == ("room", generation)
     replacement.accept()
     return s, seen, replacement
+
+
+async def test_stops_a_pending_rotation_when_rewanting_a_finished_track(cleanup: list[Callable[[], object]]) -> None:
+    subscriber, s, seen = await _following(cleanup)
+    generation = new_generation(1_000)
+    s.first.discoveries[0].push("announced", ["room", generation])
+    await until(lambda: len(s.first.subscriptions) == 1, "video")
+    s.first.latest.accept()
+    s.first.latest.done()
+    await until(lambda: "restarted publisher-done" in seen, "restart")
+    subscriber.want("v", ["room"], "audio", generations=True)
+    await until(lambda: len(s.first.subscriptions) == 2, "audio")
+    s.first.latest.accept()
+    s.first.latest.send_object(1)
+    subscriber.rotate()
+    await until(lambda: len(s.connections) == 2 and len(s.connections[1].discoveries) == 1, "rotation")
+    nxt = s.connections[1]
+    nxt.discoveries[0].push("announced", ["room", generation])
+    await until(lambda: len(nxt.subscriptions) == 1, "pending audio")
+    audio = nxt.latest
+    audio.accept()
+    objects: list[MoqtObject] = []
+    subscriber.want("v", ["room"], "v", WantHandlers(on_object=objects.append), generations=True)
+    audio.send_object(2)
+    assert not objects
+    await until(lambda: audio.cancelled, "pending audio cancelled")
 
 
 async def test_stops_a_pending_rotation_on_the_same_generation_at_track_ended(

@@ -1190,8 +1190,9 @@ taken over.
     but do not subscribe to that track on the ended generation or an older one, even after a
     subscriber reconnect. Compare generation fields, not announcement order: discovery can replay
     older announcements first. A replacement whose clock puts its generation before the ended one
-    will also be skipped. A newer generation can start at group zero. Wanting another track on
-    the same key need not wait: the publisher may still be serving it.
+    will also be skipped. A newer generation can start at group zero. Remember the last finished
+    generation separately for each track until the want is withdrawn or replaced. Wanting another
+    track on the same key need not wait: the publisher may still be serving it.
   - **Retried after backoff** (from 250 ms, doubling up to 8 s, with jitter): the announce race
     (16 `unroutable`, or the older 404), every other rejection not listed below, any other
     `PUBLISH_DONE`,
@@ -1250,7 +1251,9 @@ taken over.
     with the old and new namespace and track and the new SUBSCRIBE_OK, and then the accepted
     object is delivered. A move runs neither `onRestarted` nor `onSubscribed`.
   - **The old subscription ends first** (`PUBLISH_DONE`, as when a supervised publisher replaces
-    its connection, a REQUEST_ERROR, or the stale threshold). The pending subscription carries on
+    its connection, a REQUEST_ERROR, or the stale threshold). For `TRACK_ENDED` while following
+    generations, cancel a pending subscription to the same track on the ended generation or an
+    older one, as for a rotation. Otherwise the pending subscription carries on
     and cuts over on its next object, whatever `until` says, since there is nothing left to
     compare. `onPublisherDone` still runs for the old one. The stale threshold counts objects from
     either subscription. When it passes during a move, only the old subscription ends, and the
@@ -1260,8 +1263,8 @@ taken over.
     reports `onRestarted` for the subscription it cancelled (its own ending's reason, else
     `terminated`), and tries the new target at once. Any other failure leaves the current subscription delivering, and the move
     is retried after the retry backoff, sooner if the want asks for something else. If the old
-    subscription had already ended, `onRestarted` reports its reason instead, and the want
-    resubscribes as after any restart.
+    subscription had already ended, `onRestarted` reports its reason instead. The failed
+    replacement still waits out its backoff; its own announcement does not wake the wait.
   - A newer move supersedes a pending one. A re-want back to the current track and parameters
     cancels the pending one. A move before the current subscription is accepted replaces it at
     once, since there is nothing to overlap. The connection's end takes both subscriptions, and
@@ -1331,8 +1334,13 @@ taken over.
 - **Nothing is fetched to fill a gap on its own.** A replacement subscription after a restart starts
   live with the want's parameters, so objects published between two subscriptions are not delivered
   unless the application asks. A move leaves no gap only as far as its `until` and drain allow.
-  Trailing objects after a `PUBLISH_DONE` are discarded when the subscription is cancelled for its
-  replacement.
+  `PUBLISH_DONE` can arrive before the last data streams. When `TRACK_ENDED` leaves a want following
+  generations with no eligible replacement pending, report `onPublisherDone` immediately and keep
+  delivering the current subscription's trailing objects before `onRestarted`. Finish when the number
+  of subgroup streams that ended or reset reaches the reported Stream Count, or after 1 s, whichever
+  comes first. An unknown count gets the same 1 s limit. Cancellation, changing target or the
+  subscription ending cuts the wait short. Otherwise trailing objects are discarded when the
+  subscription is cancelled for its replacement.
 - **Fills** (TypeScript only). `fill(key, range, options)` makes a [fill](#subscribing) on the want's
   current subscription and returns its `RelayFill`, or `undefined` for an unknown key or while no
   subscription is accepted; its arguments are checked either way. Its objects reach `onFillObject`.
@@ -3581,7 +3589,9 @@ and subscribes on the same random namespace, then asserts:
    beat one shared counter every 50 ms, and the want cuts over once a beat of the new one is within
    a few of the latest delivered, with a 1 s drain. It reports one `onSwitched` and no
    `onRestarted`, and no beat number is missing across the move, on one relay and across two. The
-   report records how long the move took.
+   report records how long the move took. Closing the second track with both publishers still
+   connected reports one `TRACK_ENDED` and one `publisher-done` restart. No cached object or
+   second completion arrives in the next second.
 8. A [switchable subscription](#switching-tracks) moves from one layer to another
    make-before-break. The layers carry the same frame numbers, one group per frame, and no frame
    number is missing across the cutover. The report records how long the cutover took.

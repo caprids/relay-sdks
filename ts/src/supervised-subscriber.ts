@@ -193,7 +193,8 @@ export interface WantHandlers {
   onSubgroupReset?(info: { groupId: number; error: unknown }): void;
   /**
    * The relay sent PUBLISH_DONE on the current subscription. With `generations: true`, TRACK_ENDED waits for a
-   * newer generation of this track. Other statuses retry after backoff or when a new generation appears.
+   * newer generation of this track. Trailing streams may still deliver objects for up to one second before
+   * `onRestarted`. Other statuses retry after backoff or when a new generation appears.
    *
    * On a fixed namespace the want retries immediately after progress to pick up a replacement publisher, otherwise
    * after backoff or a fresh announcement. The relay may replay the cached last group and end-of-track. To identify
@@ -388,8 +389,8 @@ interface Want {
   namespace?: string[];
   /** The generation the latest subscription was made on, when following one. */
   generation?: string | undefined;
-  /** The finished track and generation, kept across subscriber reconnects. */
-  endedTrack?: { track: string; generation: string };
+  /** Last finished generation per track, kept across re-wants and subscriber reconnects. */
+  endedTracks: Map<string, string>;
   /** The connection the latest subscription was made on: a rotation moves it to the new one. */
   connection?: Connection | undefined;
   /** A discovery failure no wait fixes, seen while backing off, for the loop to surface. */
@@ -567,6 +568,7 @@ export function createWantSurface(
         until: predicate,
         drainMs,
         changes: new Set(),
+        endedTracks: new Map(),
         controller: new AbortController(),
       };
       wants.set(key, want);
@@ -791,8 +793,8 @@ async function backoff(want: Want, connection: Connection, delayMs: number, trac
       return;
     }
     // A fresh discovery starts empty; no generation yet is not a newer one.
-    const newest = held.watch.current(want);
-    if (newest !== undefined && newest !== want.generation) wake.abort();
+    const newest = held.watch.current();
+    if (newest !== undefined && newest !== want.generation && !finished(want, want.options.track, newest)) wake.abort();
   };
   const unwatch = held?.watch.onChange(changed);
   // A re-want asks for something the failed attempt did not: try it at once.
@@ -924,6 +926,8 @@ interface Slot {
    * does not report them again.
    */
   ends: Set<string>;
+  /** Completed streams on this subscription only, including resets and repeats hidden at cutover. */
+  closedStreams: number;
   /** Whether it delivered an object from a later group than its first. */
   progressed: boolean;
   /** While draining after a cutover: the largest group it had delivered, through which its events still reach the handlers. */
@@ -1018,7 +1022,11 @@ async function follow(
     want.settledTarget = want.target;
     settled.abort();
   };
-  const over = () => outcome !== undefined || scope.aborted;
+  // PUBLISH_DONE can overtake the last data streams. Only the active subscription's data callbacks
+  // may run during this final drain, never a pending rotation, catch-up or stale retry.
+  let finalDrain: { count: number | undefined; timer: ReturnType<typeof setTimeout> } | undefined;
+  const over = (dataFrom?: Slot) =>
+    outcome !== undefined || scope.aborted || (finalDrain !== undefined && dataFrom !== active);
   let active!: Slot;
   let pending: Slot | undefined;
   /** Old subscriptions draining after a cutover, each with the timer that cancels it. */
@@ -1114,20 +1122,21 @@ async function follow(
     releaseUnused();
   };
   /** Whether a subgroup event of `slot` reaches the handlers. */
-  const reaches = (slot: Slot | undefined, groupId: number) =>
-    slot !== undefined &&
-    !over() &&
-    ((slot === active && !slot.ended) || (draining.has(slot) && groupId <= (slot.drainThrough as number)));
+  const reaches = (slot: Slot, groupId: number) =>
+    (slot === active && !slot.ended) || (draining.has(slot) && groupId <= (slot.drainThrough as number));
 
   /** A pending move can carry on, unless it would replay the track that just ended. */
   const activeEnded = (reason: RestartReason) => {
-    if (pending && !finished(want, pending.track, pending.generation)) {
+    if (pending) {
       active.ended = reason;
       active.subscription.cancel();
       return;
     }
     settle({ kind: 'retry', accepted: accepted(), progressed: active.progressed, reason });
   };
+
+  const finishDrain = () =>
+    settle({ kind: 'retry', accepted: accepted(), progressed: active.progressed, reason: 'publisher-done' });
 
   /** A move's replacement ended before its cutover. */
   const pendingFailed = (slot: Slot, end: SubscriptionEnd | undefined) => {
@@ -1144,6 +1153,11 @@ async function follow(
       return;
     }
     if (active.ended) {
+      // Report the old restart, but back off the replacement that actually failed. Its announcement is not new.
+      if (slot.generation !== undefined) {
+        want.generation = slot.generation;
+        want.doneStatus = undefined;
+      }
       settle({ kind: 'retry', accepted: true, progressed: active.progressed, reason: active.ended });
       return;
     }
@@ -1306,8 +1320,22 @@ async function follow(
     handlers().onSubgroupEnd?.(info);
   };
 
+  const onSubgroupEvent = (slot: Slot | undefined, event: Exclude<HeldEvent, { type: 'object' }>) => {
+    if (!slot || over(slot)) return;
+    try {
+      if (slot === pending) holdEvent(slot.held, event);
+      else if (reaches(slot, event.value.groupId)) {
+        if (event.type === 'subgroupReset') handlers().onSubgroupReset?.(event.value);
+        else onSubgroupEnd(slot, event.value);
+      }
+    } finally {
+      slot.closedStreams++;
+      if (slot === active && finalDrain?.count !== undefined && slot.closedStreams >= finalDrain.count) finishDrain();
+    }
+  };
+
   const onObject = (slot: Slot | undefined, object: MoqtObject) => {
-    if (!slot || over()) return;
+    if (!slot || over(slot)) return;
     if (slot === active) {
       if (slot.ended) return;
       if (atOrBefore(object, slot.skipThrough)) {
@@ -1434,6 +1462,7 @@ async function follow(
 
   /** One subscription's ending; safe to run again for the same slot. */
   const onEnded = (slot: Slot, end: SubscriptionEnd) => {
+    if (finalDrain && slot === active) return finishDrain();
     if (over()) return;
     if (draining.has(slot)) stopDrain(slot);
     else if (slot === pending) pendingFailed(slot, end);
@@ -1486,14 +1515,8 @@ async function follow(
           if (!slot || over() || (slot !== active && !draining.has(slot))) return;
           handlers().onFillObject?.(object);
         },
-        onSubgroupEnd: (info) => {
-          if (slot && slot === pending && !over()) holdEvent(slot.held, { type: 'subgroupEnd', value: info });
-          else if (slot && reaches(slot, info.groupId)) onSubgroupEnd(slot, info);
-        },
-        onSubgroupReset: (info) => {
-          if (slot && slot === pending && !over()) holdEvent(slot.held, { type: 'subgroupReset', value: info });
-          else if (reaches(slot, info.groupId)) handlers().onSubgroupReset?.(info);
-        },
+        onSubgroupEnd: (value) => onSubgroupEvent(slot, { type: 'subgroupEnd', value }),
+        onSubgroupReset: (value) => onSubgroupEvent(slot, { type: 'subgroupReset', value }),
         onPublisherDone: (info) => {
           if (!slot || over()) return;
           // Heard on the replacement: the publisher behind both ended. An old subscription a move left behind hearing
@@ -1502,9 +1525,17 @@ async function follow(
           if (slot === pending) pendingFailed(slot, undefined);
           else if (slot === active && !slot.ended) {
             want.doneStatus = info.statusCode;
-            if (info.statusCode === PUBLISH_DONE_STATUS.TRACK_ENDED && slot.generation !== undefined)
-              want.endedTrack = { track: slot.track, generation: slot.generation };
-            activeEnded('publisher-done');
+            if (info.statusCode === PUBLISH_DONE_STATUS.TRACK_ENDED && slot.generation !== undefined) {
+              want.endedTracks.set(slot.track, slot.generation);
+              if (pending && finished(want, pending.track, pending.generation)) {
+                pending.subscription.cancel();
+                pending = undefined;
+              }
+              if (!pending && (info.streamCount === undefined || slot.closedStreams < info.streamCount)) {
+                finalDrain = { count: info.streamCount, timer: setTimeout(finishDrain, 1_000) };
+              }
+            }
+            if (!finalDrain) activeEnded('publisher-done');
             handlers().onPublisherDone?.(info);
           }
         },
@@ -1519,6 +1550,7 @@ async function follow(
       subscription,
       progressed: false,
       ends: new Set(),
+      closedStreams: 0,
       held: [],
       openedAt: performance.now(),
     };
@@ -1543,11 +1575,11 @@ async function follow(
         settle(discoveryFailed(failure.error, scope, cancelledOrConnection, accepted()));
         return;
       }
-      targetGeneration = discovery.current(want);
+      targetGeneration = discovery.current();
       // A rotation's discovery on the next connection has found nothing yet: wait for it, the old one still delivers.
       if (targetGeneration === undefined && rotationTo) return;
-      // None announced: nothing to move to, so the want waits for one, as after a withdrawal.
-      if (targetGeneration === undefined) {
+      // An announced but finished target is not an empty snapshot: stop any obsolete pending move.
+      if (targetGeneration === undefined || finished(want, want.options.track, targetGeneration)) {
         settle({ kind: 'moved', accepted: accepted() });
         return;
       }
@@ -1661,6 +1693,8 @@ async function follow(
     );
   };
   const changed = () => {
+    if (finalDrain && active.key !== targetKey(active.namespace, want.options.track, want.options.parameters))
+      finishDrain();
     watchStale();
     reconcile();
   };
@@ -1724,6 +1758,7 @@ async function follow(
     settle({ kind: 'cancelled' });
     if (want.catchUp === catchUp) want.catchUp = undefined;
     if (want.fill === fill) want.fill = undefined;
+    clearTimeout(finalDrain?.timer);
     clearTimeout(catchUpTimer);
     clearInterval(stale);
     clearRetry();
@@ -1789,14 +1824,14 @@ function classify(
 
 /** Neither a fresh discovery nor an in-flight replacement may take us back to a finished generation. */
 function finished(want: Want, track: string, generation: string | undefined): boolean {
-  const ended = want.endedTrack;
-  return ended?.track === track && generation !== undefined && generation <= ended.generation;
+  const ended = want.endedTracks.get(track);
+  return ended !== undefined && generation !== undefined && generation <= ended;
 }
 
 /** One root's discovery on a connection: the generations announced one field below it. */
 interface RootWatch {
-  /** The newest generation eligible for this track, or `undefined`. */
-  current(want: Want): string | undefined;
+  /** The newest generation announced now, or `undefined`. */
+  current(): string | undefined;
   /** Wait for an eligible generation or a change of track. */
   newest(
     want: Want,
@@ -1835,10 +1870,10 @@ function rootWatch(connection: Connection, root: string[]): { watch: RootWatch; 
     const generation = generationOf(namespace);
     if (generation !== undefined) generations.add(generation);
   }
-  const current = (want: Want) => {
+  const current = () => {
     let newest: string | undefined;
     for (const generation of generations) if (newest === undefined || generation > newest) newest = generation;
-    return finished(want, want.options.track, newest) ? undefined : newest;
+    return newest;
   };
   const failure = () => watch.ended;
   return {
@@ -1849,8 +1884,9 @@ function rootWatch(connection: Connection, root: string[]): { watch: RootWatch; 
         for (;;) {
           const ended = failure();
           if (ended) return { kind: 'failed', error: ended.error };
-          const found = current(want);
-          if (found !== undefined) return { kind: 'found', generation: found };
+          const found = current();
+          if (found !== undefined && !finished(want, want.options.track, found))
+            return { kind: 'found', generation: found };
           if (scope.aborted) return { kind: 'aborted' };
           await new Promise<void>((resolve) => {
             const remove = () => {

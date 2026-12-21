@@ -610,10 +610,17 @@ the next object, or the next keyframe, when the publisher is live again. A
 resumes at the next keyframe.
 
 `want(key, namespace, track, handlers, ...)` keeps one track subscribed until `unwant(key)`. It
-retries the announce race. Without `generations=True`, it resubscribes at once when `PUBLISH_DONE`
-ends a subscription that was making progress, which is what a publisher replaced on the same
-namespace looks like. It resubscribes after any other `PUBLISH_DONE` or after a rejection that
-waiting may fix, with backoff from 0.25 s up to 8 s, or as soon as its namespace is announced again
+retries the announce race. With `generations=True`, `TRACK_ENDED` means the want waits for a strictly
+newer generation of that track, even across reconnects. `on_publisher_done` runs immediately. Streams
+already on their way can still deliver objects for up to a second before `on_restarted`.
+
+On a fixed namespace the want resubscribes at once when `PUBLISH_DONE` ends a subscription that
+was making progress, which is what a publisher replaced on the same namespace looks like. This can
+replay the cached last group and end-of-track. Compare group and object IDs within a publication
+only: a replacement publisher can reuse them.
+
+In other cases the want retries `PUBLISH_DONE` or a rejection that waiting may fix, with backoff
+from 0.25 s up to 8 s, or as soon as its namespace is announced again
 (after `TRACK_ENDED`, announced again after a withdrawal), so a restarted publisher is picked up
 within about a round trip of its announcement. It also moves to the replacement connection. With
 `stale_after` in seconds, it resubscribes a track that went silent. Set that only for tracks that are

@@ -249,6 +249,8 @@ export async function runRelayScenario({
     const beats = [];
     const restarts = [];
     const generationSwitches = [];
+    const beatCompletions = [];
+    let replayed = 0;
     const beatOf = (object) => {
       const [label, n] = new TextDecoder().decode(object.payload).split(':');
       return { label, n: Number(n) };
@@ -268,8 +270,10 @@ export async function runRelayScenario({
       },
       {
         onObject: (object) => {
+          if (restarts.length > 0) replayed++;
           if (object.status === 'normal') beats.push(beatOf(object));
         },
+        onPublisherDone: (info) => beatCompletions.push(info.statusCode),
         onSwitched: (info) => generationSwitches.push(info),
         onRestarted: ({ reason }) => restarts.push(reason),
         onError: (error) => errors.push(`beat: ${String(error)}`),
@@ -352,6 +356,20 @@ export async function runRelayScenario({
         beats: beats.length,
       };
       await report({ phase: 'followed newer generation', ...generationSwitch });
+
+      // Both generations stay announced beyond the first retry delay. Neither may replay the finished track.
+      second.writer.close();
+      await waitFor(() => restarts.length > 0, 'beat track ended');
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      if (
+        replayed ||
+        beatCompletions.length !== 1 ||
+        beatCompletions[0] !== 2 ||
+        restarts.join() !== 'publisher-done'
+      ) {
+        throw new Error(`After track end: ${replayed} replays, completions ${beatCompletions}, restarts ${restarts}`);
+      }
+      await report({ phase: 'no replay after TRACK_ENDED' });
     } finally {
       beating = false;
       watcher.unwant('beat');
