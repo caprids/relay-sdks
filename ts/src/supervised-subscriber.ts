@@ -108,6 +108,7 @@ export interface WantOptions {
   /**
    * Follow a supervised publisher: discover the namespaces one field below `namespace` and keep the subscription on
    * the newest generation announced there, moving when a newer one is announced or the current one is withdrawn.
+   * After TRACK_ENDED the want waits for a strictly newer generation, without a retry timer, even across reconnects.
    * The subscriber's token must allow discovering the root.
    */
   generations?: boolean;
@@ -191,10 +192,12 @@ export interface WantHandlers {
   /** A subgroup stream was reset. */
   onSubgroupReset?(info: { groupId: number; error: unknown }): void;
   /**
-   * The relay sent PUBLISH_DONE on the current subscription. Without `generations: true`, a want whose subscription
-   * had made progress resubscribes at once, picking up a publisher replaced on the same namespace with no backoff.
-   * Otherwise the want resubscribes after its backoff, or as soon as its namespace is announced again (after
-   * TRACK_ENDED, announced again after a withdrawal).
+   * The relay sent PUBLISH_DONE on the current subscription. With `generations: true`, TRACK_ENDED waits for a
+   * newer generation of this track. Other statuses retry after backoff or when a new generation appears.
+   *
+   * On a fixed namespace the want retries immediately after progress to pick up a replacement publisher, otherwise
+   * after backoff or a fresh announcement. The relay may replay the cached last group and end-of-track. To identify
+   * repeats, compare group and object IDs within the same publication. A new publisher can reuse those IDs.
    */
   onPublisherDone?(info: PublishDone): void;
   /**
@@ -385,6 +388,8 @@ interface Want {
   namespace?: string[];
   /** The generation the latest subscription was made on, when following one. */
   generation?: string | undefined;
+  /** The finished track and generation, kept across subscriber reconnects. */
+  endedTrack?: { track: string; generation: string };
   /** The connection the latest subscription was made on: a rotation moves it to the new one. */
   connection?: Connection | undefined;
   /** A discovery failure no wait fixes, seen while backing off, for the loop to surface. */
@@ -723,10 +728,14 @@ async function superviseWant(
       // is no progress, so it waits out the backoff, and so does a refusal (the namespace withdrawn), which the
       // namespace being announced again wakes early.
       if (outcome.reason === 'publisher-done' && outcome.progressed && !want.options.generations) continue;
-      // After TRACK_ENDED the namespace may still be announced for the publisher that ended the track: only its being
-      // announced again wakes the wait early, and the backoff is the slow fallback.
       const trackEnded = outcome.reason === 'publisher-done' && want.doneStatus === PUBLISH_DONE_STATUS.TRACK_ENDED;
-      // Woken by an announcement: a new publisher, whose announce race is retried from the shortest delay.
+      if (trackEnded && want.options.generations) {
+        // Discovery waits for a newer generation instead of polling the publisher's cached last group.
+        failures = 0;
+        continue;
+      }
+      // A fixed namespace can remain announced after TRACK_ENDED. Only a withdrawal and reannouncement wake
+      // that wait early. A new publisher's announce race starts with the shortest delay.
       if (await backoff(want, connection, backoffDelay(failures++, want.retry), trackEnded)) failures = 0;
     }
   }
@@ -782,7 +791,7 @@ async function backoff(want: Want, connection: Connection, delayMs: number, trac
       return;
     }
     // A fresh discovery starts empty; no generation yet is not a newer one.
-    const newest = held.watch.current();
+    const newest = held.watch.current(want);
     if (newest !== undefined && newest !== want.generation) wake.abort();
   };
   const unwatch = held?.watch.onChange(changed);
@@ -855,7 +864,7 @@ async function attempt(
   try {
     let generation: string | undefined;
     if (watch) {
-      const found = await watch.newest(AbortSignal.any([scope, connection.retiring]));
+      const found = await watch.newest(want, AbortSignal.any([scope, connection.retiring]));
       if (found.kind === 'failed') return discoveryFailed(found.error, scope, cancelledOrConnection, false);
       // Rotated away before a generation was found: start over on the new connection at once.
       if (found.kind !== 'found' && connection.retiring.aborted && !scope.aborted)
@@ -1110,9 +1119,9 @@ async function follow(
     !over() &&
     ((slot === active && !slot.ended) || (draining.has(slot) && groupId <= (slot.drainThrough as number)));
 
-  /** The active subscription ended without the connection: with a move pending, the move carries on. */
+  /** A pending move can carry on, unless it would replay the track that just ended. */
   const activeEnded = (reason: RestartReason) => {
-    if (pending) {
+    if (pending && !finished(want, pending.track, pending.generation)) {
       active.ended = reason;
       active.subscription.cancel();
       return;
@@ -1493,6 +1502,8 @@ async function follow(
           if (slot === pending) pendingFailed(slot, undefined);
           else if (slot === active && !slot.ended) {
             want.doneStatus = info.statusCode;
+            if (info.statusCode === PUBLISH_DONE_STATUS.TRACK_ENDED && slot.generation !== undefined)
+              want.endedTrack = { track: slot.track, generation: slot.generation };
             activeEnded('publisher-done');
             handlers().onPublisherDone?.(info);
           }
@@ -1532,7 +1543,7 @@ async function follow(
         settle(discoveryFailed(failure.error, scope, cancelledOrConnection, accepted()));
         return;
       }
-      targetGeneration = discovery.current();
+      targetGeneration = discovery.current(want);
       // A rotation's discovery on the next connection has found nothing yet: wait for it, the old one still delivers.
       if (targetGeneration === undefined && rotationTo) return;
       // None announced: nothing to move to, so the want waits for one, as after a withdrawal.
@@ -1776,12 +1787,19 @@ function classify(
   }
 }
 
+/** Neither a fresh discovery nor an in-flight replacement may take us back to a finished generation. */
+function finished(want: Want, track: string, generation: string | undefined): boolean {
+  const ended = want.endedTrack;
+  return ended?.track === track && generation !== undefined && generation <= ended.generation;
+}
+
 /** One root's discovery on a connection: the generations announced one field below it. */
 interface RootWatch {
-  /** The newest generation announced now, or `undefined`. */
-  current(): string | undefined;
-  /** Wait for a generation to be announced. */
+  /** The newest generation eligible for this track, or `undefined`. */
+  current(want: Want): string | undefined;
+  /** Wait for an eligible generation or a change of track. */
   newest(
+    want: Want,
     scope: AbortSignal,
   ): Promise<{ kind: 'found'; generation: string } | { kind: 'failed'; error: unknown } | { kind: 'aborted' }>;
   /** How discovery ended, once it has: `error` is undefined when the relay ended it cleanly. */
@@ -1817,26 +1835,27 @@ function rootWatch(connection: Connection, root: string[]): { watch: RootWatch; 
     const generation = generationOf(namespace);
     if (generation !== undefined) generations.add(generation);
   }
-  const current = () => {
+  const current = (want: Want) => {
     let newest: string | undefined;
     for (const generation of generations) if (newest === undefined || generation > newest) newest = generation;
-    return newest;
+    return finished(want, want.options.track, newest) ? undefined : newest;
   };
   const failure = () => watch.ended;
   return {
     watch: {
       current,
       failure,
-      async newest(scope) {
+      async newest(want, scope) {
         for (;;) {
           const ended = failure();
           if (ended) return { kind: 'failed', error: ended.error };
-          const found = current();
+          const found = current(want);
           if (found !== undefined) return { kind: 'found', generation: found };
           if (scope.aborted) return { kind: 'aborted' };
           await new Promise<void>((resolve) => {
             const remove = () => {
               listeners.delete(wake);
+              want.changes.delete(wake);
               scope.removeEventListener('abort', wake);
             };
             const wake = () => {
@@ -1844,6 +1863,7 @@ function rootWatch(connection: Connection, root: string[]): { watch: RootWatch; 
               resolve();
             };
             listeners.add(wake);
+            want.changes.add(wake);
             scope.addEventListener('abort', wake, { once: true });
           });
         }

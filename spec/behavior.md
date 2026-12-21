@@ -1075,8 +1075,10 @@ taken over.
     a fraction of a millisecond, and while the old one delivers each first the replacement would
     never take over, holding the old connection for the whole overlap. No callback marks the cutover, no `onSwitched`, `onRestarted` or `onSubscribed`,
     and nothing is lost or repeated, so decoders keep their state. The old subscription is
-    cancelled, not drained. Once any of the want's subscriptions has heard `PUBLISH_DONE`, nothing
-    is dropped: a restarted publisher numbers its groups from 0 again.
+    cancelled, not drained. If the current subscription of a want following generations receives
+    `TRACK_ENDED`, cancel a pending replacement for that track on the same or an older generation:
+    it can only replay finished content. Otherwise, once either subscription has heard `PUBLISH_DONE`,
+    nothing is dropped: a restarted publisher numbers its groups from 0 again.
   - **Same target, a publisher that numbers lower**: a publisher that restarted on the same
     namespace without the want hearing `PUBLISH_DONE` (one outside the SDKs, or a supervised
     publisher's own crash) can number its groups below what the old subscription delivered, and
@@ -1182,6 +1184,14 @@ taken over.
     then only replays the cached last group and another done made no progress, and a refusal (the
     namespace withdrawn for a moment) is a rejection, so both wait out the backoff below and the
     namespace being announced again cuts it short: a broken upstream cannot make the want spin.
+  - **Wait for a newer generation** when a want following generations receives `PUBLISH_DONE`
+    0x2 `TRACK_ENDED` on its current subscription. The relay may still announce that generation
+    and replay its cached last group and end-of-track on every subscription. Keep discovering,
+    but do not subscribe to that track on the ended generation or an older one, even after a
+    subscriber reconnect. Compare generation fields, not announcement order: discovery can replay
+    older announcements first. A replacement whose clock puts its generation before the ended one
+    will also be skipped. A newer generation can start at group zero. Wanting another track on
+    the same key need not wait: the publisher may still be serving it.
   - **Retried after backoff** (from 250 ms, doubling up to 8 s, with jitter): the announce race
     (16 `unroutable`, or the older 404), every other rejection not listed below, any other
     `PUBLISH_DONE`,
@@ -1189,7 +1199,7 @@ taken over.
     payload from a later group than the subscription's first resets the backoff. Cached objects
     followed by a done are not progress, and neither is a status object such as the end-of-track
     marker a relay sends one group after the cached last group, so a finished track still
-    announced is replayed no faster than the backoff allows.
+    announced on a fixed namespace is replayed no faster than the backoff allows.
   - **Woken by the namespace being announced again.** A want on a fixed namespace (not following
     generations) that waits out a backoff watches its namespace with SUBSCRIBE_NAMESPACE on the
     namespace itself, and subscribes at once when the namespace is announced after its latest

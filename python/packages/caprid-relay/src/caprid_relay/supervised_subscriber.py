@@ -147,10 +147,13 @@ class WantHandlers:
     on_publisher_done: Callable[[PublishDone], None] | None = None
     """The relay sent PUBLISH_DONE on the current subscription.
 
-    Without ``generations=True``, a want whose subscription had made progress resubscribes at once,
-    picking up a publisher replaced on the same namespace with no backoff. Otherwise the want
-    resubscribes after its backoff, or as soon as its namespace is announced again (after
-    TRACK_ENDED, announced again after a withdrawal).
+    With ``generations=True``, TRACK_ENDED waits for a newer generation of this track. Other statuses
+    retry after backoff or when a new generation appears.
+
+    On a fixed namespace the want retries immediately after progress to pick up a replacement publisher,
+    otherwise after backoff or a fresh announcement. The relay may replay the cached last group and
+    end-of-track. To identify repeats, compare group and object IDs within the same publication.
+    A new publisher can reuse those IDs.
     """
     on_restarted: Callable[[RestartReason, tuple[str, ...]], None] | None = None
     """An accepted subscription ended and the want will replace it: drop decoder state that assumed
@@ -205,6 +208,12 @@ class _WantOptions:
     parameters: MessageParameters | None
 
 
+@dataclass(slots=True, frozen=True)
+class _EndedTrack:
+    track: str
+    generation: str
+
+
 @dataclass(slots=True, eq=False)
 class _Want:
     """One want as the supervisor holds it."""
@@ -221,6 +230,8 @@ class _Want:
     """The namespace the latest subscription was made on: the generation's when following one."""
     generation: str | None = None
     """The generation the latest subscription was made on, when following one."""
+    ended_track: _EndedTrack | None = None
+    """The finished track and generation, kept across subscriber reconnects."""
     connection: _Connection | None = None
     """The connection the latest subscription was made on: a rotation moves it to the new one."""
     deferred: BaseException | None = None
@@ -246,6 +257,11 @@ class _Want:
         callback = self.handlers.get(name)
         if callback is not None:
             callback(*args)
+
+    def finished(self, track: str, generation: str | None) -> bool:
+        """Neither discovery nor an in-flight replacement may take us back to a finished generation."""
+        ended = self.ended_track
+        return ended is not None and ended.track == track and generation is not None and generation <= ended.generation
 
     def changed(self) -> None:
         for listener in list(self.changes):
@@ -520,7 +536,10 @@ class SupervisedSubscriber:
 
         ``generations=True`` makes ``namespace`` a supervised publisher's root: the want follows the
         newest generation announced one field below it, and the subscriber's token must allow
-        discovering the root. ``stale_after`` (seconds) resubscribes when no object arrived for that
+        discovering the root. After TRACK_ENDED the want waits for a strictly newer generation,
+        without a retry timer, even across reconnects.
+
+        ``stale_after`` (seconds) resubscribes when no object arrived for that
         long, for tracks that are never silent while live. ``parameters`` is sent on every SUBSCRIBE;
         ``retry`` is the backoff between resubscriptions (from 0.25 s, doubling up to 8 s).
 
@@ -847,12 +866,15 @@ async def _supervise_want(
             # namespace withdrawn), which the namespace being announced again wakes early.
             if outcome.reason == "publisher-done" and outcome.progressed and not want.options.generations:
                 continue
+            track_ended = outcome.reason == "publisher-done" and want.done_status == PUBLISH_DONE_STATUS.TRACK_ENDED
+            if track_ended and want.options.generations:
+                # Discovery waits for a newer generation instead of polling the publisher's cached last group.
+                failures = 0
+                continue
             delay = backoff_delay(failures, want.retry)
             failures += 1
-            # After TRACK_ENDED the namespace may still be announced for the publisher that ended the track: only its
-            # being announced again wakes the wait early, and the backoff is the slow fallback.
-            track_ended = outcome.reason == "publisher-done" and want.done_status == PUBLISH_DONE_STATUS.TRACK_ENDED
-            # Woken by an announcement: a new publisher, whose announce race is retried from the shortest delay.
+            # A fixed namespace can remain announced after TRACK_ENDED. Only a withdrawal and reannouncement
+            # wake that wait early. A new publisher's announce race starts with the shortest delay.
             if await _backoff(want, connection, delay, track_ended):
                 failures = 0
     finally:
@@ -901,7 +923,7 @@ async def _backoff(want: _Want, connection: _Connection, delay: float, track_end
                 wake.cancel()
             return
         # A fresh discovery starts empty; no generation yet is not a newer one.
-        newest = watch.current()
+        newest = watch.current(want)
         if newest is not None and newest != want.generation:
             wake.cancel()
 
@@ -975,7 +997,7 @@ async def _attempt(want: _Want, connection: _Connection, next_connection: Callab
     try:
         generation: str | None = None
         if watch is not None:
-            found = await watch.newest([*scope, connection.retiring])
+            found = await watch.newest(want, [*scope, connection.retiring])
             if isinstance(found, _Failed):
                 return _discovery_failed(found.error, _any_cancelled(scope), cancelled_or_connection, accepted=False)
             # Rotated away before a generation was found: start over on the new connection at once.
@@ -1260,8 +1282,8 @@ async def _follow(
         return slot in draining and slot.drain_through is not None and group_id <= slot.drain_through
 
     def active_ended(reason: RestartReason) -> None:
-        """The active subscription ended without the connection: with a move pending, the move carries on."""
-        if pending is not None:
+        """A pending move can carry on, unless it would replay the track that just ended."""
+        if pending is not None and not want.finished(pending.track, pending.generation):
             active.ended = reason
             active.cancel()
             return
@@ -1531,6 +1553,8 @@ async def _follow(
             pending_failed(slot, None)
         elif slot is active and slot.ended is None:
             want.done_status = info.status_code
+            if info.status_code == PUBLISH_DONE_STATUS.TRACK_ENDED and slot.generation is not None:
+                want.ended_track = _EndedTrack(slot.track, slot.generation)
             active_ended("publisher-done")
             want.call("on_publisher_done", info)
 
@@ -1598,7 +1622,7 @@ async def _follow(
                     _discovery_failed(failure[0], _any_cancelled(scope), cancelled_or_connection, accepted=accepted())
                 )
                 return
-            target_generation = discovery.current()
+            target_generation = discovery.current(want)
             # A rotation's discovery on the next connection has found nothing yet: wait for it, the old one still
             # delivers.
             if target_generation is None and rotation_to is not None:
@@ -1863,9 +1887,10 @@ class _RootWatch:
         for listener in list(self._listeners):
             listener()
 
-    def current(self) -> str | None:
-        """The newest generation announced now, or ``None``."""
-        return max(self._generations) if self._generations else None
+    def current(self, want: _Want) -> str | None:
+        """The newest generation eligible for this track, or ``None``."""
+        newest = max(self._generations, default=None)
+        return None if want.finished(want.options.track, newest) else newest
 
     def failure(self) -> tuple[BaseException | None] | None:
         """How discovery ended, once it has: the error, ``None`` inside when the relay ended it cleanly."""
@@ -1882,22 +1907,24 @@ class _RootWatch:
 
         return remove
 
-    async def newest(self, scope: Sequence[CancellationToken]) -> str | _Failed | None:
-        """Wait for a generation to be announced; ``None`` once ``scope`` is cancelled."""
+    async def newest(self, want: _Want, scope: Sequence[CancellationToken]) -> str | _Failed | None:
+        """Wait for an eligible generation or a change of track; ``None`` once ``scope`` is cancelled."""
         while True:
             failure = self.failure()
             if failure is not None:
                 return _Failed(failure[0])
-            found = self.current()
+            found = self.current(want)
             if found is not None:
                 return found
             if any(token.cancelled for token in scope):
                 return None
             changed = CancellationToken()
             remove = self.on_change(changed.cancel)
+            want.changes.append(changed.cancel)
             try:
                 await wait_any([*scope, changed])
             finally:
+                want.changes.remove(changed.cancel)
                 remove()
 
 

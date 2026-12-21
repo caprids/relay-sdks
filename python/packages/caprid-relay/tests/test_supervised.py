@@ -1511,6 +1511,51 @@ async def test_a_replacement_refused_for_good_is_surfaced(cleanup: list[Callable
     assert "restarted generation" not in g.r.seen
 
 
+async def test_waits_for_a_newer_generation_after_track_ended_instead_of_replaying_the_cached_group(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    g, first = await on_old_generation(cleanup)
+    first.done()
+    await until(lambda: "restarted publisher-done" in g.r.seen, "restart")
+    await asyncio.sleep(0.02)  # beyond the zero retry delay
+    assert len(g.subs) == 1
+    second = await g.announce_replacement()
+    assert second.namespace == ("room", g.replacement)
+    second.accept()
+    second.send_object(0)
+    assert g.r.seen[-1] == "object 0"
+
+
+async def test_skips_the_ended_generation_and_older_ones_when_rediscovering_after_a_reconnect(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    g, first = await on_old_generation(cleanup)
+    first.done()
+    await until(lambda: "restarted publisher-done" in g.r.seen, "restart")
+    g.s.first.end(RuntimeError("lost"))
+    await until(lambda: len(g.s.connections) == 2 and len(g.s.connections[1].discoveries) == 1, "rediscovered")
+    nxt = g.s.connections[1]
+    for generation in (new_generation(500), g.old):
+        nxt.discoveries[0].push("announced", ["room", generation])
+        await asyncio.sleep(0.01)
+        assert not nxt.subscriptions
+    nxt.discoveries[0].push("announced", ["room", g.replacement])
+    await until(lambda: len(nxt.subscriptions) > 0, "subscribed")
+    assert nxt.subscriptions[0].namespace == ("room", g.replacement)
+
+
+async def test_can_want_another_track_on_the_same_generation_while_waiting_after_track_ended(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    g, first = await on_old_generation(cleanup)
+    first.done()
+    await until(lambda: "restarted publisher-done" in g.r.seen, "restart")
+    g.subscriber.want("v", ["room"], "audio", generations=True)
+    await until(lambda: len(g.subs) == 2, "audio opened")
+    assert g.subs[1].namespace == ("room", g.old)
+    assert g.subs[1].track == "audio"
+
+
 async def test_a_move_cuts_over_once_the_old_subscription_ended_whatever_until_says(
     cleanup: list[Callable[[], object]],
 ) -> None:
@@ -3057,9 +3102,9 @@ async def _following(
     return subscriber, s, seen
 
 
-async def test_moves_a_followed_generation_to_the_new_connection_silently(
+async def _rotating_generation(
     cleanup: list[Callable[[], object]],
-) -> None:
+) -> tuple[ExpiringSubscribers, list[str], FakeSubscription]:
     subscriber, s, seen = await _following(cleanup)
     generation = new_generation(1_000)
     s.first.discoveries[0].push("announced", ["room", generation])
@@ -3073,6 +3118,29 @@ async def test_moves_a_followed_generation_to_the_new_connection_silently(
     replacement = s.connections[1].subscriptions[0]
     assert replacement.namespace == ("room", generation)
     replacement.accept()
+    return s, seen, replacement
+
+
+async def test_stops_a_pending_rotation_on_the_same_generation_at_track_ended(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, replacement = await _rotating_generation(cleanup)
+    s.first.subscriptions[0].done()
+    replacement.send_object(3)
+    assert seen.count("object 3") == 1
+    await until(lambda: replacement.cancelled, "rotation cancelled")
+    nxt = s.connections[1]
+    nxt.discoveries[0].push("announced", ["room", new_generation(2_000)])
+    await until(lambda: len(nxt.subscriptions) == 2, "new generation")
+    nxt.subscriptions[1].accept()
+    nxt.subscriptions[1].send_object(0)
+    assert seen == ["object 3", "restarted publisher-done", "object 0"]
+
+
+async def test_moves_a_followed_generation_to_the_new_connection_silently(
+    cleanup: list[Callable[[], object]],
+) -> None:
+    s, seen, replacement = await _rotating_generation(cleanup)
     replacement.send_object(3)
     replacement.send_object(4)
     assert seen == ["object 3", "object 4"]
@@ -3797,7 +3865,7 @@ async def test_resubscribes_at_once_when_the_namespace_returns_after_the_immedia
     await until(lambda: len(s.first.subscriptions) == 3, "resubscribed on the announcement", timeout=0.2)
 
 
-async def test_keeps_the_backoff_after_a_done_for_a_want_following_generations(
+async def test_keeps_the_backoff_for_other_publish_done_statuses_when_following_generations(
     cleanup: list[Callable[[], object]],
 ) -> None:
     subscriber, s = await start_subscriber(cleanup)
@@ -3808,7 +3876,7 @@ async def test_keeps_the_backoff_after_a_done_for_a_want_following_generations(
     s.first.subscriptions[0].accept()
     s.first.subscriptions[0].send_object(1)
     s.first.subscriptions[0].send_object(2)
-    s.first.subscriptions[0].done()
+    done_with(s.first.subscriptions[0], 0)
     await asyncio.sleep(0.1)
     assert len(s.first.subscriptions) == 1
 

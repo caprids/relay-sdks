@@ -1083,10 +1083,12 @@ describe('callback failures and progress (#272)', () => {
   });
 });
 
+function done(subscription: FakeSubscriber['subscriptions'][number], statusCode: number) {
+  subscription.handlers.onPublisherDone?.({ statusCode, streamCount: 0, reason: 'done' });
+}
+
 describe('waking on the namespace announced again', () => {
   const slow = { initialDelayMs: 10_000, maxDelayMs: 10_000 };
-  const done = (subscription: FakeSubscriber['subscriptions'][number], statusCode: number) =>
-    subscription.handlers.onPublisherDone?.({ statusCode, streamCount: 0, reason: 'done' } as never);
 
   async function start() {
     const connections: FakeSubscriber[] = [];
@@ -1580,6 +1582,48 @@ describe('make-before-break moves (#282)', () => {
     await until(() => seen.includes('error SUBSCRIPTION_REQUEST_FAILED'), 'error');
     expect(first.cancelled).toBe(true);
     expect(seen).not.toContain('restarted generation');
+  });
+
+  it('waits for a newer generation after TRACK_ENDED instead of replaying the cached group', async () => {
+    const { connections, seen, discovery, replacement, first } = await onOldGeneration();
+    first.done();
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    await new Promise((resolve) => setTimeout(resolve, 20)); // beyond the zero retry delay
+    expect(subs(connections[0]!)).toHaveLength(1);
+    discovery.push({ type: 'announced', namespace: ['room', replacement] });
+    await until(() => subs(connections[0]!).length === 2, 'replacement opened');
+    const second = subs(connections[0]!)[1]!;
+    expect(second.options.namespace).toEqual(['room', replacement]);
+    second.accept();
+    second.object(0);
+    expect(seen.at(-1)).toBe('object 0');
+  });
+
+  it('skips the ended generation and older ones when rediscovering after a reconnect', async () => {
+    const { connections, seen, old, replacement, first } = await onOldGeneration();
+    first.done();
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    connections[0]!.end(new Error('lost'));
+    await until(() => connections[1]?.discoveries.length === 1, 'rediscovered');
+    const next = connections[1]!;
+    const discovery = next.discoveries[0]!;
+    for (const generation of [newGeneration(500), old]) {
+      discovery.push({ type: 'announced', namespace: ['room', generation] });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(subs(next)).toHaveLength(0);
+    }
+    discovery.push({ type: 'announced', namespace: ['room', replacement] });
+    await until(() => subs(next).length > 0, 'subscribed');
+    expect(subs(next)[0]!.options.namespace).toEqual(['room', replacement]);
+  });
+
+  it('can want another track on the same generation while waiting after TRACK_ENDED', async () => {
+    const { subscriber, connections, seen, old, first } = await onOldGeneration();
+    first.done();
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    subscriber.want('v', { namespace: ['room'], track: 'audio', generations: true });
+    await until(() => subs(connections[0]!).length === 2, 'audio opened');
+    expect(subs(connections[0]!)[1]!.options).toMatchObject({ namespace: ['room', old], track: 'audio' });
   });
 
   it('cuts over on the next object, whatever until says, once the old subscription has ended', async () => {
@@ -3026,7 +3070,7 @@ describe('rotation before the credential expires (#261)', () => {
       expect(seen).toEqual(['object 3', 'restarted catch-up', 'object 9']);
     });
 
-    it('moves a followed generation to the new connection silently', async () => {
+    async function rotatingGeneration() {
       const { subscriber, connections, seen } = await following();
       const generation = newGeneration(1_000);
       connections[0]!.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
@@ -3040,6 +3084,25 @@ describe('rotation before the credential expires (#261)', () => {
       const replacement = connections[1]!.subscriptions[0]!;
       expect(replacement.options.namespace).toEqual(['room', generation]);
       replacement.accept();
+      return { connections, seen, replacement };
+    }
+
+    it('stops a pending rotation on the same generation at TRACK_ENDED', async () => {
+      const { connections, seen, replacement } = await rotatingGeneration();
+      connections[0]!.subscriptions[0]!.done();
+      replacement.object(3);
+      expect(seen.filter((event) => event === 'object 3')).toHaveLength(1);
+      await until(() => replacement.cancelled, 'rotation cancelled');
+      const next = connections[1]!;
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', newGeneration(2_000)] });
+      await until(() => next.subscriptions.length === 2, 'new generation');
+      next.subscriptions[1]!.accept();
+      next.subscriptions[1]!.object(0);
+      expect(seen).toEqual(['object 3', 'restarted publisher-done', 'object 0']);
+    });
+
+    it('moves a followed generation to the new connection silently', async () => {
+      const { connections, seen, replacement } = await rotatingGeneration();
       replacement.object(3);
       replacement.object(4);
       expect(seen).toEqual(['object 3', 'object 4']);
@@ -4124,7 +4187,7 @@ describe('a fixed-namespace want after PUBLISH_DONE', () => {
     await until(() => fake().subscriptions.length === 3, 'resubscribed on the announcement', 200);
   });
 
-  it('keeps the backoff for a want following generations', async () => {
+  it('keeps the backoff for other PUBLISH_DONE statuses when following generations', async () => {
     const { subscriber, fake } = await start();
     subscriber.want('v', { namespace: ['room'], track: 'v', generations: true, retry: slow });
     await until(() => fake().discoveries.length === 1, 'discovering');
@@ -4133,7 +4196,7 @@ describe('a fixed-namespace want after PUBLISH_DONE', () => {
     fake().subscriptions[0]!.accept();
     fake().subscriptions[0]!.object(1);
     fake().subscriptions[0]!.object(2);
-    fake().subscriptions[0]!.done();
+    done(fake().subscriptions[0]!, 0);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(fake().subscriptions).toHaveLength(1);
   });
