@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RelayError } from '../src/errors.js';
 import type { PublishProperty, RelayTrackWriter } from '../src/index.js';
 import {
   createReplaceableTrack,
@@ -331,15 +332,19 @@ describe('the wait for demand', () => {
 });
 
 describe('close', () => {
-  it('closes the current track, and write and replace reject afterwards', async () => {
+  it('closes the current track, and write and replace reject with RelayError(CLOSED) afterwards', async () => {
     const { create, named, registerTrack } = setup(true);
     const reply = create();
     await reply.close();
     await reply.close();
     expect(reply.closed).toBe(true);
     expect(named('audio').writer.closed).toBe(true);
-    await expect(reply.write(text('late'))).rejects.toThrow();
-    await expect(reply.replace()).rejects.toThrow();
+    const written = reply.write(text('late'));
+    await expect(written).rejects.toBeInstanceOf(RelayError);
+    await expect(written).rejects.toMatchObject({ code: 'CLOSED', phase: 'waiting-for-demand' });
+    const replaced = reply.replace();
+    await expect(replaced).rejects.toBeInstanceOf(RelayError);
+    await expect(replaced).rejects.toMatchObject({ code: 'CLOSED', phase: 'waiting-for-demand' });
     expect(registerTrack).toHaveBeenCalledTimes(1);
   });
 
