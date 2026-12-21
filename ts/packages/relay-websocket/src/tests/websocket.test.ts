@@ -9,10 +9,16 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { type WebSocket, WebSocketServer } from 'ws';
 import { resetCode, resetReason, WebSocketSessionError } from '../errors.js';
 import { assertFallbackOptions, FallbackTransport, toWebSocketUrl } from '../fallback.js';
-import { createWebSocketTransport, type WebSocketFallbackOptions, withWebSocketFallback } from '../index.js';
+import {
+  createWebSocketTransport,
+  type WebSocketFallbackOptions,
+  type WebSocketMoqtTransport,
+  withWebSocketFallback,
+} from '../index.js';
 
 interface Accepted {
   session: Session;
+  socket: WebSocket;
   path: string;
   offered: string[];
 }
@@ -31,6 +37,7 @@ beforeAll(async () => {
     session.closed.catch(() => {});
     accepted.push({
       session,
+      socket,
       path: request.url ?? '',
       offered: String(request.headers['sec-websocket-protocol'] ?? '')
         .split(',')
@@ -61,6 +68,133 @@ async function nextAccepted(): Promise<Accepted> {
   await vi.waitFor(() => expect(accepted.length).toBeGreaterThan(0));
   return accepted[accepted.length - 1] as Accepted;
 }
+
+async function expectPayload(stream: ReadableStream<Uint8Array>, id: number): Promise<void> {
+  const reader = stream.getReader();
+  const bytes: number[] = [];
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    bytes.push(...result.value);
+  }
+  expect(bytes).toEqual([id, id + 1]);
+}
+
+/** Round trip on a different queue so earlier uni frames have arrived without accepting any uni streams. */
+async function roundTrip(peer: Session, transport: WebSocketMoqtTransport) {
+  const bidi = await peer.createBidirectionalStream();
+  await bidi.writable.getWriter().write(Uint8Array.of(1));
+  const { value } = await transport.incomingBidirectionalStreams.getReader().read();
+  if (!value) throw new Error('missing round-trip stream');
+  await value.writable.getWriter().write(Uint8Array.of(2));
+  expect((await bidi.readable.getReader().read()).value).toEqual(Uint8Array.of(2));
+}
+
+describe('incoming streams without a pending read (TA-12, TA-13)', () => {
+  it.each(['uni', 'bidi', 'unclean'] as const)('delivers payloads and FIN in order before ending: %s', async (kind) => {
+    const { transport, ready } = createWebSocketTransport()(`${origin}/`, ['moqt-22']);
+    await ready;
+    const peer = await nextAccepted();
+    for (let id = 1; id <= 3; id++) {
+      const send =
+        kind === 'bidi'
+          ? (await peer.session.createBidirectionalStream()).writable
+          : await peer.session.createUnidirectionalStream();
+      const writer = send.getWriter();
+      await writer.write(Uint8Array.of(id));
+      await writer.write(Uint8Array.of(id + 1));
+      await writer.close();
+    }
+    if (kind === 'unclean') {
+      await roundTrip(peer.session, transport);
+      peer.socket.terminate();
+      await expect(transport.closed).rejects.toMatchObject({ source: 'session' });
+    } else {
+      peer.session.close({ closeCode: 4, reason: 'done' });
+      await expect(transport.closed).resolves.toEqual({ closeCode: 4, reason: 'done' });
+    }
+    const incoming =
+      kind === 'bidi'
+        ? transport.incomingBidirectionalStreams.getReader()
+        : transport.incomingUnidirectionalStreams.getReader();
+    for (let id = 1; id <= 3; id++) {
+      const { value } = await incoming.read();
+      if (!value) throw new Error(`missing stream ${id}`);
+      await expectPayload('readable' in value ? value.readable : value, id);
+    }
+    if (kind === 'unclean') await expect(incoming.read()).rejects.toMatchObject({ source: 'session' });
+    else expect((await incoming.read()).done).toBe(true);
+  });
+
+  it('does not return MAX_STREAMS credit for finished uni streams until the consumer reads', async () => {
+    const { transport, ready } = createWebSocketTransport()(`${origin}/`, ['moqt-22']);
+    await ready;
+    const { session } = await nextAccepted();
+    for (let id = 0; id < 100; id++) {
+      const writer = (await session.createUnidirectionalStream()).getWriter();
+      await writer.write(Uint8Array.of(id, id + 1));
+      await writer.close();
+    }
+    await roundTrip(session, transport);
+    await expect(session.createUnidirectionalStream({ waitUntilAvailable: false })).rejects.toMatchObject({
+      name: 'NetworkError',
+    });
+    const next = session.createUnidirectionalStream();
+    const incoming = transport.incomingUnidirectionalStreams.getReader();
+    const first = await incoming.read();
+    if (first.done) throw new Error('missing first stream');
+    await expectPayload(first.value, 0);
+    await (await next).close();
+    session.close();
+    await transport.closed;
+    for (let id = 1; id < 100; id++) {
+      const entry = await incoming.read();
+      if (entry.done) throw new Error(`missing stream ${id}`);
+      await expectPayload(entry.value, id);
+    }
+    expect((await incoming.read()).done).toBe(false);
+    expect((await incoming.read()).done).toBe(true);
+  });
+
+  it('cancelling during handoff releases both halves of an undelivered bidi stream', async () => {
+    const { transport, ready } = createWebSocketTransport()(`${origin}/`, ['moqt-22']);
+    await ready;
+    const { session } = await nextAccepted();
+    const bidi = await session.createBidirectionalStream();
+    const writer = bidi.writable.getWriter();
+    await writer.write(Uint8Array.of(1));
+    // A later uni frame proves the bidi stream is waiting in QMux before we pull it.
+    await (await session.createUnidirectionalStream()).close();
+    await transport.incomingUnidirectionalStreams.getReader().read();
+    const incoming = transport.incomingBidirectionalStreams.getReader();
+    const pending = incoming.read();
+    await incoming.cancel({ streamErrorCode: 7 });
+    expect((await pending).done).toBe(true);
+    await expect(writer.closed).rejects.toMatchObject({ source: 'stream', streamErrorCode: 7 });
+    await expect(bidi.readable.getReader().read()).rejects.toMatchObject({ source: 'stream', streamErrorCode: 7 });
+    transport.close();
+  });
+
+  it('cancelling the incoming queue stops unclaimed streams but leaves accepted streams usable', async () => {
+    const { transport, ready } = createWebSocketTransport()(`${origin}/`, ['moqt-22']);
+    await ready;
+    const { session } = await nextAccepted();
+    const first = (await session.createUnidirectionalStream()).getWriter();
+    await first.write(Uint8Array.of(1));
+    const incoming = transport.incomingUnidirectionalStreams.getReader();
+    const accepted = await incoming.read();
+    if (accepted.done) throw new Error('missing first stream');
+    const second = (await session.createUnidirectionalStream()).getWriter();
+    await second.write(Uint8Array.of(2));
+    await roundTrip(session, transport);
+    await incoming.cancel();
+    await expect(second.closed).rejects.toMatchObject({ source: 'stream' });
+    await first.write(Uint8Array.of(2));
+    await first.close();
+    await expectPayload(accepted.value, 1);
+    transport.close();
+  });
+});
 
 describe('toWebSocketUrl', () => {
   it('maps https to wss and http to ws, keeping the path and query exactly', () => {

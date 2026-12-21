@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@moq/qmux@0.4.0': 45b706c100da3a105a13d91f9db47925598281a19085ba7c0eb90a1d2c00f30c
+
 importers:
 
   .:
@@ -32,7 +35,7 @@ importers:
         version: link:packages/relay-websocket
       '@moq/qmux':
         specifier: 0.4.0
-        version: 0.4.0
+        version: 0.4.0(patch_hash=45b706c100da3a105a13d91f9db47925598281a19085ba7c0eb90a1d2c00f30c)
       '@sapphi-red/gtcrn-wasm':
         specifier: 0.0.3
         version: 0.0.3
@@ -112,7 +115,7 @@ importers:
         version: link:../moq-core
       '@moq/qmux':
         specifier: 0.4.0
-        version: 0.4.0
+        version: 0.4.0(patch_hash=45b706c100da3a105a13d91f9db47925598281a19085ba7c0eb90a1d2c00f30c)
 
 packages:
 
@@ -1812,7 +1815,7 @@ snapshots:
 
   '@moq/clock@0.22.0': {}
 
-  '@moq/qmux@0.4.0':
+  '@moq/qmux@0.4.0(patch_hash=45b706c100da3a105a13d91f9db47925598281a19085ba7c0eb90a1d2c00f30c)':
     dependencies:
       '@moq/clock': 0.22.0
 

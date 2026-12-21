@@ -13,6 +13,8 @@ It follows the transport adapter contract in [`spec/transport-adapter.md`](https
 the deviations recorded there, and passes its conformance suite in Node, Chromium, Firefox and WebKit. QMux comes from
 [`@moq/qmux`](https://www.npmjs.com/package/@moq/qmux), by the author of moq-relay's own QMux, at an exact version;
 [ADR 0005](https://github.com/caprids/relay-sdks/blob/main/docs/adr/0005-websocket-adapter-wraps-moq-qmux.md) records why.
+The adapter bundles a patched QMux 0.4.0 so streams that arrived before session close remain readable in order,
+without returning stream credit before the application accepts them. No package manager patch is needed in your app.
 
 ## Use
 

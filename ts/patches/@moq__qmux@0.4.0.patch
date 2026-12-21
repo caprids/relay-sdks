@@ -1,0 +1,65 @@
+diff --git a/recv.js b/recv.js
+index 62b36ffc21a2f59c4b0feb272398139cf40a516f..9bce457408f638496cbeb859837ff3cb142df6e2 100644
+--- a/recv.js
++++ b/recv.js
+@@ -41,6 +41,7 @@ export class RecvStream {
+     // Bytes handed to the reader so far: the stream offset where the queue starts.
+     #delivered = 0n;
+     #wake;
++    #controller;
+     #conn;
+     #window;
+     #sendStop;
+@@ -51,6 +52,7 @@ export class RecvStream {
+         this.#window = options.window;
+         this.#sendStop = options.stop;
+         this.readable = new Readable({
++            start: (controller) => { this.#controller = controller; },
+             pull: async (controller) => {
+                 let phase = this.#phase;
+                 while (!("queue" in phase) || phase.queue.length === 0) {
+@@ -227,6 +229,8 @@ export class RecvStream {
+      *  buffer, frees its credit, and errors the reader. */
+     refuse(err) {
+         this.#stop(err);
++        // Relay TA-12: report session failure even without an outstanding read.
++        this.#controller.error(err);
+     }
+     /** Stop reading as {@link refuse} does, and send STOP_SENDING to a peer still
+      *  sending, as for an incoming stream nobody will accept. Without it, a peer
+diff --git a/session.js b/session.js
+index eda9d1ec06b592a5a563e2290a72a1ce95988ff8..b8dafae840a2329581b3078c9c5e6108554a6074 100644
+--- a/session.js
++++ b/session.js
+@@ -246,6 +246,7 @@ class IncomingStreamQueue {
+     #pullResolve;
+     #cancelled = false;
+     #closed = false;
++    #endError;
+     constructor() {
+         this.readable = new ReadableStream({
+             start: (controller) => {
+@@ -279,7 +280,13 @@ class IncomingStreamQueue {
+         if (this.#closed || this.#cancelled)
+             return;
+         this.#closed = true;
+-        this.#dropPending(err ?? new Error("session closed"));
++        // Relay TA-13: keep the credit-bounded queue readable through session end.
++        this.#endError = err;
++        if (!this.#pending.length)
++            this.#finish();
++    }
++    #finish() {
++        const err = this.#endError;
+         try {
+             if (err)
+                 this.#controller.error(err);
+@@ -296,6 +303,8 @@ class IncomingStreamQueue {
+         try {
+             this.#controller.enqueue(item.value);
+             item.onAccept();
++            if (this.#closed && !this.#pending.length)
++                this.#finish();
+         }
+         catch {
+             item.onDrop(new Error("incoming stream acceptor cancelled"));
