@@ -10,6 +10,13 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/relay`: after `TRACK_ENDED`, a want with `generations: true` waits for a newer generation
   instead of replaying the cached last group. Trailing streams can deliver objects for up to one
   second between `onPublisherDone` and `onRestarted` ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
+- `@caprid/relay`: `writeJSON`, and `writeValue` on a `jsonCodec` track, now throw a `TypeError` for `NaN`, `Infinity`,
+  a `Map` or a `Set` anywhere in the value. **Calls that silently lost data now throw**: these used to publish `null` for
+  the number and `{}` for the `Map` or `Set`, which a reader could not tell from real data. The error says where the
+  value is, such as `NaN at readings[3].tempC`, and the writer stays usable. What to check: send `null` yourself where
+  a number can be missing, and convert a `Map` with `Object.fromEntries(map)` and a `Set` with `[...set]`. Values with
+  a `toJSON` method, such as a `Date`, work as before, and every other value is sent as the same bytes
+  ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
 
 ## 0.12.0
 

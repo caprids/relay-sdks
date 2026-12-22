@@ -625,7 +625,7 @@ async def test_encoding_errors_leave_writers_usable(cleanup: Cleanup) -> None:
     circular.append(circular)
     for grouped in (False, True):
         writer = await track.open_group() if grouped else track
-        for value in (object(), circular, float("nan"), float("inf")):
+        for value in (object(), circular, float("nan"), {"v": [float("inf")]}, {"v": {1}}):
             with pytest.raises((TypeError, ValueError)):
                 await writer.write_json(value)
         invalid: Any = 42

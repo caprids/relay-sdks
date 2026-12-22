@@ -151,7 +151,10 @@ export interface RelayGroupWriter {
   abort(reason?: unknown): void;
   /** Encode UTF-8 text and write one object with the same options and semantics as write(). */
   writeText(text: string, options?: { properties?: readonly PublishProperty[]; status?: ObjectStatus }): Promise<void>;
-  /** Serialize with JSON.stringify and write one object. Serialization errors leave the writer usable. */
+  /**
+   * Serialize with JSON.stringify and write one object. NaN, an infinity, a Map or a Set anywhere in the value throws a
+   * TypeError, unless a `toJSON` replaces it. Serialization errors leave the writer usable.
+   */
   writeJSON(
     value: unknown,
     options?: { properties?: readonly PublishProperty[]; status?: ObjectStatus },
@@ -226,7 +229,10 @@ export interface RelayTrackWriter {
   abort(reason?: unknown): void;
   /** Encode UTF-8 text and write one object with the same options and semantics as write(). */
   writeText(text: string, options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal }): Promise<void>;
-  /** Serialize with JSON.stringify and write one object. Serialization errors leave the writer usable. */
+  /**
+   * Serialize with JSON.stringify and write one object. NaN, an infinity, a Map or a Set anywhere in the value throws a
+   * TypeError, unless a `toJSON` replaces it. Serialization errors leave the writer usable.
+   */
   writeJSON(value: unknown, options?: { properties?: readonly PublishProperty[]; signal?: AbortSignal }): Promise<void>;
 }
 

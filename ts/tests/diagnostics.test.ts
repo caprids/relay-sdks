@@ -485,6 +485,22 @@ describe('publishDiagnostics', () => {
     await publication.close();
   });
 
+  it('sends a number that is not finite as null', async () => {
+    const publisher = fakePublisher();
+    const diagnostics = createDiagnostics();
+    diagnostics.section('rates', () => ({ kbps: Number.NaN, n: 1 }));
+    const publication = publishDiagnostics(diagnostics, publisher, { statsIntervalMs: 10 });
+    await settle();
+    diagnostics.event('app.rate', { kbps: Number.POSITIVE_INFINITY, n: 2 });
+    await settle();
+    const events = bodies(publisher.tracks.get(DIAGNOSTICS_TRACKS.events)?.groups ?? []) as DiagnosticsEventsObject[];
+    expect(events.flatMap((body) => body.events).at(-1)).toMatchObject({ kind: 'app.rate', kbps: null, n: 2 });
+    await until(() => (publisher.tracks.get(DIAGNOSTICS_TRACKS.stats)?.groups.length ?? 0) > 0);
+    const [snapshot] = bodies(publisher.tracks.get(DIAGNOSTICS_TRACKS.stats)?.groups ?? []) as DiagnosticsStatsObject[];
+    expect(snapshot?.stats).toEqual({ rates: { kbps: null, n: 1 } });
+    await publication.close();
+  });
+
   it('drops a source JSON cannot encode from the stand-in, and keeps replaying', async () => {
     const publisher = fakePublisher();
     const diagnostics = createDiagnostics();

@@ -3,7 +3,7 @@ import type { CmcdRecord } from './cmcd.js';
 import { MAX_TIMEOUT_MS } from './connect-session.js';
 import { OBJECT_DELIVERY_TIMEOUT } from './delivery-timeouts.js';
 import { createUnwarnedFrameWriter, type Frame, type FrameWriter } from './frame-writer.js';
-import { encodeJSON, readJSON } from './payload.js';
+import { encodeTelemetryJSON, readJSON } from './payload.js';
 import type { RegisterTrackOptions, RelayTrackWriter } from './publish.js';
 import type { SupervisedSubscriber, WantHandlers, WantOptions } from './supervised-subscriber.js';
 import { DEFAULT_PUBLISHER_PRIORITY, MAX_DEFAULT_PUBLISHER_PRIORITY } from './validation.js';
@@ -722,7 +722,7 @@ export function diagnosticsPriority(value: unknown, fallback: number, name: stri
  */
 function encodeBody(body: DiagnosticsEventsObject | DiagnosticsStatsObject): Uint8Array {
   try {
-    return encodeJSON(body);
+    return encodeTelemetryJSON(body);
   } catch {
     if ('events' in body) {
       const events = body.events.map((event) => {
@@ -738,13 +738,13 @@ function encodeBody(body: DiagnosticsEventsObject | DiagnosticsStatsObject): Uin
               error: 'not encodable as JSON',
             };
       });
-      return encodeJSON({ ...body, events });
+      return encodeTelemetryJSON({ ...body, events });
     }
     const stats: Record<string, unknown> = {};
     for (const [name, value] of Object.entries(body.stats)) {
       stats[name] = encodes(value) ? value : { error: 'not encodable as JSON' };
     }
-    return encodeJSON({ ...body, stats });
+    return encodeTelemetryJSON({ ...body, stats });
   }
 }
 

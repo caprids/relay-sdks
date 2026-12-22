@@ -126,6 +126,15 @@ describe('publishCmcd', () => {
     await publication.close();
   });
 
+  it('still sends a record when an event carries a first-object time that is not finite', async () => {
+    fakeClock();
+    const { diagnostics, publication, track } = start({ events: ['t'] });
+    diagnostics.event('want', { what: 'first-object', firstObjectMs: Number.NaN });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(records(track.groups).map((record) => record.data['msd'])).toEqual([null]);
+    await publication.close();
+  });
+
   it('writes one record per group as an Event Timeline array, groups from 0, keys in order, v 2 and sn counting', async () => {
     fakeClock();
     const { diagnostics, publication, track } = start({ events: ['t'] });
