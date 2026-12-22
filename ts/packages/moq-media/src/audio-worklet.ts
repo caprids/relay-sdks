@@ -2,7 +2,7 @@
  * The audio player's jitter buffer: an `AudioWorkletProcessor` holding one input's decoded audio in a ring. It is
  * written as a function so it is type-checked, and shipped as that function's source: an `AudioWorklet` loads a
  * module by URL, and a package cannot name a file URL every bundler resolves. So the function references nothing
- * outside itself, not even a constant; the tests run the same source.
+ * outside itself, not even a constant; the tests run the same source, and the source a bundler makes of it.
  */
 
 /** The processor name `AUDIO_PLAYER_WORKLET_SOURCE` registers. */
@@ -114,56 +114,81 @@ function audioPlayerWorklet(name: string): void {
   const REPORT_EVERY = ms(20);
 
   class AudioPlayerInput extends AudioWorkletProcessor {
-    readonly ring: Float32Array[];
+    // Declared here and assigned in the constructor, not class fields: a bundler targeting es2020 (Vite 5's default)
+    // lowers those to calls of a helper outside this function, which the worklet scope does not have.
+    declare readonly ring: Float32Array[];
     /**
      * Samples ever written and read: the ring holds `written − read` of them. The read position is `read + phase`:
      * at a playback rate other than 1, output falls between held samples, and `phase` (0 ≤ phase < 1) carries the
      * fraction across quanta and rate changes.
      */
-    written = 0;
-    read = 0;
-    phase = 0;
-    rate: number;
-    segments: Segment[] = [];
-    playing = false;
-    target: number;
+    declare written: number;
+    declare read: number;
+    declare phase: number;
+    declare rate: number;
+    declare segments: Segment[];
+    declare playing: boolean;
+    declare target: number;
     /** The floor as configured, and the floor now: under a lower ceiling when it yields. */
-    readonly floor: number;
-    readonly floorYields: boolean;
-    minTarget: number;
-    maxTarget: number;
+    declare readonly floor: number;
+    declare readonly floorYields: boolean;
+    declare minTarget: number;
+    declare maxTarget: number;
     /** Whether latency is shed by dropping held audio; false holds it under the ceiling. */
-    readonly trim: boolean;
+    declare readonly trim: boolean;
     /** Frames of silence output since the buffer ran dry while playing; `undefined` when it has not. */
-    dry: number | undefined;
+    declare dry: number | undefined;
     /** Where it ran dry, until playback starts again. */
-    dryAtUs: number | null = null;
-    playStarts = 0;
-    smooth = 0;
-    window = 0;
-    lowWater = Number.POSITIVE_INFINITY;
-    sinceReport = 0;
+    declare dryAtUs: number | null;
+    declare playStarts: number;
+    declare smooth: number;
+    declare window: number;
+    declare lowWater: number;
+    declare sinceReport: number;
     /** The latest cut's `id`, and whether the next quantum reports at once because one just came. */
-    cutId: number | null = null;
-    reportNow = false;
-    stopped = false;
-    underruns = 0;
-    trimmed = 0;
-    concealed = 0;
-    cut = 0;
-    droppedRecovered = 0;
-    droppedSynthesized = 0;
+    declare cutId: number | null;
+    declare reportNow: boolean;
+    declare stopped: boolean;
+    declare underruns: number;
+    declare trimmed: number;
+    declare concealed: number;
+    declare cut: number;
+    declare droppedRecovered: number;
+    declare droppedSynthesized: number;
     /** The context frame where playback first started. */
-    firstPlayFrame: number | null = null;
+    declare firstPlayFrame: number | null;
     /**
      * Cuts that no audio from their start on has arrived after yet, disjoint and in order. The hole before that audio
      * is the range cut out where it falls in a cut, and joins without silence there. Audio still decoding from before
      * a cut's start can land first, and leaves it pending.
      */
-    pendingCuts: { fromUs: number; untilUs: number }[] = [];
+    declare pendingCuts: { fromUs: number; untilUs: number }[];
 
     constructor(options: { processorOptions: AudioPlayerProcessorOptions }) {
       super();
+      this.written = 0;
+      this.read = 0;
+      this.phase = 0;
+      this.segments = [];
+      this.playing = false;
+      this.dry = undefined;
+      this.dryAtUs = null;
+      this.playStarts = 0;
+      this.smooth = 0;
+      this.window = 0;
+      this.lowWater = Number.POSITIVE_INFINITY;
+      this.sinceReport = 0;
+      this.cutId = null;
+      this.reportNow = false;
+      this.stopped = false;
+      this.underruns = 0;
+      this.trimmed = 0;
+      this.concealed = 0;
+      this.cut = 0;
+      this.droppedRecovered = 0;
+      this.droppedSynthesized = 0;
+      this.firstPlayFrame = null;
+      this.pendingCuts = [];
       const { channels, targetFrames, minTargetFrames, maxTargetFrames, playbackRate, trim, floorYields } =
         options.processorOptions;
       this.rate = playbackRate;
