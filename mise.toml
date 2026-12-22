@@ -254,6 +254,6 @@ dir = "python"
 run = "uv run python examples/voice_bot/bot.py"
 
 [tasks."python:example:videojs"]
-description = "Stream H.264 (and optional Opus) to a namespace for a Video.js MoQ player; pass options after --"
+description = "Stream H.264 (and optional Opus) to a namespace for a browser to play; pass options after --"
 dir = "python"
 run = "uv run python examples/videojs_stream/stream.py"

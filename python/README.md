@@ -1345,7 +1345,7 @@ type works once it carries its LOC properties. Pacing and time-based frame dropp
 code. Pass a `stale` predicate to have the writer drop frames that went stale while a write blocked.
 The contract is the "Media publishing" section of
 [behavior.md](../spec/behavior.md#media-publishing). `examples/videojs_stream` puts all of this
-together for a Video.js player.
+together.
 
 ### Text and JSON
 
@@ -1836,9 +1836,10 @@ async consumption limits bound local buffering only (see
 ## Video.js media example
 
 [videojs_stream](examples/videojs_stream/README.md) streams live H.264, either a generated test
-pattern or a transcoded file, with optional Opus audio, in the MSF and LOC shape that Video.js
-consumes. It needs the `examples` dependency group (PyAV, numpy), which `uv sync` installs by default.
-Follow that example's setup after you finish the data quickstart.
+pattern or a transcoded file, with optional Opus audio, in the MSF and LOC shape that the unreleased
+Video.js MoQ engine expects. Until that ships, watch it with `watchBroadcast` from
+`@caprid/relay-browser`, as its README shows. It needs the `examples` dependency group (PyAV, numpy),
+which `uv sync` installs by default. Follow that example's setup after you finish the data quickstart.
 
 ## Voice bot example
 

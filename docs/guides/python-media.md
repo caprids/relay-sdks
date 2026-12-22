@@ -97,7 +97,7 @@ With `caprid-moq-media[opus]`, `moq_media.opus` provides `OpusEncoder` and `Opus
 
 See the runnable examples in the repository:
 - [voice_bot](../../python/examples/voice_bot/README.md): end-to-end Python parrot voice bot paired with `ts/examples/voice-bot` in the browser.
-- [videojs_stream](../../python/examples/videojs_stream/README.md): live H.264 + Opus publisher consumable by a browser player.
+- [videojs_stream](../../python/examples/videojs_stream/README.md): live H.264 + Opus publisher that a browser plays with `watchBroadcast`.
 
 ## Python performance and memory notes
 
