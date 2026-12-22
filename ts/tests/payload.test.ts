@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { readJSON, readText } from '../src/index.js';
 import { encodeJSON } from '../src/payload.js';
@@ -44,6 +45,9 @@ describe('encodeJSON', () => {
     ['an empty Map', { v: new Map() }, 'a Map at v'],
     ['a Map with its own fields', { v: Object.assign(new Map([['a', 1]]), { name: 'x' }) }, 'a Map at v'],
     ['a Set', { v: [new Set([1])] }, 'a Set at v[0]'],
+    ["another realm's Map", { v: runInNewContext('new Map([[1, 2]])') }, 'a Map at v'],
+    ["another realm's Set", { v: runInNewContext('new Set([1])') }, 'a Set at v'],
+    ["another realm's boxed NaN", { v: runInNewContext('new Number(NaN)') }, 'NaN at v'],
     ['a NaN from toJSON', { v: { toJSON: () => ({ n: Number.NaN }) } }, 'NaN at v.n'],
     ['a value after siblings', { a: { b: [1, { c: 2 }] }, d: [{ e: 1 }, { 'f g': Number.NaN }] }, 'NaN at d[1]["f g"]'],
     ['a value beside a shared object', { a: shared, b: { c: shared, d: Number.NaN } }, 'NaN at b.d'],
@@ -76,10 +80,18 @@ describe('encodeJSON', () => {
       { skipped: undefined, kept: null, nested: { empty: {}, list: [] }, '': 0, 2: 'b', 1: 'a' },
       { at: new Date(0), invalid: new Date(Number.NaN), tags: new Tags([['a', 1]]), boxed: new Object(5) },
       { a: shared, b: [shared, shared] },
+      { [Symbol.toStringTag]: 'Number', x: 1 },
+      runInNewContext('({ at: new Date(0), list: [1, { n: new Number(2) }] })'),
       new Uint8Array([1, 2]),
       Object.assign(Object.create(null), { x: 1 }),
     ];
     for (const value of values) expect(text(value)).toBe(JSON.stringify(value));
+  });
+
+  it('converts a boxed number once', () => {
+    let calls = 0;
+    const boxed = Object.assign(new Object(0) as object, { valueOf: () => (++calls === 1 ? 42 : Number.NaN) });
+    expect(text({ v: boxed })).toBe('{"v":42}');
   });
 
   it('calls toJSON once per value', () => {

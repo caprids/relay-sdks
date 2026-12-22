@@ -1425,8 +1425,9 @@ valid, and an empty JSON payload is not. Neither reader changes the object or it
 JSON (`undefined`, a function, or a symbol) throws a `TypeError`, as do unsupported values such as
 cyclic objects or a bigint. So do `NaN`, `Infinity`, a `Map` or a `Set` anywhere in the value, which
 `JSON.stringify` alone would write as `null` or without their entries; the error says where the value
-is. Convert a `Map` with `Object.fromEntries(map)` and a `Set` with `[...set]`, or give the value a
-`toJSON` method. `readJSON` uses `JSON.parse`. Neither adds
+is. Convert a `Map` with string keys with `Object.fromEntries(map)`, any other `Map` with `[...map]`,
+and a `Set` with `[...set]`. A `toJSON` method still replaces its value, and what it returns is
+checked the same way. `readJSON` uses `JSON.parse`. Neither adds
 schema validation or content-type properties. `writeText` uses `TextEncoder`, which turns unpaired
 UTF-16 surrogates into replacement characters. Raw byte `write()` and subscriptions stay available.
 

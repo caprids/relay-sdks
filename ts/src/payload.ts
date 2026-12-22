@@ -28,9 +28,15 @@ export function encodeJSON(value: unknown): Uint8Array {
     if (typeof item === 'number') {
       if (!Number.isFinite(item)) refuse(key, String(item));
     } else if (typeof item === 'object' && item !== null) {
-      if (item instanceof Map) refuse(key, 'a Map', '; convert it to an object or array');
-      if (item instanceof Set) refuse(key, 'a Set', '; convert it to an array');
-      if (item instanceof Number && !Number.isFinite(Number(item))) refuse(key, String(item));
+      // The tag finds one from another realm (an iframe, a Node vm context), which instanceof does not.
+      const tag = Object.prototype.toString.call(item);
+      if (item instanceof Map || tag === '[object Map]') refuse(key, 'a Map', '; convert it to an object or array');
+      if (item instanceof Set || tag === '[object Set]') refuse(key, 'a Set', '; convert it to an array');
+      if (item instanceof Number || (tag === '[object Number]' && !(Symbol.toStringTag in item))) {
+        // Return the number checked, so JSON.stringify does not convert the wrapper again.
+        const number = Number(item);
+        return Number.isFinite(number) ? number : refuse(key, String(number));
+      }
       parents[depth] = item;
       keys[depth] = key;
       depth++;
