@@ -14,6 +14,9 @@ is in [docs/releasing.md](../docs/releasing.md).
   not a string. Previously, a supervised publisher could return a writer that kept raising
   `RECONNECTING` even on a live connection. `subscribe`, `subscribe_events`, `subscribe_switchable`
   and `define_track` already rejected invalid names.
+- `caprid-relay`: an endpoint URL's `.` and `..` path segments, `%2e` forms included, are now removed before
+  connecting, as the TypeScript SDK already does: `https://host/a/../b` connects to `/b`. They used to be sent as
+  written, and the relay refused the connection ([#452](https://github.com/muxinc/relay-sdks/issues/452)).
 
 ## 0.10.0
 

@@ -677,6 +677,9 @@ def test_picks_the_uri_to_dial() -> None:
     # The endpoint's own jwt goes with it to the same host and path, unless the URI carries one.
     with_jwt = "https://relay.example.com/a?jwt=abc"
     assert _session_uri("https://relay.example.com/a?x=1", with_jwt, False) == "https://relay.example.com/a?x=1&jwt=abc"
+    # A path with dot segments is the path the relay is sent, without them.
+    assert _session_uri("https://relay.example.com/b/../a", with_jwt, False) == "https://relay.example.com/a?jwt=abc"
+    assert _session_uri("https://relay.example.com/a/../b", with_jwt, False) == "https://relay.example.com/b"
     # Never to another path, which the token may not grant, nor to another host.
     assert _session_uri("https://relay.example.com/b", with_jwt, False) == "https://relay.example.com/b"
     assert _session_uri("https://elsewhere.example.net/a", with_jwt, True) == "https://elsewhere.example.net/a"

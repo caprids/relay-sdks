@@ -20,12 +20,41 @@ DEFAULT_ENDPOINT = "https://relay.mux.global"
 """The default Relay endpoint pinned in ``spec/protocol.json``."""
 
 
+def _remove_dot_segments(path: str) -> str:
+    """Remove a path's ``.`` and ``..`` segments as the WHATWG URL parser does for ``https``; never empty.
+
+    An encoded dot (``%2e``) counts as a dot, and ``..`` removes one segment, an empty one included.
+    RFC 3986 and ``posixpath.normpath`` differ on both. Everything else stays as written.
+    """
+    # The path is empty or starts with "/", so the first item is what precedes that slash.
+    segments = path.split("/")[1:]
+    kept: list[str] = []
+    is_dots = False
+
+    for segment in segments:
+        dots = segment.lower().replace("%2e", ".")
+        is_dots = dots in (".", "..")
+
+        if not is_dots:
+            kept.append(segment)
+        elif dots == ".." and kept:
+            kept.pop()
+
+    # A dot segment at the end leaves its slash: `/a/b/..` is `/a/`.
+    if is_dots:
+        kept.append("")
+
+    return "/" + "/".join(kept)
+
+
 def _parse_endpoint(url: object) -> tuple[str, bool]:
     """Validate the endpoint and return it normalized, plus whether it already carries a ``jwt``.
 
     Not a string, or not an absolute URL (no scheme, or an ``https`` URL with no host), is a
     ``TypeError``: the wrong shape, as the TypeScript URL parser reports it. A URL that parses but
     is not one Relay accepts is a ``ValueError``: a disallowed value.
+
+    Dot segments are removed from the path, because moq-relay refuses a session whose path has one.
     """
     if not isinstance(url, str):
         raise TypeError("Relay endpoints must be a URL string")
@@ -57,7 +86,7 @@ def _parse_endpoint(url: object) -> tuple[str, bool]:
         )
 
     has_jwt = bool(jwts)
-    normalized = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", parts.query, ""))
+    normalized = urlunsplit((parts.scheme, parts.netloc, _remove_dot_segments(parts.path), parts.query, ""))
 
     # urlunsplit drops an empty query, but `?` with nothing after it is a present query that PATH keeps (TA-6).
     if not parts.query and "?" in url:
