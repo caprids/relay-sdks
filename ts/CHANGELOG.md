@@ -14,10 +14,12 @@ each section says what changed and what to do about it. How to cut a release is 
   a `Map` or a `Set` anywhere in the value. **Calls that silently lost data now throw**: these used to publish `null`
   for the number and an object without the entries, usually `{}`, for the `Map` or `Set`, which a reader could not tell
   from real data. The error says where the value is, such as `NaN at readings[3].tempC`, and the writer stays usable.
-  What to check: send `null` yourself where a number can be missing. Convert a `Map` with string keys with
-  `Object.fromEntries(map)`, any other `Map` with `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other value
-  with a `toJSON` method, is still written as what `toJSON` returns, which is checked the same way. The bytes sent for
-  other values do not change ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
+  The writers reject their promise; a document service or `publishPresence` on a `jsonCodec` track throws from the call
+  itself, including `update()`, so catch it there if you call it from a timer. What to check: send `null` yourself where
+  a number can be missing. Convert a `Map` with string keys with `Object.fromEntries(map)`, any other `Map` with
+  `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other value with a `toJSON` method, is still written as what
+  `toJSON` returns, which is checked the same way. The bytes sent for other values do not change
+  ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
 
 ## 0.12.0
 
