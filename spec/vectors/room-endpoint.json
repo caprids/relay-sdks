@@ -7,6 +7,7 @@
     { "name": "existing path", "endpoint": "https://relay.example/acme", "room": ["rooms", "42"], "expected": "https://relay.example/acme/rooms/42" },
     { "name": "existing path with a trailing slash", "endpoint": "https://relay.example/acme/", "room": ["rooms"], "expected": "https://relay.example/acme/rooms" },
     { "name": "existing path with several trailing slashes", "endpoint": "https://relay.example/acme//", "room": ["rooms"], "expected": "https://relay.example/acme/rooms" },
+    { "name": "dot segments in the existing path are removed", "endpoint": "https://relay.example/x/../acme/.", "room": ["rooms"], "expected": "https://relay.example/acme/rooms" },
     { "name": "port kept", "endpoint": "https://relay.example:4443", "room": ["acme"], "expected": "https://relay.example:4443/acme" },
     { "name": "query kept", "endpoint": "https://relay.example/acme?region=ord&x=1", "room": ["rooms"], "expected": "https://relay.example/acme/rooms?region=ord&x=1" },
     { "name": "empty query kept", "endpoint": "https://relay.example/?", "room": ["acme"], "expected": "https://relay.example/acme?" },
