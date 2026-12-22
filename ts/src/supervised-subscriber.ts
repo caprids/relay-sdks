@@ -1514,7 +1514,7 @@ async function follow(
         onObject: (object) => onObject(slot, object),
         onFillObject: (object) => {
           // A fill was made on the active subscription; it ends with it, so only the active or a draining one has one.
-          if (!slot || over() || (slot !== active && !draining.has(slot))) return;
+          if (!slot || over(slot) || (slot !== active && !draining.has(slot))) return;
           handlers().onFillObject?.(object);
         },
         onSubgroupEnd: (value) => onSubgroupEvent(slot, { type: 'subgroupEnd', value }),
