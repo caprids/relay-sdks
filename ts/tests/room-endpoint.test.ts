@@ -5,6 +5,7 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_ENDPOINT, roomEndpoint } from '../src/index.js';
+import { endpointUrl } from '../src/room-endpoint.js';
 
 type ErrorKind = 'type' | 'range';
 interface RoomEndpointCase {
@@ -17,6 +18,9 @@ interface RoomEndpointCase {
 const vectors = JSON.parse(
   await readFile(new URL('../../spec/vectors/room-endpoint.json', import.meta.url), 'utf8'),
 ) as { cases: RoomEndpointCase[] };
+const endpointPaths = JSON.parse(
+  await readFile(new URL('../../spec/vectors/endpoint-path.json', import.meta.url), 'utf8'),
+) as { cases: { name: string; url: string; expected: string }[] };
 const ERROR_CLASS: Record<ErrorKind, ErrorConstructor> = { type: TypeError, range: RangeError };
 const build = (endpoint: unknown, room: unknown) => roomEndpoint(endpoint as string, room as readonly string[]);
 
@@ -27,6 +31,12 @@ describe('spec/vectors/room-endpoint.json', () => {
 
   it.each(vectors.cases.filter((item) => item.error !== undefined))('$name is refused', ({ endpoint, room, error }) => {
     expect(() => build(endpoint, room)).toThrow(ERROR_CLASS[error as ErrorKind]);
+  });
+});
+
+describe('spec/vectors/endpoint-path.json', () => {
+  it.each(endpointPaths.cases)('$name', ({ url, expected }) => {
+    expect(endpointUrl(url).href).toBe(expected);
   });
 });
 

@@ -384,6 +384,11 @@ Its room publisher at `.../a%20b/...` never appeared under the bare `a b` namesp
 | `a~b`, `a!b`, `a$b`, `a&b`, `a'b`, `a(b)`, `a+b`, `a,b`, `a;b`, `a=b`, `a:b`, `a@b` (ord only) | the same text |
 | `a*b` (ord only) | none: the connection fails with `UNAUTHORIZED` |
 
+moq-relay 0.17.11 refuses a session whose path has a `.` or `..` segment, percent-encoded or not
+(read in its source, `rs/moq-relay/src/auth.rs`, not measured), so the `%2E%2E` result above holds
+only for the older versions measured. Both SDKs remove such segments before they dial
+([connection](behavior.md#connection)).
+
 An encoded `/` is a literal part of a field, not a separator and not a refusal. A browser cannot
 send a raw space or non-ASCII character in a path, and the WHATWG URL parser folds `.`, `..` and
 their encoded forms into the path before the request leaves. `roomEndpoint` / `room_endpoint`

@@ -25,6 +25,10 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/moq-media`: the microphone audio processor no longer loses samples when the browser renders audio in blocks
   larger than 128 frames. If the block size changes while it runs, it can add a short silence, and it reports the
   added delay at once ([#716](https://github.com/muxinc/relay-sdks/issues/716)).
+- `@caprid/moq-media`: `createAudioPlayer` and `createAudioProcessor` work in apps bundled for `es2020`, which
+  includes Vite 5's default target. The bundler rewrote their worklet code to call a helper that does not exist in the
+  worklet, so the player was silent and the processor passed nothing on
+  ([#456](https://github.com/muxinc/relay-sdks/issues/456)).
 
 ## 0.12.0
 
