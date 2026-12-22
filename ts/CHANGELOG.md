@@ -7,6 +7,8 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## Unreleased
 
+## 0.12.1
+
 - `@caprid/relay`: after `TRACK_ENDED`, a want with `generations: true` waits for a newer generation
   instead of replaying the cached last group. Trailing streams can deliver objects for up to one
   second between `onPublisherDone` and `onRestarted`. If the relay rejects the newer generation's

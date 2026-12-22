@@ -6,6 +6,8 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+## 0.10.1
+
 - `caprid-relay`: after `TRACK_ENDED`, a want with `generations=True` waits for a newer generation
   instead of replaying the cached last group. Trailing streams can deliver objects for up to one
   second between `on_publisher_done` and `on_restarted`. If the relay rejects the newer generation's
