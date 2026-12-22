@@ -42,7 +42,8 @@ close it (msf-01 §11.3). Do not send it after a crash or a lost connection.
 `MsfCatalogTrack` descriptions: namespace tuple, name, packaging, live status, role, codec,
 dimensions, rates, bitrate, render group, and init data resolved from `initRef` to bytes. It raises `ValueError`
 on unsupported versions and delta updates, ignores unknown fields, and returns non-`loc` packagings
-(such as moq-rs `cmaf`) as declared.
+(such as moq-rs `cmaf`) as declared. It also raises on the empty objects that mark the end of a group
+or of the track, so skip objects whose `status` is not `"normal"`.
 
 `MsfCatalogTrack` is a union narrowed on `kind`. A `video` or `audio` track that declares a
 codec is an `MsfVideoCatalogTrack` or `MsfAudioCatalogTrack`, so its `codec` is a `str` once
@@ -137,7 +138,8 @@ video = publisher.register_track("video", track_properties=loc_track_properties(
 # The application opens a group at each keyframe and handles demand and recovery.
 await group.write(h264.to_avcc(access_unit), properties=loc_properties(timestamp_us, video_config=h264.avcc))
 
-tracks = parse_msf_catalog(catalog_object.payload, catalog_namespace=["room", "live"]).tracks
+if catalog_object.status == "normal":
+    tracks = parse_msf_catalog(catalog_object.payload, catalog_namespace=["room", "live"]).tracks
 ```
 
 ## Interrupts

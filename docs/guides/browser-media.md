@@ -40,7 +40,7 @@ A media broadcast consists of:
 1. A **catalog track** describing available tracks and their decoder configurations (MSF format).
 2. One or more **media tracks** (`video`, `audio`, or alternate renditions) carrying LOC-framed encoded chunks.
 
-Use `createCatalogService` to re-send the catalog whenever relay demand starts, and `createFrameWriter` to map encoded frames onto MOQT groups (one group per GOP for video; 100 ms groups with `grouping: 'duration'` for audio, where each frame needs `timestampUs` or a LOC Timestamp).
+Use `createCatalogService` to re-send the catalog whenever relay demand starts (or `createDocumentService` if the catalog changes, for example with the resolution), and `createFrameWriter` to map encoded frames onto MOQT groups (one group per GOP for video; 100 ms groups with `grouping: 'duration'` for audio, where each frame needs `timestampUs` or a LOC Timestamp).
 
 ```ts
 import { buildMsfCatalog, chunkToLocFrame, locTrackProperties } from '@caprid/moq-media';
@@ -97,6 +97,8 @@ Live camera and microphone capture is already wall-clock paced upstream, so a br
 The [bring-your-own-encoder example](../../ts/examples/own-encoder/README.md) puts these pieces together in one file.
 
 ## Subscribing and sequencing frames
+
+Read the catalog first, with `parseMsfCatalog`. If you write the catalog reader yourself, skip objects whose `status` is not `'normal'`: they are empty, only mark the end of a group or of the track, and make `parseMsfCatalog` throw.
 
 Objects on different group streams can arrive out of order after packet loss. Combine three pieces per broadcast:
 

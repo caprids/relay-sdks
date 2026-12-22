@@ -1308,7 +1308,8 @@ subscription reach no viewer, so do not rely on the first objects after demand b
 example runs on:
 
 - `CatalogService(track, document)` re-sends a document on every relay subscription, and retries a
-  failed send while demand remains.
+  failed send while demand remains. It has no `update`: for a catalog that changes, such as when the
+  resolution changes, use `DocumentService`.
 - `DocumentService(track)` does the same for a document you replace with `update(document)`, such as
   a media timeline. It also sends the latest document on each update while the relay is subscribed.
   The document goes out whole, as one object of at most 16 MiB, and `update` raises `ValueError` for

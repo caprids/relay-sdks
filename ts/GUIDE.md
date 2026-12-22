@@ -1549,7 +1549,8 @@ so do not rely on the first objects after demand begins. See
 `publishBroadcast` and of the [bring-your-own-encoder example](examples/own-encoder/README.md):
 
 - `createCatalogService(track, document)` sends a document again on every relay subscription, and
-  retries a failed send while demand remains.
+  retries a failed send while demand remains. It has no `update`: for a catalog that changes, such as
+  when the resolution changes, use `createDocumentService`.
 - `createDocumentService(track)` does the same for a document you replace with `update(document)`,
   such as a media timeline. It also sends the latest document on each update while the relay is
   subscribed. The document goes out whole, as one object of at most 16 MiB, and `update` throws a
@@ -1827,6 +1828,8 @@ The rest of this section covers the building blocks, for a player of your own.
 
 A player reads the same tracks back. Read the catalog first. `parseMsfCatalog` from
 [@caprid/moq-media](packages/moq-media/README.md) lists the tracks and their decoder configurations.
+The catalog track can also deliver an empty object that only marks the end of a group or of the track.
+`parseMsfCatalog` throws on it, so skip objects whose `status` is not `'normal'`.
 Pick a track by its `kind`: `tracks.find((track) => track.kind === 'video')` is a video track with a
 codec, which `videoDecoderConfigFromTrack` takes. A track with role `video` but no codec has kind
 `'other'`, so the find skips it instead of handing the decoder a track it cannot decode.

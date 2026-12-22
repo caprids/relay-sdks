@@ -13,7 +13,7 @@ uv add "caprid-moq-media[opus]"
 
 `caprid_relay.media` provides the publishing policies, while `moq_media` builds LOC properties and MSF catalogs:
 
-- **`CatalogService(track, document)`**: re-sends the MSF catalog on every relay subscription and retries failed sends while demand persists.
+- **`CatalogService(track, document)`**: re-sends the MSF catalog on every relay subscription and retries failed sends while demand persists. For a catalog that changes, use `DocumentService`.
 - **`DocumentService(track)`**: re-sends a mutable document (such as an MSF `MediaTimeline` or telemetry snapshot) on each `update()` and on every new relay subscription.
 - **`FrameWriter(track)`**: maps encoded frames onto MOQT groups (one group per GOP for video, 100 ms groups for audio; pass `grouping="duration"` for audio to end each group without waiting for the next frame), skips frames when there is no relay demand, drops waiting frames past `max_backlog`, and signals `keyframe_needed` / `on_keyframe_needed`.
 
