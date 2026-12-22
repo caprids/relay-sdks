@@ -25,6 +25,16 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/moq-media`: the microphone audio processor no longer loses samples when the browser renders audio in blocks
   larger than 128 frames. If the block size changes while it runs, it can add a short silence, and it reports the
   added delay at once ([#716](https://github.com/muxinc/relay-sdks/issues/716)).
+- `@caprid/relay`: `writeJSON`, and `writeValue` on a `jsonCodec` track, now throw a `TypeError` for `NaN`, `Infinity`,
+  a `Map` or a `Set` anywhere in the value. **Calls that silently lost data now throw**: these used to publish `null`
+  for the number and an object without the entries, usually `{}`, for the `Map` or `Set`, which a reader could not tell
+  from real data. The error says where the value is, such as `NaN at readings[3].tempC`, and the writer stays usable.
+  The writers reject their promise; a document service or `publishPresence` on a `jsonCodec` track throws from the call
+  itself, including `update()`, so catch it there if you call it from a timer. What to check: send `null` yourself where
+  a number can be missing. Convert a `Map` with string keys with `Object.fromEntries(map)`, any other `Map` with
+  `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other value with a `toJSON` method, is still written as what
+  `toJSON` returns, which is checked the same way. The bytes sent for other values do not change
+  ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
 - `@caprid/moq-media`: `createAudioPlayer` and `createAudioProcessor` work in apps bundled for `es2020`, which
   includes Vite 5's default target. The bundler rewrote their worklet code to call a helper that does not exist in the
   worklet, so the player was silent and the processor passed nothing on

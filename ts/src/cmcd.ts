@@ -7,7 +7,7 @@ import {
   diagnosticsPriority,
 } from './client-diagnostics.js';
 import { createUnwarnedFrameWriter } from './frame-writer.js';
-import { encodeJSON } from './payload.js';
+import { encodeTelemetryJSON } from './payload.js';
 import { DEFAULT_PUBLISHER_PRIORITY } from './validation.js';
 
 /**
@@ -516,7 +516,7 @@ export function publishCmcd(
 
   const write = (records: CmcdRecord[]) => {
     // The writer reports what became of the group; a closed writer's rejection only means publishing has stopped.
-    writer.write({ payload: encodeJSON(records), key: true }).catch(() => {});
+    writer.write({ payload: encodeTelemetryJSON(records), key: true }).catch(() => {});
   };
   const flush = () => {
     if (batchTimer !== undefined) clearTimeout(batchTimer);

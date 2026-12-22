@@ -146,7 +146,7 @@ Track and group writers support three payload helpers:
 
 - `write(bytes)` — copies any `ArrayBufferView` (TS) or buffer-protocol object such as `bytes`/`memoryview` (Python) and sends one independent group holding one object (up to 16 MiB).
 - `writeText(str)` / `write_text(str)` and `readText(obj)` / `read_text(obj)` — strict UTF-8 text. Empty strings are valid.
-- `writeJSON(value)` / `write_json(value)` and `readJSON(obj)` / `read_json(obj)` — UTF-8 JSON without schema validation. Empty payloads and `NaN`/`Infinity` are rejected. Catch parse errors inside `onObject` to ignore malformed payloads.
+- `writeJSON(value)` / `write_json(value)` and `readJSON(obj)` / `read_json(obj)` — UTF-8 JSON without schema validation. Empty payloads and `NaN`/`Infinity` are rejected, and so are a `Map` or `Set` (TS) and a `set` (Python). Catch parse errors inside `onObject` to ignore malformed payloads.
 
 Await each `write()` before starting the next. A concurrent write on the same track fails immediately with `WRITE_PENDING` instead of growing an unbounded queue.
 

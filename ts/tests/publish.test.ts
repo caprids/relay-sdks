@@ -1034,7 +1034,8 @@ describe('text and JSON helpers', () => {
     circular.self = circular;
     for (const grouped of [false, true]) {
       const writer = grouped ? await track.openGroup() : track;
-      for (const value of [undefined, () => {}, Symbol('bad'), 1n, circular]) {
+      const lossy = [Number.NaN, { v: [Number.POSITIVE_INFINITY] }, { v: new Map([['a', 1]]) }, new Set([1])];
+      for (const value of [undefined, () => {}, Symbol('bad'), 1n, circular, ...lossy]) {
         await expect(writer.writeJSON(value)).rejects.toBeInstanceOf(TypeError);
       }
       await expect(writer.writeText(42 as unknown as string)).rejects.toBeInstanceOf(TypeError);
