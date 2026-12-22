@@ -30,8 +30,8 @@ against that file.
   as the WHATWG URL parser does for `https`. An encoded dot (`%2e`, any case) counts as a dot, `..`
   removes the one segment before it, an empty one included, and nothing above the root, and a dot
   segment at the end leaves its slash: `/a/./b/%2E%2e/c` is `/a/c` and `/a/b/..` is `/a/`. This
-  changes no other percent-encoding, empty segment, trailing slash or query. moq-relay refuses a
-  session whose path has a dot segment. Cases: `vectors/endpoint-path.json`
+  changes no other percent-encoding, empty segment, trailing slash or query. moq-relay 0.17.11
+  refuses a session whose path has a dot segment ([endpoint paths](relay-interop.md#endpoint-paths)). Cases: `vectors/endpoint-path.json`
   ([#452](https://github.com/muxinc/relay-sdks/issues/452)).
 - SDK-generated logs and error text do not include the token, and SDK tooling does not persist it
   to disk. Tooling redacts the supplied token from browser diagnostics it forwards. The browser

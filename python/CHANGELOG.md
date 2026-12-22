@@ -16,7 +16,9 @@ is in [docs/releasing.md](../docs/releasing.md).
   and `define_track` already rejected invalid names.
 - `caprid-relay`: an endpoint URL's `.` and `..` path segments, `%2e` forms included, are now removed before
   connecting, as the TypeScript SDK already does: `https://host/a/../b` connects to `/b`. They used to be sent as
-  written, and the relay refused the connection ([#452](https://github.com/muxinc/relay-sdks/issues/452)).
+  written, and moq-relay 0.17.11 refuses such a connection. Older relays took an encoded segment such as `%2E%2E` as a
+  literal name, so a URL that relied on that now reaches a different path
+  ([#452](https://github.com/muxinc/relay-sdks/issues/452)).
 
 ## 0.10.0
 

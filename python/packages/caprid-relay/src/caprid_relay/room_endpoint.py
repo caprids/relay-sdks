@@ -24,7 +24,8 @@ def _remove_dot_segments(path: str) -> str:
     """Remove a path's ``.`` and ``..`` segments as the WHATWG URL parser does for ``https``; never empty.
 
     An encoded dot (``%2e``) counts as a dot, and ``..`` removes one segment, an empty one included.
-    RFC 3986 and ``posixpath.normpath`` differ on both. Everything else stays as written.
+    RFC 3986's algorithm reads only literal dots, and ``posixpath.normpath`` also collapses empty
+    segments. Everything else stays as written.
     """
     # The path is empty or starts with "/", so the first item is what precedes that slash.
     segments = path.split("/")[1:]
@@ -54,7 +55,7 @@ def _parse_endpoint(url: object) -> tuple[str, bool]:
     ``TypeError``: the wrong shape, as the TypeScript URL parser reports it. A URL that parses but
     is not one Relay accepts is a ``ValueError``: a disallowed value.
 
-    Dot segments are removed from the path, because moq-relay refuses a session whose path has one.
+    Dot segments are removed from the path, because moq-relay 0.17.11 refuses a session whose path has one.
     """
     if not isinstance(url, str):
         raise TypeError("Relay endpoints must be a URL string")
