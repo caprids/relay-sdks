@@ -78,6 +78,21 @@
       "authority": "relay.example.com"
     },
     {
+      "name": "native QUIC removes dot segments from the path, encoded ones included, and not from the query",
+      "url": "https://relay.example.com/a/./b/%2E./moq?next=/x/../y",
+      "framing": "native-quic",
+      "path": "/a/moq?next=/x/../y",
+      "authority": "relay.example.com"
+    },
+    {
+      "name": "native QUIC removes dot segments when it adds the token",
+      "url": "https://relay.example.com/a/../moq",
+      "token": "abc",
+      "framing": "native-quic",
+      "path": "/moq?jwt=abc",
+      "authority": "relay.example.com"
+    },
+    {
       "name": "native QUIC includes a non-default port in the authority",
       "url": "https://relay.example.com:4443/moq",
       "token": "abc",

@@ -20,6 +20,10 @@ each section says what changed and what to do about it. How to cut a release is 
   `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other value with a `toJSON` method, is still written as what
   `toJSON` returns, which is checked the same way. The bytes sent for other values do not change
   ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
+- `@caprid/moq-media`: `createAudioPlayer` and `createAudioProcessor` work in apps bundled for `es2020`, which
+  includes Vite 5's default target. The bundler rewrote their worklet code to call a helper that does not exist in the
+  worklet, so the player was silent and the processor passed nothing on
+  ([#456](https://github.com/muxinc/relay-sdks/issues/456)).
 
 ## 0.12.0
 

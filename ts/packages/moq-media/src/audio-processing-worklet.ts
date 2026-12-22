@@ -156,29 +156,46 @@ function audioProcessorWorklet(name: string, registryKey: string): void {
   }
 
   class AudioProcessor extends AudioWorkletProcessor {
-    mode: string | null = null;
-    generation = 0;
-    state: AudioProcessorState = 'off';
-    error: string | null = null;
-    running: Running | undefined;
+    // Declared here and assigned in the constructor, not class fields: a bundler targeting es2020 (Vite 5's default)
+    // lowers those to calls of a helper outside this function, which the worklet scope does not have.
+    declare mode: string | null;
+    declare generation: number;
+    declare state: AudioProcessorState;
+    declare error: string | null;
+    declare running: Running | undefined;
     /** The render quantum's length, from the latest `process` call: the frame buffering's delay depends on it. */
-    quantum = 128;
-    frames = 0;
-    processedFrames = 0;
-    blocks = 0;
-    referenceFrames = 0;
-    overruns = 0;
-    processingMs = 0;
-    readonly timings: Float32Array;
+    declare quantum: number;
+    declare frames: number;
+    declare processedFrames: number;
+    declare blocks: number;
+    declare referenceFrames: number;
+    declare overruns: number;
+    declare processingMs: number;
+    declare readonly timings: Float32Array;
     /** Where `report` sorts the timings, allocated once: nothing is allocated on the rendering thread per report. */
-    readonly sorted: Float32Array;
-    timed = 0;
-    readonly reportFrames: number;
-    sinceReport = 0;
-    stopped = false;
+    declare readonly sorted: Float32Array;
+    declare timed: number;
+    declare readonly reportFrames: number;
+    declare sinceReport: number;
+    declare stopped: boolean;
 
     constructor(options: { processorOptions: AudioProcessorProcessorOptions }) {
       super();
+      this.mode = null;
+      this.generation = 0;
+      this.state = 'off';
+      this.error = null;
+      this.running = undefined;
+      this.quantum = 128;
+      this.frames = 0;
+      this.processedFrames = 0;
+      this.blocks = 0;
+      this.referenceFrames = 0;
+      this.overruns = 0;
+      this.processingMs = 0;
+      this.timed = 0;
+      this.sinceReport = 0;
+      this.stopped = false;
       this.timings = new Float32Array(Math.max(1, options.processorOptions.timingWindow));
       this.sorted = new Float32Array(this.timings.length);
       this.reportFrames = options.processorOptions.reportFrames;
