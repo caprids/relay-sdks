@@ -69,8 +69,9 @@ function missingNames(sources: Modules): string[] {
   const files = new Map([
     [
       '/scope.d.ts',
-      `declare const sampleRate: number; declare const currentFrame: number;
-       declare class AudioWorkletProcessor { readonly port: MessagePort; }
+      // All of an AudioWorkletGlobalScope the modules may name beyond the language: not a worker's globals, which it lacks.
+      `declare const sampleRate: number; declare const currentFrame: number; declare const WebAssembly: any;
+       declare class AudioWorkletProcessor { readonly port: any; }
        declare function registerProcessor(name: string, processor: unknown): void;`,
     ],
     ...Object.entries(sources).map(([name, source]) => [`/${name}.js`, `(${source.replace(/;$/, '')});`] as const),
@@ -80,7 +81,7 @@ function missingNames(sources: Modules): string[] {
     checkJs: true,
     noEmit: true,
     target: ts.ScriptTarget.ES2022,
-    lib: ['lib.es2022.d.ts', 'lib.webworker.d.ts'],
+    lib: ['lib.es2022.d.ts'],
     types: [],
   };
   const host = ts.createCompilerHost(options);
@@ -146,10 +147,16 @@ describe.each(Object.entries(TARGETS))('worklet modules bundled for %s', (_name,
         maxTargetFrames: 4800,
         playbackRate: 1,
       });
-      player.processor.port.onmessage({ data: { type: 'pcm', timestampUs: 0, planes: [samples] } });
-      const played = new Float32Array(128);
-      expect(player.processor.process([], [[played]])).toBe(true);
-      expect(played).toEqual(samples);
+      // Eight quanta: the player reports every 20 ms.
+      const planes = [new Float32Array(1024).fill(0.5)];
+      player.processor.port.onmessage({ data: { type: 'pcm', timestampUs: 0, planes } });
+      for (let quantum = 0; quantum < 8; quantum++) {
+        const played = new Float32Array(128);
+        expect(player.processor.process([], [[played]])).toBe(true);
+        expect(played).toEqual(samples);
+      }
+      expect(player.reports).toHaveLength(1);
+      expect(player.reports[0]).toMatchObject({ playing: true, playStarts: 1, bufferedFrames: 0, underruns: 0 });
 
       const processor = instantiate(modules.processor, { timingWindow: 4, reportFrames: 128 });
       const passed = new Float32Array(128);
