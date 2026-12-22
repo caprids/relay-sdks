@@ -30,11 +30,16 @@ export function encodeJSON(value: unknown): Uint8Array {
     } else if (typeof item === 'object' && item !== null) {
       // The tag finds one from another realm (an iframe, a Node vm context), which instanceof does not.
       const tag = Object.prototype.toString.call(item);
-      if (item instanceof Map || tag === '[object Map]') refuse(key, 'a Map', '; convert it to an object or array');
-      if (item instanceof Set || tag === '[object Set]') refuse(key, 'a Set', '; convert it to an array');
-      if (item instanceof Number || (tag === '[object Number]' && !(Symbol.toStringTag in item))) {
-        // Return the number checked, so JSON.stringify does not convert the wrapper again.
-        const number = Number(item);
+      if (item instanceof Map || (tag === '[object Map]' && accepts(Map.prototype.has, item))) {
+        refuse(key, 'a Map', '; convert it to an object or array');
+      }
+      if (item instanceof Set || (tag === '[object Set]' && accepts(Set.prototype.has, item))) {
+        refuse(key, 'a Set', '; convert it to an array');
+      }
+      if ((item instanceof Number || tag === '[object Number]') && accepts(Number.prototype.valueOf, item)) {
+        // Return the number checked, so JSON.stringify does not convert the wrapper again. Like JSON.stringify, and
+        // unlike Number(), unary plus refuses a BigInt.
+        const number = +(item as unknown as number);
         return Number.isFinite(number) ? number : refuse(key, String(number));
       }
       parents[depth] = item;
@@ -45,6 +50,16 @@ export function encodeJSON(value: unknown): Uint8Array {
   });
   if (text === undefined) throw new TypeError('Value cannot be serialized as JSON');
   return encodeText(text);
+}
+
+/** Whether a built-in method takes `value` as its receiver: a tag can be anything, the internal slots cannot. */
+function accepts(method: (...args: never[]) => unknown, value: object): boolean {
+  try {
+    Reflect.apply(method, value, []);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The path `keys` make, such as `readings[3].tempC`, where `parents[i]` holds `keys[i]`. */

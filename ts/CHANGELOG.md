@@ -11,13 +11,13 @@ each section says what changed and what to do about it. How to cut a release is 
   instead of replaying the cached last group. Trailing streams can deliver objects for up to one
   second between `onPublisherDone` and `onRestarted` ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
 - `@caprid/relay`: `writeJSON`, and `writeValue` on a `jsonCodec` track, now throw a `TypeError` for `NaN`, `Infinity`,
-  a `Map` or a `Set` anywhere in the value. **Calls that silently lost data now throw**: these used to publish `null` for
-  the number and `{}` for the `Map` or `Set`, which a reader could not tell from real data. The error says where the
-  value is, such as `NaN at readings[3].tempC`, and the writer stays usable. What to check: send `null` yourself where
-  a number can be missing. Convert a `Map` with string keys with `Object.fromEntries(map)`, any other `Map` with
-  `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other value with a `toJSON` method, is still written as what
-  `toJSON` returns, which is checked the same way. The bytes sent for other values do not change
-  ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
+  a `Map` or a `Set` anywhere in the value. **Calls that silently lost data now throw**: these used to publish `null`
+  for the number and an object without the entries, usually `{}`, for the `Map` or `Set`, which a reader could not tell
+  from real data. The error says where the value is, such as `NaN at readings[3].tempC`, and the writer stays usable.
+  What to check: send `null` yourself where a number can be missing. Convert a `Map` with string keys with
+  `Object.fromEntries(map)`, any other `Map` with `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other value
+  with a `toJSON` method, is still written as what `toJSON` returns, which is checked the same way. The bytes sent for
+  other values do not change ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
 
 ## 0.12.0
 

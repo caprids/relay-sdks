@@ -81,6 +81,9 @@ describe('encodeJSON', () => {
       { at: new Date(0), invalid: new Date(Number.NaN), tags: new Tags([['a', 1]]), boxed: new Object(5) },
       { a: shared, b: [shared, shared] },
       { [Symbol.toStringTag]: 'Number', x: 1 },
+      { [Symbol.toStringTag]: 'Map', x: 1 },
+      { [Symbol.toStringTag]: 'Set', x: 1 },
+      Object.assign(Object.create(Number.prototype), { x: 1, valueOf: () => 42 }),
       runInNewContext('({ at: new Date(0), list: [1, { n: new Number(2) }] })'),
       new Uint8Array([1, 2]),
       Object.assign(Object.create(null), { x: 1 }),
@@ -92,6 +95,8 @@ describe('encodeJSON', () => {
     let calls = 0;
     const boxed = Object.assign(new Object(0) as object, { valueOf: () => (++calls === 1 ? 42 : Number.NaN) });
     expect(text({ v: boxed })).toBe('{"v":42}');
+    // JSON.stringify refuses a BigInt here, where Number() would round it.
+    expect(() => encodeJSON(Object.assign(new Object(0) as object, { valueOf: () => 1n }))).toThrow(TypeError);
   });
 
   it('calls toJSON once per value', () => {
