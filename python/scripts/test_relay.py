@@ -18,7 +18,7 @@ on aioquic), then asserts the list in ``spec/behavior.md``:
    second supervised publisher starts on the same root while the first is still up, the want moves to
    the newer generation make-before-break (issue #282): both generations beat one shared counter, the
    want reports one ``on_switched`` and no ``on_restarted``, and no beat number is missing across the
-   move. The report records how long the move took.
+   move. Closing the new track while both publishers stay connected yields one TRACK_ENDED and no replay.
 8. A switchable subscription moves from one layer to another make-before-break with no gap.
 9. A room-rooted endpoint (issue #266), whose path is the run's namespace (built with
    ``room_endpoint``, issue #348), takes namespaces relative to that path: a publisher and a
@@ -384,12 +384,17 @@ async def run(endpoint: str, sub_endpoint: str, token: str | None, namespace: li
         beats: list[tuple[str, int]] = []
         restarts: list[str] = []
         generation_switches: list[WantSwitchedInfo] = []
+        beat_completions: list[int] = []
+        replayed = 0
 
         def beat_of(obj: MoqtObject) -> tuple[str, int]:
             label, n = obj.payload.decode().split(":")
             return label, int(n)
 
         def on_beat(obj: MoqtObject) -> None:
+            nonlocal replayed
+            if restarts:
+                replayed += 1
             if obj.status == "normal":
                 beats.append(beat_of(obj))
 
@@ -405,6 +410,7 @@ async def run(endpoint: str, sub_endpoint: str, token: str | None, namespace: li
             "beat",
             WantHandlers(
                 on_object=on_beat,
+                on_publisher_done=lambda info: beat_completions.append(info.status_code),
                 on_switched=generation_switches.append,
                 on_restarted=lambda reason, _namespace: restarts.append(reason),
                 on_error=lambda error: errors.append(f"beat: {error!r}"),
@@ -484,6 +490,16 @@ async def run(endpoint: str, sub_endpoint: str, token: str | None, namespace: li
                 "beats": len(beats),
             }
             report({"phase": "followed newer generation", **generation_switch})
+
+            # Both generations stay announced beyond the first retry delay. Neither may replay the finished track.
+            generations[-1][1].close()
+            await wait_for(lambda: bool(restarts), "beat track ended")
+            await asyncio.sleep(1)
+            if replayed or beat_completions != [2] or restarts != ["publisher-done"]:
+                raise RuntimeError(
+                    f"After track end: {replayed} replays, completions {beat_completions}, restarts {restarts}"
+                )
+            report({"phase": "no replay after TRACK_ENDED"})
         finally:
             beating = False
             if not beater.done():

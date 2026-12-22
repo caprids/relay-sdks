@@ -6,6 +6,9 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
+- `caprid-relay`: after `TRACK_ENDED`, a want with `generations=True` waits for a newer generation
+  instead of replaying the cached last group. Trailing streams can deliver objects for up to one
+  second between `on_publisher_done` and `on_restarted` ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
 - `caprid-relay`: `register_track` on both plain and supervised publishers and `want` on supervised
   subscribers now raise `TypeError` for a directly constructed `TypedTrack` whose name is empty or
   not a string. Previously, a supervised publisher could return a writer that kept raising

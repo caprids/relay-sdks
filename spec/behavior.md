@@ -1075,8 +1075,10 @@ taken over.
     a fraction of a millisecond, and while the old one delivers each first the replacement would
     never take over, holding the old connection for the whole overlap. No callback marks the cutover, no `onSwitched`, `onRestarted` or `onSubscribed`,
     and nothing is lost or repeated, so decoders keep their state. The old subscription is
-    cancelled, not drained. Once any of the want's subscriptions has heard `PUBLISH_DONE`, nothing
-    is dropped: a restarted publisher numbers its groups from 0 again.
+    cancelled, not drained. If the current subscription of a want following generations receives
+    `TRACK_ENDED`, cancel a pending replacement for that track on the same or an older generation:
+    it can only replay finished content. Otherwise, once either subscription has heard `PUBLISH_DONE`,
+    nothing is dropped: a restarted publisher numbers its groups from 0 again.
   - **Same target, a publisher that numbers lower**: a publisher that restarted on the same
     namespace without the want hearing `PUBLISH_DONE` (one outside the SDKs, or a supervised
     publisher's own crash) can number its groups below what the old subscription delivered, and
@@ -1094,6 +1096,9 @@ taken over.
     is cancelled. This relies on the relay sending the track's first object on both subscriptions
     when it is published around that moment. The draft does not promise that. Relay did it in every
     trial measured on ord (#524).
+  - **Rediscovering the same target**: the new connection can announce a finished generation
+    before the one still delivering. Keep the live subscription while waiting for an eligible
+    generation. The earlier announcement alone does not cause a restart.
   - **Another target**, a newer generation announced on the new connection or a re-want: an
     ordinary move, with `until`, the drain and `onSwitched`.
   - The old connection closing under the old subscription leaves the replacement to carry on, and
@@ -1182,6 +1187,15 @@ taken over.
     then only replays the cached last group and another done made no progress, and a refusal (the
     namespace withdrawn for a moment) is a rejection, so both wait out the backoff below and the
     namespace being announced again cuts it short: a broken upstream cannot make the want spin.
+  - **Wait for a newer generation** when a want following generations receives `PUBLISH_DONE`
+    0x2 `TRACK_ENDED` on its current subscription. The relay may still announce that generation
+    and replay its cached last group and end-of-track on every subscription. Keep discovering,
+    but do not subscribe to that track on the ended generation or an older one, even after a
+    subscriber reconnect. Compare generation fields, not announcement order: discovery can replay
+    older announcements first. A replacement whose clock puts its generation before the ended one
+    will also be skipped. A newer generation can start at group zero. Remember the last finished
+    generation separately for each track until the want is withdrawn or replaced. Wanting another
+    track on the same key need not wait: the publisher may still be serving it.
   - **Retried after backoff** (from 250 ms, doubling up to 8 s, with jitter): the announce race
     (16 `unroutable`, or the older 404), every other rejection not listed below, any other
     `PUBLISH_DONE`,
@@ -1189,7 +1203,7 @@ taken over.
     payload from a later group than the subscription's first resets the backoff. Cached objects
     followed by a done are not progress, and neither is a status object such as the end-of-track
     marker a relay sends one group after the cached last group, so a finished track still
-    announced is replayed no faster than the backoff allows.
+    announced on a fixed namespace is replayed no faster than the backoff allows.
   - **Woken by the namespace being announced again.** A want on a fixed namespace (not following
     generations) that waits out a backoff watches its namespace with SUBSCRIBE_NAMESPACE on the
     namespace itself, and subscribes at once when the namespace is announced after its latest
@@ -1240,7 +1254,9 @@ taken over.
     with the old and new namespace and track and the new SUBSCRIBE_OK, and then the accepted
     object is delivered. A move runs neither `onRestarted` nor `onSubscribed`.
   - **The old subscription ends first** (`PUBLISH_DONE`, as when a supervised publisher replaces
-    its connection, a REQUEST_ERROR, or the stale threshold). The pending subscription carries on
+    its connection, a REQUEST_ERROR, or the stale threshold). For `TRACK_ENDED` while following
+    generations, cancel a pending subscription to the same track on the ended generation or an
+    older one, as for a rotation. Otherwise the pending subscription carries on
     and cuts over on its next object, whatever `until` says, since there is nothing left to
     compare. `onPublisherDone` still runs for the old one. The stale threshold counts objects from
     either subscription. When it passes during a move, only the old subscription ends, and the
@@ -1250,8 +1266,8 @@ taken over.
     reports `onRestarted` for the subscription it cancelled (its own ending's reason, else
     `terminated`), and tries the new target at once. Any other failure leaves the current subscription delivering, and the move
     is retried after the retry backoff, sooner if the want asks for something else. If the old
-    subscription had already ended, `onRestarted` reports its reason instead, and the want
-    resubscribes as after any restart.
+    subscription had already ended, `onRestarted` reports its reason instead. The failed
+    replacement still waits out its backoff; its own announcement does not wake the wait.
   - A newer move supersedes a pending one. A re-want back to the current track and parameters
     cancels the pending one. A move before the current subscription is accepted replaces it at
     once, since there is nothing to overlap. The connection's end takes both subscriptions, and
@@ -1321,8 +1337,15 @@ taken over.
 - **Nothing is fetched to fill a gap on its own.** A replacement subscription after a restart starts
   live with the want's parameters, so objects published between two subscriptions are not delivered
   unless the application asks. A move leaves no gap only as far as its `until` and drain allow.
-  Trailing objects after a `PUBLISH_DONE` are discarded when the subscription is cancelled for its
-  replacement.
+  `PUBLISH_DONE` can arrive before the last data streams. When `TRACK_ENDED` leaves a want following
+  generations with no eligible replacement pending, report `onPublisherDone` immediately and keep
+  delivering the current subscription's trailing objects before `onRestarted`. If a trailing object
+  shows that the publisher restarted numbering after a rotation, deliver it without an extra restart
+  or `onSubscribed`: the want reports one restart at the end of the drain. Finish when the number
+  of subgroup streams that ended or reset reaches the reported Stream Count, or after 1 s, whichever
+  comes first. An unknown count gets the same 1 s limit. Cancellation, changing target or the
+  subscription ending cuts the wait short. Otherwise trailing objects are discarded when the
+  subscription is cancelled for its replacement.
 - **Fills** (TypeScript only). `fill(key, range, options)` makes a [fill](#subscribing) on the want's
   current subscription and returns its `RelayFill`, or `undefined` for an unknown key or while no
   subscription is accepted; its arguments are checked either way. Its objects reach `onFillObject`.
@@ -3571,7 +3594,9 @@ and subscribes on the same random namespace, then asserts:
    beat one shared counter every 50 ms, and the want cuts over once a beat of the new one is within
    a few of the latest delivered, with a 1 s drain. It reports one `onSwitched` and no
    `onRestarted`, and no beat number is missing across the move, on one relay and across two. The
-   report records how long the move took.
+   report records how long the move took. Closing the second track with both publishers still
+   connected reports one `TRACK_ENDED` and one `publisher-done` restart. No cached object or
+   second completion arrives in the next second.
 8. A [switchable subscription](#switching-tracks) moves from one layer to another
    make-before-break. The layers carry the same frame numbers, one group per frame, and no frame
    number is missing across the cutover. The report records how long the cutover took.

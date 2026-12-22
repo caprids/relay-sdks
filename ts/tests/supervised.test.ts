@@ -1083,10 +1083,12 @@ describe('callback failures and progress (#272)', () => {
   });
 });
 
+function done(subscription: FakeSubscriber['subscriptions'][number], statusCode: number) {
+  subscription.handlers.onPublisherDone?.({ statusCode, streamCount: 0, reason: 'done' });
+}
+
 describe('waking on the namespace announced again', () => {
   const slow = { initialDelayMs: 10_000, maxDelayMs: 10_000 };
-  const done = (subscription: FakeSubscriber['subscriptions'][number], statusCode: number) =>
-    subscription.handlers.onPublisherDone?.({ statusCode, streamCount: 0, reason: 'done' } as never);
 
   async function start() {
     const connections: FakeSubscriber[] = [];
@@ -1582,6 +1584,75 @@ describe('make-before-break moves (#282)', () => {
     expect(seen).not.toContain('restarted generation');
   });
 
+  it('waits for a newer generation after TRACK_ENDED instead of replaying the cached group', async () => {
+    const { connections, seen, discovery, replacement, first } = await onOldGeneration();
+    first.done();
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    await new Promise((resolve) => setTimeout(resolve, 20)); // beyond the zero retry delay
+    expect(subs(connections[0]!)).toHaveLength(1);
+    discovery.push({ type: 'announced', namespace: ['room', replacement] });
+    await until(() => subs(connections[0]!).length === 2, 'replacement opened');
+    const second = subs(connections[0]!)[1]!;
+    expect(second.options.namespace).toEqual(['room', replacement]);
+    second.accept();
+    second.object(0);
+    expect(seen.at(-1)).toBe('object 0');
+  });
+
+  it('skips the ended generation and older ones when rediscovering after a reconnect', async () => {
+    const { connections, seen, old, replacement, first } = await onOldGeneration();
+    first.done();
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    connections[0]!.end(new Error('lost'));
+    await until(() => connections[1]?.discoveries.length === 1, 'rediscovered');
+    const next = connections[1]!;
+    const discovery = next.discoveries[0]!;
+    for (const generation of [newGeneration(500), old]) {
+      discovery.push({ type: 'announced', namespace: ['room', generation] });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(subs(next)).toHaveLength(0);
+    }
+    discovery.push({ type: 'announced', namespace: ['room', replacement] });
+    await until(() => subs(next).length > 0, 'subscribed');
+    expect(subs(next)[0]!.options.namespace).toEqual(['room', replacement]);
+  });
+
+  it('drains the final stream after TRACK_ENDED without replaying it', async () => {
+    const { first, seen } = await onOldGeneration();
+    first.handlers.onSubgroupEnd?.({ groupId: 10, subgroupId: 0, endOfGroup: true });
+    first.handlers.onPublisherDone?.({ statusCode: 2, streamCount: 2, reason: 'track ended' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    first.object(11);
+    first.handlers.onSubgroupEnd?.({ groupId: 11, subgroupId: 0, endOfGroup: true });
+    await until(() => first.cancelled, 'stream count reached', 500);
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    expect(seen.slice(-4)).toEqual(['done', 'object 11', 'end 11', 'restarted publisher-done']);
+  });
+
+  it('bounds the final drain when TRACK_ENDED has no stream count', async () => {
+    const { first } = await onOldGeneration();
+    first.handlers.onPublisherDone?.({ statusCode: 2, streamCount: undefined, reason: 'track ended' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(first.cancelled).toBe(false);
+    await until(() => first.cancelled, 'drain timed out', 2_000);
+  });
+
+  it('remembers both finished tracks when re-wanting on the same generation', async () => {
+    const { subscriber, connections, seen, old, first } = await onOldGeneration();
+    first.done();
+    await until(() => seen.includes('restarted publisher-done'), 'restart');
+    subscriber.want('v', { namespace: ['room'], track: 'audio', generations: true });
+    await until(() => subs(connections[0]!).length === 2, 'audio opened');
+    const audio = subs(connections[0]!)[1]!;
+    expect(audio.options).toMatchObject({ namespace: ['room', old], track: 'audio' });
+    audio.accept();
+    audio.done();
+    await until(() => audio.cancelled, 'audio ended');
+    subscriber.want('v', { namespace: ['room'], track: 'v', generations: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(subs(connections[0]!)).toHaveLength(2);
+  });
+
   it('cuts over on the next object, whatever until says, once the old subscription has ended', async () => {
     const { connections, seen, discovery, replacement, first } = await onOldGeneration({ until: () => false });
     discovery.push({ type: 'announced', namespace: ['room', replacement] });
@@ -1595,13 +1666,17 @@ describe('make-before-break moves (#282)', () => {
     expect(seen.slice(1)).toEqual(['object 10', 'done', expect.stringMatching(/^switched/), 'object 1']);
   });
 
-  it("reports the old subscription's ending as a restart when the replacement then fails", async () => {
-    const { connections, seen, discovery, replacement, first } = await onOldGeneration();
+  it('backs off a rejected replacement after TRACK_ENDED and reports the old restart', async () => {
+    const { connections, seen, discovery, replacement, first } = await onOldGeneration({
+      retry: { initialDelayMs: 200, maxDelayMs: 200 },
+    });
     discovery.push({ type: 'announced', namespace: ['room', replacement] });
     await until(() => subs(connections[0]!).length === 2, 'replacement opened');
     first.done();
     subs(connections[0]!)[1]!.reject(UNROUTABLE);
     await until(() => seen.includes('restarted publisher-done'), 'restart');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(subs(connections[0]!)).toHaveLength(2);
     await until(() => subs(connections[0]!).length === 3, 'resubscribe');
     expect(subs(connections[0]!)[2]!.options.namespace).toEqual(['room', replacement]);
   });
@@ -3026,7 +3101,7 @@ describe('rotation before the credential expires (#261)', () => {
       expect(seen).toEqual(['object 3', 'restarted catch-up', 'object 9']);
     });
 
-    it('moves a followed generation to the new connection silently', async () => {
+    async function rotatingGeneration() {
       const { subscriber, connections, seen } = await following();
       const generation = newGeneration(1_000);
       connections[0]!.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
@@ -3040,6 +3115,106 @@ describe('rotation before the credential expires (#261)', () => {
       const replacement = connections[1]!.subscriptions[0]!;
       expect(replacement.options.namespace).toEqual(['room', generation]);
       replacement.accept();
+      return { connections, seen, replacement };
+    }
+
+    it('delivers a renumbered object during the final drain and restarts only after it', async () => {
+      const { seen, replacement } = await rotatingGeneration();
+      replacement.object(0); // cut over below the previous subscription's group 3
+      replacement.handlers.onPublisherDone?.({ statusCode: 2, streamCount: 2, reason: 'track ended' });
+      const now = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + RENUMBERED_AFTER_MS);
+      try {
+        replacement.object(0); // still a repeat
+        replacement.object(1); // moving forward past the renumbering window
+      } finally {
+        now.mockRestore();
+      }
+      expect(seen).toEqual(['object 3', 'object 1']);
+      for (const groupId of [0, 1]) replacement.handlers.onSubgroupEnd?.({ groupId, subgroupId: 0, endOfGroup: true });
+      await until(() => replacement.cancelled, 'final drain finished', 500);
+      expect(seen).toEqual(['object 3', 'object 1', 'restarted publisher-done']);
+    });
+
+    it('keeps the live subscription when rotation rediscovers a finished generation first', async () => {
+      const { subscriber, connections, seen } = await following();
+      const ended = newGeneration(1_000);
+      const live = newGeneration(2_000);
+      const old = connections[0]!;
+      old.discoveries[0]!.push({ type: 'announced', namespace: ['room', ended] });
+      await until(() => old.subscriptions.length === 1, 'first generation');
+      old.subscriptions[0]!.accept();
+      old.subscriptions[0]!.done();
+      await until(() => seen.includes('restarted publisher-done'), 'restart');
+      old.discoveries[0]!.push({ type: 'announced', namespace: ['room', live] });
+      await until(() => old.subscriptions.length === 2, 'live generation');
+      const active = old.subscriptions[1]!;
+      active.accept();
+      active.object(1);
+      subscriber.rotate();
+      await until(() => connections[1]?.discoveries.length === 1, 'rotation');
+      const next = connections[1]!;
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', ended] });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(active.cancelled).toBe(false);
+      expect(next.subscriptions).toHaveLength(0);
+      active.object(2);
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', live] });
+      await until(() => next.subscriptions.length === 1, 'live replacement');
+      next.subscriptions[0]!.accept();
+      next.subscriptions[0]!.object(2);
+      next.subscriptions[0]!.object(3);
+      expect(seen).toEqual(['restarted publisher-done', 'object 1', 'object 2', 'object 3']);
+    });
+
+    it('stops a pending rotation when re-wanting a finished track', async () => {
+      const { subscriber, connections, seen } = await following();
+      const generation = newGeneration(1_000);
+      const old = connections[0]!;
+      old.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => old.subscriptions.length === 1, 'video');
+      old.subscriptions[0]!.accept();
+      old.subscriptions[0]!.done();
+      await until(() => seen.includes('restarted publisher-done'), 'restart');
+      subscriber.want('v', { namespace: ['room'], track: 'audio', generations: true });
+      await until(() => old.subscriptions.length === 2, 'audio');
+      old.subscriptions[1]!.accept();
+      old.subscriptions[1]!.object(1);
+      subscriber.rotate();
+      await until(() => connections[1]?.discoveries.length === 1, 'rotation');
+      const next = connections[1]!;
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', generation] });
+      await until(() => next.subscriptions.length === 1, 'pending audio');
+      const audio = next.subscriptions[0]!;
+      audio.accept();
+      const objects: number[] = [];
+      subscriber.want(
+        'v',
+        { namespace: ['room'], track: 'v', generations: true },
+        {
+          onObject: (obj) => objects.push(obj.groupId),
+        },
+      );
+      audio.object(2);
+      expect(objects).toEqual([]);
+      await until(() => audio.cancelled, 'pending audio cancelled');
+    });
+
+    it('stops a pending rotation on the same generation at TRACK_ENDED', async () => {
+      const { connections, seen, replacement } = await rotatingGeneration();
+      connections[0]!.subscriptions[0]!.done();
+      replacement.object(3);
+      expect(seen.filter((event) => event === 'object 3')).toHaveLength(1);
+      await until(() => replacement.cancelled, 'rotation cancelled');
+      const next = connections[1]!;
+      next.discoveries[0]!.push({ type: 'announced', namespace: ['room', newGeneration(2_000)] });
+      await until(() => next.subscriptions.length === 2, 'new generation');
+      next.subscriptions[1]!.accept();
+      next.subscriptions[1]!.object(0);
+      expect(seen).toEqual(['object 3', 'restarted publisher-done', 'object 0']);
+    });
+
+    it('moves a followed generation to the new connection silently', async () => {
+      const { connections, seen, replacement } = await rotatingGeneration();
       replacement.object(3);
       replacement.object(4);
       expect(seen).toEqual(['object 3', 'object 4']);
@@ -4193,7 +4368,7 @@ describe('a fixed-namespace want after PUBLISH_DONE', () => {
     await until(() => fake().subscriptions.length === 3, 'resubscribed on the announcement', 200);
   });
 
-  it('keeps the backoff for a want following generations', async () => {
+  it('keeps the backoff for other PUBLISH_DONE statuses when following generations', async () => {
     const { subscriber, fake } = await start();
     subscriber.want('v', { namespace: ['room'], track: 'v', generations: true, retry: slow });
     await until(() => fake().discoveries.length === 1, 'discovering');
@@ -4202,7 +4377,7 @@ describe('a fixed-namespace want after PUBLISH_DONE', () => {
     fake().subscriptions[0]!.accept();
     fake().subscriptions[0]!.object(1);
     fake().subscriptions[0]!.object(2);
-    fake().subscriptions[0]!.done();
+    done(fake().subscriptions[0]!, 0);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(fake().subscriptions).toHaveLength(1);
   });

@@ -854,9 +854,16 @@ fails at once with `RECONNECTING`. An operation that the connection's end interr
 way. Write the next object, or the next keyframe, when the publisher is live again.
 
 `want(key, ...)` keeps one track subscribed until `unwant(key)`. It retries the announce race.
-Without `generations: true`, it resubscribes at once when `PUBLISH_DONE` ends a subscription that
-was making progress, which is what a publisher replaced on the same namespace looks like. It
-resubscribes after any other `PUBLISH_DONE`, or after a rejection that waiting may fix, with
+With `generations: true`, `TRACK_ENDED` means the want waits for a strictly newer generation of
+that track, even across reconnects. `onPublisherDone` runs immediately. Streams already on their
+way can still deliver objects for up to a second before `onRestarted`.
+
+On a fixed namespace the want resubscribes at once when `PUBLISH_DONE` ends a subscription that
+was making progress, which is what a publisher replaced on the same namespace looks like. This can
+replay the cached last group and end-of-track. Compare group and object IDs within a publication
+only: a replacement publisher can reuse them.
+
+In other cases the want retries `PUBLISH_DONE` or a rejection that waiting may fix, with
 backoff from 250 ms up to 8 s, or as soon as its namespace is announced again (after `TRACK_ENDED`,
 announced again after a withdrawal), so a restarted publisher is picked up within about a round trip
 of its announcement. It moves to the replacement connection. With `staleAfterMs`, it also resubscribes
