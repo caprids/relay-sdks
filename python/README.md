@@ -310,8 +310,11 @@ seconds. Each subscription
 cancels independently. Your application owns connection shutdown.
 
 A subscription without a location filter (no `parameters`, or `NoLocationFilter()`) starts at the
-live edge on Relay. A subscriber that joins an ongoing track receives only objects published after
-it joined, although the relay still holds earlier ones. To reach back, pass
+beginning of the relay's cached latest group, on every track. A subscriber that joins an ongoing
+track receives that group, which can be stale, and everything published after. It can therefore get
+data it already has, for example from a snapshot or from before a reconnect, so make messages that
+append to state safe to apply twice, and put a timestamp in short-lived ones such as cursors and
+reactions, so readers can drop old messages. To reach further back, pass
 `MessageParameters(location_filter=RelativeGroupFilter(groups_before_next=N))`, where `1` starts at
 the current group and `N` starts N-1 groups before it. You can also pass an `AbsoluteLocationFilter`
 with an explicit start. The relay serves either from its cache, as far back as it still holds. Both
@@ -1305,9 +1308,13 @@ subscription reach no viewer, so do not rely on the first objects after demand b
 example runs on:
 
 - `CatalogService(track, document)` re-sends a document on every relay subscription, and retries a
-  failed send while demand remains.
+  failed send while demand remains. It has no `update`: for a catalog that changes, such as when the
+  resolution changes, use `DocumentService`.
 - `DocumentService(track)` does the same for a document you replace with `update(document)`, such as
   a media timeline. It also sends the latest document on each update while the relay is subscribed.
+  The document goes out whole, as one object of at most 16 MiB, and `update` raises `ValueError` for
+  more bytes than that. Split large state across several tracks, each with its own document service, rather
+  than chunking one document.
 - `FrameWriter(track)` maps encoded frames onto groups. By default a keyframe opens a group and
   deltas append to it, and audio, whose every frame is a keyframe, goes out in 100 ms groups
   (`group_duration_us` to change it), so the relay handles 10 groups a second rather than 50. For
@@ -1338,7 +1345,7 @@ type works once it carries its LOC properties. Pacing and time-based frame dropp
 code. Pass a `stale` predicate to have the writer drop frames that went stale while a write blocked.
 The contract is the "Media publishing" section of
 [behavior.md](../spec/behavior.md#media-publishing). `examples/videojs_stream` puts all of this
-together for a Video.js player.
+together.
 
 ### Text and JSON
 
@@ -1829,9 +1836,10 @@ async consumption limits bound local buffering only (see
 ## Video.js media example
 
 [videojs_stream](examples/videojs_stream/README.md) streams live H.264, either a generated test
-pattern or a transcoded file, with optional Opus audio, in the MSF and LOC shape that Video.js
-consumes. It needs the `examples` dependency group (PyAV, numpy), which `uv sync` installs by default.
-Follow that example's setup after you finish the data quickstart.
+pattern or a transcoded file, with optional Opus audio, in the MSF and LOC shape that the unreleased
+Video.js MoQ engine expects. Until that ships, watch it with `watchBroadcast` from
+`@caprid/relay-browser`, as its README shows. It needs the `examples` dependency group (PyAV, numpy),
+which `uv sync` installs by default. Follow that example's setup after you finish the data quickstart.
 
 ## Voice bot example
 

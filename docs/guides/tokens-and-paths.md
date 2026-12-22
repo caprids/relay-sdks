@@ -365,6 +365,7 @@ subscriber.want(
       catalogNamespace = info.to.namespace;
     },
     onObject: (object) => {
+      if (object.status !== 'normal') return; // an empty end-of-group or end-of-track marker
       const { tracks } = parseMsfCatalog(object.payload, { catalogNamespace });
       for (const track of tracks) {
         if (track.kind !== 'video') continue;
@@ -396,6 +397,8 @@ catalog_ns: list[tuple[str, ...]] = [tuple(root)]
 
 
 def on_catalog(obj) -> None:
+    if obj.status != "normal":  # an empty end-of-group or end-of-track marker
+        return
     catalog = parse_msf_catalog(obj.payload, catalog_namespace=catalog_ns[0])
     for track in catalog.tracks:
         if track.kind != "video":

@@ -87,6 +87,8 @@ await publisher.close()
 
 In Node and current Chromium and Firefox, TypeScript connections, supervisors, and event views also support `await using` (matching Python's `async with`) to call `close()` automatically when the block exits—see [Closing and process lifetime](connecting.md#closing-and-process-lifetime).
 
+**By default, a new subscription first receives the relay's cached latest group**, on every track, and that group can be stale. A subscriber can therefore get data it already has, for example from a snapshot or from before a reconnect. If your messages append to state, such as points on a stroke, make them safe to apply twice, for example by giving each batch its start index. On short-lived tracks such as cursors and reactions, put a timestamp in the payload so readers can drop old messages.
+
 ### Why `generations: true` matters
 
 A supervised publisher announces each connection as `[...namespace, generation]`. Setting `generations: true` / `generations=True` on `want()` tells the subscriber to discover the publisher's latest generation under `namespace` and seamlessly cut over whenever the publisher reconnects or rotates its token. Omit `generations` only when subscribing to an unsupervised publisher that announces `namespace` directly.
@@ -391,6 +393,6 @@ except BaseException as error:
 
 ## Location filters, properties, and delivery timeouts
 
-- **Location filters**: Without a `locationFilter`, subscriptions start at the live edge. To fetch recent cached groups from the relay, pass `parameters: { locationFilter: { type: 'relative-group', groupsBeforeNext: N } }` (TS) or `MessageParameters(location_filter=RelativeGroupLocationFilter(groups_before_next=N))` (Python), or an `absolute` start. See [late subscribers](../../spec/relay-interop.md#late-subscribers-and-location-filters).
+- **Location filters**: Without a `locationFilter`, subscriptions start at the beginning of the relay's cached latest group. To fetch older cached groups from the relay, pass `parameters: { locationFilter: { type: 'relative-group', groupsBeforeNext: N } }` (TS) or `MessageParameters(location_filter=RelativeGroupFilter(groups_before_next=N))` (Python, with `RelativeGroupFilter` from `moq_core`), where `1` starts at the current group, or an `absolute` start. See [late subscribers](../../spec/relay-interop.md#late-subscribers-and-location-filters).
 - **Staleness**: Set `staleAfterMs` / `stale_after` on `want()` to automatically resubscribe a track that goes silent for that duration (triggers `onRestarted` with reason `'stale'`). Use it only for continuously active tracks, not sparse event tracks.
 - **Properties & delivery timeouts**: Pass `trackProperties` / `track_properties` on `registerTrack()` and `properties` on `write()`. Properties `0x02` (`OBJECT_DELIVERY_TIMEOUT`) and `0x06` (`SUBGROUP_DELIVERY_TIMEOUT`) bound object age and FIN acknowledgement in milliseconds on the publisher's link. The relay strips most object properties other than Timestamp (`0x10`, scaled by Timescale `0x08`); keep application metadata that must survive intact inside the payload. See [Relay property handling](../../spec/behavior.md#relay-property-handling) and [Delivery timeouts](../../spec/behavior.md#delivery-timeouts).

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Stream live video to a Relay namespace and watch it in a Video.js MoQ player.
+"""Stream live video to a Relay namespace for a browser to play.
 
 Encodes a generated test pattern (or transcodes a media file) to H.264 with PyAV's bundled libx264,
 optionally with Opus audio, and publishes it the way the Video.js v10 MoQ engine expects: an MSF
 catalog on the ``catalog`` track and LOC-packaged frames on ``video`` (one group per GOP, object 0
-the keyframe) and ``audio`` (100 ms per group). Prints the ``moqt://`` source URL for the player.
+the keyframe) and ``audio`` (100 ms per group). That engine is unreleased, so watch the stream with
+``watchBroadcast`` from ``@caprid/relay-browser`` (see the README). Also prints the ``moqt://`` source
+URL the engine takes.
 
     RELAY_TOKEN=... mise run python:example:videojs -- --namespace mattypoo/relay-sdk-example/tv
 
@@ -1361,6 +1363,7 @@ async def run(config: Config, stats: Stats, log: Log) -> None:
         else None
     )
 
+    log("watch", {"hint": "no released Video.js plays MoQ yet; use watchBroadcast, as the example's README shows"})
     print_player_url(config, log)
 
     # The SDK's media policy over the registered tracks; the queues' time policy rides in as `stale`.
@@ -1581,7 +1584,7 @@ def read_token() -> str:
 
 
 def parse_args(argv: list[str]) -> Config:
-    parser = argparse.ArgumentParser(description="Stream live video to a Relay namespace for a Video.js MoQ player.")
+    parser = argparse.ArgumentParser(description="Stream live video to a Relay namespace for a browser to play.")
     parser.add_argument(
         "--url",
         default=os.environ.get("RELAY_URL"),

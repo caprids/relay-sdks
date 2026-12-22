@@ -26,7 +26,9 @@ const video = publisher.registerTrack({ track: 'video', trackProperties: locTrac
 await group.write(encodedFrame, { properties: locProperties(timestampUs, { videoConfig: avcc }) });
 const source = composeMoqSource('https://relay.example', ['room', 'live'], { token });
 
-const { tracks } = parseMsfCatalog(catalogObject.payload, { catalogNamespace: ['room', 'live'] });
+if (catalogObject.status === 'normal') {
+  const { tracks } = parseMsfCatalog(catalogObject.payload, { catalogNamespace: ['room', 'live'] });
+}
 ```
 
 Shared test vectors live in `spec/vectors/media.json` and `spec/vectors/clock.json`. `UPSTREAM.json` records the
@@ -58,7 +60,8 @@ Do not send the end catalog after a crash or a lost connection.
 `parseMsfCatalog` reads an independent catalog object's payload back into track descriptions. Each description has the
 namespace tuple, name, packaging, live status, role, codec, dimensions, rates, bitrate, render group, and init data,
 resolved from `initRef` to bytes. The parser rejects unsupported versions and delta updates, and ignores unknown fields.
-It returns a packaging other than `loc`, such as moq-rs `cmaf`, as declared.
+It returns a packaging other than `loc`, such as moq-rs `cmaf`, as declared. It throws on the empty objects that mark
+the end of a group or of the track, so skip objects whose `status` is not `'normal'`.
 
 Each description has a `kind`. `'video'` and `'audio'` tracks (`MsfVideoCatalogTrack`, `MsfAudioCatalogTrack`) declare
 that role and a codec, so `track.codec` is a `string` once you check `track.kind`, and they are what

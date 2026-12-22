@@ -1,8 +1,11 @@
-# Stream video to Relay for a Video.js player
+# Stream video to Relay for a browser player
 
 `stream.py` publishes a live H.264 stream (and optional Opus audio) to a Relay namespace in the
-exact shape the Video.js v10 MoQ engine consumes, then prints the `moqt://` source URL to hand the
-player. By default it generates a test pattern (color bars, a bouncing square, and a clock so you can
+shape the Video.js v10 MoQ engine expects. That engine is unreleased: no published Video.js version
+plays MoQ yet. To watch the stream today, use `watchBroadcast` from `@caprid/relay-browser`
+([below](#watch-it)).
+
+By default it generates a test pattern (color bars, a bouncing square, and a clock so you can
 read the glass-to-glass delay), with a short beep whenever the square hits a wall so you can check
 audio and video sync by ear. Unmute the player and compare each beep with the square's bounce. The
 first beep is at two seconds. With `--input` it transcodes a media file instead.
@@ -13,27 +16,50 @@ Media encoding uses PyAV's bundled FFmpeg (libx264, libopus), installed by the w
 ## Run it
 
 ```sh
-RELAY_TOKEN=... mise run python:example:videojs -- --namespace demo/tv --show-token
+RELAY_TOKEN=... mise run python:example:videojs -- --namespace demo/tv
 ```
 
 Replace `demo/tv` with a namespace of your own. It is relative to your token's root, here
-`acme`, where the script connects unless you pass `--url` or set `RELAY_URL`. The script prints two lines
-worth copying:
+`acme`, where the script connects unless you pass `--url` or set `RELAY_URL`.
+
+## Watch it
+
+Play the stream in a page of your own with
+[`@caprid/relay-browser`](../../../ts/packages/relay-browser/README.md). The page supplies a `<canvas>`
+and a `getToken` function. Its token needs the same root as the script's and must allow subscribing to
+the namespace:
+
+```ts
+import { canvasRenderer } from '@caprid/moq-media';
+import { connectSupervisedSubscriber } from '@caprid/relay';
+import { watchBroadcast } from '@caprid/relay-browser';
+
+// Run this in an async click handler, so the browser lets the audio play.
+const context = new AudioContext({ sampleRate: 48_000 });
+const subscriber = await connectSupervisedSubscriber({ getToken });
+watchBroadcast(subscriber, ['demo', 'tv'], {
+  generations: false, // this script publishes at the namespace itself
+  render: canvasRenderer(canvas),
+  audio: { context },
+});
+```
+
+If you gave the script a `--url`, `RELAY_URL` or `--room`, connect the subscriber to the same endpoint. A viewer that
+joins an active publisher later starts at the current GOP. Restarting a publisher on the same namespace
+does not guarantee that attached viewers switch to the replacement. See
+[Publisher replacement](#publisher-replacement).
+
+The script also prints the source URL that the Video.js engine will take:
 
 ```
 player url             src=moqt://relay.mux.global/acme#msf:demo-tv--catalog&c4m=<RELAY_TOKEN>
 moqt://relay.mux.global/acme#msf:demo-tv--catalog&c4m=eyJ...   (only with --show-token)
 ```
 
-The second line is the complete source URL, including your token. Give it to a Video.js v10 player
-as its source. The `moqt://` scheme selects the MoQ engine. The player moves the `c4m` token onto
-the relay connect URL's `jwt` parameter, subscribes to the `catalog` track, then to the media tracks
-it lists. Press play in the player once `video flowing` appears in the script's output. A viewer
-that joins an active publisher later starts at the current GOP. Restarting a publisher on the same
-namespace does not guarantee that attached viewers switch to the replacement. See
-[Publisher replacement](#publisher-replacement).
+You need it only with a development build of the engine. Add `--show-token` for the second line, the
+complete URL with your token in it.
 
-Options:
+## Options
 
 | Flag | Meaning |
 | --- | --- |
@@ -81,7 +107,7 @@ An unrelated encoder or publishing error still fails the run even if it coincide
 | --- | --- |
 | `catalog` | One MSF `draft-01` catalog JSON per group, re-sent whenever the relay subscribes again. Viewers who join while the relay stays subscribed get the relay's cached copy. Lists the `video` (and `audio`) tracks with `packaging: "loc"`, the `avc1.PPCCLL` codec string derived from the encoder's SPS, and the avcC decoder configuration inline in `initDataList`. |
 | `video` | LOC-packaged H.264 in AVCC form (length-prefixed NAL units, parameter sets out of band). One MOQT group per GOP: object 0 is the keyframe, later objects the P-frames. Object properties: Timestamp (0x10, Unix-epoch microseconds: media time 0 is pinned to the system clock at start), Timescale (0x08), and Video Config (0x0D, the avcC) on keyframes. |
-| `audio` | LOC-packaged Opus at 48 kHz stereo, one 20 ms frame per group (every audio frame is a random-access point). |
+| `audio` | LOC-packaged Opus at 48 kHz stereo, 20 ms frames in 100 ms groups (every audio frame is a random-access point). |
 | `timeline` | msf-01 §7 media timeline, announced in the catalog with `packaging: "mediatimeline"`. Each video group that went out adds a record `[mediaTimeMs, [group, 0], wallclockMs]`, and each new group of this track carries every retained record (up to 512) as one JSON document. Every track is stamped in Unix-epoch microseconds, so a record's media time and wall-clock time are the same capture time. |
 
 The table describes what this publisher sends. The relay preserves the declared track timescale

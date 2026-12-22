@@ -347,8 +347,11 @@ its initial response. An idle connection is kept open by peer traffic and by the
 QUIC. You cancel each subscription on its own, and the application owns connection shutdown.
 
 A subscription without a location filter (no `parameters.locationFilter`, or `{ type: 'none' }`)
-starts at the live edge on Relay. A subscriber that joins an ongoing track receives only the objects
-published after it joined, although the relay still holds earlier ones. To reach back, pass
+starts at the beginning of the relay's cached latest group, on every track. A subscriber that joins an
+ongoing track receives that group, which can be stale, and everything published after. It can therefore
+get data it already has, for example from a snapshot or from before a reconnect, so make messages that
+append to state safe to apply twice, and put a timestamp in short-lived ones such as cursors and
+reactions, so readers can drop old messages. To reach further back, pass
 `parameters: { locationFilter: { type: 'relative-group', groupsBeforeNext: N } }`. A value of `1`
 starts at the current group, and `N` starts N-1 groups before it. Or pass `{ type: 'absolute', start }`
 with an explicit start. The relay serves either from its cache, as far back as it still holds. See
@@ -1550,10 +1553,13 @@ so do not rely on the first objects after demand begins. See
 `publishBroadcast` and of the [bring-your-own-encoder example](examples/own-encoder/README.md):
 
 - `createCatalogService(track, document)` sends a document again on every relay subscription, and
-  retries a failed send while demand remains.
+  retries a failed send while demand remains. It has no `update`: for a catalog that changes, such as
+  when the resolution changes, use `createDocumentService`.
 - `createDocumentService(track)` does the same for a document you replace with `update(document)`,
   such as a media timeline. It also sends the latest document on each update while the relay is
-  subscribed.
+  subscribed. The document goes out whole, as one object of at most 16 MiB, and `update` throws a
+  `RangeError` for more bytes than that. Split large state across several tracks, each with its own document
+  service, rather than chunking one document.
 - `createFrameWriter(track)` maps encoded frames onto groups. By default a keyframe opens a group
   and deltas append to it, and audio, whose every frame is a keyframe, goes out in 100 ms groups
   (`groupDurationUs` to change it), so the relay handles 10 groups a second rather than 50. For
@@ -1826,6 +1832,8 @@ The rest of this section covers the building blocks, for a player of your own.
 
 A player reads the same tracks back. Read the catalog first. `parseMsfCatalog` from
 [@caprid/moq-media](packages/moq-media/README.md) lists the tracks and their decoder configurations.
+The catalog track can also deliver an empty object that only marks the end of a group or of the track.
+`parseMsfCatalog` throws on it, so skip objects whose `status` is not `'normal'`.
 Pick a track by its `kind`: `tracks.find((track) => track.kind === 'video')` is a video track with a
 codec, which `videoDecoderConfigFromTrack` takes. A track with role `video` but no codec has kind
 `'other'`, so the find skips it instead of handing the decoder a track it cannot decode.
