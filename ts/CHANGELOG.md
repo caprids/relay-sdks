@@ -10,6 +10,10 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/relay`: after `TRACK_ENDED`, a want with `generations: true` waits for a newer generation
   instead of replaying the cached last group. Trailing streams can deliver objects for up to one
   second between `onPublisherDone` and `onRestarted` ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
+- `@caprid/moq-media`: `createAudioPlayer` and `createAudioProcessor` work in apps bundled for `es2020`, which
+  includes Vite 5's default target. The bundler rewrote their worklet code to call a helper that does not exist in the
+  worklet, so the player was silent and the processor passed nothing on
+  ([#456](https://github.com/muxinc/relay-sdks/issues/456)).
 
 ## 0.12.0
 
