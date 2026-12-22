@@ -13,6 +13,8 @@ uv = "0.12.12"
 [env]
 # uv uses the interpreter pinned above instead of downloading a second one.
 UV_PYTHON_DOWNLOADS = "never"
+# mise puts that Python first on PATH, and this makes uv take it over a newer Python uv manages itself.
+UV_PYTHON_PREFERENCE = "system"
 
 [tasks.install]
 description = "Install every SDK's dependencies from its lockfile"
