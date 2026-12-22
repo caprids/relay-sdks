@@ -9,7 +9,22 @@ each section says what changed and what to do about it. How to cut a release is 
 
 - `@caprid/relay`: after `TRACK_ENDED`, a want with `generations: true` waits for a newer generation
   instead of replaying the cached last group. Trailing streams can deliver objects for up to one
-  second between `onPublisherDone` and `onRestarted` ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
+  second between `onPublisherDone` and `onRestarted`. If the relay rejects the newer generation's
+  subscription, the want now waits for its retry delay instead of retrying at once ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
+- `@caprid/relay`: when several `next()` calls wait on one `demandChanges()` iterator of a supervised publisher's
+  track, each demand change now resolves one of them in order, and closing the track ends them all. Previously only
+  the latest call resolved, and the earlier ones waited forever. A `for await` loop was never affected
+  ([#714](https://github.com/muxinc/relay-sdks/issues/714)).
+- `@caprid/relay`: `write()` and `replace()` on a closed `ReplaceableTrack` now reject with a `RelayError` whose
+  `code` is `CLOSED`, like every other closed writer. They used to reject with a plain `Error`
+  ([#715](https://github.com/muxinc/relay-sdks/issues/715)).
+- `@caprid/relay-websocket`: streams that arrived in full just before the session closed can now still be read, in order, from
+  the transport's incoming streams, which end only after the last one. Previously, those not yet read were
+  dropped. The package now bundles a patched `@moq/qmux` 0.4.0, so your application needs no patch of its own
+  ([#713](https://github.com/muxinc/relay-sdks/issues/713)).
+- `@caprid/moq-media`: the microphone audio processor no longer loses samples when the browser renders audio in blocks
+  larger than 128 frames. If the block size changes while it runs, it can add a short silence, and it reports the
+  added delay at once ([#716](https://github.com/muxinc/relay-sdks/issues/716)).
 
 ## 0.12.0
 
