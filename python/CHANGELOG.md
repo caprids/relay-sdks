@@ -6,30 +6,29 @@ is in [docs/releasing.md](../docs/releasing.md).
 
 ## Unreleased
 
-- `caprid-relay`: after `TRACK_ENDED`, a want with `generations=True` waits for a newer generation
-  instead of replaying the cached last group. Trailing streams can deliver objects for up to one
-  second between `on_publisher_done` and `on_restarted`. If the relay rejects the newer generation's
-  subscription, the want now waits for its retry delay instead of retrying at once ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
-- `caprid-relay`: `register_track` on both plain and supervised publishers and `want` on supervised
-  subscribers now raise `TypeError` for a directly constructed `TypedTrack` whose name is empty or
-  not a string. Previously, a supervised publisher could return a writer that kept raising
-  `RECONNECTING` even on a live connection. `subscribe`, `subscribe_events`, `subscribe_switchable`
-  and `define_track` already rejected invalid names.
+## 0.10.1
+
+- `caprid-relay`: an endpoint URL's `.` and `..` path segments, `%2e` forms included, are now removed before
+  connecting, as the TypeScript SDK already does: `https://host/a/../b` connects to `/b`. `room_endpoint` returns the
+  cleaned URL too. They used to be sent as written, and moq-relay 0.17.11 refuses such a connection. Older relays took
+  an encoded segment such as `%2E%2E` as a literal name, so a URL that relied on that now reaches a different path.
+- `caprid-relay`: after `TRACK_ENDED`, a want with `generations=True` waits for a newer generation instead of
+  replaying the cached last group. Trailing streams can deliver objects for up to one second between
+  `on_publisher_done` and `on_restarted`. If the relay rejects the newer generation's subscription for now, the want
+  normally waits for its retry delay instead of retrying at once. Generations are ordered by start time, so a
+  replacement publisher whose clock is behind the finished one's is skipped.
+- `caprid-relay`: `register_track` on both plain and supervised publishers and `want` on supervised subscribers now
+  raise `TypeError` for a directly constructed `TypedTrack` whose name is empty or not a string. Previously, a
+  supervised publisher could return a writer that kept raising `RECONNECTING` even on a live connection. `subscribe`,
+  `subscribe_events`, `subscribe_switchable` and `define_track` already rejected invalid names.
 - `caprid-relay`: connecting now fails with a `TRANSPORT_ERROR` `RelayError` in phase `connecting` when the transport
   did not negotiate one of the MOQT protocols the SDK offers. Previously the SDK went on as if it were draft-22, and
   the connection misbehaved or failed later. This matters only if you pass your own `create_transport`: its transport
-  must have a `protocol_id`, so a wrapper has to forward the inner transport's
-  ([#719](https://github.com/muxinc/relay-sdks/issues/719)).
+  must have a `protocol_id`, so a wrapper has to forward the inner transport's.
 - `caprid-relay`: when a native QUIC dial fails without the peer closing the session, such as a refused connection,
   the session's `check_live()` now raises the dial failure and `close_info` stays `None`. Previously they could report
-  that the peer had closed the session. The error from
-  `connect_relay` and the other connect functions was already right
-  ([#717](https://github.com/muxinc/relay-sdks/issues/717)).
-- `caprid-relay`: an endpoint URL's `.` and `..` path segments, `%2e` forms included, are now removed before
-  connecting, as the TypeScript SDK already does: `https://host/a/../b` connects to `/b`. They used to be sent as
-  written, and moq-relay 0.17.11 refuses such a connection. Older relays took an encoded segment such as `%2E%2E` as a
-  literal name, so a URL that relied on that now reaches a different path
-  ([#452](https://github.com/muxinc/relay-sdks/issues/452)).
+  that the peer had closed the session. The error from `connect_relay` and the other connect functions was already
+  right.
 
 ## 0.10.0
 
