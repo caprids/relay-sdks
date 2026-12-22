@@ -121,6 +121,8 @@ class TestDefinitions:
         assert codec.decode(payload) == Chat("hi 🌍", "ada")
         with pytest.raises(ValueError):
             json_codec().encode(float("nan"))
+        with pytest.raises(TypeError):
+            json_codec().encode({"v": {1}})
         with pytest.raises(ValueError):
             json_codec().decode(b"NaN")
         with pytest.raises(ValueError, match="not a chat message"):

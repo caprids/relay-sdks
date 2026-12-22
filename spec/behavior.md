@@ -2170,7 +2170,8 @@ the form once instead of narrowing a `number | bytes` value by hand.
   concurrency, cancellation, deadlines, and size limit (measured in encoded bytes). Serialization
   failures occur before starting a write and leave the writer usable.
 - JSON uses the language's standard serializer and parser, with no schema validation or automatic
-  content-type properties. Unsupported values fail locally. JavaScript also rejects top-level
+  content-type properties. Unsupported values fail locally, including, at any depth, a number that
+  is not finite, a `Map` or `Set` in JavaScript, and a `set` in Python. JavaScript also rejects top-level
   values for which `JSON.stringify` returns undefined. Runtime-specific number, Unicode, and
   serialization conversion rules are documented in each SDK's README. This is not canonical JSON.
 - Readers do not mutate payloads or metadata. Decode failures propagate to the caller. Applications

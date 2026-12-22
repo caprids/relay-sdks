@@ -87,6 +87,9 @@ describe('defineTrack and jsonCodec', () => {
     expect(() => Chat.codec.decode(Uint8Array.of(0xff))).toThrow(TypeError);
     expect(() => Chat.codec.encode((() => {}) as never)).toThrow(TypeError);
     expect(jsonCodec().decode(json([1, 2]))).toEqual([1, 2]);
+    for (const value of [Number.NaN, new Map([['a', 1]]), new Set([1])]) {
+      expect(() => jsonCodec().encode({ value })).toThrow(TypeError);
+    }
   });
 
   it('reads a normal object and refuses a status-only one', () => {
