@@ -28,7 +28,8 @@ export function encodeJSON(value: unknown): Uint8Array {
     if (typeof item === 'number') {
       if (!Number.isFinite(item)) refuse(key, String(item));
     } else if (typeof item === 'object' && item !== null) {
-      // The tag finds one from another realm (an iframe, a Node vm context), which instanceof does not.
+      // The tag finds one from another realm (an iframe, a Node vm context), which instanceof does not. instanceof
+      // stands on its own because a Proxy of a Map, such as Vue's reactive(), has no internal slots to check.
       const tag = Object.prototype.toString.call(item);
       if (item instanceof Map || (tag === '[object Map]' && accepts(Map.prototype.has, item))) {
         refuse(key, 'a Map', '; convert it to an object or array');

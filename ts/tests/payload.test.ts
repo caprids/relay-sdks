@@ -48,6 +48,8 @@ describe('encodeJSON', () => {
     ["another realm's Map", { v: runInNewContext('new Map([[1, 2]])') }, 'a Map at v'],
     ["another realm's Set", { v: runInNewContext('new Set([1])') }, 'a Set at v'],
     ["another realm's boxed NaN", { v: runInNewContext('new Number(NaN)') }, 'NaN at v'],
+    ['a Proxy of a Map', { v: new Proxy(new Map([['a', 1]]), {}) }, 'a Map at v'],
+    ['a Proxy of a Set', { v: new Proxy(new Set([1]), {}) }, 'a Set at v'],
     ['a NaN from toJSON', { v: { toJSON: () => ({ n: Number.NaN }) } }, 'NaN at v.n'],
     ['a value after siblings', { a: { b: [1, { c: 2 }] }, d: [{ e: 1 }, { 'f g': Number.NaN }] }, 'NaN at d[1]["f g"]'],
     ['a value beside a shared object', { a: shared, b: { c: shared, d: Number.NaN } }, 'NaN at b.d'],
