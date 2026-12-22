@@ -9,39 +9,35 @@ each section says what changed and what to do about it. How to cut a release is 
 
 ## 0.12.1
 
-- `@caprid/relay`: after `TRACK_ENDED`, a want with `generations: true` waits for a newer generation
-  instead of replaying the cached last group. Trailing streams can deliver objects for up to one
-  second between `onPublisherDone` and `onRestarted`. If the relay rejects the newer generation's
-  subscription for now, the want normally waits for its retry delay instead of retrying at once. Generations are ordered
-  by start time, so a replacement publisher whose clock is behind the finished one's is skipped ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
+- `@caprid/relay`: `writeJSON`, and `writeValue` on a `jsonCodec` track, now throw a `TypeError` for `NaN`,
+  `Infinity`, a `Map` or a `Set` anywhere in the value. **Calls that silently lost data now throw**: these used to
+  publish `null` for the number and an object without the entries, usually `{}`, for the `Map` or `Set`, which a
+  reader could not tell from real data. The error says where the value is, such as `NaN at readings[3].tempC`, and the
+  writer stays usable. The writers reject their promise; a document service or `publishPresence` on a `jsonCodec`
+  track throws from the call itself, including `update()`, so catch it there if you call it from a timer. What to
+  check: send `null` yourself where a number can be missing. Convert a `Map` with string keys with
+  `Object.fromEntries(map)`, any other `Map` with `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other
+  value with a `toJSON` method, is still written as what `toJSON` returns, which is checked the same way. The bytes
+  sent for other values do not change.
+- `@caprid/relay`: after `TRACK_ENDED`, a want with `generations: true` waits for a newer generation instead of
+  replaying the cached last group. Trailing streams can deliver objects for up to one second between `onPublisherDone`
+  and `onRestarted`. If the relay rejects the newer generation's subscription for now, the want normally waits for its
+  retry delay instead of retrying at once. Generations are ordered by start time, so a replacement publisher whose
+  clock is behind the finished one's is skipped.
 - `@caprid/relay`: when several `next()` calls wait on one `demandChanges()` iterator of a supervised publisher's
   track, each demand change now resolves one of them in order, and closing the track ends them all. Previously only
-  the latest call resolved, and the earlier ones waited forever. A `for await` loop was never affected
-  ([#714](https://github.com/muxinc/relay-sdks/issues/714)).
+  the latest call resolved, and the earlier ones waited forever. A `for await` loop was never affected.
 - `@caprid/relay`: `write()` and `replace()` on a closed `ReplaceableTrack` now reject with a `RelayError` whose
-  `code` is `CLOSED`, like every other closed writer. They used to reject with a plain `Error`
-  ([#715](https://github.com/muxinc/relay-sdks/issues/715)).
-- `@caprid/relay-websocket`: streams that arrived in full just before the session closed can now still be read, in order, from
-  the transport's incoming streams, which end only after the last one. Previously, those not yet read were
-  dropped. The package now bundles a patched `@moq/qmux` 0.4.0, so your application needs no patch of its own
-  ([#713](https://github.com/muxinc/relay-sdks/issues/713)).
+  `code` is `CLOSED`, like every other closed writer. They used to reject with a plain `Error`.
+- `@caprid/relay-websocket`: streams that arrived in full just before the session closed can now still be read, in
+  order, from the transport's incoming streams, which end only after the last one. Previously, those not yet read were
+  dropped. The package now bundles a patched `@moq/qmux` 0.4.0, so your application needs no patch of its own.
 - `@caprid/moq-media`: the microphone audio processor no longer loses samples when the browser renders audio in blocks
   larger than 128 frames. If the block size changes while it runs, it can add a short silence, and it reports the
-  added delay at once ([#716](https://github.com/muxinc/relay-sdks/issues/716)).
-- `@caprid/relay`: `writeJSON`, and `writeValue` on a `jsonCodec` track, now throw a `TypeError` for `NaN`, `Infinity`,
-  a `Map` or a `Set` anywhere in the value. **Calls that silently lost data now throw**: these used to publish `null`
-  for the number and an object without the entries, usually `{}`, for the `Map` or `Set`, which a reader could not tell
-  from real data. The error says where the value is, such as `NaN at readings[3].tempC`, and the writer stays usable.
-  The writers reject their promise; a document service or `publishPresence` on a `jsonCodec` track throws from the call
-  itself, including `update()`, so catch it there if you call it from a timer. What to check: send `null` yourself where
-  a number can be missing. Convert a `Map` with string keys with `Object.fromEntries(map)`, any other `Map` with
-  `[...map]`, and a `Set` with `[...set]`. A `Date`, or any other value with a `toJSON` method, is still written as what
-  `toJSON` returns, which is checked the same way. The bytes sent for other values do not change
-  ([#648](https://github.com/muxinc/relay-sdks/issues/648)).
+  added delay at once.
 - `@caprid/moq-media`: `createAudioPlayer` and `createAudioProcessor` work in apps bundled for `es2020`, which
   includes Vite 5's default target. The bundler rewrote their worklet code to call a helper that does not exist in the
-  worklet, so the player was silent and the processor passed nothing on
-  ([#456](https://github.com/muxinc/relay-sdks/issues/456)).
+  worklet, so the player was silent and the processor passed nothing on.
 
 ## 0.12.0
 
