@@ -1382,6 +1382,7 @@ describe('make-before-break moves (#282)', () => {
     const switched: WantSwitchedInfo[] = [];
     const handlers: WantHandlers = {
       onSubscribed: (_, { namespace }) => seen.push(`subscribed ${namespace.join('/')}`),
+      onFillObject: (object) => seen.push(`filled ${object.groupId}`),
       onObject: (object) => seen.push(`object ${object.groupId}`),
       onSubgroupEnd: ({ groupId }) => seen.push(`end ${groupId}`),
       onPublisherDone: () => seen.push('done'),
@@ -1627,6 +1628,17 @@ describe('make-before-break moves (#282)', () => {
     await until(() => first.cancelled, 'stream count reached', 500);
     await until(() => seen.includes('restarted publisher-done'), 'restart');
     expect(seen.slice(-4)).toEqual(['done', 'object 11', 'end 11', 'restarted publisher-done']);
+  });
+
+  it('delivers what a fill fetches during the final drain after TRACK_ENDED', async () => {
+    const { subscriber, first, seen } = await onOldGeneration();
+    const fill = subscriber.fill('v', { startGroup: 4, endGroup: 5 });
+    first.fills[0]!.object(4);
+    first.handlers.onPublisherDone?.({ statusCode: 2, streamCount: 1, reason: 'track ended' });
+    first.fills[0]!.object(5);
+    first.fills[0]!.end({ kind: 'complete', objects: 2, failedGroups: [] });
+    await expect(fill!.ended).resolves.toMatchObject({ kind: 'complete', objects: 2 });
+    expect(seen.slice(-3)).toEqual(['filled 4', 'done', 'filled 5']);
   });
 
   it('bounds the final drain when TRACK_ENDED has no stream count', async () => {
