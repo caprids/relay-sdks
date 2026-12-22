@@ -12,7 +12,8 @@ each section says what changed and what to do about it. How to cut a release is 
 - `@caprid/relay`: after `TRACK_ENDED`, a want with `generations: true` waits for a newer generation
   instead of replaying the cached last group. Trailing streams can deliver objects for up to one
   second between `onPublisherDone` and `onRestarted`. If the relay rejects the newer generation's
-  subscription, the want now waits for its retry delay instead of retrying at once ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
+  subscription for now, the want normally waits for its retry delay instead of retrying at once. Generations are ordered
+  by start time, so a replacement publisher whose clock is behind the finished one's is skipped ([#710](https://github.com/muxinc/relay-sdks/issues/710)).
 - `@caprid/relay`: when several `next()` calls wait on one `demandChanges()` iterator of a supervised publisher's
   track, each demand change now resolves one of them in order, and closing the track ends them all. Previously only
   the latest call resolved, and the earlier ones waited forever. A `for await` loop was never affected
